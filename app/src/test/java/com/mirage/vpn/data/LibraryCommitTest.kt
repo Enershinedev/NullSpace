@@ -1,0 +1,33 @@
+package com.mirage.vpn.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class LibraryCommitTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    @Test
+    fun interruptedStagingLeavesOriginalFilesAlone() {
+        val profiles = folder.newFile("profiles.json").apply { writeText("original") }
+        folder.newFile("profiles.json.pending").writeText("incomplete")
+        MirageStorage.completeCommit(folder.root)
+        assertEquals("original", profiles.readText())
+    }
+
+    @Test
+    fun interruptedCommitFinishesOnlyRemainingFilesAndCanBeReadAgain() {
+        val subscriptions = folder.newFile("subscriptions.json").apply { writeText("new groups") }
+        val profiles = folder.newFile("profiles.json").apply { writeText("old profiles") }
+        folder.newFile("profiles.json.pending").writeText("new profiles")
+        folder.newFile("settings.json.pending").writeText("new selection")
+        val marker = folder.newFile(".library.commit")
+        repeat(2) { MirageStorage.completeCommit(folder.root) }
+        assertFalse(marker.exists())
+        assertEquals("new groups", subscriptions.readText())
+        assertEquals("new profiles", profiles.readText())
+        assertEquals("new selection", folder.root.resolve("settings.json").readText())
+    }
+}

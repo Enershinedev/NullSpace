@@ -1,0 +1,172 @@
+package com.mirage.vpn.vpn
+
+import android.app.ActivityManager
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnStatusSnapshot
+
+data class ReconcileResult(
+    val snapshot: VpnStatusSnapshot,
+    val corrected: Boolean,
+    val reason: String? = null,
+)
+
+object VpnStateSync {
+
+    const val STARTING_STALE_MS = 18_000L
+    const val STOPPING_STALE_MS = 10_000L
+    private val reconcileLock = Any()
+
+    fun findVpnProcessPid(context: Context): Int? {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return null
+        val targetProcess = "${context.packageName}:vpn"
+        return runCatching {
+            am.runningAppProcesses
+                ?.firstOrNull { it.processName == targetProcess }
+                ?.pid
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    fun isSystemVpnActive(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return runCatching {
+            val active = cm.activeNetwork
+            if (active != null &&
+                cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            ) {
+                return@runCatching true
+            }
+            cm.allNetworks.any { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun needsFailoverReconnect(snapshot: VpnStatusSnapshot, enabled: Boolean) =
+        snapshot.state == VpnConnectionState.RUNNING && snapshot.failoverActive != enabled
+
+    internal fun accepts(current: VpnStatusSnapshot, incoming: VpnStatusSnapshot): Boolean {
+        if (incoming.updatedAtMs != current.updatedAtMs) return incoming.updatedAtMs > current.updatedAtMs
+        return incoming.servicePid != current.servicePid || incoming.operationId >= current.operationId
+    }
+
+    fun reconcileSnapshot(
+        saved: VpnStatusSnapshot,
+        liveVpnPid: Int?,
+        systemVpnActive: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ReconcileResult {
+        if (liveVpnPid == null) {
+            if (saved.state != VpnConnectionState.STOPPED) {
+                return ReconcileResult(
+                    snapshot = VpnStatusSnapshot(
+                        state = VpnConnectionState.STOPPED,
+                        profileId = saved.profileId,
+                        profileName = saved.profileName,
+                        errorMessage = saved.errorMessage,
+                        updatedAtMs = nowMs,
+                    ),
+                    corrected = true,
+                    reason = "vpn_process_dead",
+                )
+            }
+            return ReconcileResult(snapshot = saved, corrected = false)
+        }
+
+        if (saved.servicePid != 0 && saved.servicePid != liveVpnPid && saved.state != VpnConnectionState.STOPPED) {
+            return ReconcileResult(
+                snapshot = VpnStatusSnapshot(
+                    state = VpnConnectionState.STOPPED,
+                    profileId = saved.profileId,
+                    profileName = saved.profileName,
+                    servicePid = liveVpnPid,
+                    updatedAtMs = nowMs,
+                ),
+                corrected = true,
+                reason = "stale_pid",
+            )
+        }
+
+        if (saved.state == VpnConnectionState.STARTING &&
+            saved.updatedAtMs > 0L &&
+            nowMs - saved.updatedAtMs > STARTING_STALE_MS
+        ) {
+            return ReconcileResult(
+                snapshot = VpnStatusSnapshot(
+                    state = VpnConnectionState.STOPPED,
+                    profileId = saved.profileId,
+                    profileName = saved.profileName,
+                    errorMessage = "Превышено время подключения",
+                    servicePid = liveVpnPid,
+                    updatedAtMs = nowMs,
+                ),
+                corrected = true,
+                reason = "starting_timeout",
+            )
+        }
+
+        if (saved.state == VpnConnectionState.STOPPING &&
+            saved.updatedAtMs > 0L &&
+            nowMs - saved.updatedAtMs > STOPPING_STALE_MS
+        ) {
+            return ReconcileResult(
+                snapshot = VpnStatusSnapshot(
+                    state = VpnConnectionState.STOPPED,
+                    profileId = saved.profileId,
+                    profileName = saved.profileName,
+                    servicePid = liveVpnPid,
+                    updatedAtMs = nowMs,
+                ),
+                corrected = true,
+                reason = "stopping_timeout",
+            )
+        }
+
+        if (saved.state == VpnConnectionState.RUNNING && !systemVpnActive) {
+            return ReconcileResult(
+                snapshot = saved,
+                corrected = false,
+                reason = "no_system_vpn",
+            )
+        }
+
+        return ReconcileResult(snapshot = saved, corrected = false)
+    }
+
+    fun reconcile(context: Context): ReconcileResult = synchronized(reconcileLock) {
+        val saved = MirageStorage.readVpnState(context)
+        val livePid = findVpnProcessPid(context)
+        val systemVpnActive = isSystemVpnActive(context)
+        val nowMs = System.currentTimeMillis()
+        val result = reconcileSnapshot(
+            saved = saved,
+            liveVpnPid = livePid,
+            systemVpnActive = systemVpnActive,
+            nowMs = nowMs,
+        )
+        if (result.corrected || result.reason != null) {
+            val ageMs = if (saved.updatedAtMs > 0L) nowMs - saved.updatedAtMs else -1L
+            MirageLogger.w(
+                context,
+                "StateSync",
+                "Обнаружен рассинхрон состояния VPN",
+                mapOf(
+                    "reason" to result.reason,
+                    "corrected" to result.corrected,
+                    "savedState" to saved.state.name,
+                    "savedPid" to saved.servicePid,
+                    "livePid" to livePid,
+                    "systemVpnActive" to systemVpnActive,
+                    "ageMs" to ageMs,
+                ),
+            )
+        }
+        // A reconciliation is only an observation. Never overwrite a newer service event.
+        result
+    }
+}

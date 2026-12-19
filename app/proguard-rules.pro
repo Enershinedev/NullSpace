@@ -1,0 +1,7 @@
+-keep class go.** { *; }
+-keep class libXray.** { *; }
+-keep class hev.htproxy.** { *; }
+-dontwarn go.**
+-dontwarn libXray.**
+-dontwarn com.google.zxing.**
+-dontwarn com.journeyapps.barcodescanner.**

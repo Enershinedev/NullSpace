@@ -1,0 +1,100 @@
+package com.mirage.vpn.vpn
+
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.ConnectionHealth.*
+import com.mirage.vpn.data.PingStatus
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.VpnProfile
+import org.junit.Assert.*
+import org.junit.Test
+
+class ConnectionMonitorTest {
+    private val monitor = ConnectionMonitor()
+    private fun sample(validated: Boolean = true, ok: Boolean = false, revision: Long = 1) =
+        monitor.sample(revision, revision, validated, ok)
+
+    @Test fun defaultsAreIndependentOfFailover() {
+        val settings = AppSettings()
+        assertTrue(settings.monitorEnabled && settings.notifyLoss && settings.notifyRecovery)
+        assertFalse(settings.autoFailoverEnabled)
+        assertEquals(15, settings.checkIntervalSec)
+    }
+
+    @Test fun twoFailuresWithoutTrafficAndNoAlertForTransientLoss() {
+        assertEquals(CHECKING, sample())
+        assertEquals(HEALTHY, sample(ok = true))
+        assertEquals(CHECKING, sample())
+        assertEquals(SERVER_DOWN, sample())
+    }
+
+    @Test fun offlineIsNotAServerFailureAndUnvalidatedNetworkCanWork() {
+        assertEquals(CHECKING, sample())
+        assertEquals(CHECKING, sample(false))
+        assertEquals(OFFLINE, sample(false))
+        assertEquals(HEALTHY, sample(false, true))
+        assertEquals(CHECKING, sample())
+    }
+
+    @Test fun roamingAndStaleResultsResetConfirmation() {
+        assertEquals(CHECKING, sample())
+        assertEquals(CHECKING, sample(revision = 2))
+        assertNull(monitor.sample(2, 3, true, false))
+        assertEquals(CHECKING, sample(revision = 3))
+        monitor.reset()
+        assertEquals(CHECKING, sample(revision = 3))
+    }
+
+    @Test fun oneIncidentAcrossSeveralUnverifiedStarts() {
+        val outage = Outage()
+        assertTrue(outage.confirm(SERVER_DOWN))
+        outage.switched(setOf("a"))
+        assertFalse(outage.confirm(SERVER_DOWN))
+        outage.switched(setOf("a", "b"))
+        assertTrue(outage.confirm(EXHAUSTED))
+        assertFalse(outage.confirm(SERVER_DOWN))
+        assertFalse(outage.confirm(EXHAUSTED))
+        assertTrue(outage.recovered())
+        assertTrue(outage.tried.isEmpty())
+        assertFalse(outage.recovered())
+        assertTrue(outage.confirm(SERVER_DOWN))
+    }
+
+    @Test fun stallRepairCannotLoopAcrossInternalReconnects() {
+        val outage = Outage()
+        outage.confirm(SERVER_DOWN)
+        assertTrue(outage.claimStallRepair())
+        outage.switched(emptySet())
+        assertFalse(outage.claimStallRepair())
+        outage.recovered()
+        assertTrue(outage.claimStallRepair())
+    }
+
+    @Test fun monitoringSettingsSurviveBackupAndRejectInvalidIntervals() {
+        val settings = AppSettings(monitorEnabled = false, notifyLoss = false,
+            notifyRecovery = false, checkIntervalSec = 60)
+        val backup = com.mirage.vpn.data.BackupManager
+        val json = backup.exportToJson(settings, emptyList(), emptyList())
+        val restored = backup.parseBackupJson(json).getOrThrow().settings
+        assertFalse(restored.monitorEnabled || restored.notifyLoss || restored.notifyRecovery)
+        assertEquals(60, restored.checkIntervalSec)
+        val invalid = backup.exportToJson(settings.copy(checkIntervalSec = 0), emptyList(), emptyList())
+        assertEquals(15, backup.parseBackupJson(invalid).getOrThrow().settings.checkIntervalSec)
+    }
+
+    @Test fun finiteSearchAndReuseAfterRecovery() {
+        val profiles = (1..5).map { n ->
+            VpnProfile(id = "$n", name = "test", protocol = ProfileProtocol.VLESS,
+                address = "example.org", port = 443, rawUri = "", configJson = "{}",
+                pingStatus = PingStatus.REACHABLE, latencyMs = n.toLong())
+        }
+        val outage = Outage()
+        for (i in 1..3) {
+            assertEquals((i+1).toString(), Outage.next(profiles, "$i", outage.tried)?.id)
+            outage.switched(outage.tried + "$i")
+        }
+        assertNull(Outage.next(profiles, "4", outage.tried))
+        assertNull(Outage.next(profiles.take(1), "1", emptySet()))
+        outage.recovered()
+        assertEquals("1", Outage.next(profiles, "4", outage.tried)?.id)
+    }
+}

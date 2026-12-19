@@ -1,0 +1,756 @@
+package com.mirage.vpn.ui
+
+import android.app.Application
+import androidx.annotation.DrawableRes
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.mirage.vpn.R
+import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.XrayCoreEngine
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.AutoUpdateScheduleCalc
+import com.mirage.vpn.data.BackupManager
+import com.mirage.vpn.data.GeoAssetsManager
+import com.mirage.vpn.data.LibraryState
+import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.ServerSortMode
+import com.mirage.vpn.data.SubscriptionGroup
+import com.mirage.vpn.data.SubscriptionManager
+import com.mirage.vpn.data.TrafficStatsFormatter
+import com.mirage.vpn.data.TrafficStatsSnapshot
+import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnStatusSnapshot
+import com.mirage.vpn.parser.BatchImportParser
+import com.mirage.vpn.parser.DeepLinkParser
+import com.mirage.vpn.parser.FetchedSubscriptionProfiles
+import com.mirage.vpn.parser.SubscriptionFetcher
+import com.mirage.vpn.vpn.FailoverSelector
+import com.mirage.vpn.vpn.VpnStateSync
+import com.mirage.vpn.work.SubscriptionAutoUpdateScheduler
+import com.mirage.vpn.work.SubscriptionAutoUpdater
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class MirageTab(val title: String, @DrawableRes val iconRes: Int) {
+    SERVERS("Серверы", R.drawable.ic_tab_vpn),
+    SETTINGS("Настройки", R.drawable.ic_tab_settings),
+    LOGS("Логи", R.drawable.ic_tab_logs),
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appCtx = application.applicationContext
+    private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
+
+    var currentTab by mutableStateOf(MirageTab.SERVERS)
+        private set
+    var settings by mutableStateOf(AppSettings())
+        private set
+    var subscriptions by mutableStateOf<List<SubscriptionGroup>>(emptyList())
+        private set
+    var profiles by mutableStateOf<List<VpnProfile>>(emptyList())
+        private set
+    var vpnState by mutableStateOf(VpnStatusSnapshot())
+        private set
+    var logs by mutableStateOf<List<String>>(emptyList())
+        private set
+    var isBusy by mutableStateOf(false)
+        private set
+    var isPinging by mutableStateOf(false)
+        private set
+    var testingProfileIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var tunnelLatency by mutableStateOf<String?>(null)
+        private set
+    private var configChanged by mutableStateOf(false)
+    val needsVpnReconnect: Boolean
+        get() = configChanged || VpnStateSync.needsFailoverReconnect(vpnState, settings.autoFailoverEnabled)
+    var trafficStats by mutableStateOf(TrafficStatsSnapshot())
+        private set
+    var isUpdatingGeo by mutableStateOf(false)
+        private set
+    var geoAssetsAvailable by mutableStateOf(false)
+        private set
+    var uiNotice by mutableStateOf<String?>(null)
+        private set
+
+    var lastToggleClickMs by mutableLongStateOf(0L)
+        private set
+
+    private var pingJob: Job? = null
+    private var logReloadJob: Job? = null
+    private var logsDirty = true
+    private var lastCatchupCheckMs = 0L
+
+    private val writes = Mutex()
+    private var stateRevision = 0L
+    private var settingsRevision = 0L
+    private var saveFailed = false
+    private val errors = CoroutineExceptionHandler { _, error ->
+        viewModelScope.launch { showMessage(error.message ?: "Не удалось выполнить операцию") }
+    }
+
+    suspend fun awaitSaved(): Boolean = writes.withLock { !saveFailed }
+
+    private fun saveChange(action: () -> Unit) {
+        viewModelScope.launch(errors) {
+            writes.withLock {
+                try {
+                    withContext(Dispatchers.IO) { action() }
+                    saveFailed = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    saveFailed = true
+                    onLibraryBroadcastReceived()
+                    showMessage("Не удалось сохранить изменения: " + e.message)
+                }
+            }
+        }
+    }
+
+    private suspend fun editLibrary(transform: (LibraryState) -> LibraryState) {
+        writes.withLock {
+            val revision = settingsRevision
+            val next = withContext(Dispatchers.IO) { MirageStorage.editLibrary(appCtx, transform = transform) }
+            subscriptions = next.subscriptions
+            profiles = next.profiles
+            if (revision == settingsRevision) settings = settings.copy(selectedProfileId = next.selectedProfileId)
+        }
+    }
+
+    init {
+        onLibraryBroadcastReceived()
+        refreshVpnState()
+    }
+
+    fun consumeNotice() {
+        uiNotice = null
+    }
+
+    fun showMessage(msg: String) {
+        uiNotice = msg
+    }
+
+    fun markToggleClick(nowMs: Long): Boolean {
+        if (nowMs - lastToggleClickMs < 350L) return false
+        lastToggleClickMs = nowMs
+        return true
+    }
+
+    fun selectTab(tab: MirageTab) {
+        currentTab = tab
+        if (tab == MirageTab.LOGS && (logsDirty || logs.isEmpty())) {
+            scheduleLogReload(immediate = true)
+        }
+    }
+
+    fun refreshVpnState() {
+        val revision = stateRevision
+        VpnIpc.requestStateSync(appCtx)
+        viewModelScope.launch(errors) {
+            val snapshot = withContext(Dispatchers.IO) { VpnStateSync.reconcile(appCtx).snapshot }
+            if (revision == stateRevision && VpnStateSync.accepts(vpnState, snapshot)) applyVpnState(snapshot)
+        }
+    }
+
+    fun onResumeSync() {
+        refreshVpnState()
+        onLibraryBroadcastReceived()
+        viewModelScope.launch(errors) {
+            val (freshSettings, hasGeo) = writes.withLock {
+                withContext(Dispatchers.IO) {
+                    MirageStorage.readSettings(appCtx) to GeoAssetsManager.hasValidGeoFiles(appCtx)
+                }
+            }
+            geoAssetsAvailable = hasGeo
+            if (freshSettings.autoUpdateEnabled) {
+                withContext(Dispatchers.IO) {
+                    SubscriptionAutoUpdateScheduler.syncSchedule(
+                        appCtx,
+                        freshSettings,
+                        forceReschedule = false,
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastCatchupCheckMs > 30_000L && AutoUpdateScheduleCalc.isOverdue(freshSettings, now)) {
+                    lastCatchupCheckMs = now
+                    SubscriptionAutoUpdater.runAutoUpdate(appCtx, trigger = "app_open_catchup")
+                }
+            }
+            if (GeoAssetsManager.shouldAutoUpdate(freshSettings, hasGeo)) {
+                launch {
+                    val res = GeoAssetsManager.downloadAll(appCtx)
+                    if (res.isSuccess) {
+                        geoAssetsAvailable = GeoAssetsManager.hasValidGeoFiles(appCtx)
+                        onLibraryBroadcastReceived()
+                    }
+                }
+            }
+        }
+        if (currentTab == MirageTab.LOGS && logsDirty) {
+            scheduleLogReload(immediate = true)
+        }
+    }
+
+    fun onStateChangedBroadcast(parsed: VpnStatusSnapshot?) {
+        if (parsed == null) {
+            refreshVpnState()
+            return
+        }
+        if (!VpnStateSync.accepts(vpnState, parsed)) return
+        applyVpnState(parsed)
+    }
+
+    fun onTrafficStatsBroadcast(stats: TrafficStatsSnapshot?) {
+        if (stats != null && vpnState.state == VpnConnectionState.RUNNING) {
+            trafficStats = stats
+        }
+    }
+
+    fun onLogsBroadcastReceived() {
+        logsDirty = true
+        if (currentTab == MirageTab.LOGS) {
+            scheduleLogReload(immediate = false)
+        }
+    }
+
+    fun onLibraryBroadcastReceived() {
+        viewModelScope.launch(errors) {
+            writes.withLock {
+                val revision = settingsRevision
+                val (subs, profs, freshSettings) = withContext(Dispatchers.IO) {
+                    MirageStorage.readLibrary(appCtx)
+                }
+                subscriptions = subs
+                profiles = profs
+                if (revision == settingsRevision) settings = freshSettings
+            }
+        }
+    }
+
+    private fun applyVpnState(snapshot: VpnStatusSnapshot) {
+        stateRevision++
+        vpnState = snapshot
+        if (snapshot.state != VpnConnectionState.RUNNING) {
+            tunnelLatency = null
+            trafficStats = TrafficStatsSnapshot()
+        }
+        if (snapshot.state == VpnConnectionState.STOPPED ||
+            (snapshot.state == VpnConnectionState.STARTING && snapshot.connectedSinceMs == 0L)) {
+            configChanged = false
+        }
+    }
+
+    private fun scheduleLogReload(immediate: Boolean) {
+        logReloadJob?.cancel()
+        logReloadJob = viewModelScope.launch(errors) {
+            if (!immediate) {
+                delay(200L)
+            }
+            val recent = withContext(Dispatchers.IO) {
+                MirageLogger.readRecentLines(appCtx)
+            }
+            logs = recent
+            logsDirty = false
+        }
+    }
+
+    fun clearLogs() {
+        logs = emptyList()
+        logsDirty = false
+        viewModelScope.launch(Dispatchers.IO + errors) {
+            MirageLogger.clear(appCtx)
+        }
+    }
+
+    fun updateSettings(updated: AppSettings) {
+        val prev = settings
+        val autoUpdateChanged =
+            updated.autoUpdateEnabled != prev.autoUpdateEnabled ||
+                updated.autoUpdateMode != prev.autoUpdateMode ||
+                updated.autoUpdateIntervalMinutes != prev.autoUpdateIntervalMinutes ||
+                updated.autoUpdateDailyHour != prev.autoUpdateDailyHour ||
+                updated.autoUpdateDailyMinute != prev.autoUpdateDailyMinute
+
+        val tunnelConfigChanged =
+            updated.mtu != prev.mtu ||
+                updated.dnsServer != prev.dnsServer ||
+                updated.ipv6Enabled != prev.ipv6Enabled ||
+                updated.bypassLan != prev.bypassLan ||
+                updated.bypassRu != prev.bypassRu ||
+                updated.excludedApps != prev.excludedApps ||
+                updated.splitTunnelMode != prev.splitTunnelMode ||
+                updated.allowedApps != prev.allowedApps ||
+                updated.hy2ViaXray != prev.hy2ViaXray
+
+        settings = updated
+        if (tunnelConfigChanged &&
+            (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING)
+        ) {
+            configChanged = true
+        }
+
+        settingsRevision++
+        saveChange {
+            val saved = MirageStorage.updateSettings(appCtx) { latest ->
+                updated.copy(
+                    selectedProfileId = latest.selectedProfileId,
+                    favoritesCollapsed = latest.favoritesCollapsed,
+                    geoLastUpdatedMs = latest.geoLastUpdatedMs,
+                    lastAutoUpdateMs = latest.lastAutoUpdateMs,
+                    nextAutoUpdateMs = latest.nextAutoUpdateMs,
+                )
+            }
+            appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
+            if (autoUpdateChanged) {
+                val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved)
+                MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
+                viewModelScope.launch(errors) {
+                    settings = settings.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs)
+                }
+            }
+        }
+    }
+
+    fun selectProfile(profile: VpnProfile) {
+        val updated = settings.copy(selectedProfileId = profile.id)
+        settings = updated
+        settingsRevision++
+        saveChange {
+            MirageStorage.updateSettings(appCtx) { it.copy(selectedProfileId = profile.id) }
+        }
+    }
+
+    fun toggleFavoritesCollapsed() {
+        val nextValue = !settings.favoritesCollapsed
+        settings = settings.copy(favoritesCollapsed = nextValue)
+        settingsRevision++
+        saveChange {
+            MirageStorage.updateSettings(appCtx) { it.copy(favoritesCollapsed = nextValue) }
+        }
+    }
+
+    private fun currentLibraryState() = LibraryState(
+        subscriptions = subscriptions,
+        profiles = profiles,
+        selectedProfileId = settings.selectedProfileId,
+    )
+
+    private fun commitLibraryState(transform: (LibraryState) -> LibraryState) {
+        viewModelScope.launch(errors) { editLibrary(transform) }
+    }
+
+    fun toggleProfileFavorite(profile: VpnProfile) {
+        commitLibraryState { SubscriptionManager.toggleProfileFavorite(it, profile.id) }
+    }
+
+    fun renameProfile(profile: VpnProfile, newName: String) {
+        commitLibraryState { SubscriptionManager.renameProfile(it, profile.id, newName) }
+        MirageLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName))
+    }
+
+    fun deleteProfile(profile: VpnProfile) {
+        val activeRemoved = (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) &&
+            vpnState.profileId == profile.id
+        commitLibraryState { SubscriptionManager.deleteProfile(it, profile.id) }
+        MirageLogger.i(appCtx, "UI", "Сервер удалён", mapOf("profileId" to profile.id))
+        if (activeRemoved) {
+            VpnIpc.stopVpn(appCtx)
+            showMessage("Активный сервер удалён, VPN отключён")
+        }
+    }
+
+    fun toggleSubscriptionCollapsed(group: SubscriptionGroup) {
+        commitLibraryState { SubscriptionManager.toggleSubscriptionCollapsed(it, group.id) }
+    }
+
+    fun toggleSubscriptionFavorite(group: SubscriptionGroup) {
+        commitLibraryState { SubscriptionManager.toggleSubscriptionFavorite(it, group.id) }
+    }
+
+    fun renameSubscription(group: SubscriptionGroup, newName: String) {
+        commitLibraryState { SubscriptionManager.renameSubscription(it, group.id, newName) }
+        MirageLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName))
+    }
+
+    fun deleteSubscription(group: SubscriptionGroup) {
+        val activeProfileId = vpnState.profileId
+        val activeRemoved = (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) &&
+            activeProfileId != null &&
+            profiles.any { it.id == activeProfileId && it.subscriptionId == group.id }
+        commitLibraryState { SubscriptionManager.deleteSubscription(it, group.id) }
+        MirageLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
+        if (activeRemoved) {
+            VpnIpc.stopVpn(appCtx)
+            showMessage("Активная подписка удалена, VPN отключён")
+        }
+    }
+
+    fun setSubscriptionSort(group: SubscriptionGroup, mode: ServerSortMode) {
+        commitLibraryState { SubscriptionManager.setSubscriptionSortMode(it, group.id, mode) }
+    }
+
+    fun importBatch(rawInput: String) {
+        viewModelScope.launch(errors) {
+            isBusy = true
+            try {
+                val parsedBatch = withContext(Dispatchers.IO) {
+                    BatchImportParser.parse(rawInput)
+                }
+                if (parsedBatch.subscriptionUrls.isEmpty() && parsedBatch.manualProfiles.isEmpty()) {
+                    MirageLogger.w(appCtx, "Sub", "Импорт не распознан", mapOf("invalidLines" to parsedBatch.invalidLines))
+                    showMessage(parsedBatch.firstError ?: "Не найдено валидных подписок или ключей")
+                    return@launch
+                }
+
+                val downloads = mutableListOf<FetchedSubscriptionProfiles>()
+                var addedSubs = 0
+                var updatedSubs = 0
+                var failedUrls = 0
+
+                for (url in parsedBatch.subscriptionUrls) {
+                    val fetchResult = withContext(Dispatchers.IO) {
+                        runCatching {
+                            SubscriptionFetcher.fetchAndParse(
+                                url = url,
+                                context = appCtx,
+                            )
+                        }
+                    }
+                    fetchResult.onSuccess { result ->
+                        downloads += result.copy(fetched = result.fetched.copy(body = ""))
+                    }.onFailure { err ->
+                        failedUrls++
+                        MirageLogger.e(
+                            appCtx,
+                            "Sub",
+                            "Ошибка загрузки подписки: ${err.message}",
+                            mapOf("url" to url),
+                            err,
+                        )
+                    }
+                }
+
+                var addedManual = 0
+                var skippedManual = 0
+                editLibrary { current ->
+                    var state = current
+                    for (result in downloads) {
+                        val (next, updated) = SubscriptionManager.upsertUrlSubscription(
+                            state, result.fetched, result.profiles,
+                        )
+                        state = next
+                        if (updated) updatedSubs++ else addedSubs++
+                    }
+                    val (next, added, skipped) = SubscriptionManager.addManualKeys(state, parsedBatch.manualProfiles)
+                    addedManual = added
+                    skippedManual = skipped
+                    next
+                }
+
+                val summaryParts = buildList {
+                    if (addedSubs > 0) add("подписок +$addedSubs")
+                    if (updatedSubs > 0) add("обновлено $updatedSubs")
+                    if (addedManual > 0) add("ключей +$addedManual")
+                    if (skippedManual > 0) add("дублей пропущено: $skippedManual")
+                    if (parsedBatch.invalidLines > 0) add("неверных строк: " + parsedBatch.invalidLines)
+                    if (failedUrls > 0) add("ошибок URL: $failedUrls")
+                }
+                showMessage(
+                    if (summaryParts.isNotEmpty()) summaryParts.joinToString(" • ")
+                    else "Изменений не внесено",
+                )
+            } catch (t: Throwable) {
+                MirageLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
+                showMessage(t.message ?: "Ошибка импорта")
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+
+    fun refreshSingleSubscription(group: SubscriptionGroup) {
+        if (group.url.isBlank()) return
+        viewModelScope.launch(errors) {
+            isBusy = true
+            try {
+                val (fetched, parsed) = withContext(Dispatchers.IO) {
+                    val res = SubscriptionFetcher.fetchAndParse(
+                        url = group.url,
+                        context = appCtx,
+                    )
+                    res.fetched to res.profiles
+                }
+                editLibrary { current ->
+                    SubscriptionManager.refreshExisting(current, group, fetched, parsed)
+                        ?: error("Подписка удалена или уже обновлена")
+                }
+                MirageLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
+                showMessage("Обновлено серверов: ${parsed.size}")
+            } catch (err: Throwable) {
+                MirageLogger.e(appCtx, "Sub", "Ошибка обновления подписки", mapOf("subId" to group.id, "url" to group.url), err)
+                showMessage(err.message ?: "Ошибка обновления подписки")
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+
+    fun startUrlTest(targets: List<VpnProfile>, label: String) {
+        if (targets.isEmpty()) {
+            showMessage("Нет серверов для проверки")
+            return
+        }
+        if (pingJob?.isActive == true) {
+            MirageLogger.i(appCtx, "Ping", "Перезапуск URL-теста: отмена предыдущего")
+            pingJob?.cancel()
+        }
+        isPinging = true
+        val job = viewModelScope.launch(errors) {
+            try {
+                MirageLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
+                val results = LatencyTester.testProfiles(
+                    context = appCtx,
+                    xrayEngine = xrayEngine,
+                    profiles = targets,
+                    settings = settings,
+                    maxConcurrency = 5,
+                    timeoutSec = 4,
+                    onProfileStarting = { ids ->
+                        testingProfileIds = testingProfileIds + ids
+                    },
+                    onBatchResult = { batch ->
+                        testingProfileIds = testingProfileIds - batch.keys
+                        val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch)
+                        profiles = updatedState.profiles
+                    },
+                )
+                editLibrary { SubscriptionManager.applyPingResults(it, results) }
+            } catch (_: CancellationException) {
+                MirageLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
+            } catch (t: Throwable) {
+                MirageLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
+                showMessage(t.message ?: "Ошибка URL-теста")
+            } finally {
+                if (pingJob === coroutineContext[Job]) {
+                    testingProfileIds = emptySet()
+                    isPinging = false
+                    pingJob = null
+                }
+            }
+        }
+        pingJob = job
+    }
+
+    fun cancelUrlTest() {
+        if (pingJob?.isActive == true) {
+            pingJob?.cancel()
+            testingProfileIds = emptySet()
+            isPinging = false
+            showMessage("Проверка остановлена")
+        }
+    }
+
+    fun testActiveTunnel() {
+        val port = vpnState.socksPort
+        if (port <= 0) return
+        val id = vpnState.operationId
+        viewModelScope.launch(errors) {
+            tunnelLatency = "..."
+            try {
+                val res = LatencyTester.testActiveSocks5(appCtx, port)
+                if (vpnState.operationId != id || vpnState.socksPort != port) return@launch
+                tunnelLatency = res.fold(
+                    onSuccess = { ms ->
+                        MirageLogger.i(appCtx, "Ping", "URL-тест активного туннеля", mapOf("ms" to ms))
+                        "${ms} ms"
+                    },
+                    onFailure = { err ->
+                        MirageLogger.w(appCtx, "Ping", "Сбой URL-теста туннеля", throwable = err)
+                        "ошибка"
+                    },
+                )
+            } catch (t: Throwable) {
+                MirageLogger.e(appCtx, "Ping", "Исключение при URL-тесте", throwable = t)
+                tunnelLatency = "ошибка"
+            }
+        }
+    }
+
+    fun updateGeoAssets() {
+        if (isUpdatingGeo) return
+        viewModelScope.launch(errors) {
+            isUpdatingGeo = true
+            try {
+                val res = GeoAssetsManager.downloadAll(appCtx)
+                res.onSuccess { bytes ->
+                    val hasFiles = withContext(Dispatchers.IO) { GeoAssetsManager.hasValidGeoFiles(appCtx) }
+                    onLibraryBroadcastReceived()
+                    geoAssetsAvailable = hasFiles
+                    showMessage("Geo-базы обновлены (${TrafficStatsFormatter.formatBytes(bytes)})")
+                }.onFailure { err ->
+                    showMessage(err.message ?: "Ошибка обновления Geo-баз")
+                }
+            } finally {
+                isUpdatingGeo = false
+            }
+        }
+    }
+
+    var pendingConnection by mutableStateOf<String?>(null)
+        private set
+
+    private var autoSelectJob: Job? = null
+
+    fun cancelAutoSelection() {
+        autoSelectJob?.cancel()
+        pendingConnection = null
+    }
+
+    fun consumeConnection() { pendingConnection = null }
+
+    fun autoSelectFastest() {
+        if (pingJob?.isActive == true) return
+        val currentProfiles = profiles
+        if (currentProfiles.isEmpty()) {
+            showMessage("Нет серверов для автовыбора")
+            return
+        }
+        autoSelectJob = viewModelScope.launch(errors) {
+            val activeId = if (vpnState.state == VpnConnectionState.RUNNING) vpnState.profileId else null
+            var best = FailoverSelector.pickFastestReachable(currentProfiles)
+            if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
+                isPinging = true
+                try {
+                    val results = LatencyTester.testProfiles(
+                        context = appCtx,
+                        xrayEngine = xrayEngine,
+                        profiles = currentProfiles,
+                        settings = settings,
+                        maxConcurrency = 5,
+                        timeoutSec = 4,
+                        onProfileStarting = { ids -> testingProfileIds = testingProfileIds + ids },
+                        onBatchResult = { batch ->
+                            testingProfileIds = testingProfileIds - batch.keys
+                            val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch)
+                            profiles = updatedState.profiles
+                        },
+                    )
+                    editLibrary { SubscriptionManager.applyPingResults(it, results) }
+                    best = FailoverSelector.pickFastestReachable(profiles)
+                } catch (_: CancellationException) {
+                    showMessage("Автовыбор отменён")
+                    return@launch
+                } finally {
+                    if (pingJob === coroutineContext[Job]) {
+                        testingProfileIds = emptySet()
+                        isPinging = false
+                    }
+                }
+            }
+
+            coroutineContext.ensureActive()
+            val chosen = best
+            if (chosen != null) {
+                selectProfile(chosen)
+                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                pendingConnection = chosen.id
+            } else {
+                showMessage("Не найдено доступных серверов")
+            }
+        }
+        pingJob = autoSelectJob
+    }
+
+    fun exportBackup(writeText: suspend (String) -> Unit) {
+        viewModelScope.launch(errors) {
+            isBusy = true
+            try {
+                val json = withContext(Dispatchers.Default) {
+                    BackupManager.exportToJson(
+                        settings = settings,
+                        subscriptions = subscriptions,
+                        profiles = profiles,
+                    )
+                }
+                writeText(json)
+                MirageLogger.i(appCtx, "Backup", "Резервная копия экспортирована", mapOf("profiles" to profiles.size, "subs" to subscriptions.size))
+                showMessage("Резервная копия сохранена")
+            } catch (t: Throwable) {
+                MirageLogger.e(appCtx, "Backup", "Ошибка экспорта резервной копии", throwable = t)
+                showMessage(t.message ?: "Ошибка экспорта")
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+
+    fun importBackup(rawJson: String) {
+        viewModelScope.launch(errors) {
+            isBusy = true
+            try {
+                val payload = withContext(Dispatchers.Default) {
+                    BackupManager.parseBackupJson(rawJson).getOrThrow()
+                }
+                writes.withLock {
+                    val finalSettings = withContext(Dispatchers.IO) {
+                        MirageStorage.editLibrary(appCtx, payload.settings) {
+                            LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
+                        }
+                        val synced = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, payload.settings)
+                        MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                    }
+                    settings = finalSettings
+                    subscriptions = payload.subscriptions
+                    profiles = payload.profiles
+                    saveFailed = false
+                }
+                if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
+                    configChanged = true
+                }
+                VpnIpc.notifyLibraryUpdated(appCtx)
+                MirageLogger.i(
+                    appCtx,
+                    "Backup",
+                    "Резервная копия восстановлена",
+                    mapOf("profiles" to payload.profiles.size, "subs" to payload.subscriptions.size),
+                )
+                showMessage("Восстановлено: подписок ${payload.subscriptions.size}, серверов ${payload.profiles.size}")
+            } catch (t: Throwable) {
+                MirageLogger.e(appCtx, "Backup", "Ошибка импорта резервной копии", throwable = t)
+                showMessage(t.message ?: "Некорректный файл резервной копии")
+            } finally {
+                isBusy = false
+            }
+        }
+    }
+
+    fun handleDeepLink(rawUri: String?) {
+        val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
+        currentTab = MirageTab.SERVERS
+        MirageLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to rawUri?.substringBefore("://")))
+        importBatch(payload)
+    }
+
+    override fun onCleared() {
+        pingJob?.cancel()
+        logReloadJob?.cancel()
+        super.onCleared()
+    }
+}

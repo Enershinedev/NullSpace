@@ -1,0 +1,133 @@
+package com.mirage.vpn.vpn
+
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import com.mirage.vpn.MainActivity
+import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.data.VpnStatusSnapshot
+
+class MirageTileService : TileService() {
+
+    private var receiverRegistered = false
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VpnIpc.ACTION_STATE_CHANGED) {
+                val snap = VpnIpc.parseSnapshotFromIntent(intent)
+                refreshTile(overrideSnapshot = snap)
+            }
+        }
+    }
+
+    override fun onStartListening() {
+        super.onStartListening()
+        if (!receiverRegistered) {
+            VpnIpc.registerInternalReceiver(
+                applicationContext,
+                stateReceiver,
+                VpnIpc.ACTION_STATE_CHANGED,
+            )
+            receiverRegistered = true
+        }
+        val reconciled = VpnStateSync.reconcile(applicationContext)
+        refreshTile(overrideSnapshot = reconciled.snapshot)
+        VpnIpc.requestStateSync(applicationContext)
+    }
+
+    override fun onStopListening() {
+        if (receiverRegistered) {
+            runCatching { applicationContext.unregisterReceiver(stateReceiver) }.onFailure { err ->
+                MirageLogger.w(applicationContext, "Tile", "Ошибка unregisterReceiver", throwable = err)
+            }
+            receiverRegistered = false
+        }
+        super.onStopListening()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val status = VpnStateSync.reconcile(applicationContext).snapshot
+        MirageLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
+        if (status.state == VpnConnectionState.RUNNING || status.state == VpnConnectionState.STARTING) {
+            VpnIpc.stopVpn(applicationContext)
+            refreshTile(forceState = VpnConnectionState.STOPPING)
+            return
+        }
+
+        val prepareIntent = VpnService.prepare(applicationContext)
+        val (_, profiles, settings) = runCatching { MirageStorage.readLibrary(applicationContext) }.getOrElse {
+            MirageLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
+            openMainActivity()
+            return
+        }
+        val profile = if (settings.selectedProfileId == null) profiles.firstOrNull()
+            else profiles.firstOrNull { it.id == settings.selectedProfileId }
+
+        if (prepareIntent == null && profile != null) {
+            VpnIpc.startVpn(applicationContext, profile.id)
+                .onSuccess {
+                    refreshTile(forceState = VpnConnectionState.STARTING, overrideName = profile.name)
+                }
+                .onFailure { err ->
+                    MirageLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), err)
+                    refreshTile(forceState = VpnConnectionState.STOPPED)
+                }
+        } else {
+            MirageLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to (prepareIntent != null), "hasProfile" to (profile != null)))
+            openMainActivity()
+        }
+    }
+
+    private fun refreshTile(
+        forceState: VpnConnectionState? = null,
+        overrideName: String? = null,
+        overrideSnapshot: VpnStatusSnapshot? = null,
+    ) {
+        val tile = qsTile ?: return
+        val status = overrideSnapshot ?: VpnStateSync.reconcile(applicationContext).snapshot
+        val effective = forceState ?: status.state
+
+        tile.state = when (effective) {
+            VpnConnectionState.RUNNING, VpnConnectionState.STARTING -> Tile.STATE_ACTIVE
+            VpnConnectionState.STOPPED, VpnConnectionState.STOPPING -> Tile.STATE_INACTIVE
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = when (effective) {
+                VpnConnectionState.RUNNING -> overrideName ?: status.profileName.ifBlank { "Подключено" }
+                VpnConnectionState.STARTING -> "Подключение..."
+                VpnConnectionState.STOPPING -> "Отключение..."
+                VpnConnectionState.STOPPED -> "Отключено"
+            }
+        }
+        tile.updateTile()
+    }
+
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun openMainActivity() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pi = PendingIntent.getActivity(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            startActivityAndCollapse(pi)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
+    }
+}

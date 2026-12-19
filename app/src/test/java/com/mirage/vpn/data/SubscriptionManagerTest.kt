@@ -1,0 +1,134 @@
+package com.mirage.vpn.data
+
+import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.parser.FetchedSubscription
+import com.mirage.vpn.parser.ShareLinkParsers
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SubscriptionManagerTest {
+
+    private fun makeProfile(rawUri: String, index: Int): VpnProfile =
+        ShareLinkParsers.parseUri(rawUri, index)!!.let {
+            it.copy(dedupKey = ShareLinkParsers.canonicalDedupKey(it.rawUri, it.configJson))
+        }
+
+    @Test
+    fun delayedRefreshCannotRecreateDeletedGroupOrReplaceNewerVersion() {
+        val empty = LibraryState(emptyList(), emptyList(), null)
+        val fetched = FetchedSubscription("", SubscriptionInfo(url = "https://example.org/sub", lastUpdatedMs = 10))
+        val profiles = listOf(makeProfile("hy2://pass@example.org:443", 0))
+        val state = SubscriptionManager.upsertUrlSubscription(empty, fetched, profiles).first
+        val group = state.subscriptions.single()
+        assertNull(SubscriptionManager.refreshExisting(empty, group, fetched, profiles))
+        val newer = state.copy(subscriptions = listOf(group.copy(lastUpdatedMs = 20)))
+        assertNull(SubscriptionManager.refreshExisting(newer, group, fetched, profiles))
+        val renamed = SubscriptionManager.renameSubscription(state, group.id, "Custom")
+        val merged = SubscriptionManager.refreshExisting(renamed, group, fetched, profiles)
+        assertEquals("Custom", merged?.subscriptions?.single()?.name)
+    }
+
+    @Test
+    fun addingSecondSubscription_doesNotOverwriteFirst_andRefreshPreservesState() {
+        val sub1Url = "https://one.example/sub"
+        val sub2Url = "https://two.example/sub"
+
+        val p1 = makeProfile("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls#S1-A", 0)
+        val p2 = makeProfile("vless://22222222-2222-2222-2222-222222222222@2.2.2.2:443?security=tls#S2-A", 0)
+
+        var state = LibraryState(emptyList(), emptyList(), null)
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("raw", SubscriptionInfo(url = sub1Url, title = "Sub One")),
+            listOf(p1),
+        ).first
+
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("raw", SubscriptionInfo(url = sub2Url, title = "Sub Two")),
+            listOf(p2),
+        ).first
+
+        assertEquals(2, state.subscriptions.size)
+        assertEquals(2, state.profiles.size)
+
+        val sub1Id = state.subscriptions[0].id
+        val sub1ProfileId = state.profiles.first { it.subscriptionId == sub1Id }.id
+
+        state = SubscriptionManager.toggleProfileFavorite(state, sub1ProfileId)
+        state = SubscriptionManager.toggleSubscriptionCollapsed(state, sub1Id)
+        state = SubscriptionManager.setSubscriptionSortMode(state, sub1Id, ServerSortMode.PING_ASC)
+        state = SubscriptionManager.renameSubscription(state, sub1Id, "My Custom Sub 1")
+
+        // Refresh Sub One with new server + renamed S1-A (same URI without fragment -> same dedupKey)
+        val p1Renamed = makeProfile("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls#S1-A-New", 0)
+        val p1Extra = makeProfile("vless://33333333-3333-3333-3333-333333333333@3.3.3.3:443?security=tls#S1-B", 1)
+
+        val (refreshed, wasUpdated) = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("raw", SubscriptionInfo(url = sub1Url, title = "Server Title Ignored")),
+            listOf(p1Renamed, p1Extra),
+        )
+        assertTrue(wasUpdated)
+        assertEquals(2, refreshed.subscriptions.size)
+        assertEquals(3, refreshed.profiles.size)
+
+        val sub1After = refreshed.subscriptions.first { it.id == sub1Id }
+        assertEquals("My Custom Sub 1", sub1After.name)
+        assertTrue(sub1After.isCollapsed)
+        assertEquals(ServerSortMode.PING_ASC, sub1After.sortMode)
+
+        val sub1Profiles = refreshed.profiles.filter { it.subscriptionId == sub1Id }
+        assertTrue(sub1Profiles.first { it.name == "S1-A-New" }.isFavorite)
+        assertFalse(sub1Profiles.first { it.name == "S1-B" }.isFavorite)
+    }
+
+    @Test
+    fun addManualKeys_deduplicatesAndDoesNotTouchSubscriptions() {
+        val subUrl = "https://one.example/sub"
+        val subProfile = makeProfile("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls#SubNode", 0)
+        var state = SubscriptionManager.upsertUrlSubscription(
+            LibraryState(emptyList(), emptyList(), null),
+            FetchedSubscription("raw", SubscriptionInfo(url = subUrl, title = "Sub")),
+            listOf(subProfile),
+        ).first
+
+        val k1 = makeProfile("hy2://pass@9.9.9.9:443?sni=hy.test#Manual1", 0)
+        val k1Dup = makeProfile("hy2://pass@9.9.9.9:443?sni=hy.test#Manual1Renamed", 1)
+        val k2 = makeProfile("hy2://pass2@8.8.8.8:443?sni=hy2.test#Manual2", 2)
+
+        val (afterAdd, added, skipped) = SubscriptionManager.addManualKeys(state, listOf(k1, k1Dup, k2))
+        assertEquals(2, added)
+        assertEquals(1, skipped)
+        assertEquals(2, afterAdd.subscriptions.size)
+        assertEquals(3, afterAdd.profiles.size)
+
+        val (_, added2, skipped2) = SubscriptionManager.addManualKeys(afterAdd, listOf(k1))
+        assertEquals(0, added2)
+        assertEquals(1, skipped2)
+    }
+
+    @Test
+    fun favoriteSubscriptionsPinnedOnTop_andPingResultsApplyCleanly() {
+        val s1 = SubscriptionGroup(id = "s1", name = "First", isFavorite = false)
+        val s2 = SubscriptionGroup(id = "s2", name = "Second", isFavorite = true)
+        val s3 = SubscriptionGroup(id = "s3", name = "Third", isFavorite = false)
+        val ordered = SubscriptionManager.orderedSubscriptions(listOf(s1, s2, s3))
+        assertEquals(listOf("s2", "s1", "s3"), ordered.map { it.id })
+
+        val p = makeProfile("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls#N", 0)
+        val state = LibraryState(listOf(s1), listOf(p), p.id)
+        val failed = SubscriptionManager.applyPingResults(state, mapOf(p.id to PingProbeResult(null, "timeout")))
+        assertEquals(PingStatus.UNREACHABLE, failed.profiles[0].pingStatus)
+        assertNull(failed.profiles[0].latencyMs)
+        assertEquals("timeout", failed.profiles[0].lastPingError)
+
+        val ok = SubscriptionManager.applyPingResults(failed, mapOf(p.id to PingProbeResult(85L, null)))
+        assertEquals(PingStatus.REACHABLE, ok.profiles[0].pingStatus)
+        assertEquals(85L, ok.profiles[0].latencyMs)
+        assertNull(ok.profiles[0].lastPingError)
+    }
+}

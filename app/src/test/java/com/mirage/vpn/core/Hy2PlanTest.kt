@@ -1,0 +1,110 @@
+package com.mirage.vpn.core
+
+import com.mirage.vpn.data.*
+import com.mirage.vpn.parser.*
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class Hy2PlanTest {
+    private fun profile(server: String) = SubscriptionParser.parse("hy2://p%40ss@$server").single()
+
+    @Test fun onlyExplicitConfigErrorsPermitStartupFallback() {
+        assertTrue(isXrayConfigFailure(IllegalStateException("infra/conf: invalid mode x")))
+        for (msg in listOf("network unreachable", "bind: address already in use", "xray is already running")) {
+            assertFalse(isXrayConfigFailure(IllegalStateException(msg)))
+        }
+    }
+
+    @Test fun defaultsAndBounds() {
+        for (server in listOf("example.org", "[2001:db8::2]")) {
+            val p = profile("$server/?sni=host#test")
+            assertEquals(443, p.port)
+            val native = JSONObject(p.configJson)
+            assertEquals("$server:443", native.getString("server"))
+            assertFalse(native.has("socks5"))
+            assertEquals("p@ss", native.getString("auth"))
+        }
+        assertEquals(1, profile("host:1").port)
+        assertEquals(65535, profile("host:65535").port)
+    }
+
+    @Test fun rejectsBrokenOrAmbiguousEndpointsBeforeSelection() {
+        for (server in listOf("host:0", "host:", "host:65536", "host:42,0", "host:2-1", "host:1-65536",
+            "host:443,", "host:443,,444", "host:-1", "host:443?mport=42,0", "host?mport=",
+            "[hostname]:443", "[::1]443", "[::1", "::1", "[::1]::443", "host:1-2-3")) {
+            val parsed = BatchImportParser.parse("hy2://pw@$server")
+            assertTrue(server, parsed.manualProfiles.isEmpty())
+            assertFalse(server, parsed.firstError.isNullOrBlank())
+            if ('?' !in server) assertFalse(Hysteria2ConfigHelper.validate("""{"server":"$server"}""").ok)
+        }
+    }
+
+    @Test fun hoppingPreservesAllPortsInBothEngines() {
+        for ((authority, ports) in listOf(
+            "host:443,8443" to "443,8443",
+            "[::1]:21000-21010" to "21000-21010",
+            "host:443?mport=443,1000-1100" to "443,1000-1100",
+            "host:443?mport=400-500" to "443-500,400-442",
+            "host:443,8443?mport=2000-2010" to "443,2000-2010,8443",
+            "host?mport=2000%2D2010" to "443,2000-2010",
+        )) {
+            val p = profile(authority)
+            val native = JSONObject(Hysteria2ConfigHelper.prepareConfig(p.configJson, 12345))
+            assertEquals(ports, native.getString("server").substringAfterLast(':'))
+            val ob = JSONObject(Hysteria2XrayConverter.toXrayOutboundConfig(p.configJson).getOrThrow())
+                .getJSONArray("outbounds").getJSONObject(0)
+            assertEquals(p.port, ob.getJSONObject("settings").getInt("port"))
+            val hop = ob.getJSONObject("streamSettings").getJSONObject("finalmask")
+                .getJSONArray("udp").getJSONObject(0).getJSONObject("settings")
+            assertEquals(ports, hop.getString("remotePorts"))
+            assertEquals("intervalRemote", hop.getString("mode"))
+            assertEquals(30, hop.getInt("interval"))
+            assertFalse(hop.has("intervalMin") || hop.has("intervalMax"))
+        }
+    }
+
+    @Test fun legacySavedRangesAndExtraPortsNormalized() {
+        val old = """{"server":"[::1]:20000,20000-20100","mport":"20001,65535"}"""
+        val normalized = JSONObject(Hysteria2ConfigHelper.prepareConfig(old, 8080))
+        assertEquals("[::1]:20000-20100,65535", normalized.getString("server"))
+        assertFalse(normalized.has("mport"))
+    }
+
+    @Test fun pinAndBandwidthFormats() {
+        val pin = List(32) { "aB" }.joinToString(":")
+        val normalized = JSONObject(profile("host?pinSHA256=$pin&up=1G&down=25%20Mbps").configJson)
+        assertEquals("ab".repeat(32), normalized.getJSONObject("tls").getString("pinSHA256"))
+        assertEquals("1 gbps", normalized.getJSONObject("bandwidth").getString("up"))
+        assertEquals("25 mbps", normalized.getJSONObject("bandwidth").getString("down"))
+        for (field in listOf("pinSHA256=abc123", "pinSHA256=" + "zz".repeat(32), "up=1.5mbps", "down=100ms", "up=0")) {
+            assertNull(ShareLinkParsers.parseUri("hy2://pw@host?$field", 0))
+        }
+        for (raw in listOf(
+            """{"server":"host","tls":{"pinSHA256":"abc123"}}""",
+            """{"server":"host","bandwidth":{"down":"100 MHz"}}""",
+        )) {
+            assertFalse(Hysteria2ConfigHelper.validate(raw).ok)
+            assertTrue(Hysteria2XrayConverter.toXrayOutboundConfig(raw).isFailure)
+        }
+    }
+
+    @Test fun validationFallbackAndProbeUseSameChoice() = runBlocking {
+        val settings = AppSettings(bypassRu = true)
+        for (auth in listOf(null, SocksCredentials.generate(4321))) {
+            val p = profile("host:443?mport=8443")
+            val ok = planEngine(p, settings, auth) { CoreValidationResult(true, "ok") }
+            assertFalse(ok.nativeHy2)
+            assertEquals(auth != null, JSONObject(ok.config).has("inbounds"))
+            assertEquals("proxy", XrayConfigSanitizer.findPrimaryOutboundTag(ok.config))
+            val fallback = planEngine(p, settings, auth) { CoreValidationResult(false, "unsupported") }
+            assertTrue(fallback.nativeHy2)
+            assertEquals("unsupported", fallback.fallbackReason)
+            assertTrue(fallback.notice(settings).contains("RU"))
+            for (query in listOf("insecure=1", "obfs=gecko&obfs-password=testpass")) {
+                assertTrue(planEngine(profile("host?$query"), settings, auth) { error("unexpected") }.nativeHy2)
+            }
+        }
+    }
+}

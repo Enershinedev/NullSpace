@@ -1,0 +1,285 @@
+package com.mirage.vpn.data
+
+import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.parser.FetchedSubscription
+import com.mirage.vpn.parser.ShareLinkParsers
+import java.net.URL
+
+data class LibraryState(
+    val subscriptions: List<SubscriptionGroup>,
+    val profiles: List<VpnProfile>,
+    val selectedProfileId: String?,
+)
+
+data class BatchImportSummary(
+    val addedSubscriptions: Int,
+    val updatedSubscriptions: Int,
+    val addedManualKeys: Int,
+    val skippedDuplicateKeys: Int,
+    val failedUrls: Int,
+    val invalidLines: Int,
+)
+
+object SubscriptionManager {
+
+    fun refreshExisting(
+        state: LibraryState,
+        original: SubscriptionGroup,
+        fetched: FetchedSubscription,
+        profiles: List<VpnProfile>,
+    ): LibraryState? {
+        val existing = state.subscriptions.firstOrNull { it.id == original.id } ?: return null
+        if (existing.isManual || existing.url != original.url || existing.lastUpdatedMs != original.lastUpdatedMs ||
+            SubscriptionGroup.normalizeUrl(fetched.info.url) != SubscriptionGroup.normalizeUrl(existing.url)
+        ) return null
+        return upsertUrlSubscription(state, fetched, profiles).first
+    }
+
+    fun upsertUrlSubscription(
+        state: LibraryState,
+        fetched: FetchedSubscription,
+        parsedRawProfiles: List<VpnProfile>,
+    ): Pair<LibraryState, Boolean> {
+        val normalizedUrl = SubscriptionGroup.normalizeUrl(fetched.info.url)
+        val existing = state.subscriptions.firstOrNull {
+            !it.isManual && SubscriptionGroup.normalizeUrl(it.url) == normalizedUrl
+        }
+        val subId = existing?.id ?: SubscriptionGroup.idForUrl(normalizedUrl)
+
+        val previousOfSub = state.profiles.filter { it.subscriptionId == subId }
+        val prevById = previousOfSub.associateBy { it.id }
+        val prevByDedup = previousOfSub.groupBy { it.dedupKey }
+
+        val counts = HashMap<String, Int>()
+        val scopedProfiles = parsedRawProfiles.mapIndexed { idx, raw ->
+            val key = raw.dedupKey.ifBlank {
+                ShareLinkParsers.canonicalDedupKey(raw.rawUri, raw.configJson)
+            }
+            val occ = counts.getOrDefault(key, 0)
+            counts[key] = occ + 1
+            val newId = ShareLinkParsers.scopedProfileId(subId, key, occ)
+            val prev = prevById[newId] ?: prevByDedup[key]?.getOrNull(occ)
+            raw.copy(
+                id = newId,
+                subscriptionId = subId,
+                originalOrder = idx,
+                dedupKey = key,
+                isFavorite = prev?.isFavorite ?: false,
+                latencyMs = prev?.latencyMs,
+                pingStatus = prev?.pingStatus ?: PingStatus.UNTESTED,
+                lastPingError = prev?.lastPingError,
+            )
+        }
+
+        val resolvedName = when {
+            existing != null && existing.customName -> existing.name
+            fetched.info.title.isNotBlank() -> fetched.info.title
+            existing != null && existing.name.isNotBlank() -> existing.name
+            else -> deriveNameFromUrl(normalizedUrl)
+        }
+
+        val updatedGroup = SubscriptionGroup(
+            id = subId,
+            name = resolvedName,
+            url = normalizedUrl,
+            isManual = false,
+            uploadBytes = fetched.info.uploadBytes,
+            downloadBytes = fetched.info.downloadBytes,
+            totalBytes = fetched.info.totalBytes,
+            expireEpochSec = fetched.info.expireEpochSec,
+            updateIntervalHours = fetched.info.updateIntervalHours,
+            lastUpdatedMs = fetched.info.lastUpdatedMs,
+            isCollapsed = existing?.isCollapsed ?: false,
+            isFavorite = existing?.isFavorite ?: false,
+            sortMode = existing?.sortMode ?: ServerSortMode.DEFAULT,
+            customName = existing?.customName ?: false,
+        )
+
+        val updatedSubs = if (existing != null) {
+            state.subscriptions.map { if (it.id == subId) updatedGroup else it }
+        } else {
+            state.subscriptions + updatedGroup
+        }
+
+        val untouchedProfiles = state.profiles.filterNot { it.subscriptionId == subId }
+        val updatedProfiles = untouchedProfiles + scopedProfiles
+
+        val nextSelected = resolveSelectedProfileId(
+            previousSelectedId = state.selectedProfileId,
+            previousSubProfiles = previousOfSub,
+            newSubProfiles = scopedProfiles,
+            allProfiles = updatedProfiles,
+        )
+
+        return LibraryState(updatedSubs, updatedProfiles, nextSelected) to (existing != null)
+    }
+
+    fun addManualKeys(
+        state: LibraryState,
+        incomingProfiles: List<VpnProfile>,
+    ): Triple<LibraryState, Int, Int> {
+        if (incomingProfiles.isEmpty()) return Triple(state, 0, 0)
+
+        val existingManual = state.profiles.filter { it.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID }
+        val seenKeys = existingManual.mapTo(HashSet()) {
+            it.dedupKey.ifBlank { ShareLinkParsers.canonicalDedupKey(it.rawUri, it.configJson) }
+        }
+
+        var nextOrder = (existingManual.maxOfOrNull { it.originalOrder } ?: -1) + 1
+        val toAppend = ArrayList<VpnProfile>()
+        var skipped = 0
+
+        for (raw in incomingProfiles) {
+            val key = raw.dedupKey.ifBlank {
+                ShareLinkParsers.canonicalDedupKey(raw.rawUri, raw.configJson)
+            }
+            if (!seenKeys.add(key)) {
+                skipped++
+                continue
+            }
+            toAppend.add(
+                raw.copy(
+                    id = ShareLinkParsers.scopedProfileId(SubscriptionGroup.MANUAL_GROUP_ID, key, 0),
+                    subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+                    originalOrder = nextOrder++,
+                    dedupKey = key,
+                ),
+            )
+        }
+
+        if (toAppend.isEmpty()) {
+            return Triple(state, 0, skipped)
+        }
+
+        val hasManualGroup = state.subscriptions.any { it.id == SubscriptionGroup.MANUAL_GROUP_ID }
+        val updatedSubs = if (hasManualGroup) {
+            state.subscriptions
+        } else {
+            state.subscriptions + SubscriptionGroup.manualGroup()
+        }
+
+        val updatedProfiles = state.profiles + toAppend
+        val nextSelected = state.selectedProfileId?.takeIf { id -> updatedProfiles.any { it.id == id } }
+            ?: toAppend.first().id
+
+        return Triple(LibraryState(updatedSubs, updatedProfiles, nextSelected), toAppend.size, skipped)
+    }
+
+    fun renameSubscription(state: LibraryState, subscriptionId: String, newName: String): LibraryState {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return state
+        return state.copy(
+            subscriptions = state.subscriptions.map { g ->
+                if (g.id == subscriptionId) g.copy(name = clean, customName = true) else g
+            },
+        )
+    }
+
+    fun renameProfile(state: LibraryState, profileId: String, newName: String): LibraryState {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return state
+        return state.copy(
+            profiles = state.profiles.map { p ->
+                if (p.id == profileId) p.copy(name = clean) else p
+            },
+        )
+    }
+
+    fun deleteSubscription(state: LibraryState, subscriptionId: String): LibraryState {
+        val remainingSubs = state.subscriptions.filterNot { it.id == subscriptionId }
+        val remainingProfiles = state.profiles.filterNot { it.subscriptionId == subscriptionId }
+        val nextSelected = state.selectedProfileId?.takeIf { id -> remainingProfiles.any { it.id == id } }
+            ?: remainingProfiles.firstOrNull()?.id
+        return LibraryState(remainingSubs, remainingProfiles, nextSelected)
+    }
+
+    fun deleteProfile(state: LibraryState, profileId: String): LibraryState {
+        val target = state.profiles.firstOrNull { it.id == profileId } ?: return state
+        val remainingProfiles = state.profiles.filterNot { it.id == profileId }
+        val remainingSubs = if (target.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID &&
+            remainingProfiles.none { it.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID }
+        ) {
+            state.subscriptions.filterNot { it.id == SubscriptionGroup.MANUAL_GROUP_ID }
+        } else {
+            state.subscriptions
+        }
+        val nextSelected = state.selectedProfileId?.takeIf { id -> remainingProfiles.any { it.id == id } }
+            ?: remainingProfiles.firstOrNull()?.id
+        return LibraryState(remainingSubs, remainingProfiles, nextSelected)
+    }
+
+    fun toggleSubscriptionCollapsed(state: LibraryState, subscriptionId: String): LibraryState =
+        state.copy(
+            subscriptions = state.subscriptions.map { g ->
+                if (g.id == subscriptionId) g.copy(isCollapsed = !g.isCollapsed) else g
+            },
+        )
+
+    fun toggleSubscriptionFavorite(state: LibraryState, subscriptionId: String): LibraryState =
+        state.copy(
+            subscriptions = state.subscriptions.map { g ->
+                if (g.id == subscriptionId) g.copy(isFavorite = !g.isFavorite) else g
+            },
+        )
+
+    fun toggleProfileFavorite(state: LibraryState, profileId: String): LibraryState =
+        state.copy(
+            profiles = state.profiles.map { p ->
+                if (p.id == profileId) p.copy(isFavorite = !p.isFavorite) else p
+            },
+        )
+
+    fun setSubscriptionSortMode(state: LibraryState, subscriptionId: String, mode: ServerSortMode): LibraryState =
+        state.copy(
+            subscriptions = state.subscriptions.map { g ->
+                if (g.id == subscriptionId) g.copy(sortMode = mode) else g
+            },
+        )
+
+    fun applyPingResults(state: LibraryState, results: Map<String, PingProbeResult>): LibraryState {
+        if (results.isEmpty()) return state
+        return state.copy(
+            profiles = state.profiles.map { p ->
+                val res = results[p.id] ?: return@map p
+                if (res.delayMs != null && res.delayMs >= 0L) {
+                    p.copy(
+                        latencyMs = res.delayMs,
+                        pingStatus = PingStatus.REACHABLE,
+                        lastPingError = null,
+                    )
+                } else {
+                    p.copy(
+                        latencyMs = null,
+                        pingStatus = PingStatus.UNREACHABLE,
+                        lastPingError = res.error ?: "Недоступен",
+                    )
+                }
+            },
+        )
+    }
+
+    fun orderedSubscriptions(subscriptions: List<SubscriptionGroup>): List<SubscriptionGroup> =
+        subscriptions.filter { it.isFavorite } + subscriptions.filterNot { it.isFavorite }
+
+    private fun resolveSelectedProfileId(
+        previousSelectedId: String?,
+        previousSubProfiles: List<VpnProfile>,
+        newSubProfiles: List<VpnProfile>,
+        allProfiles: List<VpnProfile>,
+    ): String? {
+        if (previousSelectedId != null && allProfiles.any { it.id == previousSelectedId }) {
+            return previousSelectedId
+        }
+        val prevSelected = previousSubProfiles.firstOrNull { it.id == previousSelectedId }
+        if (prevSelected != null) {
+            val matched = newSubProfiles.firstOrNull { it.dedupKey == prevSelected.dedupKey }
+            if (matched != null) return matched.id
+        }
+        return allProfiles.firstOrNull()?.id
+    }
+
+    private fun deriveNameFromUrl(url: String): String {
+        val host = runCatching { URL(url).host }.getOrNull().orEmpty()
+        return host.ifBlank { "Подписка" }
+    }
+}

@@ -1,0 +1,57 @@
+package com.mirage.vpn.core
+
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.parser.XrayConfigSanitizer
+
+internal data class EnginePlan(
+    val config: String,
+    val nativeHy2: Boolean,
+    val fallbackReason: String? = null,
+) {
+    fun notice(settings: AppSettings): String {
+        if (!nativeHy2) return ""
+        return buildString {
+            if (fallbackReason != null) append("Переход на нативную Hysteria 2. ")
+            append("DNS приложений задаёт Android. Имя сервера разрешает системная сеть. ")
+            append("Перехват DNS в Xray недоступен.")
+            if (settings.bypassRu) append(" Обход RU отключён.")
+        }
+    }
+}
+
+// Use the same outbound selection and testXray validation for URL tests and VPN.
+// A null credential means pingBatch, which only reads the outbounds.
+internal suspend fun planEngine(
+    profile: VpnProfile,
+    settings: AppSettings,
+    auth: SocksCredentials?,
+    validate: suspend (String) -> CoreValidationResult,
+): EnginePlan {
+    val hy2 = profile.protocol == ProfileProtocol.HYSTERIA2
+    val raw = profile.configJson
+    if (hy2) {
+        val fields = Hysteria2ConfigHelper.validate(raw)
+        require(fields.ok) { fields.message }
+        if (!settings.hy2ViaXray) return EnginePlan(raw, true)
+    }
+    val source = if (hy2) Hysteria2XrayConverter.toXrayOutboundConfig(raw).getOrElse {
+        return EnginePlan(raw, true, it.message ?: "Ошибка конвертации Hy2")
+    } else raw
+    val config = XrayConfigSanitizer.sanitize(source, auth?.port, settings, auth)
+    val validation = validate(config)
+    if (validation.ok) return EnginePlan(config, false)
+    if (hy2) return EnginePlan(raw, true, validation.message)
+    error("Ошибка конфига Xray: ${validation.message}")
+}
+
+// runXray reconstructs the instance. Only explicit configuration diagnostics
+// can change the engine here. Binding, transport and lifecycle errors propagate.
+internal fun isXrayConfigFailure(error: Exception): Boolean {
+    val message = error.message.orEmpty().lowercase()
+    return !isBindConflict(message) && listOf(
+        "failed to load config", "failed to build config", "infra/conf:", "invalid mode ",
+    ).any { it in message }
+}

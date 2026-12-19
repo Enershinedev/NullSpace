@@ -1,0 +1,41 @@
+package com.mirage.vpn.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ProfileSorterTest {
+
+    private fun node(
+        id: String,
+        name: String,
+        order: Int,
+        status: PingStatus,
+        latency: Long? = null,
+    ) = VpnProfile(
+        id = id,
+        name = name,
+        protocol = ProfileProtocol.VLESS,
+        address = "1.1.1.1",
+        port = 443,
+        rawUri = "",
+        configJson = "{}",
+        latencyMs = latency,
+        pingStatus = status,
+        originalOrder = order,
+    )
+
+    @Test
+    fun sortModes_orderCorrectly() {
+        val list = listOf(
+            node("a", "Zeta", 0, PingStatus.UNREACHABLE, null),
+            node("b", "Alpha", 1, PingStatus.REACHABLE, 250L),
+            node("c", "Gamma", 2, PingStatus.UNTESTED, null),
+            node("d", "Beta", 3, PingStatus.REACHABLE, 90L),
+        )
+
+        assertEquals(listOf("a", "b", "c", "d"), ProfileSorter.sort(list, ServerSortMode.DEFAULT).map { it.id })
+        assertEquals(listOf("d", "b", "c", "a"), ProfileSorter.sort(list, ServerSortMode.PING_ASC).map { it.id })
+        assertEquals(listOf("b", "d", "c", "a"), ProfileSorter.sort(list, ServerSortMode.AVAILABLE_FIRST).map { it.id })
+        assertEquals(listOf("b", "d", "c", "a"), ProfileSorter.sort(list, ServerSortMode.NAME_ASC).map { it.id })
+    }
+}

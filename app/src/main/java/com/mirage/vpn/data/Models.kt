@@ -1,0 +1,201 @@
+package com.mirage.vpn.data
+
+import com.mirage.vpn.parser.NetworkValidators
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+enum class ProfileProtocol(val displayName: String) {
+    VLESS("VLESS"),
+    VMESS("VMess"),
+    TROJAN("Trojan"),
+    SHADOWSOCKS("SS"),
+    HYSTERIA2("Hysteria 2"),
+    XRAY_JSON("Xray JSON"),
+}
+
+enum class ServerSortMode(val displayName: String) {
+    DEFAULT("По умолчанию"),
+    PING_ASC("По пингу"),
+    AVAILABLE_FIRST("Сначала доступные"),
+    NAME_ASC("По названию"),
+}
+
+enum class PingStatus {
+    UNTESTED,
+    REACHABLE,
+    UNREACHABLE,
+}
+
+data class VpnProfile(
+    val id: String,
+    val name: String,
+    val protocol: ProfileProtocol,
+    val address: String,
+    val port: Int,
+    val rawUri: String,
+    val configJson: String,
+    val latencyMs: Long? = null,
+    val subscriptionId: String = SubscriptionGroup.MANUAL_GROUP_ID,
+    val isFavorite: Boolean = false,
+    val pingStatus: PingStatus = if (latencyMs != null && latencyMs >= 0L) PingStatus.REACHABLE else PingStatus.UNTESTED,
+    val lastPingError: String? = null,
+    val originalOrder: Int = 0,
+    val dedupKey: String = "",
+)
+
+data class SubscriptionGroup(
+    val id: String,
+    val name: String,
+    val url: String = "",
+    val isManual: Boolean = false,
+    val uploadBytes: Long = 0L,
+    val downloadBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val expireEpochSec: Long = 0L,
+    val updateIntervalHours: Int = 0,
+    val lastUpdatedMs: Long = 0L,
+    val isCollapsed: Boolean = false,
+    val isFavorite: Boolean = false,
+    val sortMode: ServerSortMode = ServerSortMode.DEFAULT,
+    val customName: Boolean = false,
+) {
+    companion object {
+        const val MANUAL_GROUP_ID = "manual_keys"
+        const val MANUAL_GROUP_DEFAULT_NAME = "Отдельные ключи"
+
+        fun normalizeUrl(rawUrl: String): String = rawUrl.trim()
+
+        fun idForUrl(rawUrl: String): String {
+            val normalized = normalizeUrl(rawUrl)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalized.toByteArray(StandardCharsets.UTF_8))
+            val hex = digest.take(6).joinToString("") { "%02x".format(it) }
+            return "sub_$hex"
+        }
+
+        fun manualGroup(): SubscriptionGroup = SubscriptionGroup(
+            id = MANUAL_GROUP_ID,
+            name = MANUAL_GROUP_DEFAULT_NAME,
+            isManual = true,
+        )
+    }
+}
+
+data class SubscriptionInfo(
+    val url: String = "",
+    val title: String = "",
+    val uploadBytes: Long = 0L,
+    val downloadBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val expireEpochSec: Long = 0L,
+    val updateIntervalHours: Int = 0,
+    val lastUpdatedMs: Long = 0L,
+)
+
+enum class AutoUpdateMode {
+    INTERVAL,
+    DAILY_TIME,
+}
+
+enum class SplitTunnelMode {
+    EXCLUDE,
+    INCLUDE,
+}
+
+data class TrafficStatsSnapshot(
+    val txBytes: Long = 0L,
+    val rxBytes: Long = 0L,
+    val txBytesPerSec: Long = 0L,
+    val rxBytesPerSec: Long = 0L,
+)
+
+data class AppSettings(
+    val mtu: Int = 1240,
+    val dnsServer: String = NetworkValidators.DEFAULT_DNS_STRING,
+    val dnsCustomSet: Boolean = false,
+    val ipv6Enabled: Boolean = false,
+    val bypassLan: Boolean = true,
+    val bypassRu: Boolean = false,
+    val hy2ViaXray: Boolean = true,
+    val excludedApps: Set<String> = emptySet(),
+    val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE,
+    val allowedApps: Set<String> = emptySet(),
+    val geoAutoUpdate: Boolean = false,
+    val geoLastUpdatedMs: Long = 0L,
+    val autoConnectOnBoot: Boolean = false,
+    val monitorEnabled: Boolean = true,
+    val notifyLoss: Boolean = true,
+    val notifyRecovery: Boolean = true,
+    val checkIntervalSec: Int = 15,
+    val autoFailoverEnabled: Boolean = false,
+    val selectedProfileId: String? = null,
+    val favoritesCollapsed: Boolean = false,
+    val autoUpdateEnabled: Boolean = false,
+    val autoUpdateMode: AutoUpdateMode = AutoUpdateMode.INTERVAL,
+    val autoUpdateIntervalMinutes: Int = 360,
+    val autoUpdateDailyHour: Int = 4,
+    val autoUpdateDailyMinute: Int = 0,
+    val lastAutoUpdateMs: Long = 0L,
+    val nextAutoUpdateMs: Long = 0L,
+)
+
+data class SocksCredentials(
+    val port: Int,
+    val username: String,
+    val password: String,
+) {
+    companion object {
+        private val rng = SecureRandom()
+
+        fun generate(port: Int): SocksCredentials {
+            val u = ByteArray(8).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+            val p = ByteArray(16).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+            return SocksCredentials(port = port, username = "ns_$u", password = p)
+        }
+    }
+}
+
+val checkIntervals = listOf(10, 15, 30, 60)
+
+enum class ConnectionHealth(val title: String, val failed: Boolean = false) {
+    HEALTHY("Туннель активен"),
+    CHECKING("Проверка соединения"),
+    SERVER_DOWN("VPN-сервер перестал отвечать", true),
+    OFFLINE("Нет доступа к интернету", true),
+    RECONNECTING("Переподключение"),
+    SWITCHING("Переключение на резервный сервер"),
+    EXHAUSTED("Не удалось найти доступный сервер", true),
+    RESTORED("Соединение восстановлено");
+
+    companion object {
+        fun parse(value: String?) = entries.firstOrNull { it.name == value } ?: HEALTHY
+    }
+}
+
+enum class VpnConnectionState {
+    STOPPED,
+    STARTING,
+    RUNNING,
+    STOPPING,
+}
+
+data class VpnStatusSnapshot(
+    val state: VpnConnectionState = VpnConnectionState.STOPPED,
+    val profileId: String? = null,
+    val profileName: String = "",
+    val engineName: String = "",
+    val mtu: Int = 1240,
+    val socksPort: Int = 0,
+    val errorMessage: String? = null,
+    val connectedSinceMs: Long = 0L,
+    val servicePid: Int = 0,
+    val updatedAtMs: Long = 0L,
+    val operationId: Long = 0L,
+    val commandId: Long = 0L,
+    val alwaysOn: Boolean = false,
+    val lockdown: Boolean = false,
+    val networkNotice: String = "",
+    val health: ConnectionHealth = ConnectionHealth.HEALTHY,
+    val failoverActive: Boolean = false,
+)

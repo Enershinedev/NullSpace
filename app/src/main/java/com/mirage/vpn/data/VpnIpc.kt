@@ -1,0 +1,202 @@
+package com.mirage.vpn.data
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import com.mirage.vpn.vpn.CoreVpnService
+import android.os.SystemClock
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+object VpnIpc {
+
+    const val ACTION_MONITOR_CHANGED = "com.mirage.vpn.action.MONITOR_CHANGED"
+    private const val EXTRA_HEALTH = "extra_health"
+    const val ACTION_START = "com.mirage.vpn.action.START"
+    const val ACTION_STOP = "com.mirage.vpn.action.STOP"
+    const val ACTION_REQUEST_STATE = "com.mirage.vpn.action.REQUEST_STATE"
+    const val ACTION_CMD_STOP = "com.mirage.vpn.action.CMD_STOP"
+    const val ACTION_STATE_CHANGED = "com.mirage.vpn.action.STATE_CHANGED"
+    const val ACTION_TRAFFIC_STATS = "com.mirage.vpn.action.TRAFFIC_STATS"
+    const val ACTION_LOGS_UPDATED = "com.mirage.vpn.action.LOGS_UPDATED"
+    const val ACTION_LIBRARY_UPDATED = "com.mirage.vpn.action.LIBRARY_UPDATED"
+    const val EXTRA_PROFILE_ID = "extra_profile_id"
+    const val EXTRA_TX_BYTES = "extra_tx_bytes"
+    const val EXTRA_RX_BYTES = "extra_rx_bytes"
+    const val EXTRA_TX_BPS = "extra_tx_bps"
+    const val EXTRA_RX_BPS = "extra_rx_bps"
+
+    const val EXTRA_STATE = "extra_state"
+    const val EXTRA_PROFILE_NAME = "extra_profile_name"
+    const val EXTRA_ENGINE_NAME = "extra_engine_name"
+    const val EXTRA_MTU = "extra_mtu"
+    const val EXTRA_SOCKS_PORT = "extra_socks_port"
+    const val EXTRA_ERROR_MESSAGE = "extra_error_message"
+    const val EXTRA_CONNECTED_SINCE_MS = "extra_connected_since_ms"
+    const val EXTRA_SERVICE_PID = "extra_service_pid"
+    const val EXTRA_UPDATED_AT_MS = "extra_updated_at_ms"
+    const val EXTRA_OPERATION_ID = "extra_operation_id"
+
+    const val EXTRA_COMMAND_ID = "extra_command_id"
+    private const val EXTRA_ALWAYS_ON = "extra_always_on"
+    private const val EXTRA_LOCKDOWN = "extra_lockdown"
+    private const val EXTRA_FAILOVER = "extra_failover"
+    private const val EXTRA_NOTICE = "extra_network_notice"
+
+    // Activity, tile and boot receiver share the app process. Publish before
+    // dispatch so even a STOP sent before :vpn exists supersedes a queued START.
+    private fun commandFile(context: Context) = File(context.noBackupFilesDir, "vpn.command")
+
+    internal fun stopId(command: String?): Long? =
+        command?.takeIf { it.startsWith("stop:") }?.substringAfter(':')?.toLongOrNull()
+
+    internal fun pendingStop(context: Context): Long? = runCatching {
+        stopId(commandFile(context).takeIf { it.exists() }?.readText())
+    }.getOrNull()
+
+    private fun remember(context: Context, command: String) {
+        val file = commandFile(context)
+        val temp = File(file.parentFile, "vpn.command.tmp")
+        temp.writeText(command)
+        Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    @Synchronized
+    fun startVpn(context: Context, profileId: String): Result<Unit> = runCatching {
+        val id = SystemClock.elapsedRealtimeNanos()
+        val previous = pendingStop(context)
+        remember(context, "start:$id")
+        val intent = Intent(context, CoreVpnService::class.java).apply {
+            action = ACTION_START
+            putExtra(EXTRA_PROFILE_ID, profileId)
+            putExtra(EXTRA_COMMAND_ID, id)
+        }
+        try {
+            checkNotNull(ContextCompat.startForegroundService(context, intent))
+        } catch (e: Exception) {
+            if (previous != null) remember(context, "stop:$previous")
+            throw e
+        }
+    }
+
+    @Synchronized
+    fun stopVpn(context: Context) {
+        val id = SystemClock.elapsedRealtimeNanos()
+        runCatching { remember(context, "stop:$id") }.onFailure {
+            MirageLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
+        }
+        val intent = Intent(context, CoreVpnService::class.java)
+            .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
+        runCatching { checkNotNull(context.startService(intent)) }.onFailure {
+            MirageLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
+            context.sendBroadcast(Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id))
+        }
+    }
+
+    fun requestStateSync(context: Context) {
+        val intent = Intent(ACTION_REQUEST_STATE).setPackage(context.packageName)
+        context.sendBroadcast(intent)
+    }
+
+    fun notifyStateChanged(context: Context) {
+        val intent = Intent(ACTION_STATE_CHANGED).setPackage(context.packageName)
+        context.sendBroadcast(intent)
+    }
+
+    fun notifyStateChanged(context: Context, snapshot: VpnStatusSnapshot) {
+        val intent = Intent(ACTION_STATE_CHANGED).setPackage(context.packageName).apply {
+            putExtra(EXTRA_STATE, snapshot.state.name)
+            putExtra(EXTRA_PROFILE_ID, snapshot.profileId)
+            putExtra(EXTRA_PROFILE_NAME, snapshot.profileName)
+            putExtra(EXTRA_ENGINE_NAME, snapshot.engineName)
+            putExtra(EXTRA_MTU, snapshot.mtu)
+            putExtra(EXTRA_SOCKS_PORT, snapshot.socksPort)
+            putExtra(EXTRA_ERROR_MESSAGE, snapshot.errorMessage)
+            putExtra(EXTRA_CONNECTED_SINCE_MS, snapshot.connectedSinceMs)
+            putExtra(EXTRA_SERVICE_PID, snapshot.servicePid)
+            putExtra(EXTRA_UPDATED_AT_MS, snapshot.updatedAtMs)
+            putExtra(EXTRA_OPERATION_ID, snapshot.operationId)
+            putExtra(EXTRA_COMMAND_ID, snapshot.commandId)
+            putExtra(EXTRA_ALWAYS_ON, snapshot.alwaysOn)
+            putExtra(EXTRA_LOCKDOWN, snapshot.lockdown)
+            putExtra(EXTRA_NOTICE, snapshot.networkNotice)
+            putExtra(EXTRA_HEALTH, snapshot.health.name)
+            putExtra(EXTRA_FAILOVER, snapshot.failoverActive)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    fun parseSnapshotFromIntent(intent: Intent?): VpnStatusSnapshot? {
+        if (intent == null || !intent.hasExtra(EXTRA_STATE)) return null
+        val stateName = intent.getStringExtra(EXTRA_STATE) ?: return null
+        val state = runCatching { VpnConnectionState.valueOf(stateName) }.getOrNull() ?: return null
+        return VpnStatusSnapshot(
+            state = state,
+            profileId = intent.getStringExtra(EXTRA_PROFILE_ID)?.ifBlank { null },
+            profileName = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty(),
+            engineName = intent.getStringExtra(EXTRA_ENGINE_NAME).orEmpty(),
+            mtu = intent.getIntExtra(EXTRA_MTU, 1240),
+            socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 0),
+            errorMessage = intent.getStringExtra(EXTRA_ERROR_MESSAGE)?.ifBlank { null },
+            connectedSinceMs = intent.getLongExtra(EXTRA_CONNECTED_SINCE_MS, 0L),
+            servicePid = intent.getIntExtra(EXTRA_SERVICE_PID, 0),
+            updatedAtMs = intent.getLongExtra(EXTRA_UPDATED_AT_MS, 0L),
+            operationId = intent.getLongExtra(EXTRA_OPERATION_ID, 0L),
+            commandId = intent.getLongExtra(EXTRA_COMMAND_ID, 0L),
+            alwaysOn = intent.getBooleanExtra(EXTRA_ALWAYS_ON, false),
+            lockdown = intent.getBooleanExtra(EXTRA_LOCKDOWN, false),
+            networkNotice = intent.getStringExtra(EXTRA_NOTICE).orEmpty(),
+            health = ConnectionHealth.parse(intent.getStringExtra(EXTRA_HEALTH)),
+            failoverActive = intent.getBooleanExtra(EXTRA_FAILOVER, false),
+        )
+    }
+
+    fun notifyLogsUpdated(context: Context) {
+        val intent = Intent(ACTION_LOGS_UPDATED).setPackage(context.packageName)
+        context.sendBroadcast(intent)
+    }
+
+    fun notifyLibraryUpdated(context: Context) {
+        val intent = Intent(ACTION_LIBRARY_UPDATED).setPackage(context.packageName)
+        context.sendBroadcast(intent)
+    }
+
+    fun notifyTrafficStats(context: Context, stats: TrafficStatsSnapshot) {
+        val intent = Intent(ACTION_TRAFFIC_STATS).setPackage(context.packageName).apply {
+            putExtra(EXTRA_TX_BYTES, stats.txBytes)
+            putExtra(EXTRA_RX_BYTES, stats.rxBytes)
+            putExtra(EXTRA_TX_BPS, stats.txBytesPerSec)
+            putExtra(EXTRA_RX_BPS, stats.rxBytesPerSec)
+        }
+        context.sendBroadcast(intent)
+    }
+
+    fun parseTrafficStatsFromIntent(intent: Intent?): TrafficStatsSnapshot? {
+        if (intent == null || !intent.hasExtra(EXTRA_TX_BYTES)) return null
+        return TrafficStatsSnapshot(
+            txBytes = intent.getLongExtra(EXTRA_TX_BYTES, 0L).coerceAtLeast(0L),
+            rxBytes = intent.getLongExtra(EXTRA_RX_BYTES, 0L).coerceAtLeast(0L),
+            txBytesPerSec = intent.getLongExtra(EXTRA_TX_BPS, 0L).coerceAtLeast(0L),
+            rxBytesPerSec = intent.getLongExtra(EXTRA_RX_BPS, 0L).coerceAtLeast(0L),
+        )
+    }
+
+    fun registerInternalReceiver(
+        context: Context,
+        receiver: BroadcastReceiver,
+        vararg actions: String,
+    ) {
+        val filter = IntentFilter().apply {
+            actions.forEach { addAction(it) }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+}
