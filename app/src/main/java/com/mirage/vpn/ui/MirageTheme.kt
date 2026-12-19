@@ -9,15 +9,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 object MiragePalette {
-    val Background = Color(0xFF090B0E)
+    val Background = Color(0xFF060A11)
 
-    val CardSurface = Color(0xFF171B21)
+    val CardSurface = Color(0xFF121B28)
     val SubscriptionCollapsed = Color(0xFF101721)
-    val SurfaceElevated = Color(0xFF222831)
+    val SurfaceElevated = Color(0xFF192331)
     val CardBorder = Color(0xFF28384D)
     val BorderSubtle = Color(0xFF1A2433)
 
-    val ServerSurface = Color(0xFF13171D)
+    val ServerSurface = Color(0xFF101722)
     val ServerSelectedSurface = Color(0xFF142C3D)
     val ServerBorder = Color(0xFF1B2738)
 
@@ -25,7 +25,7 @@ object MiragePalette {
     val TextSecondary = Color(0xFFADB9C9)
     val TextMuted = Color(0xFF95A4B7)
 
-    val Primary = Color(0xFF68CCFF)
+    val Primary = Color(0xFF76CEFF)
     val AccentViolet = Color(0xFF818CF8)
     val Connected = Color(0xFF58DCA8)
     val Connecting = Color(0xFFFFC467)
@@ -64,16 +64,26 @@ private val MirageDarkColors = darkColorScheme(
 
 private val MirageShapes = Shapes(
     small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(20.dp),
     large = RoundedCornerShape(20.dp),
 )
 
+internal val accents = listOf(MiragePalette.Primary, Color(0xFFBDE650), Color(0xFFBCA4FF), Color(0xFF65E6BC))
+
 @Composable
 fun MirageTheme(
+    accent: Int = 0,
+    amoled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     MaterialTheme(
-        colorScheme = MirageDarkColors,
+        colorScheme = MirageDarkColors.copy(
+            primary = accents[accent],
+            secondary = accents[accent],
+            background = if (amoled) Color.Black else MiragePalette.Background,
+            secondaryContainer = accents[accent].copy(alpha = 0.14f),
+            onSecondaryContainer = accents[accent],
+        ),
         shapes = MirageShapes,
         content = content,
     )

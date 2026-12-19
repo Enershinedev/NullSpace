@@ -1,41 +1,57 @@
 package com.mirage.vpn.ui
 
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.tween
+import android.content.ClipboardManager
+import android.content.ClipData
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import com.mirage.vpn.R
-import android.content.ClipData
-import android.content.ClipboardManager
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.mirage.vpn.data.LogSanitizer
+import com.mirage.vpn.R
 
 private enum class LogFilter(val label: String) {
     ALL("Все"),
-    WARN_PLUS("Предупреждения и ошибки"),
+    WARN_PLUS("WARN +"),
     ERROR_ONLY("Ошибки"),
 }
 
 private val header = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
 
+private val address = Regex("""(?i)\b(?:[a-z][\w+.-]*://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\b""")
+private val ipv6 = Regex("""(?i)(?<!\w)(?:[a-f0-9]{0,4}:){2,}[a-f0-9:]*""")
+private val bearer = Regex("""(?i)\bBearer\s+\S+""")
+
+internal fun logExportText(lines: List<String>): String = lines.joinToString("\n") { line ->
+    val stamp = header.find(line)?.value.orEmpty()
+    val message = line.drop(stamp.length).substringBefore(" | ")
+    stamp + LogSanitizer.redact(message.replace(bearer, "***"))
+        .replace(address, "<адрес>").replace(ipv6, "<адрес>")
+}
+
 @Composable
-fun LogsScreen(logs: List<String>, onClear: () -> Unit, onCopied: () -> Unit = {}) {
+fun LogsScreen(
+    logs: List<String>,
+    onClear: () -> Unit,
+    onCopied: () -> Unit,
+    onExport: (List<String>) -> Unit,
+    onBack: () -> Unit,
+) {
+    var confirmClear by remember { mutableStateOf(false) }
+    var export by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val filtered = remember(logs, filter) {
@@ -45,11 +61,49 @@ fun LogsScreen(logs: List<String>, onClear: () -> Unit, onCopied: () -> Unit = {
             LogFilter.ERROR_ONLY -> logs.filter { it.contains("[ERROR]") }
         }
     }
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("Очистить весь журнал?") },
+        text = { Text("Будут удалены и записи, скрытые фильтром.") },
+        confirmButton = {
+            TextButton({
+                confirmClear = false
+                onClear()
+            }) { Text("Очистить", color = MiragePalette.Error) }
+        },
+        dismissButton = { TextButton({ confirmClear = false }) { Text("Отмена") } },
+    )
+    if (export) AlertDialog(
+        onDismissRequest = { export = false },
+        title = { Text("Сохранить логи в TXT") },
+        text = {
+            Column {
+                Text("До 400 последних строк. Параметры скрыты. Проверьте текст перед отправкой другим людям.")
+                TextButton({
+                    export = false
+                    onExport(filtered)
+                }, enabled = filtered.isNotEmpty()) { Text("По фильтру · ${filtered.size}") }
+                TextButton({
+                    export = false
+                    onExport(logs)
+                }) { Text("Все записи · ${logs.size}") }
+            }
+        },
+        confirmButton = { TextButton({ export = false }) { Text("Отмена") } },
+    )
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Логи", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold)
             Text("${filtered.size}", color = MiragePalette.TextSecondary)
+            IconButton(onBack) { Icon(painterResource(R.drawable.ic_close), "Закрыть журнал") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FilledTonalButton({ export = true }, Modifier.weight(1f), enabled = logs.isNotEmpty()) {
+                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Скачать TXT")
+            }
             IconButton(
                 onClick = {
                     val cm = context.getSystemService(ClipboardManager::class.java)
@@ -58,7 +112,7 @@ fun LogsScreen(logs: List<String>, onClear: () -> Unit, onCopied: () -> Unit = {
                 },
                 enabled = filtered.isNotEmpty(),
             ) { Icon(painterResource(R.drawable.ic_copy), "Копировать видимые записи") }
-            IconButton(onClear, enabled = logs.isNotEmpty()) {
+            IconButton({ confirmClear = true }, enabled = logs.isNotEmpty()) {
                 Icon(painterResource(R.drawable.ic_delete), "Очистить весь журнал")
             }
         }
@@ -82,7 +136,7 @@ fun LogsScreen(logs: List<String>, onClear: () -> Unit, onCopied: () -> Unit = {
                             val tint = when (level) {
                                 "ERROR" -> MiragePalette.Error
                                 "WARN" -> MiragePalette.Connecting
-                                "INFO" -> MiragePalette.Primary
+                                "INFO" -> MaterialTheme.colorScheme.primary
                                 else -> MiragePalette.TextSecondary
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

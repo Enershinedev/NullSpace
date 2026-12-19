@@ -47,7 +47,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class MirageTab(val title: String, @DrawableRes val iconRes: Int) {
-    SERVERS("Серверы", R.drawable.ic_tab_vpn),
+    HOME("Главная", R.drawable.ic_home),
+    SERVERS("Серверы", R.drawable.ic_servers),
     SETTINGS("Настройки", R.drawable.ic_tab_settings),
     LOGS("Логи", R.drawable.ic_tab_logs),
 }
@@ -57,7 +58,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appCtx = application.applicationContext
     private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
 
-    var currentTab by mutableStateOf(MirageTab.SERVERS)
+    var currentTab by mutableStateOf(MirageTab.HOME)
         private set
     var settings by mutableStateOf(AppSettings())
         private set
@@ -270,6 +271,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             logsDirty = false
         }
     }
+
+    // Hold the snapshot across rotation while Android's document picker is open.
+    var exportLines: List<String>? = null
 
     fun clearLogs() {
         logs = emptyList()

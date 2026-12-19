@@ -1,0 +1,33 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="100" android:viewportHeight="100">
+    <group android:pivotX="50" android:pivotY="50" android:scaleX="1" android:scaleY="1">
+        <path android:fillColor="#1268b6" android:pathData="M12 56 C24 44 59 26 88 23 L88 25 C63 28 29 44 12 60 Z" />
+        <path android:pathData="M15 86 V25 Q15 16 24 16 H35 V76 Q35 86 25 86 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="15" android:startY="16" android:endX="35" android:endY="86"
+                    android:startColor="#49edff" android:endColor="#0089f7" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M64 74 V26 Q64 16 74 16 H85 V78 Q85 86 77 86 H72 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="65" android:startY="16" android:endX="85" android:endY="86"
+                    android:startColor="#10bcff" android:endColor="#0054f7" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M15 30 Q15 16 25 16 H32 Q37 16 41 21 L85 66 V77 Q85 86 77 86 H73 Q69 86 65 82 L30 45 Q20 34 15 34 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="15" android:startY="16" android:endX="85" android:endY="86"
+                    android:startColor="#54faff" android:endColor="#0064ff" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M15 51 C-28 85 43 63 81 40 C96 31 98 24 87 24 C105 21 102 33 83 46 C52 67 -34 91 15 51 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="15" android:startY="16" android:endX="85" android:endY="86"
+                    android:startColor="#6cffff" android:endColor="#18cbff" />
+            </aapt:attr>
+        </path>
+        <path android:fillColor="#ffffff" android:pathData="M91 9 Q92 16 98 17 Q92 18 91 25 Q90 18 84 17 Q90 16 91 9 Z" />
+    </group>
+</vector>

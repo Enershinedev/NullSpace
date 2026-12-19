@@ -1,38 +1,37 @@
 package com.mirage.vpn.ui
 
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.tween
+import android.content.ClipboardManager
+import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.mirage.vpn.R
-import androidx.compose.ui.graphics.Color
-import android.content.ClipData
-import android.content.ClipboardManager
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.input.ImeAction
 import com.mirage.vpn.data.*
+import com.mirage.vpn.R
 
 private sealed interface RenameTarget {
     data class Group(val group: SubscriptionGroup) : RenameTarget
@@ -46,6 +45,9 @@ private data class QrShareTarget(
 
 @Composable
 fun HomeScreen(
+    home: Boolean,
+    onLogs: () -> Unit,
+    onServers: () -> Unit,
     vpnState: VpnStatusSnapshot,
     dns: String,
     trafficStats: TrafficStatsSnapshot,
@@ -94,13 +96,13 @@ fun HomeScreen(
     var protocol by rememberSaveable { mutableStateOf<ProfileProtocol?>(null) }
     var favorites by rememberSaveable { mutableStateOf(false) }
     var reachable by rememberSaveable { mutableStateOf(false) }
-    val filtering = query.isNotBlank() || protocol != null || favorites || reachable
+    val filtering = !home && (query.isNotBlank() || protocol != null || favorites || reachable)
     val selected = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
     val running = vpnState.state == VpnConnectionState.RUNNING
     val groups = remember(subscriptions) { SubscriptionManager.orderedSubscriptions(subscriptions) }
     val names = remember(groups) { groups.associate { it.id to it.name } }
     val byGroup = remember(profiles) { profiles.groupBy { it.subscriptionId } }
-    val visible = remember(profiles, names, query, protocol, favorites, reachable) {
+    val visible = if (home) byGroup else remember(profiles, names, query, protocol, favorites, reachable) {
         val term = query.trim()
         profiles.filter {
             (protocol == null || it.protocol == protocol) &&
@@ -141,15 +143,24 @@ fun HomeScreen(
         )
     }
 
+    val homeExpanded = remember { mutableStateMapOf<String, Boolean>() }
+    val currentGroup = profiles.firstOrNull { it.id == vpnState.profileId && running }?.subscriptionId
+        ?: selected?.subscriptionId
+    val homeList = rememberLazyListState()
+    val serverList = rememberLazyListState()
     LazyColumn(
+        state = if (home) homeList else serverList,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         item("header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("NullSpace", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                if (home) Image(painterResource(R.drawable.ic_brand), null,
+                    Modifier.padding(end = 8.dp).size(32.dp))
+                Text(if (home) "NullSpace" else "Серверы", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold)
+                IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи") }
                 FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
                     Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
                 }
@@ -161,11 +172,12 @@ fun HomeScreen(
                 }
             }
         }
-        item("connection") {
+        if (home) item("connection") {
             ConnectionPanel(
                 vpnState, selected, profiles.firstOrNull { it.id == vpnState.profileId },
                 trafficStats, dns, needsReconnect, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
+                onServers, onPingSingleProfile, testingProfileIds,
             )
         }
         if (isBusy || isPinging) {
@@ -174,7 +186,7 @@ fun HomeScreen(
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = MiragePalette.Connecting)
             }
         }
-        if (profiles.isNotEmpty()) {
+        if (!home && profiles.isNotEmpty()) {
             item("search") {
                 TextField(
                     query, { query = it }, Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -219,17 +231,22 @@ fun HomeScreen(
                 }
             }
         }
-        if (!filtering && pinned.isNotEmpty()) {
+        if (!home && !filtering && pinned.isNotEmpty()) {
             item("pinned") {
                 Disclosure("Избранное", !favoritesCollapsed, onToggleFavoritesCollapsed)
             }
             if (!favoritesCollapsed) items(pinned, key = { "pin_${it.id}" }) { Server(it, true) }
         }
         groups.forEach { group ->
+            if (home && group.id != currentGroup) return@forEach
             val matches = visible[group.id].orEmpty()
             if (filtering && matches.isEmpty()) return@forEach
-            val collapsed = if (filtering) localCollapse[group.id] == true else group.isCollapsed
-            stickyHeader("group_${group.id}") {
+            val collapsed = when {
+                home -> homeExpanded[group.id] != true
+                filtering -> localCollapse[group.id] == true
+                else -> group.isCollapsed
+            }
+            item("group_${group.id}") {
                 SubscriptionGroupHeader(
                     group = group,
                     collapsed = collapsed,
@@ -237,7 +254,11 @@ fun HomeScreen(
                     isBusy = isBusy,
                     isPinging = isPinging,
                     onToggleCollapse = {
-                        if (filtering) localCollapse[group.id] = !collapsed else onToggleSubscriptionCollapsed(group)
+                        when {
+                            home -> homeExpanded[group.id] = collapsed
+                            filtering -> localCollapse[group.id] = !collapsed
+                            else -> onToggleSubscriptionCollapsed(group)
+                        }
                     },
                     onToggleFavorite = { onToggleSubscriptionFavorite(group) },
                     onRefresh = { onRefreshSubscription(group) },
@@ -260,6 +281,27 @@ fun HomeScreen(
                 }
                 items(ProfileSorter.sort(matches, group.sortMode), key = { "server_${it.id}" }) { Server(it) }
             }
+        }
+        if (home) item("quick_import") {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton({ showImportDialog = true }, Modifier.weight(1f), enabled = !isBusy,
+                    contentPadding = PaddingValues(8.dp)) {
+                    Icon(painterResource(R.drawable.ic_add), null, Modifier.size(18.dp))
+                    Text("Добавить")
+                }
+                TextButton(onImportClipboard, Modifier.weight(1f), enabled = !isBusy,
+                    contentPadding = PaddingValues(4.dp)) {
+                    Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(18.dp))
+                    Text("Из буфера")
+                }
+                FilledTonalIconButton(onScanQrCamera, enabled = !isBusy) {
+                    Icon(painterResource(R.drawable.ic_qr), "Сканировать QR-код")
+                }
+            }
+        }
+        if (!home && groups.isEmpty()) item {
+            Text("Нет серверов. Добавьте подписку или ключ через «+».")
         }
     }
 
@@ -452,8 +494,11 @@ private fun SubscriptionGroupHeader(
             }
         }.joinToString(" · ")
     }
-    Column(Modifier.background(MiragePalette.Background)) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(MaterialTheme.shapes.medium)
+        .background(MiragePalette.CardSurface).padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(R.drawable.ic_layers), null, Modifier.padding(end = 8.dp).size(20.dp),
+                tint = MaterialTheme.colorScheme.primary)
             Disclosure(group.name, !collapsed, onToggleCollapse, Modifier.weight(1f), compact = true)
             Favorite(group.isFavorite, group.name, onToggleFavorite)
             Box {
@@ -470,7 +515,7 @@ private fun SubscriptionGroupHeader(
                     ServerSortMode.entries.forEach { mode ->
                         DropdownMenuItem(
                             text = { Text(mode.displayName, color = if (mode == group.sortMode)
-                                MiragePalette.Primary else MiragePalette.TextPrimary) },
+                                MaterialTheme.colorScheme.primary else MiragePalette.TextPrimary) },
                             onClick = {
                                 sort = false
                                 onChangeSort(mode)
@@ -480,8 +525,29 @@ private fun SubscriptionGroupHeader(
                 }
             }
         }
-        if (!collapsed) Text(summary, Modifier.padding(bottom = 8.dp),
+        if (!group.isManual && group.totalBytes > 0) {
+            val used = group.uploadBytes.toDouble() + group.downloadBytes
+            LinearProgressIndicator(
+                progress = { (used / group.totalBytes).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            )
+        }
+        Text(summary, Modifier.padding(bottom = 4.dp),
             color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(if (isPinging) onCancelPing else onPingGroup, Modifier.weight(1f),
+                enabled = isPinging || allProfiles.isNotEmpty(), contentPadding = PaddingValues(8.dp)) {
+                Icon(painterResource(R.drawable.ic_pulse), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (isPinging) "Стоп" else "Пинг всех")
+            }
+            if (!group.isManual) FilledTonalButton(onRefresh, Modifier.weight(1f),
+                enabled = !isBusy, contentPadding = PaddingValues(8.dp)) {
+                Icon(painterResource(R.drawable.ic_refresh), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Обновить")
+            }
+        }
     }
 }
 
@@ -503,7 +569,7 @@ private fun ProfileItem(
         isTesting -> "Тест…"
         profile.pingStatus == PingStatus.UNREACHABLE -> "Сбой"
         profile.pingStatus == PingStatus.REACHABLE && profile.latencyMs != null -> "${profile.latencyMs} мс"
-        else -> "—"
+        else -> "Пинг"
     }
     val caption = listOfNotNull(
         profile.protocol.displayName,
@@ -523,7 +589,7 @@ private fun ProfileItem(
             Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.titleSmall)
             Text(caption, style = MaterialTheme.typography.bodySmall,
-                color = if (isSelected || isActivelyConnected) MiragePalette.Primary else MiragePalette.TextSecondary,
+                color = if (isSelected || isActivelyConnected) MaterialTheme.colorScheme.primary else MiragePalette.TextSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Box(Modifier.sizeIn(minWidth = 48.dp, maxWidth = 88.dp, minHeight = 48.dp)

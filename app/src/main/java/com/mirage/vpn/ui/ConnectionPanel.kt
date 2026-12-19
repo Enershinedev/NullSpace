@@ -1,6 +1,7 @@
 package com.mirage.vpn.ui
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,17 +10,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.mirage.vpn.R
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.ui.draw.rotate
 import com.mirage.vpn.data.*
+import com.mirage.vpn.R
 import kotlinx.coroutines.delay
 
 @Composable
@@ -77,6 +77,9 @@ internal fun ConnectionPanel(
     reconnect: () -> Unit,
     test: () -> Unit,
     add: () -> Unit,
+    servers: () -> Unit,
+    ping: (VpnProfile) -> Unit,
+    testing: Set<String>,
 ) {
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
@@ -103,87 +106,93 @@ internal fun ConnectionPanel(
     }
     val label = vpnState.labelAt(sessionNowMs)
     val (accent, icon) = when (label.tone) {
-        Tone.IDLE -> MiragePalette.TextSecondary to R.drawable.ic_tab_vpn
+        Tone.IDLE -> MaterialTheme.colorScheme.primary to R.drawable.ic_tab_vpn
         Tone.WAIT -> MiragePalette.Connecting to R.drawable.ic_refresh
         Tone.FAILURE -> MiragePalette.Error to R.drawable.ic_warning
         Tone.CONNECTED -> MiragePalette.Connected to R.drawable.ic_secure
     }
     val empty = stopped && selected == null
-    Surface(color = MiragePalette.CardSurface, shape = MaterialTheme.shapes.large) {
-        Column(Modifier.fillMaxWidth().animateContentSize(tween(160))
-            .padding(horizontal = 16.dp).padding(top = 16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(painterResource(icon), null, tint = accent)
-                Text(label.title, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    color = accent, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxWidth().animateContentSize(tween(160)),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        OrbitPower(accent, if (empty) "Добавить сервер" else actionLabel,
+            vpnState.state != VpnConnectionState.STOPPING, if (empty) add else toggle)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!stopped || label.tone == Tone.FAILURE) Icon(painterResource(icon), null, tint = accent)
+            Text(label.title, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = if (label.tone == Tone.IDLE) MiragePalette.TextPrimary else accent,
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        }
+        if (stopped) Text(if (empty) "Добавьте подписку или ключ" else "Нажмите, чтобы подключиться",
+            color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodyMedium)
+        val current = if (stopped) selected else active
+        if (!empty) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp).clip(MaterialTheme.shapes.medium)
+                .background(MiragePalette.CardSurface).clickable(onClickLabel = "Сменить сервер", onClick = servers)
+                .padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
+                    Text(current?.name ?: vpnState.profileName.ifBlank { "Сервер не указан" },
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(listOfNotNull(current?.protocol?.displayName, if (isConnected) "В туннеле" else "Выбран")
+                        .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
+                }
+                if (current != null) TextButton({ ping(current) }) {
+                    Text(when {
+                        current.id in testing -> "Тест…"
+                        current.pingStatus == PingStatus.UNREACHABLE -> "Сбой"
+                        current.latencyMs != null && current.latencyMs >= 0 -> "${current.latencyMs} мс"
+                        else -> "Пинг"
+                    })
+                }
+                Icon(painterResource(R.drawable.ic_swap), null, tint = MaterialTheme.colorScheme.primary)
             }
-            val current = if (stopped) selected else active
-            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(current?.name ?: vpnState.profileName.takeUnless { stopped || it.isBlank() }
-                    ?: if (empty) "Добавьте подписку или ключ" else "Сервер не указан",
-                    Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium)
-                current?.let {
-                    Text(it.protocol.displayName, color = MiragePalette.Primary, style = MaterialTheme.typography.labelMedium)
+        }
+        if (!stopped && selected != null && selected.id != vpnState.profileId) {
+            Text("Выбран · ${selected.protocol.displayName} · ${selected.name}", maxLines = 1,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+        }
+        if (isConnected) {
+            val rx = TrafficStatsFormatter.formatRate(traffic.rxBytesPerSec)
+            val tx = TrafficStatsFormatter.formatRate(traffic.txBytesPerSec)
+            Text(listOfNotNull(sessionDurationText, "↓ $rx", "↑ $tx").joinToString("     "),
+                Modifier.padding(bottom = 8.dp).semantics {
+                    contentDescription = "Сессия ${sessionDurationText.orEmpty()}, приём $rx, передача $tx"
+                }, style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
+        }
+        if (!vpnState.errorMessage.isNullOrBlank()) {
+            Text(vpnState.errorMessage, color = MiragePalette.Error, style = MaterialTheme.typography.bodyMedium)
+        } else if (isConnected && vpnState.socksPort == 0 && vpnState.health.failed) {
+            Text("Трафик заблокирован", color = MiragePalette.Error)
+        }
+        if (vpnState.lockdown) Text("Android блокирует соединения без VPN", color = MiragePalette.Connecting)
+        if (isConnected && vpnState.health.failed) {
+            Text(if (vpnState.health == ConnectionHealth.OFFLINE) "Проверьте Wi-Fi или мобильную сеть"
+                else "Выберите другой сервер или повторите подключение",
+                style = MaterialTheme.typography.bodyMedium)
+        }
+        if (needsReconnect) Text("Изменения вступят в силу после переподключения",
+            Modifier.padding(top = 8.dp), color = MiragePalette.Connecting)
+        if (isConnected && (needsReconnect || label.tone == Tone.FAILURE)) {
+            TextButton(reconnect) { Text("Переподключить") }
+        }
+        if (isConnected) {
+            Disclosure("Детали подключения", details, { details = !details })
+            if (details) {
+                val summary = buildList {
+                    add("${vpnState.engineName} · MTU ${vpnState.mtu}")
+                    if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
+                    add("DNS в настройках · $dns")
+                    if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
+                    add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
+                    add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
+                    add("Принято ${TrafficStatsFormatter.formatBytes(traffic.rxBytes)} · " +
+                        "отправлено ${TrafficStatsFormatter.formatBytes(traffic.txBytes)}")
+                }
+                Text(summary.joinToString("\n"), Modifier.padding(bottom = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = MiragePalette.TextSecondary)
+                if (vpnState.socksPort > 0) TextButton(test) {
+                    Text("URL-тест туннеля" + (latency?.let { " · $it" } ?: ""))
                 }
             }
-            if (!stopped && selected != null && selected.id != vpnState.profileId) {
-                Text("Выбран · ${selected.protocol.displayName} · ${selected.name}", maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-            }
-            if (isConnected) {
-                val rx = TrafficStatsFormatter.formatRate(traffic.rxBytesPerSec)
-                val tx = TrafficStatsFormatter.formatRate(traffic.txBytesPerSec)
-                Text(listOfNotNull(sessionDurationText, "↓ $rx", "↑ $tx").joinToString("     "),
-                    Modifier.padding(bottom = 8.dp).semantics {
-                        contentDescription = "Сессия ${sessionDurationText.orEmpty()}, приём $rx, передача $tx"
-                    }, style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
-            }
-            if (!vpnState.errorMessage.isNullOrBlank()) {
-                Text(vpnState.errorMessage, color = MiragePalette.Error, style = MaterialTheme.typography.bodyMedium)
-            } else if (isConnected && vpnState.socksPort == 0 && vpnState.health.failed) {
-                Text("Трафик заблокирован", color = MiragePalette.Error)
-            }
-            if (vpnState.lockdown) Text("Android блокирует соединения без VPN", color = MiragePalette.Connecting)
-            if (isConnected && vpnState.health.failed) {
-                Text(if (vpnState.health == ConnectionHealth.OFFLINE) "Проверьте Wi-Fi или мобильную сеть"
-                    else "Выберите другой сервер ниже или повторите подключение",
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-            Button(
-                onClick = if (empty) add else toggle,
-                enabled = vpnState.state != VpnConnectionState.STOPPING,
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(min = 48.dp),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Text(if (empty) "Добавить сервер" else actionLabel, style = MaterialTheme.typography.titleMedium)
-            }
-            if (needsReconnect) Text("Изменения вступят в силу после переподключения",
-                Modifier.padding(top = 8.dp), color = MiragePalette.Connecting)
-            if (isConnected && (needsReconnect || label.tone == Tone.FAILURE)) {
-                TextButton(reconnect) { Text("Переподключить") }
-            }
-            if (isConnected) {
-                Disclosure("Детали подключения", details, { details = !details })
-                if (details) {
-                    val summary = buildList {
-                        add("${vpnState.engineName} · MTU ${vpnState.mtu}")
-                        if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
-                        add("DNS в настройках · $dns")
-                        if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
-                        add("Постоянная VPN · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
-                        add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
-                        add("Принято ${TrafficStatsFormatter.formatBytes(traffic.rxBytes)} · " +
-                            "отправлено ${TrafficStatsFormatter.formatBytes(traffic.txBytes)}")
-                    }
-                    Text(summary.joinToString("\n"), Modifier.padding(bottom = 8.dp),
-                        style = MaterialTheme.typography.bodyMedium, color = MiragePalette.TextSecondary)
-                    if (vpnState.socksPort > 0) TextButton(test) {
-                        Text("URL-тест туннеля" + (latency?.let { " · $it" } ?: ""))
-                    }
-                }
-            } else Spacer(Modifier.height(16.dp))
         }
     }
 }

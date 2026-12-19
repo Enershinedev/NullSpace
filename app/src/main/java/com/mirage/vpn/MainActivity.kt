@@ -11,6 +11,12 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.mirage.vpn.ui.OrbitNavigation
+import com.mirage.vpn.ui.logExportText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -20,26 +26,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -57,7 +52,6 @@ import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.ui.HomeScreen
 import com.mirage.vpn.ui.LogsScreen
 import com.mirage.vpn.ui.MainViewModel
-import com.mirage.vpn.ui.MiragePalette
 import com.mirage.vpn.ui.MirageTab
 import com.mirage.vpn.ui.MirageTheme
 import com.mirage.vpn.ui.QrCodeHelper
@@ -139,6 +133,24 @@ class MainActivity : ComponentActivity() {
                 viewModel.importBatch(decoded)
             } else {
                 viewModel.showMessage("QR-код на изображении не найден")
+            }
+        }
+    }
+
+    private val exportLogsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        val snapshot = viewModel.exportLines
+        viewModel.exportLines = null
+        if (uri != null && snapshot != null) {
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val output = checkNotNull(contentResolver.openOutputStream(uri, "wt"))
+                        output.bufferedWriter(Charsets.UTF_8).use { it.write(logExportText(snapshot)) }
+                    }
+                }
+                viewModel.showMessage(if (result.isSuccess) "Логи сохранены" else "Ошибка записи. Выберите другую папку")
             }
         }
     }
@@ -275,8 +287,11 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             intent?.dataString?.let(viewModel::handleDeepLink)
         }
+        val appearance = getSharedPreferences("appearance", MODE_PRIVATE)
         setContent {
-            MirageTheme {
+            var accent by remember { mutableStateOf(appearance.getInt("accent", 0).coerceIn(0, 3)) }
+            var amoled by remember { mutableStateOf(appearance.getBoolean("amoled", false)) }
+            MirageTheme(accent, amoled) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val activityNotice by pendingUiNotice
@@ -370,53 +385,28 @@ class MainActivity : ComponentActivity() {
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
 
+                var previous by rememberSaveable { mutableStateOf(MirageTab.HOME) }
+                val openLogs = {
+                    previous = currentTab
+                    viewModel.selectTab(MirageTab.LOGS)
+                }
+                BackHandler(currentTab != MirageTab.HOME) {
+                    viewModel.selectTab(if (currentTab == MirageTab.LOGS) previous else MirageTab.HOME)
+                }
                 Scaffold(
-                    containerColor = MiragePalette.Background,
+                    containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        NavigationBar(containerColor = MiragePalette.CardSurface) {
-                            MirageTab.entries.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = currentTab == tab,
-                                    onClick = { viewModel.selectTab(tab) },
-                                    alwaysShowLabel = true,
-                                    icon = {
-                                        BadgedBox(
-                                            badge = {
-                                                if (tab == MirageTab.SETTINGS && viewModel.needsVpnReconnect) {
-                                                    Badge(containerColor = MiragePalette.Connecting)
-                                                }
-                                            },
-                                        ) {
-                                            Icon(
-                                                painter = painterResource(tab.iconRes),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(22.dp),
-                                            )
-                                        }
-                                    },
-                                    label = {
-                                        Text(
-                                            text = tab.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = MiragePalette.Primary,
-                                        selectedTextColor = MiragePalette.Primary,
-                                        unselectedIconColor = MiragePalette.TextSecondary,
-                                        unselectedTextColor = MiragePalette.TextSecondary,
-                                        indicatorColor = MiragePalette.Primary.copy(alpha = 0.14f),
-                                    ),
-                                )
-                            }
-                        }
+                        OrbitNavigation(if (currentTab == MirageTab.LOGS) previous else currentTab,
+                            viewModel.needsVpnReconnect) { viewModel.selectTab(it) }
                     },
                 ) { innerPadding ->
                     Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
                         when (currentTab) {
-                            MirageTab.SERVERS -> HomeScreen(
+                            MirageTab.HOME, MirageTab.SERVERS -> HomeScreen(
+                                home = currentTab == MirageTab.HOME,
+                                onLogs = openLogs,
+                                onServers = { viewModel.selectTab(MirageTab.SERVERS) },
                                 vpnState = vpnState,
                                 trafficStats = viewModel.trafficStats,
                                 dns = settings.dnsServer,
@@ -468,6 +458,7 @@ class MainActivity : ComponentActivity() {
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
                                         startVpnFlow(profile.id)
                                     }
+                                    viewModel.selectTab(MirageTab.HOME)
                                 },
                                 onToggleProfileFavorite = viewModel::toggleProfileFavorite,
                                 onRenameProfile = viewModel::renameProfile,
@@ -495,6 +486,14 @@ class MainActivity : ComponentActivity() {
                             )
 
                             MirageTab.SETTINGS -> SettingsScreen(
+                                onLogs = openLogs,
+                                accent = accent,
+                                amoled = amoled,
+                                onAppearance = { index, black ->
+                                    accent = index
+                                    amoled = black
+                                    appearance.edit().putInt("accent", index).putBoolean("amoled", black).apply()
+                                },
                                 settings = settings,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 onReconnectNow = {
@@ -514,6 +513,11 @@ class MainActivity : ComponentActivity() {
 
                             MirageTab.LOGS -> LogsScreen(
                                 logs = viewModel.logs,
+                                onBack = { viewModel.selectTab(previous) },
+                                onExport = { lines ->
+                                    viewModel.exportLines = lines
+                                    exportLogsLauncher.launch("NullSpace-${System.currentTimeMillis()}.txt")
+                                },
                                 onClear = viewModel::clearLogs,
                                 onCopied = {
                                     viewModel.showMessage("Логи скопированы в буфер")

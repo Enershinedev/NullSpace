@@ -6,24 +6,24 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -31,10 +31,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -46,23 +51,30 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
+import com.mirage.vpn.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -96,6 +108,10 @@ private val mtuPresets = listOf(1220, 1240, 1280, 1400)
 
 @Composable
 fun SettingsScreen(
+    accent: Int,
+    amoled: Boolean,
+    onAppearance: (Int, Boolean) -> Unit,
+    onLogs: () -> Unit,
     settings: AppSettings,
     needsReconnect: Boolean = false,
     onReconnectNow: () -> Unit = {},
@@ -130,12 +146,15 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MiragePalette.Background)
+            .background(MaterialTheme.colorScheme.background)
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Настройки", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Настройки", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи") }
+        }
         if (needsReconnect) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -164,13 +183,7 @@ fun SettingsScreen(
             }
         }
 
-        SettingsSection("Подключение", "Автовыбор, запуск и фоновая работа") {
-            SwitchRow(
-                title = "Резервный сервер",
-                subtitle = "При повторных сбоях проверки перейти на резервный сервер. Изменение действует после переподключения.",
-                checked = settings.autoFailoverEnabled,
-                onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
-            )
+        SettingsSection("Подключение", "Автозапуск и фоновая работа") {
             SwitchRow(
                 title = "Подключать после перезагрузки",
                 subtitle = "Автозапуск последнего выбранного профиля при загрузке Android",
@@ -186,7 +199,10 @@ fun SettingsScreen(
                 shape = MaterialTheme.shapes.small,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Настройки VPN в Android", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column {
+                    Text("Постоянное VPN-подключение")
+                    Text("Настройки Android", style = MaterialTheme.typography.bodySmall)
+                }
             }
             if (ignoringBattery) {
                 Text("Фоновая работа без ограничений", color = MiragePalette.TextSecondary)
@@ -238,6 +254,12 @@ fun SettingsScreen(
                     )
                 }
             }
+            SwitchRow(
+                title = "Автопереключение серверов",
+                subtitle = "Если сервер перестанет отвечать, повторить проверку и при подтверждённом сбое попробовать другой сервер. Изменение вступит в силу после переподключения.",
+                checked = settings.autoFailoverEnabled,
+                onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
+            )
             SwitchRow(
                 title = "Уведомлять о потере соединения",
                 subtitle = "Сообщать о подтверждённом сбое",
@@ -434,7 +456,7 @@ fun SettingsScreen(
                 color = MiragePalette.TextSecondary,
             )
             Text(
-                text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите «Постоянная VPN» и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
+                text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите постоянное VPN-подключение и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MiragePalette.TextSecondary,
             )
@@ -595,6 +617,30 @@ fun SettingsScreen(
             }
         }
 
+        SettingsSection("Оформление", "Цвет акцента и фон AMOLED") {
+            val names = listOf("Голубой", "Лайм", "Сиреневый", "Мятный")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                accents.forEachIndexed { index, color ->
+                    IconButton({ onAppearance(index, amoled) }, Modifier.semantics {
+                        contentDescription = names[index] + if (index == accent) ", выбран" else ""
+                    }) {
+                        Box(Modifier.size(36.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
+                            if (index == accent) Icon(painterResource(R.drawable.ic_secure), null, tint = Color.Black)
+                        }
+                    }
+                }
+            }
+            SwitchRow("Чёрный фон AMOLED", "Использовать чистый чёрный фон", amoled) {
+                onAppearance(accent, it)
+            }
+        }
+        Surface(onClick = onLogs, shape = MaterialTheme.shapes.medium) {
+            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(painterResource(R.drawable.ic_tab_logs), null, tint = MaterialTheme.colorScheme.primary)
+                Text("Логи", Modifier.weight(1f))
+                Icon(painterResource(R.drawable.ic_chevron_right), null)
+            }
+        }
         Text("NullSpace ${BuildConfig.VERSION_NAME} · Сборка ${BuildConfig.VERSION_CODE}",
             color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
         Text("Xray-core + Hysteria 2", color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -656,19 +702,39 @@ fun SettingsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSection(title: String, summary: String, content: @Composable () -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    Surface(shape = MaterialTheme.shapes.medium, color = MiragePalette.CardSurface) {
-        Column(Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Disclosure(title, expanded, { expanded = !expanded })
-            if (expanded) {
-                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    content()
+    val icon = when (title) {
+        "Подключение" -> R.drawable.ic_power
+        "Контроль соединения" -> R.drawable.ic_pulse
+        "Сеть и DNS" -> R.drawable.ic_servers
+        "Раздельное туннелирование" -> R.drawable.ic_swap
+        "Оформление" -> R.drawable.ic_palette
+        else -> R.drawable.ic_layers
+    }
+    Surface(onClick = { expanded = true }, shape = MaterialTheme.shapes.medium) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(summary, style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
+            }
+            Icon(painterResource(R.drawable.ic_chevron_right), null)
+        }
+    }
+    if (expanded) {
+        ModalBottomSheet(onDismissRequest = { expanded = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    IconButton({ expanded = false }) { Icon(painterResource(R.drawable.ic_close), "Закрыть") }
                 }
-            } else {
-                Text(summary, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary)
+                content()
             }
         }
     }
