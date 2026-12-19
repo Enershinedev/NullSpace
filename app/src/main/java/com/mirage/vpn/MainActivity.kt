@@ -16,6 +16,8 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -388,7 +390,7 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             Icon(
                                                 painter = painterResource(tab.iconRes),
-                                                contentDescription = tab.title,
+                                                contentDescription = null,
                                                 modifier = Modifier.size(22.dp),
                                             )
                                         }
@@ -412,11 +414,12 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                 ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding)) {
+                    Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
                         when (currentTab) {
                             MirageTab.SERVERS -> HomeScreen(
                                 vpnState = vpnState,
                                 trafficStats = viewModel.trafficStats,
+                                dns = settings.dnsServer,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 subscriptions = subscriptions,
                                 profiles = profiles,

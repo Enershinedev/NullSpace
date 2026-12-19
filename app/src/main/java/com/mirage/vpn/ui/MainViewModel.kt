@@ -415,7 +415,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (parsedBatch.subscriptionUrls.isEmpty() && parsedBatch.manualProfiles.isEmpty()) {
                     MirageLogger.w(appCtx, "Sub", "Импорт не распознан", mapOf("invalidLines" to parsedBatch.invalidLines))
-                    showMessage(parsedBatch.firstError ?: "Не найдено валидных подписок или ключей")
+                    showMessage("Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку.")
                     return@launch
                 }
 
@@ -470,7 +470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (addedManual > 0) add("ключей +$addedManual")
                     if (skippedManual > 0) add("дублей пропущено: $skippedManual")
                     if (parsedBatch.invalidLines > 0) add("неверных строк: " + parsedBatch.invalidLines)
-                    if (failedUrls > 0) add("ошибок URL: $failedUrls")
+                    if (failedUrls > 0) add("не загружено: $failedUrls. Проверьте сеть и ссылки")
                 }
                 showMessage(
                     if (summaryParts.isNotEmpty()) summaryParts.joinToString(" • ")
@@ -478,7 +478,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } catch (t: Throwable) {
                 MirageLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
-                showMessage(t.message ?: "Ошибка импорта")
+                showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
             } finally {
                 isBusy = false
             }

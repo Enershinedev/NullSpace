@@ -1,59 +1,43 @@
 package com.mirage.vpn.ui
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.mirage.vpn.R
 import android.content.ClipData
 import android.content.ClipboardManager
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.mirage.vpn.R
 
 private enum class LogFilter(val label: String) {
     ALL("Все"),
-    WARN_PLUS("WARN+"),
-    ERROR_ONLY("ERROR"),
+    WARN_PLUS("Предупреждения и ошибки"),
+    ERROR_ONLY("Ошибки"),
 }
 
-@Composable
-fun LogsScreen(
-    logs: List<String>,
-    onClear: () -> Unit,
-    onCopied: () -> Unit = {},
-) {
-    val context = LocalContext.current
-    var filter by remember { mutableStateOf(LogFilter.ALL) }
+private val header = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
 
+@Composable
+fun LogsScreen(logs: List<String>, onClear: () -> Unit, onCopied: () -> Unit = {}) {
+    val context = LocalContext.current
+    var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val filtered = remember(logs, filter) {
         when (filter) {
             LogFilter.ALL -> logs
@@ -61,116 +45,55 @@ fun LogsScreen(
             LogFilter.ERROR_ONLY -> logs.filter { it.contains("[ERROR]") }
         }
     }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Логи", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold)
+            Text("${filtered.size}", color = MiragePalette.TextSecondary)
+            IconButton(
                 onClick = {
                     val cm = context.getSystemService(ClipboardManager::class.java)
                     cm?.setPrimaryClip(ClipData.newPlainText("NullSpace Logs", filtered.joinToString("\n")))
                     onCopied()
                 },
                 enabled = filtered.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_copy),
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Копировать (${filtered.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            OutlinedButton(
-                onClick = onClear,
-                enabled = logs.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_delete),
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Очистить", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            ) { Icon(painterResource(R.drawable.ic_copy), "Копировать видимые записи") }
+            IconButton(onClear, enabled = logs.isNotEmpty()) {
+                Icon(painterResource(R.drawable.ic_delete), "Очистить весь журнал")
             }
         }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
             LogFilter.entries.forEach { item ->
-                FilterChip(
-                    selected = filter == item,
-                    onClick = { filter = item },
-                    label = { Text(item.label, maxLines = 1) },
-                )
+                FilterChip(filter == item, { filter = item }, { Text(item.label) })
             }
         }
-
-        Text(
-            text = "Журнал: files/logs/nullspace.log • записей: ${filtered.size}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MiragePalette.TextMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-
         if (filtered.isEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MiragePalette.ServerSurface),
-                border = BorderStroke(1.dp, MiragePalette.ServerBorder),
-            ) {
-                Text(
-                    text = if (logs.isEmpty()) "Логи пока пусты." else "Нет записей для выбранного фильтра.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MiragePalette.TextSecondary,
-                    modifier = Modifier.padding(16.dp),
-                )
-            }
+            Text(if (logs.isEmpty()) "Журнал пуст. Подключитесь к VPN, чтобы увидеть события."
+                else "Нет записей по этому фильтру", Modifier.padding(vertical = 16.dp))
+            if (logs.isNotEmpty()) TextButton({ filter = LogFilter.ALL }) { Text("Показать все") }
         } else {
-            Card(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MiragePalette.ServerSurface),
-                border = BorderStroke(1.dp, MiragePalette.ServerBorder),
-            ) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(filtered.asReversed()) { line ->
-                        val lineColor: Color = when {
-                            line.contains("[ERROR]") -> MiragePalette.Error
-                            line.contains("[WARN") -> MiragePalette.Connecting
-                            line.contains("[DEBUG]") -> MiragePalette.TextSecondary
-                            else -> MiragePalette.TextPrimary
+            LazyColumn(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
+                .background(MiragePalette.CardSurface), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                items(filtered.asReversed()) { line ->
+                    val match = remember(line) { header.find(line) }
+                    Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (match != null) {
+                            val (time, level) = match.destructured
+                            val tint = when (level) {
+                                "ERROR" -> MiragePalette.Error
+                                "WARN" -> MiragePalette.Connecting
+                                "INFO" -> MiragePalette.Primary
+                                else -> MiragePalette.TextSecondary
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(level, color = tint, style = MaterialTheme.typography.labelMedium)
+                                Text(time, color = MiragePalette.TextSecondary, fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
                         }
-                        Text(
-                            text = line,
-                            color = lineColor,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                            softWrap = true,
-                        )
+                        Text(line.drop(match?.value?.length ?: 0), style = MaterialTheme.typography.bodyMedium)
                     }
+                    HorizontalDivider()
                 }
             }
         }

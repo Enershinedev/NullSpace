@@ -6,7 +6,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -132,12 +135,12 @@ fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Text("Настройки", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         if (needsReconnect) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-                border = BorderStroke(1.dp, MiragePalette.Connecting),
             ) {
                 Row(
                     modifier = Modifier
@@ -161,98 +164,193 @@ fun SettingsScreen(
             }
         }
 
-        SectionLabel("КОНТРОЛЬ СОЕДИНЕНИЯ")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SwitchRow(
-                    title = "Контроль доступности сервера",
-                    subtitle = "Проверять доступ в интернет через VPN даже без трафика",
-                    checked = settings.monitorEnabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(monitorEnabled = it)) },
+        SettingsSection("Подключение", "Автовыбор, запуск и фоновая работа") {
+            SwitchRow(
+                title = "Резервный сервер",
+                subtitle = "При повторных сбоях проверки перейти на резервный сервер. Изменение действует после переподключения.",
+                checked = settings.autoFailoverEnabled,
+                onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
+            )
+            SwitchRow(
+                title = "Подключать после перезагрузки",
+                subtitle = "Автозапуск последнего выбранного профиля при загрузке Android",
+                checked = settings.autoConnectOnBoot,
+                onCheckedChange = { onUpdateSettings(settings.copy(autoConnectOnBoot = it)) },
+            )
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                    }
+                },
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Настройки VPN в Android", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (ignoringBattery) {
+                Text("Фоновая работа без ограничений", color = MiragePalette.TextSecondary)
+            } else {
+                Text(
+                    text = "Фоновая работа ограничена",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                SwitchRow(
-                    title = "Уведомлять о потере соединения",
-                    subtitle = "Сообщать о подтверждённом сбое",
-                    checked = settings.notifyLoss,
-                    onCheckedChange = { onUpdateSettings(settings.copy(notifyLoss = it)) },
+                Text(
+                    text = "Система может останавливать VPN или автообновление в фоне.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MiragePalette.Connecting,
                 )
-                SwitchRow(
-                    title = "Уведомлять о восстановлении",
-                    subtitle = "После успешной проверки через VPN",
-                    checked = settings.notifyRecovery,
-                    onCheckedChange = { onUpdateSettings(settings.copy(notifyRecovery = it)) },
-                )
-                Text("Интервал проверки", style = MaterialTheme.typography.titleMedium)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    com.mirage.vpn.data.checkIntervals.forEach { seconds ->
-                        FilterChip(
-                            selected = settings.checkIntervalSec == seconds,
-                            onClick = { onUpdateSettings(settings.copy(checkIntervalSec = seconds)) },
-                            label = { Text("$seconds с") },
+                Button(
+                    onClick = {
+                        val directIntent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}"),
                         )
+                        val launched = runCatching { context.startActivity(directIntent) }.isSuccess
+                        if (!launched) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Разрешить работу в фоне", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        SettingsSection("Контроль соединения", if (settings.monitorEnabled) "Проверка каждые ${settings.checkIntervalSec} с" else "Мониторинг выключен") {
+            SwitchRow(
+                title = "Контроль доступности сервера",
+                subtitle = "Проверять доступ в интернет через VPN даже без трафика",
+                checked = settings.monitorEnabled,
+                onCheckedChange = { onUpdateSettings(settings.copy(monitorEnabled = it)) },
+            )
+            Text("Интервал проверки", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
+                com.mirage.vpn.data.checkIntervals.forEach { seconds ->
+                    FilterChip(
+                        selected = settings.checkIntervalSec == seconds,
+                        onClick = { onUpdateSettings(settings.copy(checkIntervalSec = seconds)) },
+                        label = { Text("$seconds с") },
+                    )
+                }
+            }
+            SwitchRow(
+                title = "Уведомлять о потере соединения",
+                subtitle = "Сообщать о подтверждённом сбое",
+                checked = settings.notifyLoss,
+                onCheckedChange = { onUpdateSettings(settings.copy(notifyLoss = it)) },
+            )
+            SwitchRow(
+                title = "Уведомлять о восстановлении",
+                subtitle = "После успешной проверки через VPN",
+                checked = settings.notifyRecovery,
+                onCheckedChange = { onUpdateSettings(settings.copy(notifyRecovery = it)) },
+            )
+        }
+
+        SettingsSection("Сеть и DNS", "DNS, локальная сеть, IPv6 и MTU") {
+            ReconnectHint()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "DNS-серверы VPN",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING) {
+                    TextButton(
+                        onClick = {
+                            onUpdateSettings(
+                                settings.copy(
+                                    dnsServer = NetworkValidators.DEFAULT_DNS_STRING,
+                                    dnsCustomSet = false,
+                                ),
+                            )
+                        },
+                    ) {
+                        Text("Сбросить", maxLines = 1)
                     }
                 }
             }
-        }
-
-        SectionLabel("ПОДКЛЮЧЕНИЕ И НАДЁЖНОСТЬ")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            Text(
+                text = "Первый IPv4 используется Xray для разрешения имени сервера. Нативная Hysteria 2 использует системную сеть.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MiragePalette.TextSecondary,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SwitchRow(
-                    title = "Автовыбор при сбое (Failover)",
-                    subtitle = "При повторных сбоях проверки перейти на резервный сервер. Изменение действует после переподключения.",
-                    checked = settings.autoFailoverEnabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
-                )
-                SwitchRow(
-                    title = "Подключать после перезагрузки",
-                    subtitle = "Автозапуск последнего выбранного профиля при загрузке Android",
-                    checked = settings.autoConnectOnBoot,
-                    onCheckedChange = { onUpdateSettings(settings.copy(autoConnectOnBoot = it)) },
-                )
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
-                        }
-                    },
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Системные настройки Always-On VPN", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                dnsPresets.forEach { preset ->
+                    FilterChip(
+                        selected = settings.dnsServer.trim() == preset.value,
+                        onClick = {
+                            onUpdateSettings(
+                                settings.copy(
+                                    dnsServer = preset.value,
+                                    dnsCustomSet = preset.value != NetworkValidators.DEFAULT_DNS_STRING,
+                                ),
+                            )
+                        },
+                        label = { Text(preset.label, maxLines = 1) },
+                    )
                 }
             }
-        }
-
-        SectionLabel("СЕТЬ И DNS")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            var sliderMtu by remember(settings.mtu) { mutableFloatStateOf(settings.mtu.toFloat()) }
-            val snappedMtu = ((sliderMtu / 10f).roundToInt() * 10).coerceIn(1200, 1500)
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            OutlinedTextField(
+                value = settings.dnsServer,
+                onValueChange = { raw ->
+                    onUpdateSettings(
+                        settings.copy(
+                            dnsServer = raw,
+                            dnsCustomSet = raw.trim() != NetworkValidators.DEFAULT_DNS_STRING,
+                        ),
+                    )
+                },
+                label = { Text("IPv4 через запятую") },
+                isError = !dnsValid,
+                supportingText = {
+                    Text(
+                        if (!dnsValid) {
+                            "Некорректный список IPv4 — будет использован ${NetworkValidators.DEFAULT_DNS_STRING}"
+                        } else {
+                            "По умолчанию: ${NetworkValidators.DEFAULT_DNS_STRING} (с fallback 1.0.0.1, 8.8.4.4)"
+                        },
+                    )
+                },
+                singleLine = true,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SwitchRow(
+                title = "Обход локальных сетей",
+                subtitle = "192.168.0.0/16, 10.0.0.0/8, 100.64.0.0/10 и др. напрямую",
+                checked = settings.bypassLan,
+                onCheckedChange = { onUpdateSettings(settings.copy(bypassLan = it)) },
+            )
+            Advanced("Параметры туннеля") {
+                SwitchRow(
+                    title = "Hysteria 2 через Xray-core",
+                    subtitle = "Если конфигурация несовместима с Xray, запустится нативное ядро без перехвата DNS.",
+                    checked = settings.hy2ViaXray,
+                    onCheckedChange = { onUpdateSettings(settings.copy(hy2ViaXray = it)) },
+                )
+                SwitchRow(
+                    title = "Включить IPv6",
+                    subtitle = "При выключении Android блокирует IPv6 у приложений внутри активного VPN.",
+                    checked = settings.ipv6Enabled,
+                    onCheckedChange = { onUpdateSettings(settings.copy(ipv6Enabled = it)) },
+                )
+                var sliderMtu by remember(settings.mtu) { mutableFloatStateOf(settings.mtu.toFloat()) }
+                val snappedMtu = ((sliderMtu / 10f).roundToInt() * 10).coerceIn(1200, 1500)
                 Text(
                     text = "MTU туннеля: $snappedMtu",
                     style = MaterialTheme.typography.titleMedium,
@@ -304,341 +402,174 @@ fun SettingsScreen(
             }
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        SettingsSection("Раздельное туннелирование", if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE)
+            "Только выбранные · ${settings.allowedApps.size}" else "Исключено приложений · ${settings.excludedApps.size}") {
+            ReconnectHint()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "DNS-серверы VPN",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING) {
-                        TextButton(
-                            onClick = {
-                                onUpdateSettings(
-                                    settings.copy(
-                                        dnsServer = NetworkValidators.DEFAULT_DNS_STRING,
-                                        dnsCustomSet = false,
-                                    ),
-                                )
-                            },
-                        ) {
-                            Text("Сбросить", maxLines = 1)
-                        }
-                    }
-                }
-                Text(
-                    text = "Первый IPv4 используется Xray для разрешения имени сервера. Нативная Hysteria 2 использует системную сеть.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
+                FilterChip(
+                    selected = settings.splitTunnelMode == SplitTunnelMode.EXCLUDE,
+                    onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.EXCLUDE)) },
+                    label = { Text("Исключить", maxLines = 1) },
                 )
+                FilterChip(
+                    selected = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
+                    onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)) },
+                    label = { Text("Только эти", maxLines = 1) },
+                )
+            }
+            val isIncludeMode = settings.splitTunnelMode == SplitTunnelMode.INCLUDE
+            val count = if (isIncludeMode) settings.allowedApps.size else settings.excludedApps.size
+            Text(
+                text = if (isIncludeMode) {
+                    "Через VPN идут только выбранные приложения ($count). Для подключения выберите хотя бы одно приложение кроме NullSpace."
+                } else {
+                    "Из VPN исключены выбранные приложения ($count) и NullSpace."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MiragePalette.TextSecondary,
+            )
+            Text(
+                text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите «Постоянная VPN» и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MiragePalette.TextSecondary,
+            )
+            OutlinedButton(
+                onClick = { showAppPicker = true },
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isIncludeMode) {
+                        "Выбрать приложения ($count)"
+                    } else {
+                        "Выбрать приложения ($count)"
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        SettingsSection("Подписки", if (settings.autoUpdateEnabled) "Автообновление включено" else "Обновление вручную") {
+            SwitchRow(
+                title = "Автообновление подписок",
+                subtitle = "Только сетевые подписки, не разрывает активный VPN",
+                checked = settings.autoUpdateEnabled,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings(settings.copy(autoUpdateEnabled = enabled))
+                },
+            )
+
+            if (settings.autoUpdateEnabled) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    dnsPresets.forEach { preset ->
-                        FilterChip(
-                            selected = settings.dnsServer.trim() == preset.value,
-                            onClick = {
-                                onUpdateSettings(
-                                    settings.copy(
-                                        dnsServer = preset.value,
-                                        dnsCustomSet = preset.value != NetworkValidators.DEFAULT_DNS_STRING,
-                                    ),
-                                )
-                            },
-                            label = { Text(preset.label, maxLines = 1) },
-                        )
-                    }
+                    FilterChip(
+                        selected = settings.autoUpdateMode == AutoUpdateMode.INTERVAL,
+                        onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.INTERVAL)) },
+                        label = { Text("По интервалу", maxLines = 1) },
+                    )
+                    FilterChip(
+                        selected = settings.autoUpdateMode == AutoUpdateMode.DAILY_TIME,
+                        onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.DAILY_TIME)) },
+                        label = { Text("В заданное время", maxLines = 1) },
+                    )
                 }
-                OutlinedTextField(
-                    value = settings.dnsServer,
-                    onValueChange = { raw ->
-                        onUpdateSettings(
-                            settings.copy(
-                                dnsServer = raw,
-                                dnsCustomSet = raw.trim() != NetworkValidators.DEFAULT_DNS_STRING,
-                            ),
-                        )
-                    },
-                    label = { Text("IPv4 через запятую") },
-                    isError = !dnsValid,
-                    supportingText = {
-                        Text(
-                            if (!dnsValid) {
-                                "Некорректный список IPv4 — будет использован ${NetworkValidators.DEFAULT_DNS_STRING}"
-                            } else {
-                                "По умолчанию: ${NetworkValidators.DEFAULT_DNS_STRING} (с fallback 1.0.0.1, 8.8.4.4)"
-                            },
-                        )
-                    },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
 
-        SectionLabel("ОБНОВЛЕНИЕ ПОДПИСОК")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                SwitchRow(
-                    title = "Автообновление подписок",
-                    subtitle = "Только сетевые подписки, не разрывает активный VPN",
-                    checked = settings.autoUpdateEnabled,
-                    onCheckedChange = { enabled ->
-                        onUpdateSettings(settings.copy(autoUpdateEnabled = enabled))
-                    },
-                )
-
-                if (settings.autoUpdateEnabled) {
+                if (settings.autoUpdateMode == AutoUpdateMode.INTERVAL) {
+                    val isPreset = intervalPresets.any { it.first == settings.autoUpdateIntervalMinutes }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        intervalPresets.forEach { (minutes, label) ->
+                            FilterChip(
+                                selected = settings.autoUpdateIntervalMinutes == minutes,
+                                onClick = {
+                                    onUpdateSettings(settings.copy(autoUpdateIntervalMinutes = minutes))
+                                },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
                         FilterChip(
-                            selected = settings.autoUpdateMode == AutoUpdateMode.INTERVAL,
-                            onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.INTERVAL)) },
-                            label = { Text("По интервалу", maxLines = 1) },
-                        )
-                        FilterChip(
-                            selected = settings.autoUpdateMode == AutoUpdateMode.DAILY_TIME,
-                            onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.DAILY_TIME)) },
-                            label = { Text("В заданное время", maxLines = 1) },
+                            selected = !isPreset,
+                            onClick = { showCustomIntervalDialog = true },
+                            label = {
+                                Text(
+                                    text = if (!isPreset) {
+                                        formatIntervalLabel(settings.autoUpdateIntervalMinutes)
+                                    } else {
+                                        "Свой"
+                                    },
+                                    maxLines = 1,
+                                )
+                            },
                         )
                     }
-
-                    if (settings.autoUpdateMode == AutoUpdateMode.INTERVAL) {
-                        val isPreset = intervalPresets.any { it.first == settings.autoUpdateIntervalMinutes }
+                } else {
+                    Surface(
+                        color = MiragePalette.ServerSurface,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            intervalPresets.forEach { (minutes, label) ->
-                                FilterChip(
-                                    selected = settings.autoUpdateIntervalMinutes == minutes,
-                                    onClick = {
-                                        onUpdateSettings(settings.copy(autoUpdateIntervalMinutes = minutes))
-                                    },
-                                    label = { Text(label, maxLines = 1) },
-                                )
-                            }
-                            FilterChip(
-                                selected = !isPreset,
-                                onClick = { showCustomIntervalDialog = true },
-                                label = {
-                                    Text(
-                                        text = if (!isPreset) {
-                                            formatIntervalLabel(settings.autoUpdateIntervalMinutes)
-                                        } else {
-                                            "Свой"
-                                        },
-                                        maxLines = 1,
-                                    )
-                                },
+                            val timeFormatted = String.format(
+                                Locale.US,
+                                "%02d:%02d",
+                                settings.autoUpdateDailyHour,
+                                settings.autoUpdateDailyMinute,
                             )
-                        }
-                    } else {
-                        Surface(
-                            color = MiragePalette.ServerSurface,
-                            shape = MaterialTheme.shapes.small,
-                            border = BorderStroke(1.dp, MiragePalette.ServerBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val timeFormatted = String.format(
-                                    Locale.US,
-                                    "%02d:%02d",
-                                    settings.autoUpdateDailyHour,
-                                    settings.autoUpdateDailyMinute,
-                                )
-                                Text(
-                                    text = "Ежедневно в $timeFormatted",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                OutlinedButton(onClick = { showDailyTimeDialog = true }) {
-                                    Text("Изменить", maxLines = 1)
-                                }
+                            Text(
+                                text = "Ежедневно в $timeFormatted",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            OutlinedButton(onClick = { showDailyTimeDialog = true }) {
+                                Text("Изменить", maxLines = 1)
                             }
                         }
                     }
-
-                    val lastText = if (settings.lastAutoUpdateMs > 0L) {
-                        dateTimeFormat.format(Date(settings.lastAutoUpdateMs))
-                    } else {
-                        "ещё не выполнялось"
-                    }
-                    val nextText = if (settings.nextAutoUpdateMs > 0L) {
-                        dateTimeFormat.format(Date(settings.nextAutoUpdateMs))
-                    } else {
-                        "—"
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Последнее обновление: $lastText",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MiragePalette.TextSecondary,
-                        )
-                        Text(
-                            text = "Следующее по расписанию: $nextText",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MiragePalette.TextMuted,
-                        )
-                    }
                 }
-            }
-        }
 
-        SectionLabel("МАРШРУТИЗАЦИЯ И ПРИЛОЖЕНИЯ")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                SwitchRow(
-                    title = "Обход LAN-подсетей",
-                    subtitle = "192.168.0.0/16, 10.0.0.0/8, 100.64.0.0/10 и др. напрямую",
-                    checked = settings.bypassLan,
-                    onCheckedChange = { onUpdateSettings(settings.copy(bypassLan = it)) },
-                )
-                SwitchRow(
-                    title = "Hysteria 2 через Xray-core",
-                    subtitle = "Если конфигурация несовместима с Xray, запустится нативное ядро без перехвата DNS.",
-                    checked = settings.hy2ViaXray,
-                    onCheckedChange = { onUpdateSettings(settings.copy(hy2ViaXray = it)) },
-                )
-                SwitchRow(
-                    title = "Включить IPv6",
-                    subtitle = "При выключении Android блокирует IPv6 у приложений внутри активного VPN.",
-                    checked = settings.ipv6Enabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(ipv6Enabled = it)) },
-                )
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "Раздельное туннелирование (Split Tunneling)",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = settings.splitTunnelMode == SplitTunnelMode.EXCLUDE,
-                        onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.EXCLUDE)) },
-                        label = { Text("Исключить выбранные", maxLines = 1) },
-                    )
-                    FilterChip(
-                        selected = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
-                        onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)) },
-                        label = { Text("Только выбранные", maxLines = 1) },
-                    )
+                val lastText = if (settings.lastAutoUpdateMs > 0L) {
+                    dateTimeFormat.format(Date(settings.lastAutoUpdateMs))
+                } else {
+                    "ещё не выполнялось"
                 }
-                val isIncludeMode = settings.splitTunnelMode == SplitTunnelMode.INCLUDE
-                val count = if (isIncludeMode) settings.allowedApps.size else settings.excludedApps.size
-                Text(
-                    text = if (isIncludeMode) {
-                        "Через VPN идут только выбранные приложения ($count). Для подключения выберите хотя бы одно приложение кроме NullSpace."
-                    } else {
-                        "Из VPN исключены выбранные приложения ($count) и NullSpace."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
-                )
-                Text(
-                    text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите «Постоянная VPN» и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
-                )
-                OutlinedButton(
-                    onClick = { showAppPicker = true },
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                val nextText = if (settings.nextAutoUpdateMs > 0L) {
+                    dateTimeFormat.format(Date(settings.nextAutoUpdateMs))
+                } else {
+                    "—"
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = if (isIncludeMode) {
-                            "Выбрать разрешённые ($count)"
-                        } else {
-                            "Выбрать исключённые ($count + NullSpace)"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Последнее обновление: $lastText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MiragePalette.TextSecondary,
+                    )
+                    Text(
+                        text = "Следующее по расписанию: $nextText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MiragePalette.TextMuted,
                     )
                 }
             }
-        }
-
-        SectionLabel("РЕЗЕРВНОЕ КОПИРОВАНИЕ")
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-            border = BorderStroke(1.dp, MiragePalette.CardBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "Экспорт и импорт конфигурации",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            Advanced("Резервная копия") {
                 Text(
                     text = "Сохраняет подписки, серверы, избранное и все настройки в единый JSON-файл.",
                     style = MaterialTheme.typography.bodySmall,
@@ -664,103 +595,9 @@ fun SettingsScreen(
             }
         }
 
-        SectionLabel("СИСТЕМА И О ПРИЛОЖЕНИИ")
-
-        if (ignoringBattery) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.medium,
-                color = MiragePalette.CardSurface,
-                border = BorderStroke(1.dp, MiragePalette.Connected.copy(alpha = 0.35f)),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Фоновая работа",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "Без ограничений",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MiragePalette.Connected,
-                    )
-                }
-            }
-        } else {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
-                border = BorderStroke(1.dp, MiragePalette.CardBorder),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "Фоновая работа ограничена",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Система может останавливать VPN или автообновление в фоне.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.Connecting,
-                    )
-                    Button(
-                        onClick = {
-                            val directIntent = Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
-                            )
-                            val launched = runCatching { context.startActivity(directIntent) }.isSuccess
-                            if (!launched) {
-                                runCatching {
-                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Разрешить работу в фоне", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MiragePalette.ServerSurface),
-            border = BorderStroke(1.dp, MiragePalette.ServerBorder),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = "NullSpace VPN",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Версия ${BuildConfig.VERSION_NAME} • Сборка ${BuildConfig.VERSION_CODE}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
-                )
-                Text(
-                    text = "Xray-core + Hysteria 2",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
-                )
-            }
-        }
+        Text("NullSpace ${BuildConfig.VERSION_NAME} · Сборка ${BuildConfig.VERSION_CODE}",
+            color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
+        Text("Xray-core + Hysteria 2", color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
     }
 
     if (showCustomIntervalDialog) {
@@ -820,14 +657,34 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SectionLabel(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Bold,
-        color = MiragePalette.TextMuted,
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-    )
+private fun SettingsSection(title: String, summary: String, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Surface(shape = MaterialTheme.shapes.medium, color = MiragePalette.CardSurface) {
+        Column(Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Disclosure(title, expanded, { expanded = !expanded })
+            if (expanded) {
+                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    content()
+                }
+            } else {
+                Text(summary, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodySmall,
+                    color = MiragePalette.TextSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Advanced(title: String, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Disclosure(title, expanded, { expanded = !expanded })
+    if (expanded) content()
+}
+
+@Composable
+private fun ReconnectHint() {
+    Text("Изменения применятся при следующем подключении VPN",
+        style = MaterialTheme.typography.bodySmall, color = MiragePalette.Connecting)
 }
 
 private fun formatIntervalLabel(minutes: Int): String {
@@ -972,7 +829,8 @@ private fun SwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .toggleable(checked, role = Role.Switch, onValueChange = onCheckedChange),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -989,7 +847,7 @@ private fun SwitchRow(
                 softWrap = true,
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
