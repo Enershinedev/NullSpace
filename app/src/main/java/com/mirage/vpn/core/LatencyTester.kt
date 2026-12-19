@@ -2,6 +2,7 @@ package com.mirage.vpn.core
 
 import android.content.Context
 import android.os.SystemClock
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
@@ -87,7 +88,7 @@ object LatencyTester {
         val resp = Socks5Client.httpGet(
             rawUrl = url,
             creds = creds,
-            headers = mapOf("User-Agent" to "NullSpace/0.1"),
+            headers = mapOf("User-Agent" to "NullSpace/${BuildConfig.VERSION_NAME}"),
             timeoutMs = timeoutMs,
             maxBodyBytes = 64 * 1024,
             onSocket = onSocket,

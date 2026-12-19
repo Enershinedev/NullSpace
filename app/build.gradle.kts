@@ -6,6 +6,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val appVersion = Properties().apply {
+    rootProject.file("version.properties").inputStream().use { load(it) }
+}
+val releaseName = appVersion.getProperty("VERSION_NAME")
+val releaseCode = appVersion.getProperty("VERSION_CODE").toInt()
+require(releaseName.matches(Regex("""(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"""))) {
+    "VERSION_NAME must be MAJOR.MINOR.PATCH"
+}
+require(releaseCode in 1..2_100_000_000) { "Invalid Android VERSION_CODE" }
+
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties()
 val hasReleaseKeystore = keystorePropsFile.exists().also { exists ->
@@ -23,8 +33,8 @@ android {
         minSdk = 29
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = releaseCode
+        versionName = releaseName
 
         ndk {
             abiFilters += "arm64-v8a"

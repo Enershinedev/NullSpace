@@ -750,7 +750,12 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Версия ${BuildConfig.VERSION_NAME} • Xray-core + Hysteria 2",
+                    text = "Версия ${BuildConfig.VERSION_NAME} • Сборка ${BuildConfig.VERSION_CODE}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MiragePalette.TextSecondary,
+                )
+                Text(
+                    text = "Xray-core + Hysteria 2",
                     style = MaterialTheme.typography.bodySmall,
                     color = MiragePalette.TextSecondary,
                 )
