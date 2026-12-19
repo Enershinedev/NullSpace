@@ -1,5 +1,7 @@
 # NullSpace
 
+**[Скачать APK для Android ARM64](https://github.com/Enershinedev/NullSpace/releases/latest/download/NullSpace-arm64.apk)** · [Последний релиз и SHA-256](https://github.com/Enershinedev/NullSpace/releases/latest) · [Все версии](https://github.com/Enershinedev/NullSpace/releases)
+
 VPN-клиент для Android 10 и новее на Kotlin и Jetpack Compose. В проект включены нативные библиотеки для **arm64-v8a**. Для подключения нужен собственный профиль или подписка.
 
 ## Возможности
@@ -32,6 +34,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 Номер приложения и код сборки хранятся в [version.properties](version.properties). Список изменений доступен в [CHANGELOG.md](CHANGELOG.md).
 
 - [Как выпустить новую версию](docs/RELEASING.md)
+- [Правила работы с GitHub для агентов](AGENTS.md)
 - [Карта проекта](PROJECT_MAP.md)
 - [Контракты нативных библиотек](docs/CORE_API.md)
 - [Формат подписок](docs/SUBSCRIPTION_SCHEMA.md)

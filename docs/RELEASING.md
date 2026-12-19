@@ -23,4 +23,6 @@ git tag -a v0.2.0 -m "NullSpace 0.2.0"
 git push origin main --follow-tags
 ```
 
-6. Если нужен общедоступный APK, создайте GitHub Release для этого тега, приложите проверенный APK и укажите SHA-256. Тег сам по себе публикует только исходники.
+6. Для публичного выпуска скопируйте проверенный APK текущей версии в `build/releases/NullSpace-arm64.apk`. Сверьте SHA-256 копии с оригиналом. Сохраняйте это имя вложения в каждом релизе, чтобы [прямая ссылка из README](https://github.com/Enershinedev/NullSpace/releases/latest/download/NullSpace-arm64.apk) продолжала работать.
+7. Создайте GitHub Release в `Enershinedev/NullSpace` для уже отправленного тега. Приложите `NullSpace-arm64.apk` и укажите номер сборки, изменения, известные ограничения и SHA-256. Для основного выпуска выберите Latest. Не заменяйте существующий файл другой сборкой под тем же тегом.
+8. Проверьте, что [страница последнего релиза](https://github.com/Enershinedev/NullSpace/releases/latest) ведёт на нужный тег. Скачайте APK по прямой ссылке из README и сравните его SHA-256 с локальным оригиналом.
