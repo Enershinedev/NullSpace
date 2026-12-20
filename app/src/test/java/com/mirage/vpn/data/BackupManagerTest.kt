@@ -72,6 +72,23 @@ class BackupManagerTest {
         assertEquals("MySub", parsed.subscriptions[0].name)
         assertEquals(1, parsed.profiles.size)
         assertEquals(45L, parsed.profiles[0].latencyMs)
+        assertNull(parsed.profiles[0].pingMeasurement)
+
+        val metadata = PingMeasurement(1_234L, PingNetworkType.WIFI, PingEngine.XRAY, false)
+        val withMetadata = BackupManager.exportToJson(
+            settings, subs, listOf(profiles.single().copy(pingMeasurement = metadata)),
+        )
+        val root = JSONObject(withMetadata)
+        assertEquals(1, root.getInt("backupVersion"))
+        assertEquals(metadata, BackupManager.parseBackupJson(withMetadata).getOrThrow().profiles.single().pingMeasurement)
+        val fields = root.getJSONArray("profiles").getJSONObject(0).getJSONObject("pingMeasurement")
+        fields.put("networkType", "FUTURE_TRANSPORT")
+        val unknownNetwork = BackupManager.parseBackupJson(root.toString()).getOrThrow().profiles.single()
+        assertEquals(metadata.copy(networkType = null), unknownNetwork.pingMeasurement)
+        fields.put("measuredAtMs", -1)
+        val invalidTimestamp = BackupManager.parseBackupJson(root.toString()).getOrThrow().profiles.single()
+        assertEquals(45L, invalidTimestamp.latencyMs)
+        assertNull(invalidTimestamp.pingMeasurement)
     }
 
     @Test

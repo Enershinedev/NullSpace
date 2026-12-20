@@ -121,14 +121,49 @@ class SubscriptionManagerTest {
 
         val p = makeProfile("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls#N", 0)
         val state = LibraryState(listOf(s1), listOf(p), p.id)
-        val failed = SubscriptionManager.applyPingResults(state, mapOf(p.id to PingProbeResult(null, "timeout")))
+        val tested = mapOf(p.id to p)
+        val failed = SubscriptionManager.applyPingResults(state, mapOf(p.id to PingProbeResult(null, "timeout")), tested)
         assertEquals(PingStatus.UNREACHABLE, failed.profiles[0].pingStatus)
         assertNull(failed.profiles[0].latencyMs)
         assertEquals("timeout", failed.profiles[0].lastPingError)
 
-        val ok = SubscriptionManager.applyPingResults(failed, mapOf(p.id to PingProbeResult(85L, null)))
+        val ok = SubscriptionManager.applyPingResults(failed, mapOf(p.id to PingProbeResult(85L, null)), tested)
         assertEquals(PingStatus.REACHABLE, ok.profiles[0].pingStatus)
         assertEquals(85L, ok.profiles[0].latencyMs)
         assertNull(ok.profiles[0].lastPingError)
+    }
+
+    @Test fun delayedPingCannotReplaceNewerMeasurementsOrApplyToChangedProfile() {
+        val p = makeProfile("hy2://pass@example.org:443", 0)
+        val tested = mapOf(p.id to p)
+        val measurement = PingMeasurement(1_000, PingNetworkType.WIFI, PingEngine.NATIVE_HY2, false)
+        val ping = mapOf(p.id to PingProbeResult(90, measurement = measurement))
+        val state = LibraryState(emptyList(), listOf(p), p.id)
+        val measured = SubscriptionManager.applyPingResults(state, ping, tested)
+        assertEquals(measurement, measured.profiles.single().pingMeasurement)
+
+        val older = mapOf(p.id to PingProbeResult(5, measurement = measurement.copy(measuredAtMs = 900)))
+        assertEquals(measured, SubscriptionManager.applyPingResults(measured, older, tested))
+        val changed = state.copy(profiles = listOf(p.copy(configJson = "{}")))
+        assertEquals(changed, SubscriptionManager.applyPingResults(changed, ping, tested))
+    }
+
+    @Test fun subscriptionRefreshRetainsPingOnlyForUnchangedConfiguration() {
+        val empty = LibraryState(emptyList(), emptyList(), null)
+        val fetched = FetchedSubscription("", SubscriptionInfo(url = "https://example.org/sub"))
+        val raw = makeProfile("hy2://pass@example.org:443", 0)
+        val added = SubscriptionManager.upsertUrlSubscription(empty, fetched, listOf(raw)).first
+        val p = added.profiles.single()
+        val measurement = PingMeasurement(1_000, PingNetworkType.ETHERNET)
+        val verified = p.copy(latencyMs = 50, pingStatus = PingStatus.REACHABLE, pingMeasurement = measurement, isFavorite = true)
+        val state = added.copy(profiles = listOf(verified))
+        val renamed = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(name = "Renamed"))).first
+        assertEquals(measurement, renamed.profiles.single().pingMeasurement)
+        val changed = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(configJson = "{}"))).first
+        assertEquals(p.id, changed.profiles.single().id)
+        assertTrue(changed.profiles.single().isFavorite)
+        assertNull(changed.profiles.single().pingMeasurement)
+        assertNull(changed.profiles.single().latencyMs)
+        assertEquals(PingStatus.UNTESTED, changed.profiles.single().pingStatus)
     }
 }

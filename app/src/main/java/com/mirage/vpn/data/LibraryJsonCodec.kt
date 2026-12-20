@@ -184,6 +184,13 @@ internal object LibraryJsonCodec {
             } else {
                 obj.put("latencyMs", JSONObject.NULL)
             }
+            p.pingMeasurement?.let { measurement ->
+                obj.put("pingMeasurement", JSONObject()
+                    .put("measuredAtMs", measurement.measuredAtMs)
+                    .put("networkType", measurement.networkType?.name)
+                    .put("engine", measurement.engine?.name)
+                    .put("hy2ViaXray", measurement.hy2ViaXray))
+            }
             arr.put(obj)
         }
         return arr
@@ -241,10 +248,18 @@ internal object LibraryJsonCodec {
                         lastPingError = obj.optString("lastPingError", "").ifBlank { null },
                         originalOrder = obj.optInt("originalOrder", i),
                         dedupKey = dedupKey,
+                        pingMeasurement = obj.optJSONObject("pingMeasurement")?.let(::parsePingMeasurement),
                     ),
                 )
             }
         }
+
+    private fun parsePingMeasurement(obj: JSONObject): PingMeasurement? {
+        val measuredAtMs = obj.optLong("measuredAtMs", 0).takeIf { it > 0 } ?: return null
+        val networkType = PingNetworkType.entries.firstOrNull { it.name == obj.optString("networkType") }
+        val engine = PingEngine.entries.firstOrNull { it.name == obj.optString("engine") }
+        return PingMeasurement(measuredAtMs, networkType, engine, obj.opt("hy2ViaXray") as? Boolean)
+    }
 
     private fun readStringSet(arr: JSONArray?): Set<String> = buildSet {
         if (arr != null) {

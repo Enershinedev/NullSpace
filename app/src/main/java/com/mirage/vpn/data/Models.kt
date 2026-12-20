@@ -28,6 +28,17 @@ enum class PingStatus {
     UNREACHABLE,
 }
 
+enum class PingNetworkType { WIFI, CELLULAR, ETHERNET }
+
+enum class PingEngine { XRAY, NATIVE_HY2 }
+
+data class PingMeasurement(
+    val measuredAtMs: Long,
+    val networkType: PingNetworkType? = null,
+    val engine: PingEngine? = null,
+    val hy2ViaXray: Boolean? = null,
+)
+
 data class VpnProfile(
     val id: String,
     val name: String,
@@ -43,7 +54,11 @@ data class VpnProfile(
     val lastPingError: String? = null,
     val originalOrder: Int = 0,
     val dedupKey: String = "",
-)
+    val pingMeasurement: PingMeasurement? = null,
+) {
+    internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =
+        protocol == other.protocol && address == other.address && port == other.port && configJson == other.configJson
+}
 
 data class SubscriptionGroup(
     val id: String,

@@ -557,6 +557,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pingJob?.cancel()
         }
         isPinging = true
+        val testedProfiles = targets.associateBy { it.id }
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
                 MirageLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
@@ -572,11 +573,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     onBatchResult = { batch ->
                         testingProfileIds = testingProfileIds - batch.keys
-                        val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch)
+                        val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
                         profiles = updatedState.profiles
                     },
                 )
-                editLibrary { SubscriptionManager.applyPingResults(it, results) }
+                editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
             } catch (_: CancellationException) {
                 MirageLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
             } catch (t: Throwable) {
@@ -654,6 +655,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
                     isPinging = true
+                    val testedProfiles = currentProfiles.associateBy { it.id }
                     val results = LatencyTester.testProfiles(
                         context = appCtx,
                         xrayEngine = xrayEngine,
@@ -664,11 +666,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         onProfileStarting = { ids -> testingProfileIds = testingProfileIds + ids },
                         onBatchResult = { batch ->
                             testingProfileIds = testingProfileIds - batch.keys
-                            val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch)
+                            val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
                             profiles = updatedState.profiles
                         },
                     )
-                    editLibrary { SubscriptionManager.applyPingResults(it, results) }
+                    editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
                     best = FailoverSelector.pickFastestReachable(profiles)
                 }
 

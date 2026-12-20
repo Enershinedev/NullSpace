@@ -92,8 +92,13 @@ internal class Outage {
 
     companion object {
         // Cap a single outage even for subscriptions with hundreds of profiles.
-        fun next(profiles: List<VpnProfile>, active: String, tried: Set<String>): VpnProfile? =
+        fun next(
+            profiles: List<VpnProfile>,
+            active: String,
+            tried: Set<String>,
+            pingContext: FailoverPingContext = FailoverPingContext(),
+        ): VpnProfile? =
             if (tried.size >= 3) null
-            else FailoverSelector.pickNextFailoverCandidate(profiles, tried + active)
+            else FailoverSelector.pickNextFailoverCandidate(profiles, tried + active, pingContext)
     }
 }

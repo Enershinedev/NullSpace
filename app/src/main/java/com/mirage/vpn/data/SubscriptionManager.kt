@@ -49,15 +49,17 @@ object SubscriptionManager {
             counts[key] = occ + 1
             val newId = ShareLinkParsers.scopedProfileId(subId, key, occ)
             val prev = prevById[newId] ?: prevByDedup[key]?.getOrNull(occ)
+            val previousPing = prev?.takeIf(raw::hasSameConnectionConfig)
             raw.copy(
                 id = newId,
                 subscriptionId = subId,
                 originalOrder = idx,
                 dedupKey = key,
                 isFavorite = prev?.isFavorite ?: false,
-                latencyMs = prev?.latencyMs,
-                pingStatus = prev?.pingStatus ?: PingStatus.UNTESTED,
-                lastPingError = prev?.lastPingError,
+                latencyMs = previousPing?.latencyMs,
+                pingStatus = previousPing?.pingStatus ?: PingStatus.UNTESTED,
+                lastPingError = previousPing?.lastPingError,
+                pingMeasurement = previousPing?.pingMeasurement,
             )
         }
 
@@ -226,22 +228,33 @@ object SubscriptionManager {
             },
         )
 
-    fun applyPingResults(state: LibraryState, results: Map<String, PingProbeResult>): LibraryState {
+    fun applyPingResults(
+        state: LibraryState,
+        results: Map<String, PingProbeResult>,
+        testedProfiles: Map<String, VpnProfile>,
+    ): LibraryState {
         if (results.isEmpty()) return state
         return state.copy(
             profiles = state.profiles.map { p ->
                 val res = results[p.id] ?: return@map p
+                val tested = testedProfiles[p.id] ?: return@map p
+                if (!p.hasSameConnectionConfig(tested)) return@map p
+                val previousTime = p.pingMeasurement?.measuredAtMs
+                val resultTime = res.measurement?.measuredAtMs
+                if (previousTime != null && (resultTime == null || resultTime < previousTime)) return@map p
                 if (res.delayMs != null && res.delayMs >= 0L) {
                     p.copy(
                         latencyMs = res.delayMs,
                         pingStatus = PingStatus.REACHABLE,
                         lastPingError = null,
+                        pingMeasurement = res.measurement,
                     )
                 } else {
                     p.copy(
                         latencyMs = null,
                         pingStatus = PingStatus.UNREACHABLE,
                         lastPingError = res.error ?: "Недоступен",
+                        pingMeasurement = res.measurement,
                     )
                 }
             },

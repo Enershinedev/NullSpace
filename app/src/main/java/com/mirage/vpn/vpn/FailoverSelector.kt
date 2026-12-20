@@ -1,9 +1,18 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
+import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 
+internal data class FailoverPingContext(
+    val networkType: PingNetworkType? = null,
+    val hy2ViaXray: Boolean? = null,
+    val nowMs: Long = System.currentTimeMillis(),
+)
+
 object FailoverSelector {
+    private const val PING_FRESH_MS = 30L * 60L * 1000L
 
     fun pickFastestReachable(
         profiles: List<VpnProfile>,
@@ -14,19 +23,47 @@ object FailoverSelector {
         .filter { it.pingStatus == PingStatus.REACHABLE && it.latencyMs != null && it.latencyMs >= 0L }
         .minByOrNull { it.latencyMs!! }
 
-    fun pickNextFailoverCandidate(
+    internal fun pickNextFailoverCandidate(
         profiles: List<VpnProfile>,
         excludeIds: Set<String>,
-    ): VpnProfile? {
-        val candidates = profiles.filter { it.id !in excludeIds }
-        if (candidates.isEmpty()) return null
+        pingContext: FailoverPingContext = FailoverPingContext(),
+    ): VpnProfile? = profiles.asSequence()
+        .filter { it.id !in excludeIds }
+        .mapNotNull { profile -> rank(profile, pingContext)?.let { profile to it } }
+        .minWithOrNull(compareBy<Pair<VpnProfile, Rank>> { it.second }.thenBy {
+            if (it.second == Rank.UNTESTED) {
+                if (it.first.isFavorite) 0L else 1L
+            } else {
+                it.first.latencyMs ?: Long.MAX_VALUE
+            }
+        })?.first
 
-        pickFastestReachable(candidates)?.let { return it }
+    private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED }
 
-        val favUntested = candidates.firstOrNull { it.isFavorite && it.pingStatus == PingStatus.UNTESTED }
-        if (favUntested != null) return favUntested
-
-        return candidates.firstOrNull { it.pingStatus == PingStatus.UNTESTED }
+    private fun rank(profile: VpnProfile, context: FailoverPingContext): Rank? {
+        val measurement = profile.pingMeasurement
+        if (profile.protocol == ProfileProtocol.HYSTERIA2 && context.hy2ViaXray != null &&
+            measurement?.hy2ViaXray != null && measurement.hy2ViaXray != context.hy2ViaXray
+        ) return Rank.UNTESTED
+        val fresh = measurement != null && measurement.measuredAtMs in 1..context.nowMs &&
+            context.nowMs - measurement.measuredAtMs < PING_FRESH_MS
+        val measuredNetwork = measurement?.networkType
+        return when (profile.pingStatus) {
+            PingStatus.UNTESTED -> Rank.UNTESTED
+            PingStatus.REACHABLE -> when {
+                profile.latencyMs == null || profile.latencyMs < 0 -> Rank.UNTESTED
+                !fresh -> Rank.OLD_SUCCESS
+                measuredNetwork == null -> Rank.UNKNOWN_NETWORK
+                measuredNetwork == context.networkType -> Rank.CURRENT_NETWORK
+                else -> Rank.OTHER_NETWORK
+            }
+            PingStatus.UNREACHABLE -> when {
+                measurement == null -> null // Preserve the treatment of legacy negative results.
+                !fresh -> Rank.UNTESTED
+                context.networkType != null && measuredNetwork != context.networkType -> Rank.UNTESTED
+                else -> null
+            }
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.data.PingMeasurement
+import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
@@ -51,5 +53,47 @@ class FailoverSelectorTest {
         assertEquals("fav_untested", FailoverSelector.pickNextFailoverCandidate(list, setOf("fast"))?.id)
         assertEquals("untested", FailoverSelector.pickNextFailoverCandidate(list, setOf("fast", "fav_untested"))?.id)
         assertNull(FailoverSelector.pickNextFailoverCandidate(list, setOf("fast", "fav_untested", "untested")))
+    }
+
+    @Test fun recentResultOnCurrentTransportOutranksLowerPingsFromOtherNetworksAndOldBackups() {
+        val now = 4_000_000L
+        val wifi = PingNetworkType.WIFI
+        val lte = PingNetworkType.CELLULAR
+        val recentWifi = profile("wifi", PingStatus.REACHABLE, 200).copy(pingMeasurement = PingMeasurement(now - 100, wifi))
+        val recentLte = profile("lte", PingStatus.REACHABLE, 90).copy(pingMeasurement = PingMeasurement(now - 100, lte))
+        val staleWifi = profile("old", PingStatus.REACHABLE, 5).copy(pingMeasurement = PingMeasurement(now - 1_800_000, wifi))
+        val legacy = profile("legacy", PingStatus.REACHABLE, 20)
+        val profiles = listOf(staleWifi, legacy, recentLte, recentWifi)
+        val context = FailoverPingContext(wifi, nowMs = now)
+        assertEquals("wifi", FailoverSelector.pickNextFailoverCandidate(profiles, emptySet(), context)?.id)
+        assertEquals("lte", FailoverSelector.pickNextFailoverCandidate(profiles, emptySet(), context.copy(networkType = lte))?.id)
+        assertEquals("lte", FailoverSelector.pickNextFailoverCandidate(profiles, setOf("wifi"), context)?.id)
+        assertEquals("old", FailoverSelector.pickNextFailoverCandidate(profiles, setOf("wifi", "lte"), context)?.id)
+    }
+
+    @Test fun negativeResultsAreOnlyAuthoritativeForAFreshMatchingOrUnknownCurrentNetwork() {
+        val now = 4_000_000L
+        val wifi = PingNetworkType.WIFI
+        val profile = profile("candidate", PingStatus.UNREACHABLE)
+        val known = profile.copy(pingMeasurement = PingMeasurement(now - 100, wifi))
+        val context = FailoverPingContext(wifi, nowMs = now)
+        fun pick(candidate: VpnProfile, scope: FailoverPingContext = context) =
+            FailoverSelector.pickNextFailoverCandidate(listOf(candidate), emptySet(), scope)?.id
+        assertNull(pick(known))
+        assertNull(pick(known, context.copy(networkType = null)))
+        assertNull(pick(profile))
+        assertEquals("candidate", pick(known, context.copy(networkType = PingNetworkType.CELLULAR)))
+        assertEquals("candidate", pick(known, context.copy(nowMs = now + 1_800_000)))
+        assertEquals("candidate", pick(known.copy(pingMeasurement = PingMeasurement(now - 100))))
+    }
+
+    @Test fun pingForPreviousHysteriaModeIsOnlyAnUntestedCandidate() {
+        val oldMode = profile("hy2", PingStatus.REACHABLE, 5).copy(
+            protocol = ProfileProtocol.HYSTERIA2, pingMeasurement = PingMeasurement(1_000, hy2ViaXray = false),
+        )
+        val legacy = profile("legacy", PingStatus.REACHABLE, 90)
+        val context = FailoverPingContext(hy2ViaXray = true, nowMs = 2_000)
+        assertEquals("legacy", FailoverSelector.pickNextFailoverCandidate(listOf(oldMode, legacy), emptySet(), context)?.id)
+        assertEquals("hy2", FailoverSelector.pickNextFailoverCandidate(listOf(oldMode), emptySet(), context)?.id)
     }
 }

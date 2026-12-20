@@ -81,6 +81,7 @@ object XrayInvokeCodec {
 data class PingProbeResult(
     val delayMs: Long?,
     val error: String? = null,
+    val measurement: com.mirage.vpn.data.PingMeasurement? = null,
 )
 
 class XrayCoreEngine(context: Context) : ProxyCoreEngine {

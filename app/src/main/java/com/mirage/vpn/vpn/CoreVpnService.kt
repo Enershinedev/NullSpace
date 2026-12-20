@@ -39,6 +39,7 @@ import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeStage
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.core.stopChecked
@@ -179,13 +180,14 @@ class CoreVpnService : VpnService() {
                     if (intent.action == ConnectionAlerts.RECONNECT) {
                         requestStart(profile, expected = id, isInternalReconnect = true)
                     } else serviceScope.launch {
-                        val profiles = MirageStorage.readProfiles(applicationContext)
+                        val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
                         commands.commit(id) {
                             if (!currentSnapshot.health.failed) return@commit
-                            val next = FailoverSelector.pickNextFailoverCandidate(profiles, setOf(profile))
+                            val context = FailoverPingContext(recovery.link.pingNetworkType, settings.hy2ViaXray)
+                            val next = FailoverSelector.pickNextFailoverCandidate(profiles, setOf(profile), context)
                             if (next != null) {
                                 requestStart(next.id, expected = id, failoverTriedIds = setOf(profile))
-                            } else confirmLoss(ConnectionHealth.EXHAUSTED, MirageStorage.readSettings(applicationContext))
+                            } else confirmLoss(ConnectionHealth.EXHAUSTED, settings)
                         }
                     }
                 }
@@ -460,8 +462,14 @@ class CoreVpnService : VpnService() {
                     val lockedNs = VpnTiming.now()
                     val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
                     val target = profileId ?: settings.selectedProfileId
+                    val observedNetwork = recovery.link.pingNetworkType
+                    val pingContext by lazy(LazyThreadSafetyMode.NONE) {
+                        val networkType = if (failover != null) failover.networkType
+                            else observedNetwork ?: currentPingNetworkType(applicationContext)
+                        FailoverPingContext(networkType, settings.hy2ViaXray)
+                    }
                     val profile = when {
-                        failover != null -> Outage.next(profiles, failover.profileId, failover.tried)
+                        failover != null -> Outage.next(profiles, failover.profileId, failover.tried, pingContext)
                         target == null -> profiles.firstOrNull() ?: error("Нет профиля для подключения")
                         else -> profiles.firstOrNull { it.id == target } ?: error("Выбранный профиль больше недоступен")
                     }
@@ -521,7 +529,7 @@ class CoreVpnService : VpnService() {
                         replacing = false
                     }
                     if (settings.autoFailoverEnabled && !isInternalReconnect) {
-                        next = Outage.next(profiles, profile.id, failoverTriedIds)
+                        next = Outage.next(profiles, profile.id, failoverTriedIds, pingContext)
                     }
                     connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, automatic)
                 }

@@ -1,6 +1,7 @@
 package com.mirage.vpn.vpn
 
 import com.mirage.vpn.core.ProbeVerdict
+import com.mirage.vpn.data.PingNetworkType
 import kotlin.random.Random
 
 internal data class PhysicalLink(
@@ -10,6 +11,7 @@ internal data class PhysicalLink(
     val signature: String? = null,
 ) {
     val ready get() = id != null && validated
+    val pingNetworkType get() = PingNetworkType.entries.firstOrNull { ready && it.name == transport }
 }
 
 internal enum class Fault { TUN, HEV, XRAY, HY2, SOCKS, ROAMING, STALL }
@@ -137,6 +139,8 @@ internal class FailoverDecision(
     val profileId: String,
     val tried: Set<String>,
 ) {
+    val networkType = coordinator.link.pingNetworkType
+
     fun commitIfCurrent(
         commands: TunnelCommands,
         expected: Long,
