@@ -567,10 +567,10 @@ private fun ProfileItem(
 ) {
     val latency = when {
         isTesting -> "Тест…"
-        profile.pingStatus == PingStatus.UNREACHABLE -> "Сбой"
         profile.pingStatus == PingStatus.REACHABLE && profile.latencyMs != null -> "${profile.latencyMs} мс"
         else -> "Пинг"
     }
+    val pingNote = if (isTesting) null else profile.pingStatus.failureLabel()
     val caption = listOfNotNull(
         profile.protocol.displayName,
         if (isActivelyConnected) "В туннеле" else null,
@@ -591,6 +591,8 @@ private fun ProfileItem(
             Text(caption, style = MaterialTheme.typography.bodySmall,
                 color = if (isSelected || isActivelyConnected) MaterialTheme.colorScheme.primary else MiragePalette.TextSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (pingNote != null) Text(pingNote, style = MaterialTheme.typography.bodySmall,
+                color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) MiragePalette.Error else MiragePalette.TextSecondary)
         }
         Box(Modifier.sizeIn(minWidth = 48.dp, maxWidth = 88.dp, minHeight = 48.dp)
             .clickable(onClickLabel = "URL-тест сервера", onClick = onPingSingle),
@@ -598,7 +600,6 @@ private fun ProfileItem(
             Text(latency, style = MaterialTheme.typography.labelMedium,
                 color = when {
                     isTesting -> MiragePalette.Connecting
-                    profile.pingStatus == PingStatus.UNREACHABLE -> MiragePalette.Error
                     else -> MiragePalette.TextSecondary
                 })
         }

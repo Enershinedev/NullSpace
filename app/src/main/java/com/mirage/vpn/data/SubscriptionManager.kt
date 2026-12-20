@@ -1,6 +1,7 @@
 package com.mirage.vpn.data
 
 import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.core.PingFailure
 import com.mirage.vpn.parser.FetchedSubscription
 import com.mirage.vpn.parser.ShareLinkParsers
 
@@ -252,8 +253,11 @@ object SubscriptionManager {
                 } else {
                     p.copy(
                         latencyMs = null,
-                        pingStatus = PingStatus.UNREACHABLE,
-                        lastPingError = res.error ?: "Недоступен",
+                        pingStatus = when (res.failure) {
+                            PingFailure.CONFIG_ERROR -> PingStatus.CONFIG_ERROR
+                            PingFailure.INCONCLUSIVE -> PingStatus.INCONCLUSIVE
+                        },
+                        lastPingError = res.error ?: "Доступ не подтверждён",
                         pingMeasurement = res.measurement,
                     )
                 }

@@ -20,6 +20,20 @@ class ProfilePingBatchTest {
         address = "example.test", port = 443, rawUri = "", configJson = "{}",
     )
 
+    @Test fun invalidConfigSkipsBothProbeLanes() = runBlocking {
+        val input = profile(1)
+        val result = runProfilePingBatch(
+            listOf(input), 1, { false },
+            prepare = { throw ProfileConfigException("Invalid fixture") },
+            probeNative = { error("Unexpected native probe") },
+            probeXray = { error("Unexpected Xray probe") },
+            failure = { _, error -> profilePingFailure(error) },
+            onProfileStarting = {}, onBatchResult = {},
+        ).getValue(input.id)
+        assertNull(result.delayMs)
+        assertEquals(PingFailure.CONFIG_ERROR, result.failure)
+    }
+
     @Test fun xrayBatchesContinueWhileNativeSlotsAreBusyAndResultsKeepTheirIds() = runBlocking {
         withTimeout(3_000) {
             val nativeRelease = CompletableDeferred<Unit>()

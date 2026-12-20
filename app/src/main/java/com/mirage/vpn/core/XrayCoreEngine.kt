@@ -100,10 +100,13 @@ object XrayInvokeCodec {
     }
 }
 
+enum class PingFailure { INCONCLUSIVE, CONFIG_ERROR }
+
 data class PingProbeResult(
     val delayMs: Long?,
     val error: String? = null,
     val measurement: com.mirage.vpn.data.PingMeasurement? = null,
+    val failure: PingFailure = PingFailure.INCONCLUSIVE,
 )
 
 internal data class XrayPingTarget(val config: String, val outboundTag: String)

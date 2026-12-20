@@ -31,16 +31,17 @@ object FailoverSelector {
         .filter { it.id !in excludeIds }
         .mapNotNull { profile -> rank(profile, pingContext)?.let { profile to it } }
         .minWithOrNull(compareBy<Pair<VpnProfile, Rank>> { it.second }.thenBy {
-            if (it.second == Rank.UNTESTED) {
+            if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
                 if (it.first.isFavorite) 0L else 1L
             } else {
                 it.first.latencyMs ?: Long.MAX_VALUE
             }
         })?.first
 
-    private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED }
+    private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED, INCONCLUSIVE }
 
     private fun rank(profile: VpnProfile, context: FailoverPingContext): Rank? {
+        if (profile.pingStatus == PingStatus.CONFIG_ERROR) return null
         val measurement = profile.pingMeasurement
         if (profile.protocol == ProfileProtocol.HYSTERIA2 && context.hy2ViaXray != null &&
             measurement?.hy2ViaXray != null && measurement.hy2ViaXray != context.hy2ViaXray
@@ -57,12 +58,12 @@ object FailoverSelector {
                 measuredNetwork == context.networkType -> Rank.CURRENT_NETWORK
                 else -> Rank.OTHER_NETWORK
             }
-            PingStatus.UNREACHABLE -> when {
-                measurement == null -> null // Preserve the treatment of legacy negative results.
-                !fresh -> Rank.UNTESTED
-                context.networkType != null && measuredNetwork != context.networkType -> Rank.UNTESTED
-                else -> null
+            PingStatus.INCONCLUSIVE -> if (fresh && measuredNetwork != null && measuredNetwork == context.networkType) {
+                Rank.INCONCLUSIVE
+            } else {
+                Rank.UNTESTED
             }
+            PingStatus.CONFIG_ERROR -> null
         }
     }
 }

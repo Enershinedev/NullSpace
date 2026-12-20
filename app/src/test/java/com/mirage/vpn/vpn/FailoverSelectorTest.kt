@@ -34,7 +34,7 @@ class FailoverSelectorTest {
         val list = listOf(
             profile("p1", PingStatus.REACHABLE, 120L),
             profile("p2", PingStatus.REACHABLE, 45L),
-            profile("p3", PingStatus.UNREACHABLE, null),
+            profile("p3", PingStatus.CONFIG_ERROR, null),
         )
         assertEquals("p2", FailoverSelector.pickFastestReachable(list)?.id)
         assertEquals("p1", FailoverSelector.pickFastestReachable(list, excludeIds = setOf("p2"))?.id)
@@ -44,7 +44,7 @@ class FailoverSelectorTest {
     @Test
     fun pickNextFailoverCandidate_prefersReachableThenFavoriteUntestedThenUntested() {
         val list = listOf(
-            profile("dead", PingStatus.UNREACHABLE),
+            profile("dead", PingStatus.CONFIG_ERROR),
             profile("untested", PingStatus.UNTESTED),
             profile("fav_untested", PingStatus.UNTESTED, favorite = true),
             profile("fast", PingStatus.REACHABLE, 60L),
@@ -71,17 +71,22 @@ class FailoverSelectorTest {
         assertEquals("old", FailoverSelector.pickNextFailoverCandidate(profiles, setOf("wifi", "lte"), context)?.id)
     }
 
-    @Test fun negativeResultsAreOnlyAuthoritativeForAFreshMatchingOrUnknownCurrentNetwork() {
+    @Test fun inconclusiveResultsRankLastOnlyOnFreshMatchingNetwork() {
         val now = 4_000_000L
         val wifi = PingNetworkType.WIFI
-        val profile = profile("candidate", PingStatus.UNREACHABLE)
+        val profile = profile("candidate", PingStatus.INCONCLUSIVE, favorite = true)
         val known = profile.copy(pingMeasurement = PingMeasurement(now - 100, wifi))
         val context = FailoverPingContext(wifi, nowMs = now)
         fun pick(candidate: VpnProfile, scope: FailoverPingContext = context) =
             FailoverSelector.pickNextFailoverCandidate(listOf(candidate), emptySet(), scope)?.id
-        assertNull(pick(known))
-        assertNull(pick(known, context.copy(networkType = null)))
-        assertNull(pick(profile))
+        val untested = profile("untested", PingStatus.UNTESTED)
+        fun pickWithUntested(candidate: VpnProfile, scope: FailoverPingContext = context) =
+            FailoverSelector.pickNextFailoverCandidate(listOf(candidate, untested), emptySet(), scope)?.id
+        assertEquals("candidate", pick(known))
+        assertEquals("untested", pickWithUntested(known))
+        assertEquals("candidate", pickWithUntested(known, context.copy(networkType = null)))
+        assertEquals("candidate", pickWithUntested(profile))
+        assertNull(pick(known.copy(pingStatus = PingStatus.CONFIG_ERROR)))
         assertEquals("candidate", pick(known, context.copy(networkType = PingNetworkType.CELLULAR)))
         assertEquals("candidate", pick(known, context.copy(nowMs = now + 1_800_000)))
         assertEquals("candidate", pick(known.copy(pingMeasurement = PingMeasurement(now - 100))))

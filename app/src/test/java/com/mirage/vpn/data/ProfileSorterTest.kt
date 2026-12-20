@@ -27,7 +27,7 @@ class ProfileSorterTest {
     @Test
     fun sortModes_orderCorrectly() {
         val list = listOf(
-            node("a", "Zeta", 0, PingStatus.UNREACHABLE, null),
+            node("a", "Zeta", 0, PingStatus.INCONCLUSIVE, null),
             node("b", "Alpha", 1, PingStatus.REACHABLE, 250L),
             node("c", "Gamma", 2, PingStatus.UNTESTED, null),
             node("d", "Beta", 3, PingStatus.REACHABLE, 90L),

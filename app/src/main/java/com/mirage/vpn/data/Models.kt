@@ -25,18 +25,22 @@ enum class ServerSortMode(val displayName: String) {
 enum class PingStatus {
     UNTESTED,
     REACHABLE,
-    UNREACHABLE,
+    INCONCLUSIVE,
+    CONFIG_ERROR,
 }
 
 enum class PingNetworkType { WIFI, CELLULAR, ETHERNET }
 
 enum class PingEngine { XRAY, NATIVE_HY2 }
 
+enum class PingMethod { URL_TEST, SOCKS_HTTPS }
+
 data class PingMeasurement(
     val measuredAtMs: Long,
     val networkType: PingNetworkType? = null,
     val engine: PingEngine? = null,
     val hy2ViaXray: Boolean? = null,
+    val method: PingMethod? = null,
 )
 
 data class VpnProfile(

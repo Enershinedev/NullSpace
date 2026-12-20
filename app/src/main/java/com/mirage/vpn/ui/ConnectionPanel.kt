@@ -142,11 +142,12 @@ internal fun ConnectionPanel(
                     Text(listOfNotNull(current?.protocol?.displayName, if (isConnected) "В туннеле" else "Выбран")
                         .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
                 }
+                val pingNote = current?.pingStatus?.failureLabel()
                 if (current != null) TextButton({ ping(current) }) {
                     Text(when {
                         current.id in testing -> "Тест…"
-                        current.pingStatus == PingStatus.UNREACHABLE -> "Сбой"
-                        current.latencyMs != null && current.latencyMs >= 0 -> "${current.latencyMs} мс"
+                        pingNote != null -> pingNote
+                        current.pingStatus == PingStatus.REACHABLE && current.latencyMs != null && current.latencyMs >= 0 -> "${current.latencyMs} мс"
                         else -> "Пинг"
                     })
                 }

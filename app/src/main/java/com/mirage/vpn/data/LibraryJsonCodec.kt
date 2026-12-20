@@ -191,7 +191,8 @@ internal object LibraryJsonCodec {
                     .put("measuredAtMs", measurement.measuredAtMs)
                     .put("networkType", measurement.networkType?.name)
                     .put("engine", measurement.engine?.name)
-                    .put("hy2ViaXray", measurement.hy2ViaXray))
+                    .put("hy2ViaXray", measurement.hy2ViaXray)
+                    .put("method", measurement.method?.name))
             }
             arr.put(obj)
         }
@@ -225,7 +226,8 @@ internal object LibraryJsonCodec {
                     null
                 }
                 val pingStatus = runCatching {
-                    PingStatus.valueOf(obj.optString("pingStatus", ""))
+                    val saved = obj.optString("pingStatus", "")
+                    if (saved == "UNREACHABLE") PingStatus.INCONCLUSIVE else PingStatus.valueOf(saved)
                 }.getOrElse {
                     if (latency != null && latency >= 0L) PingStatus.REACHABLE else PingStatus.UNTESTED
                 }
@@ -242,7 +244,7 @@ internal object LibraryJsonCodec {
                         port = obj.optInt("port", 0),
                         rawUri = rawUri,
                         configJson = configJson,
-                        latencyMs = latency,
+                        latencyMs = latency.takeUnless { pingStatus == PingStatus.INCONCLUSIVE || pingStatus == PingStatus.CONFIG_ERROR },
                         subscriptionId = obj.optString("subscriptionId", SubscriptionGroup.MANUAL_GROUP_ID)
                             .ifBlank { SubscriptionGroup.MANUAL_GROUP_ID },
                         isFavorite = obj.optBoolean("isFavorite", false),
@@ -260,7 +262,8 @@ internal object LibraryJsonCodec {
         val measuredAtMs = obj.optLong("measuredAtMs", 0).takeIf { it > 0 } ?: return null
         val networkType = PingNetworkType.entries.firstOrNull { it.name == obj.optString("networkType") }
         val engine = PingEngine.entries.firstOrNull { it.name == obj.optString("engine") }
-        return PingMeasurement(measuredAtMs, networkType, engine, obj.opt("hy2ViaXray") as? Boolean)
+        val method = PingMethod.entries.firstOrNull { it.name == obj.optString("method") }
+        return PingMeasurement(measuredAtMs, networkType, engine, obj.opt("hy2ViaXray") as? Boolean, method)
     }
 
     private fun readStringSet(arr: JSONArray?): Set<String> = buildSet {

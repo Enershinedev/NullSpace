@@ -74,7 +74,7 @@ class BackupManagerTest {
         assertEquals(45L, parsed.profiles[0].latencyMs)
         assertNull(parsed.profiles[0].pingMeasurement)
 
-        val metadata = PingMeasurement(1_234L, PingNetworkType.WIFI, PingEngine.XRAY, false)
+        val metadata = PingMeasurement(1_234L, PingNetworkType.WIFI, PingEngine.XRAY, false, PingMethod.SOCKS_HTTPS)
         val withMetadata = BackupManager.exportToJson(
             settings, subs, listOf(profiles.single().copy(pingMeasurement = metadata)),
         )
@@ -85,6 +85,15 @@ class BackupManagerTest {
         fields.put("networkType", "FUTURE_TRANSPORT")
         val unknownNetwork = BackupManager.parseBackupJson(root.toString()).getOrThrow().profiles.single()
         assertEquals(metadata.copy(networkType = null), unknownNetwork.pingMeasurement)
+        val legacy = JSONObject(withMetadata)
+        val oldProfile = legacy.getJSONArray("profiles").getJSONObject(0)
+        oldProfile.put("pingStatus", "UNREACHABLE").put("lastPingError", "timeout")
+        oldProfile.getJSONObject("pingMeasurement").remove("method")
+        val migrated = BackupManager.parseBackupJson(legacy.toString()).getOrThrow().profiles.single()
+        assertEquals(PingStatus.INCONCLUSIVE, migrated.pingStatus)
+        assertEquals("timeout", migrated.lastPingError)
+        assertEquals(metadata.copy(method = null), migrated.pingMeasurement)
+        assertNull(migrated.latencyMs)
         fields.put("measuredAtMs", -1)
         val invalidTimestamp = BackupManager.parseBackupJson(root.toString()).getOrThrow().profiles.single()
         assertEquals(45L, invalidTimestamp.latencyMs)

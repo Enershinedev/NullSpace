@@ -123,7 +123,7 @@ class SubscriptionManagerTest {
         val state = LibraryState(listOf(s1), listOf(p), p.id)
         val tested = mapOf(p.id to p)
         val failed = SubscriptionManager.applyPingResults(state, mapOf(p.id to PingProbeResult(null, "timeout")), tested)
-        assertEquals(PingStatus.UNREACHABLE, failed.profiles[0].pingStatus)
+        assertEquals(PingStatus.INCONCLUSIVE, failed.profiles[0].pingStatus)
         assertNull(failed.profiles[0].latencyMs)
         assertEquals("timeout", failed.profiles[0].lastPingError)
 

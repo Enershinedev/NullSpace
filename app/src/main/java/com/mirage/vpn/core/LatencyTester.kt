@@ -8,6 +8,7 @@ import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.PingMeasurement
+import com.mirage.vpn.data.PingMethod
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
@@ -176,7 +177,7 @@ object LatencyTester {
         }
         val validation = Hysteria2ConfigHelper.validate(profile.configJson)
         if (!validation.ok) {
-            return@withContext PingProbeResult(null, validation.message)
+            return@withContext PingProbeResult(null, validation.message, failure = PingFailure.CONFIG_ERROR)
         }
 
         if (!retryProbeStops()) {
@@ -276,13 +277,12 @@ object LatencyTester {
                     val atMs = System.currentTimeMillis()
                     val type = before?.takeIf { it == network.observe() }?.type
                     results.mapIndexed { i, result ->
-                        result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile)))
+                        result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile), PingMethod.URL_TEST))
                     }
                 },
                 failure = { profile, error ->
-                    PingProbeResult(
-                        null, error.message ?: "Ошибка проверки профиля",
-                        PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile)),
+                    profilePingFailure(error).copy(
+                        measurement = PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile), method = PingMethod.URL_TEST),
                     )
                 },
                 onProfileStarting = onProfileStarting,
@@ -307,7 +307,7 @@ object LatencyTester {
         ping: suspend (List<XrayPingTarget>, String) -> List<PingProbeResult>,
     ): List<PingProbeResult> {
         val results = ping(targets, TEST_URL).toMutableList()
-        val failed = results.indices.filter { results[it].delayMs == null }
+        val failed = results.indices.filter { results[it].delayMs == null && results[it].failure != PingFailure.CONFIG_ERROR }
         if (failed.isEmpty()) return results
         coroutineContext.ensureActive()
         val retried = try {
@@ -332,6 +332,12 @@ object LatencyTester {
         val before = network.observe()
         val result = probe()
         val type = before?.takeIf { it == network.observe() }?.type
-        return result.copy(measurement = PingMeasurement(System.currentTimeMillis(), type, engine, hy2ViaXray))
+        return result.copy(measurement = PingMeasurement(System.currentTimeMillis(), type, engine, hy2ViaXray, PingMethod.SOCKS_HTTPS))
     }
 }
+
+internal fun profilePingFailure(error: Exception): PingProbeResult = PingProbeResult(
+    null,
+    error.message ?: "Ошибка проверки профиля",
+    failure = if (error is ProfileConfigException) PingFailure.CONFIG_ERROR else PingFailure.INCONCLUSIVE,
+)

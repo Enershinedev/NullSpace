@@ -35,6 +35,7 @@ object ProfileSorter {
     private fun availabilityBucket(profile: VpnProfile): Int = when {
         profile.pingStatus == PingStatus.REACHABLE && profile.latencyMs != null -> 0
         profile.pingStatus == PingStatus.UNTESTED -> 1
+        profile.pingStatus == PingStatus.CONFIG_ERROR -> 3
         else -> 2
     }
 }

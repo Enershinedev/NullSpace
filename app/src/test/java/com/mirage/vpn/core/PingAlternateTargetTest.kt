@@ -23,6 +23,17 @@ class PingAlternateTargetTest {
         assertEquals(2, calls.distinct().size)
     }
 
+    @Test fun bothQuickTargetsTimeoutWithoutConfirmingAccess() = runBlocking {
+        val urls = mutableSetOf<String>()
+        val result = LatencyTester.pingWithAlternateTarget(listOf(XrayPingTarget("fixture", "proxy"))) { _, url ->
+            urls.add(url)
+            listOf(PingProbeResult(null, "timeout"))
+        }.single()
+        assertEquals(2, urls.size)
+        assertNull(result.delayMs)
+        assertEquals(PingFailure.INCONCLUSIVE, result.failure)
+    }
+
     @Test fun workingProfilesUseOnlyOneTarget() = runBlocking {
         var calls = 0
         LatencyTester.pingWithAlternateTarget(listOf(XrayPingTarget("fixture", "proxy"))) { _, _ ->
