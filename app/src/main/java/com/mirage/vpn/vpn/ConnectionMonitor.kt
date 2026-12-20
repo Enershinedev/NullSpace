@@ -30,8 +30,8 @@ internal class ConnectionMonitor {
                 return ConnectionHealth.HEALTHY
             }
             verdict == ProbeVerdict.LOCAL -> ConnectionHealth.LOCAL_ERROR
-            !validated -> ConnectionHealth.OFFLINE
             verdict == ProbeVerdict.TARGET -> ConnectionHealth.PROBE_ERROR
+            !validated -> ConnectionHealth.OFFLINE
             else -> ConnectionHealth.PATH_UNAVAILABLE
         }
         if (lastFailure != cause) failures.reset()

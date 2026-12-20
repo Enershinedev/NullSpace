@@ -166,7 +166,7 @@ object LatencyTester {
             return@withContext PingProbeResult(null, "Предыдущий процесс проверки Hy2 ещё активен")
         }
         try {
-            withTimeoutOrNull(timeoutMs + 2_000L) {
+            withTimeoutOrNull(timeoutMs + SECONDARY_DELAY_MS + 2_000L) {
                 withSocksPort { auth ->
                     val dir = hy2Directory(context.cacheDir, probe = true)
                     val file = File(dir, "probe_${UUID.randomUUID()}.json")
@@ -195,7 +195,10 @@ object LatencyTester {
                             check(SystemClock.elapsedRealtime() < until) { "SOCKS5 не подтвердил авторизацию" }
                             delay(60)
                         }
-                        PingProbeResult(performSocksHttp204(auth, timeoutMs))
+                        probeActive(auth, timeoutMs).result.fold(
+                            onSuccess = { PingProbeResult(it) },
+                            onFailure = { PingProbeResult(null, it.message ?: "Не удалось проверить HTTPS-цели") },
+                        )
                     } finally {
                         withContext(NonCancellable) {
                             file.delete()
@@ -250,7 +253,9 @@ object LatencyTester {
                             XrayPingTarget(item.config, XrayConfigSanitizer.findPrimaryOutboundTag(item.config))
                         }
                     }
-                    val results = xrayEngine.pingBatch(targets, timeoutSec, TEST_URL, settings.dnsServer)
+                    val results = pingWithAlternateTarget(targets) { candidates, url ->
+                        xrayEngine.pingBatch(candidates, timeoutSec, url, settings.dnsServer)
+                    }
                     val atMs = System.currentTimeMillis()
                     val type = before?.takeIf { it == network.observe() }?.type
                     results.mapIndexed { i, result ->
@@ -278,6 +283,27 @@ object LatencyTester {
             mapOf("total" to allResults.size, "reachable" to reachable, "unreachable" to unreachable, "durationMs" to durationMs),
         )
         allResults
+    }
+
+    internal suspend fun pingWithAlternateTarget(
+        targets: List<XrayPingTarget>,
+        ping: suspend (List<XrayPingTarget>, String) -> List<PingProbeResult>,
+    ): List<PingProbeResult> {
+        val results = ping(targets, TEST_URL).toMutableList()
+        val failed = results.indices.filter { results[it].delayMs == null }
+        if (failed.isEmpty()) return results
+        coroutineContext.ensureActive()
+        val retried = try {
+            ping(failed.map { targets[it] }, SECONDARY_TEST_URL)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return results
+        }
+        failed.forEachIndexed { index, original ->
+            if (retried[index].delayMs != null) results[original] = retried[index]
+        }
+        return results
     }
 
     private suspend fun measurePing(

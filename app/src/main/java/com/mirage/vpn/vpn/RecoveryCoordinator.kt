@@ -71,16 +71,16 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
         return true
     }
 
-    data class Ticket(val revision: Long, val ready: Boolean, val roaming: Boolean, val local: Boolean)
+    data class Ticket(val revision: Long, val ready: Boolean, val roaming: Boolean, val local: Boolean, val present: Boolean)
 
     fun delayMs(): Long = when {
         pendingLocal -> 0
-        !link.ready && due == 0L -> Long.MAX_VALUE
+        link.id == null && due == 0L -> Long.MAX_VALUE
         else -> (due - now()).coerceAtLeast(0)
     }
 
     fun take(): Ticket {
-        val ticket = Ticket(revision, link.ready, roaming, pendingLocal)
+        val ticket = Ticket(revision, link.ready, roaming, pendingLocal, link.id != null)
         if (link.ready && !roaming && !pendingLocal) {
             firstChange = null
             merged = 0

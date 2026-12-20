@@ -85,6 +85,11 @@ class ConnectionMonitorTest {
         assertEquals(CHECKING, sample())
     }
 
+    @Test fun endpointFailureOnUnvalidatedNetworkRemainsAProbeError() {
+        assertEquals(CHECKING, monitor.sample(1, 1, false, ProbeVerdict.TARGET))
+        assertEquals(PROBE_ERROR, monitor.sample(1, 1, false, ProbeVerdict.TARGET))
+    }
+
     @Test fun roamingAndStaleResultsResetConfirmation() {
         assertEquals(CHECKING, sample())
         assertEquals(CHECKING, sample(revision = 2))

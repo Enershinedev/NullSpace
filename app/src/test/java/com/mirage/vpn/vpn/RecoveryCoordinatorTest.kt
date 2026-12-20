@@ -81,7 +81,7 @@ class RecoveryCoordinatorTest {
         assertTrue(coordinator.take().roaming)
     }
 
-    @Test fun airplaneModeThenCaptiveWifiWaitsForValidationWithoutPolling() {
+    @Test fun noPhysicalNetworkWaitsButUnvalidatedWifiAllowsProbesWithoutFailover() {
         attach()
         coordinator.update(PhysicalLink())
         time += 1000
@@ -92,8 +92,9 @@ class RecoveryCoordinatorTest {
         time += 1000
         val ticket = coordinator.take()
         assertFalse(ticket.ready)
+        assertTrue(ticket.present)
         assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, true, true))
-        assertEquals(Long.MAX_VALUE, coordinator.delayMs())
+        assertEquals(0L, coordinator.delayMs())
         assertEquals(Repair.WAIT, RecoveryCoordinator.action(Fault.HY2, false, true))
         coordinator.update(wifi)
         assertEquals(350L, coordinator.delayMs())

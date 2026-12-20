@@ -1149,7 +1149,7 @@ class CoreVpnService : VpnService() {
                     wait = POST_RELOAD_VERIFY_DELAY_MS
                     continue
                 }
-                if (!ticket.ready) {
+                if (!ticket.present) {
                     synchronized(networkLock) {
                         if (recovery.valid(ticket)) commands.commit(id) {
                             if (regular) confirmLoss(ConnectionHealth.OFFLINE, settings)
