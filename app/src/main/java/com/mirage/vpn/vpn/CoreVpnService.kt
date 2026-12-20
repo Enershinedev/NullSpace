@@ -32,6 +32,7 @@ import com.mirage.vpn.core.EnginePlan
 import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.cleanupLegacyHy2Files
 import com.mirage.vpn.core.Socks5Client
+import com.mirage.vpn.core.awaitAuthenticatedSocks
 import com.mirage.vpn.core.planEngine
 import com.mirage.vpn.core.isXrayConfigFailure
 import com.mirage.vpn.core.withSocksPort
@@ -1568,16 +1569,17 @@ class CoreVpnService : VpnService() {
     }
 
     private suspend fun waitForSocksPort(auth: SocksCredentials, engine: ProxyCoreEngine, timeoutMs: Long) {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            if (!nativeCall { engine.isRunning() }) {
-                if (engine === hysteriaEngine) error(hysteriaEngine.startupFailure())
-                error("Ядро ${engine.name} остановилось во время запуска")
-            }
-            if (runCatching { Socks5Client.checkReady(auth) }.isSuccess) return
-            delay(100)
-        }
-        error("SOCKS5 не подтвердил авторизацию за ${timeoutMs} мс")
+        awaitAuthenticatedSocks(
+            timeoutMs = timeoutMs,
+            nowMs = SystemClock::elapsedRealtime,
+            checkEngine = {
+                if (!nativeCall { engine.isRunning() }) {
+                    if (engine === hysteriaEngine) error(hysteriaEngine.startupFailure())
+                    error("Ядро ${engine.name} остановилось во время запуска")
+                }
+            },
+            authenticate = { Socks5Client.checkReady(auth) },
+        )
     }
 
     private fun publishState(snapshot: VpnStatusSnapshot) {
