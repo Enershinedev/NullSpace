@@ -34,6 +34,28 @@ object XrayInvokeCodec {
     fun buildXrayJsonPayload(xrayJson: String): JSONObject =
         JSONObject().put("xrayJson", xrayJson)
 
+    internal fun buildPingPayload(configs: List<XrayPingTarget>, timeoutSec: Int, url: String): JSONObject {
+        require(configs.size in 1..XRAY_PING_BATCH_SIZE)
+        val entries = JSONArray()
+        configs.forEach { entries.put(buildXrayJsonPayload(it.config).put("outboundTag", it.outboundTag)) }
+        return JSONObject().put("configs", entries).put("timeout", timeoutSec).put("url", url)
+    }
+
+    internal fun parsePingResults(data: JSONObject, expectedCount: Int): List<PingProbeResult> {
+        val results = data.getJSONArray("results")
+        require(results.length() == expectedCount) { "Неожиданное число результатов pingBatch" }
+        return List(expectedCount) { i ->
+            val item = results.getJSONObject(i)
+            if (item.getBoolean("success")) {
+                val delay = item.optLong("delay", -1)
+                if (delay >= 0L) PingProbeResult(delay)
+                else PingProbeResult(null, "Некорректная задержка")
+            } else {
+                PingProbeResult(null, item.optString("error").ifBlank { "Недоступен" })
+            }
+        }
+    }
+
     fun parseResponse(rawResponse: String): Result<JSONObject> = runCatching {
         val json = JSONObject(rawResponse)
         val success = json.optBoolean("success", false)
@@ -83,6 +105,31 @@ data class PingProbeResult(
     val error: String? = null,
     val measurement: com.mirage.vpn.data.PingMeasurement? = null,
 )
+
+internal data class XrayPingTarget(val config: String, val outboundTag: String)
+
+internal suspend fun pingWithSingleFallback(
+    targets: List<XrayPingTarget>,
+    ping: (List<XrayPingTarget>) -> Result<List<PingProbeResult>>,
+    onBatchFailure: () -> Unit,
+): List<PingProbeResult> {
+    coroutineContext.ensureActive()
+    val batch = ping(targets)
+    coroutineContext.ensureActive()
+    batch.getOrNull()?.let { return it }
+    if (targets.size == 1) {
+        return listOf(PingProbeResult(null, batch.exceptionOrNull()?.message ?: "Ошибка pingBatch"))
+    }
+    onBatchFailure()
+    return targets.map { target ->
+        coroutineContext.ensureActive()
+        val result = ping(listOf(target)).getOrElse {
+            listOf(PingProbeResult(null, it.message ?: "Ошибка pingBatch"))
+        }.single()
+        coroutineContext.ensureActive()
+        result
+    }
+}
 
 class XrayCoreEngine(context: Context) : ProxyCoreEngine {
 
@@ -197,48 +244,22 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
         }
     }
 
-    suspend fun pingSingle(
-        xrayJson: String,
-        outboundTag: String,
+    internal suspend fun pingBatch(
+        targets: List<XrayPingTarget>,
         timeoutSec: Int = 4,
-        url: String = "https://www.gstatic.com/generate_204",
+        url: String = LatencyTester.TEST_URL,
         bootstrapDns: String = NetworkValidators.DEFAULT_DNS_STRING,
-    ): PingProbeResult = withContext(Dispatchers.IO) {
+    ): List<PingProbeResult> = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
         ensureBootstrapDnsForUiProcess(bootstrapDns)
-        val payload = JSONObject()
-            .put(
-                "configs",
-                JSONArray().put(
-                    JSONObject()
-                        .put("xrayJson", xrayJson)
-                        .put("outboundTag", outboundTag),
-                ),
-            )
-            .put("timeout", timeoutSec)
-            .put("url", url)
+        fun ping(items: List<XrayPingTarget>): Result<List<PingProbeResult>> =
+            invokeMethod("pingBatch", XrayInvokeCodec.buildPingPayload(items, timeoutSec, url))
+                .mapCatching { XrayInvokeCodec.parsePingResults(it, items.size) }
 
-        invokeMethod("pingBatch", payload).fold(
-            onSuccess = { data ->
-                val item = data.optJSONArray("results")?.optJSONObject(0)
-                if (item != null && item.optBoolean("success", false)) {
-                    val delay = item.optLong("delay", -1L)
-                    if (delay >= 0L) {
-                        PingProbeResult(delayMs = delay, error = null)
-                    } else {
-                        PingProbeResult(delayMs = null, error = "Некорректная задержка")
-                    }
-                } else {
-                    val errText = item?.optString("error").orEmpty().ifBlank { "Недоступен" }
-                    PingProbeResult(delayMs = null, error = errText)
-                }
-            },
-            onFailure = { err ->
-                val msg = err.message ?: "Ошибка pingBatch"
-                MirageLogger.w(appContext, "Xray", "Ошибка pingSingle", throwable = err)
-                PingProbeResult(delayMs = null, error = msg)
-            },
-        )
+        pingWithSingleFallback(targets, ::ping) {
+            MirageLogger.w(appContext, "Xray", "Пакетный URL-тест не выполнен, повтор по одному профилю",
+                mapOf("count" to targets.size))
+        }
     }
 
     // A failed state query must not be interpreted as a confirmed shutdown.

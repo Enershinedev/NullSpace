@@ -99,6 +99,13 @@ public interface libXray.ProcessFinder {
 
 ---
 
+В [libXray v26.11.9](https://github.com/XTLS/libXray/blob/v26.11.9/xray/ping_batch.go)
+`pingBatch` принимает до пяти конфигураций, проверяет их параллельно
+и возвращает результаты в порядке входного массива. NullSpace сверяет
+размер массива. При ошибке пакета или некорректном ответе выполняются
+одиночные проверки в том же порядке. Вызовы выполняются в процессе
+интерфейса, где отсутствует активный экземпляр Xray от VPN-службы.
+
 ## 3. `hev-socks5-tunnel.aar` (`heiher/hev-socks5-tunnel 2.21.0`)
 
 ### 3.1. Точка входа `hev.htproxy.TProxyService`

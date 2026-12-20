@@ -16,13 +16,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
@@ -40,7 +39,7 @@ object LatencyTester {
     private const val SECONDARY_TEST_URL = "https://cp.cloudflare.com/generate_204"
     private const val SECONDARY_DELAY_MS = 750L
     private const val TAG = "Ping"
-    private const val XRAY_PING_CONCURRENCY = 10
+    private val profilePingMutex = Mutex()
     private val pendingProbeStops = mutableSetOf<Process>()
 
     private fun retryProbeStops(): Boolean = synchronized(pendingProbeStops) {
@@ -227,52 +226,46 @@ object LatencyTester {
         timeoutSec: Int = 4,
         onProfileStarting: (Set<String>) -> Unit = {},
         onBatchResult: (Map<String, PingProbeResult>) -> Unit = {},
-    ): Map<String, PingProbeResult> {
-        if (profiles.isEmpty()) return emptyMap()
+    ): Map<String, PingProbeResult> = profilePingMutex.withLock {
+        if (profiles.isEmpty()) return@withLock emptyMap()
         val startMs = SystemClock.elapsedRealtime()
-        val allResults = LinkedHashMap<String, PingProbeResult>(profiles.size)
-
-        val xraySlots = Semaphore(XRAY_PING_CONCURRENCY)
-        val nativeSlots = Semaphore(maxConcurrency.coerceIn(1, 3))
-        PingNetworkTracker(context).use { network ->
-            coroutineScope {
-                profiles.map { profile ->
-                    async {
-                        xraySlots.withPermit {
-                            onProfileStarting(setOf(profile.id))
-                            val hy2ViaXray = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
-                            val result = try {
-                                withContext(Dispatchers.IO) {
-                                    val plan = planEngine(profile, settings, null, xrayEngine::validateConfig)
-                                    if (plan.nativeHy2) {
-                                        nativeSlots.withPermit {
-                                            measurePing(network, PingEngine.NATIVE_HY2, hy2ViaXray) {
-                                                testHysteria2Profile(context, profile, timeoutSec * 1000)
-                                            }
-                                        }
-                                    } else {
-                                        measurePing(network, PingEngine.XRAY, hy2ViaXray) {
-                                            xrayEngine.pingSingle(
-                                                plan.config, XrayConfigSanitizer.findPrimaryOutboundTag(plan.config),
-                                                timeoutSec, TEST_URL, settings.dnsServer,
-                                            )
-                                        }
-                                    }
-                                }
-                            } catch (err: Exception) {
-                                if (err is CancellationException) throw err
-                                PingProbeResult(
-                                    null, err.message ?: "Ошибка проверки профиля",
-                                    PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2ViaXray),
-                                )
-                            }
-                            coroutineContext.ensureActive()
-                            synchronized(allResults) { allResults[profile.id] = result }
-                            onBatchResult(mapOf(profile.id to result))
+        fun hy2Option(profile: VpnProfile) = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
+        val allResults = PingNetworkTracker(context).use { network ->
+            runProfilePingBatch(
+                profiles = profiles,
+                nativeWorkerCount = maxConcurrency.coerceIn(1, 3),
+                isDirectNative = { it.protocol == ProfileProtocol.HYSTERIA2 && !settings.hy2ViaXray },
+                prepare = { profile ->
+                    withContext(Dispatchers.IO) { planEngine(profile, settings, null, xrayEngine::validateConfig) }
+                },
+                probeNative = { profile ->
+                    measurePing(network, PingEngine.NATIVE_HY2, hy2Option(profile)) {
+                        testHysteria2Profile(context, profile, timeoutSec * 1000)
+                    }
+                },
+                probeXray = { batch ->
+                    val before = network.observe()
+                    val targets = withContext(Dispatchers.IO) {
+                        batch.map { item ->
+                            XrayPingTarget(item.config, XrayConfigSanitizer.findPrimaryOutboundTag(item.config))
                         }
                     }
-                }.awaitAll()
-            }
+                    val results = xrayEngine.pingBatch(targets, timeoutSec, TEST_URL, settings.dnsServer)
+                    val atMs = System.currentTimeMillis()
+                    val type = before?.takeIf { it == network.observe() }?.type
+                    results.mapIndexed { i, result ->
+                        result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile)))
+                    }
+                },
+                failure = { profile, error ->
+                    PingProbeResult(
+                        null, error.message ?: "Ошибка проверки профиля",
+                        PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile)),
+                    )
+                },
+                onProfileStarting = onProfileStarting,
+                onBatchResult = onBatchResult,
+            )
         }
 
         val durationMs = SystemClock.elapsedRealtime() - startMs
@@ -284,7 +277,7 @@ object LatencyTester {
             "URL-тест завершён",
             mapOf("total" to allResults.size, "reachable" to reachable, "unreachable" to unreachable, "durationMs" to durationMs),
         )
-        return allResults
+        allResults
     }
 
     private suspend fun measurePing(
