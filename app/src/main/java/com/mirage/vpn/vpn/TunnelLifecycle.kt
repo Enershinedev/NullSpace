@@ -29,13 +29,26 @@ internal class TunnelCommands(private val scope: CoroutineScope) {
     ): Boolean {
         if (closed || (expected != null && generation != expected)) return false
         if (startId != null) lastStartId = startId
+        val id = generation + 1
+        val next = scope.launch(start = CoroutineStart.LAZY) { action(id) }
+        accept(next, onAccepted)
+        next.start()
+        return true
+    }
+
+    /** Adopt an operation that has finished preparing under the tunnel mutex. */
+    @Synchronized
+    fun adopt(expected: Long, operation: Job, onAccepted: () -> Unit): Long? {
+        if (!isCurrent(expected)) return null
+        return accept(operation, onAccepted)
+    }
+
+    private fun accept(next: Job, onAccepted: () -> Unit): Long {
         val id = ++generation
         job?.cancel()
         onAccepted()
-        val next = scope.launch(start = CoroutineStart.LAZY) { action(id) }
         job = next
-        next.start()
-        return true
+        return id
     }
 
     @Synchronized

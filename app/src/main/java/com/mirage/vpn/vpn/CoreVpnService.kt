@@ -407,6 +407,23 @@ class CoreVpnService : VpnService() {
             budget = RecoveryBudget(SystemClock::elapsedRealtime)
         }
     }) { opId ->
+        startRequestedProfile(opId, profileId, failoverTriedIds, isInternalReconnect, retryFromHeldTun, automatic)
+    }
+
+    private suspend fun startRequestedProfile(
+        expected: Long,
+        profileId: String?,
+        triedIds: Set<String>,
+        isInternalReconnect: Boolean = false,
+        retryFromHeldTun: Boolean = false,
+        automatic: Boolean = false,
+        failover: FailoverDecision? = null,
+    ): Boolean {
+        val operation = checkNotNull(coroutineContext[Job])
+        var opId = expected
+        var admitted = failover == null
+        var exhausted = false
+        var failoverTriedIds = triedIds
         var selected: VpnProfile? = null
         var next: VpnProfile? = null
         val failedLink = recovery.link.takeIf { it.ready }?.id
@@ -419,16 +436,41 @@ class CoreVpnService : VpnService() {
                     val started = SystemClock.elapsedRealtime()
                     val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
                     val target = profileId ?: settings.selectedProfileId
-                    val profile = if (target == null) {
-                        profiles.firstOrNull() ?: error("Нет профиля для подключения")
-                    } else {
-                        profiles.firstOrNull { it.id == target } ?: error("Выбранный профиль больше недоступен")
+                    val profile = when {
+                        failover != null -> Outage.next(profiles, failover.profileId, failover.tried)
+                        target == null -> profiles.firstOrNull() ?: error("Нет профиля для подключения")
+                        else -> profiles.firstOrNull { it.id == target } ?: error("Выбранный профиль больше недоступен")
                     }
+                    if (admitted) selected = profile
+                    val policy = profile?.let { TunPolicy.resolve(applicationContext, settings) }
+                    coroutineContext.ensureActive()
+                    if (failover != null) {
+                        // Admit immediately before switching, with the tunnel mutex already held.
+                        val applied = synchronized(networkLock) {
+                            val runningProfile = currentSnapshot.profileId
+                                .takeIf { currentState == VpnConnectionState.RUNNING }
+                            failover.commitIfCurrent(commands, expected, recovery, runningProfile, outage) {
+                                if (profile == null) {
+                                    exhausted = true
+                                } else {
+                                    opId = checkNotNull(commands.adopt(expected, operation, ::cancelReloads))
+                                    admitted = true
+                                    failoverTriedIds = failover.tried + failover.profileId
+                                }
+                            }
+                        }
+                        if (!applied) {
+                            MirageLogger.d(applicationContext, TAG, "Автоматическая смена профиля отменена: состояние изменилось")
+                        }
+                        if (exhausted) commands.commit(expected) { confirmLoss(ConnectionHealth.EXHAUSTED, settings) }
+                        if (!admitted) return@withLock
+                    }
+                    checkNotNull(profile)
+                    checkNotNull(policy)
                     selected = profile
-                    val policy = TunPolicy.resolve(applicationContext, settings)
                     if (currentState != VpnConnectionState.STOPPED || hasResources()) {
                         replacing = true
-                        commands.commit(opId) {
+                        val switching = commands.commit(opId) {
                             if (failoverTriedIds.isNotEmpty() && !isInternalReconnect) {
                                 outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
                                 alerts.show(ConnectionHealth.SWITCHING, activeSessionId, settings)
@@ -444,6 +486,7 @@ class CoreVpnService : VpnService() {
                                 },
                             ))
                         }
+                        if (!switching) return@withLock
                         stopInternalLocked(keepTun = true, observeNetwork = automatic)
                         replacing = false
                     }
@@ -459,6 +502,7 @@ class CoreVpnService : VpnService() {
         } catch (err: Throwable) {
             val msg = err.message ?: err.javaClass.simpleName
             MirageLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
+            if (!admitted) return false
             val backup = next
             val failed = selected
             val badProfile = err is ProfileConfigException || (err is Exception && isXrayConfigFailure(err))
@@ -475,6 +519,7 @@ class CoreVpnService : VpnService() {
                 )
             }
         }
+        return admitted || exhausted
     }
 
     private suspend fun connectLocked(
@@ -1117,8 +1162,7 @@ class CoreVpnService : VpnService() {
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var fault: Fault? = null
                 var promoteSelectedProfile = false
-                var triggerAutoFailover = false
-                var triedSnapshot: Set<String> = emptySet()
+                var failover: FailoverDecision? = null
                 synchronized(networkLock) {
                     if (!recovery.valid(ticket)) {
                         monitor.reset()
@@ -1173,9 +1217,7 @@ class CoreVpnService : VpnService() {
                                 if (!outage.canTryAlternative()) attempted = true
                                 if (regular && (!initial.autoFailoverEnabled || attempted)) confirmLoss(result, settings)
                                 if (initial.autoFailoverEnabled && !attempted) {
-                                    attempted = true
-                                    triedSnapshot = outage.tried
-                                    triggerAutoFailover = true
+                                    failover = FailoverDecision(recovery, ticket, profileId, outage.tried)
                                 }
                             }
                             else -> Unit
@@ -1191,17 +1233,11 @@ class CoreVpnService : VpnService() {
                     }
                     VpnIpc.notifyLibraryUpdated(applicationContext)
                 }
-                if (triggerAutoFailover && commands.isCurrent(id)) {
-                    val profiles = MirageStorage.readProfiles(applicationContext)
-                    commands.commit(id) {
-                        if (currentState != VpnConnectionState.RUNNING) return@commit
-                        val next = Outage.next(profiles, profileId, triedSnapshot)
-                        if (next == null) confirmLoss(ConnectionHealth.EXHAUSTED, settings)
-                        else {
-                            outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
-                            requestStart(next.id, expected = id, failoverTriedIds = triedSnapshot + profileId, automatic = true)
-                        }
-                    }
+                failover?.let { decision ->
+                    // Admission cancels this monitor. The switching job has its own lifecycle.
+                    attempted = serviceScope.async {
+                        startRequestedProfile(id, null, emptySet(), automatic = true, failover = decision)
+                    }.await()
                 }
                 if (fault != null) {
                     stall = false

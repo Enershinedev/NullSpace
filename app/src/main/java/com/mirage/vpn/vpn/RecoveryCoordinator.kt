@@ -130,6 +130,32 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
     }
 }
 
+/** Captured after a confirmed path failure. Checked under networkLock at admission. */
+internal class FailoverDecision(
+    private val coordinator: RecoveryCoordinator,
+    private val ticket: RecoveryCoordinator.Ticket,
+    val profileId: String,
+    val tried: Set<String>,
+) {
+    fun commitIfCurrent(
+        commands: TunnelCommands,
+        expected: Long,
+        recovery: RecoveryCoordinator,
+        runningProfile: String?,
+        outage: Outage,
+        apply: () -> Unit,
+    ): Boolean {
+        if (coordinator !== recovery || !ticket.ready || !recovery.link.ready || !recovery.valid(ticket)) return false
+        var applied = false
+        commands.commit(expected) {
+            if (runningProfile != profileId || outage.tried != tried || !outage.canTryAlternative()) return@commit
+            apply()
+            applied = true
+        }
+        return applied
+    }
+}
+
 /** Serialized by TunnelCommands. Survives callback replacement, internal starts and network churn. */
 internal class RecoveryBudget(
     private val now: () -> Long,
