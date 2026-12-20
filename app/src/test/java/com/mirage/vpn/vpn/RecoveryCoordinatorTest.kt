@@ -1,6 +1,7 @@
 package com.mirage.vpn.vpn
 
 import com.mirage.vpn.core.ProbeVerdict
+import com.mirage.vpn.data.ConnectionHealth
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -21,6 +22,16 @@ class RecoveryCoordinatorTest {
         assertTrue(coordinator.update(wifi))
         time += coordinator.delayMs()
         assertFalse(coordinator.take().roaming)
+    }
+
+    private fun returnToCellAfterBriefLoss() {
+        coordinator.update(cell)
+        time += coordinator.delayMs()
+        assertFalse(coordinator.take().roaming)
+        coordinator.update(PhysicalLink())
+        time += 150L
+        coordinator.update(cell)
+        time += coordinator.delayMs()
     }
 
     @Test fun singleHandoffProbesBeforeAnyRestart() {
@@ -153,7 +164,61 @@ class RecoveryCoordinatorTest {
         time += 350
         val ticket = coordinator.take()
         assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TARGET, true, true))
-        assertEquals(Fault.ROAMING, RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, false, false))
+        assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.LOCAL, true, true))
+        assertNull(RecoveryCoordinator.transportFault(ticket.copy(ready = false), ProbeVerdict.TRANSPORT, true, true))
+        for (stall in listOf(false, true)) {
+            assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, stall, false))
+            assertEquals(Fault.ROAMING, RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, stall, true))
+        }
+    }
+
+    @Test fun roamingMissThenSuccessKeepsSession() {
+        returnToCellAfterBriefLoss()
+        val monitor = ConnectionMonitor()
+        val first = coordinator.take()
+        assertTrue(first.roaming)
+        val miss = monitor.sample(first.revision, coordinator.revision, first.ready, ProbeVerdict.TRANSPORT)
+        assertEquals(ConnectionHealth.CHECKING, miss)
+        assertNull(RecoveryCoordinator.transportFault(
+            first, ProbeVerdict.TRANSPORT, stall = false, confirmed = miss == ConnectionHealth.PATH_UNAVAILABLE,
+        ))
+
+        time += 3_000L
+        val retry = coordinator.take()
+        assertTrue(retry.roaming)
+        assertEquals(first.revision, retry.revision)
+        val success = monitor.sample(retry.revision, coordinator.revision, retry.ready, ProbeVerdict.SUCCESS)
+        assertEquals(ConnectionHealth.HEALTHY, success)
+        assertNull(RecoveryCoordinator.transportFault(
+            retry, ProbeVerdict.SUCCESS, stall = false, confirmed = success == ConnectionHealth.PATH_UNAVAILABLE,
+        ))
+        assertNotNull(coordinator.finish(retry, true))
+        assertFalse(coordinator.take().roaming)
+    }
+
+    @Test fun roamingNeedsTwoTransportRoundsOnOneRevision() {
+        returnToCellAfterBriefLoss()
+        val monitor = ConnectionMonitor()
+        fun assertRound(ticket: RecoveryCoordinator.Ticket, health: ConnectionHealth, fault: Fault?) {
+            val result = monitor.sample(ticket.revision, coordinator.revision, ticket.ready, ProbeVerdict.TRANSPORT)
+            assertEquals(health, result)
+            assertEquals(fault, RecoveryCoordinator.transportFault(
+                ticket, ProbeVerdict.TRANSPORT, stall = false, confirmed = result == ConnectionHealth.PATH_UNAVAILABLE,
+            ))
+        }
+
+        val first = coordinator.take()
+        assertRound(first, ConnectionHealth.CHECKING, null)
+        time += 3_000L
+        assertRound(coordinator.take(), ConnectionHealth.PATH_UNAVAILABLE, Fault.ROAMING)
+
+        monitor.reset()
+        val old = coordinator.take()
+        assertRound(old, ConnectionHealth.CHECKING, null)
+        assertTrue(coordinator.update(cell.copy(signature = "new-address")))
+        assertFalse(coordinator.valid(old))
+        time += coordinator.delayMs()
+        assertRound(coordinator.take(), ConnectionHealth.CHECKING, null)
     }
 
     @Test fun verifiedSuccessDoesNotBypassMonotonicCooldown() {

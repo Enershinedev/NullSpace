@@ -124,9 +124,9 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
 
         fun transportFault(ticket: Ticket, verdict: ProbeVerdict, stall: Boolean, confirmed: Boolean): Fault? =
             when {
-                !ticket.ready || verdict != ProbeVerdict.TRANSPORT -> null
+                !ticket.ready || verdict != ProbeVerdict.TRANSPORT || !confirmed -> null
                 ticket.roaming -> Fault.ROAMING
-                stall && confirmed -> Fault.STALL
+                stall -> Fault.STALL
                 else -> null
             }
     }
