@@ -620,7 +620,12 @@ private fun QrShareDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val qrBitmap = remember(payload) { QrCodeHelper.generateQrBitmap(payload, sizePx = 640) }
+    val qrBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, payload) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            QrCodeHelper.generateQrBitmap(payload, sizePx = 640)
+        }
+    }
+    val loading = qrBitmap == null && payload.isNotBlank() && payload.length <= 2950
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -637,13 +642,14 @@ private fun QrShareDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (qrBitmap != null) {
+                val bmp = qrBitmap
+                if (bmp != null) {
                     Surface(
                         color = Color.White,
                         shape = MaterialTheme.shapes.medium,
                     ) {
                         Image(
-                            bitmap = qrBitmap.asImageBitmap(),
+                            bitmap = bmp.asImageBitmap(),
                             contentDescription = "QR-код",
                             modifier = Modifier
                                 .padding(12.dp)
@@ -652,7 +658,7 @@ private fun QrShareDialog(
                     }
                 } else {
                     Text(
-                        text = "Слишком длинные данные для QR-кода",
+                        text = if (loading) "Генерация QR-кода…" else "Слишком длинные данные для QR-кода",
                         style = MaterialTheme.typography.bodySmall,
                         color = MiragePalette.TextSecondary,
                     )

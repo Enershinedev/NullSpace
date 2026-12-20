@@ -13,24 +13,6 @@ object SubscriptionParser {
             p.copy(dedupKey = key, originalOrder = idx)
         }
 
-    fun parseForSubscription(rawContent: String, subscriptionId: String): List<VpnProfile> {
-        val base = parse(rawContent)
-        val counts = HashMap<String, Int>()
-        return base.mapIndexed { idx, profile ->
-            val key = profile.dedupKey.ifBlank {
-                ShareLinkParsers.canonicalDedupKey(profile.rawUri, profile.configJson)
-            }
-            val occ = counts.getOrDefault(key, 0)
-            counts[key] = occ + 1
-            profile.copy(
-                id = ShareLinkParsers.scopedProfileId(subscriptionId, key, occ),
-                subscriptionId = subscriptionId,
-                originalOrder = idx,
-                dedupKey = key,
-            )
-        }
-    }
-
     private fun parseInternal(rawContent: String, depth: Int): List<VpnProfile> {
         val trimmed = rawContent.trim()
         if (trimmed.isEmpty()) return emptyList()

@@ -3,21 +3,11 @@ package com.mirage.vpn.data
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.parser.FetchedSubscription
 import com.mirage.vpn.parser.ShareLinkParsers
-import java.net.URL
 
 data class LibraryState(
     val subscriptions: List<SubscriptionGroup>,
     val profiles: List<VpnProfile>,
     val selectedProfileId: String?,
-)
-
-data class BatchImportSummary(
-    val addedSubscriptions: Int,
-    val updatedSubscriptions: Int,
-    val addedManualKeys: Int,
-    val skippedDuplicateKeys: Int,
-    val failedUrls: Int,
-    val invalidLines: Int,
 )
 
 object SubscriptionManager {
@@ -75,7 +65,7 @@ object SubscriptionManager {
             existing != null && existing.customName -> existing.name
             fetched.info.title.isNotBlank() -> fetched.info.title
             existing != null && existing.name.isNotBlank() -> existing.name
-            else -> deriveNameFromUrl(normalizedUrl)
+            else -> SubscriptionGroup.deriveNameFromUrl(normalizedUrl)
         }
 
         val updatedGroup = SubscriptionGroup(
@@ -276,10 +266,5 @@ object SubscriptionManager {
             if (matched != null) return matched.id
         }
         return allProfiles.firstOrNull()?.id
-    }
-
-    private fun deriveNameFromUrl(url: String): String {
-        val host = runCatching { URL(url).host }.getOrNull().orEmpty()
-        return host.ifBlank { "Подписка" }
     }
 }

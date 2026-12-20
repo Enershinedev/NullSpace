@@ -11,7 +11,7 @@ data class ParsedBatchInput(
 
 object BatchImportParser {
 
-    private val shareSchemes = listOf("vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://")
+    private val shareSchemes = ShareLinkParsers.SUPPORTED_SCHEMES
 
     fun parse(rawInput: String): ParsedBatchInput {
         val trimmed = rawInput.trim()

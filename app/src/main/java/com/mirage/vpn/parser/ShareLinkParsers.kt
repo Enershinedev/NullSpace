@@ -4,7 +4,6 @@ import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -29,6 +28,8 @@ object Base64Helper {
 }
 
 object ShareLinkParsers {
+
+    val SUPPORTED_SCHEMES = listOf("vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://")
 
     @JvmOverloads
     fun parseUri(rawLine: String, index: Int, onError: (String) -> Unit = {}): VpnProfile? {

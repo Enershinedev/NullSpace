@@ -5,14 +5,9 @@ import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.parser.NetworkValidators
 import go.Seq
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import libXray.DialerController
@@ -89,10 +84,6 @@ data class PingProbeResult(
 )
 
 class XrayCoreEngine(context: Context) : ProxyCoreEngine {
-
-    companion object {
-        const val MAX_PING_BATCH_SIZE = 5
-    }
 
     override val name: String = "Xray-core"
 
@@ -205,13 +196,6 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
         }
     }
 
-    suspend fun pingBatch(
-        configs: List<Pair<String, String>>,
-        timeoutSec: Int = 5,
-        url: String = "https://www.gstatic.com/generate_204",
-        bootstrapDns: String = NetworkValidators.DEFAULT_DNS_STRING,
-    ): List<Long?> = pingBatchDetailed(configs, timeoutSec, url, bootstrapDns).map { it.delayMs }
-
     suspend fun pingSingle(
         xrayJson: String,
         outboundTag: String,
@@ -254,33 +238,6 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
                 PingProbeResult(delayMs = null, error = msg)
             },
         )
-    }
-
-    suspend fun pingBatchDetailed(
-        configs: List<Pair<String, String>>,
-        timeoutSec: Int = 4,
-        url: String = "https://www.gstatic.com/generate_204",
-        bootstrapDns: String = NetworkValidators.DEFAULT_DNS_STRING,
-    ): List<PingProbeResult> = withContext(Dispatchers.IO) {
-        if (configs.isEmpty()) return@withContext emptyList()
-        ensureBootstrapDnsForUiProcess(bootstrapDns)
-        val sem = Semaphore(10)
-        coroutineScope {
-            configs.map { (xrayJson, tag) ->
-                async {
-                    sem.withPermit {
-                        coroutineContext.ensureActive()
-                        pingSingle(
-                            xrayJson = xrayJson,
-                            outboundTag = tag,
-                            timeoutSec = timeoutSec,
-                            url = url,
-                            bootstrapDns = bootstrapDns,
-                        )
-                    }
-                }
-            }.awaitAll()
-        }
     }
 
     // A failed state query must not be interpreted as a confirmed shutdown.

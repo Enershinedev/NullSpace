@@ -1,6 +1,7 @@
 package com.mirage.vpn.data
 
 import com.mirage.vpn.parser.NetworkValidators
+import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -79,6 +80,11 @@ data class SubscriptionGroup(
             name = MANUAL_GROUP_DEFAULT_NAME,
             isManual = true,
         )
+
+        fun deriveNameFromUrl(url: String): String {
+            val host = runCatching { URL(url).host }.getOrNull().orEmpty()
+            return host.ifBlank { "Подписка" }
+        }
     }
 }
 
@@ -120,8 +126,6 @@ data class AppSettings(
     val excludedApps: Set<String> = emptySet(),
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE,
     val allowedApps: Set<String> = emptySet(),
-    val geoAutoUpdate: Boolean = false,
-    val geoLastUpdatedMs: Long = 0L,
     val autoConnectOnBoot: Boolean = false,
     val monitorEnabled: Boolean = true,
     val notifyLoss: Boolean = true,
@@ -137,6 +141,8 @@ data class AppSettings(
     val autoUpdateDailyMinute: Int = 0,
     val lastAutoUpdateMs: Long = 0L,
     val nextAutoUpdateMs: Long = 0L,
+    val accent: Int = 0,
+    val amoled: Boolean = false,
 )
 
 data class SocksCredentials(

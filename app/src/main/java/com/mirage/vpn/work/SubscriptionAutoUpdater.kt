@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.SystemClock
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
-import com.mirage.vpn.data.GeoAssetsManager
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
@@ -41,12 +40,7 @@ object SubscriptionAutoUpdater {
             return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = true)
         }
         try {
-            val result = runMutexLocked(appCtx, trigger, allowRetry)
-            val latestSettings = MirageStorage.readSettings(appCtx)
-            if (GeoAssetsManager.shouldAutoUpdate(latestSettings, GeoAssetsManager.hasValidGeoFiles(appCtx))) {
-                runCatching { GeoAssetsManager.downloadAll(appCtx) }
-            }
-            result
+            runMutexLocked(appCtx, trigger, allowRetry)
         } finally {
             runMutex.unlock()
         }

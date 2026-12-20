@@ -12,7 +12,6 @@ object MiragePalette {
     val Background = Color(0xFF060A11)
 
     val CardSurface = Color(0xFF121B28)
-    val SubscriptionCollapsed = Color(0xFF101721)
     val SurfaceElevated = Color(0xFF192331)
     val CardBorder = Color(0xFF28384D)
     val BorderSubtle = Color(0xFF1A2433)
@@ -26,12 +25,9 @@ object MiragePalette {
     val TextMuted = Color(0xFF95A4B7)
 
     val Primary = Color(0xFF76CEFF)
-    val AccentViolet = Color(0xFF818CF8)
     val Connected = Color(0xFF58DCA8)
     val Connecting = Color(0xFFFFC467)
-    val WarningOrange = Color(0xFFF97316)
     val FavoriteGold = Color(0xFFFBBF24)
-    val Disconnected = Color(0xFF95A4B7)
     val Error = Color(0xFFFF8186)
     val ErrorContainer = Color(0xFF3B1219)
     val OnErrorContainer = Color(0xFFFECACA)
@@ -76,13 +72,14 @@ fun MirageTheme(
     amoled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val chosen = accents[accent.coerceIn(0, accents.lastIndex)]
     MaterialTheme(
         colorScheme = MirageDarkColors.copy(
-            primary = accents[accent],
-            secondary = accents[accent],
+            primary = chosen,
+            secondary = chosen,
             background = if (amoled) Color.Black else MiragePalette.Background,
-            secondaryContainer = accents[accent].copy(alpha = 0.14f),
-            onSecondaryContainer = accents[accent],
+            secondaryContainer = chosen.copy(alpha = 0.14f),
+            onSecondaryContainer = chosen,
         ),
         shapes = MirageShapes,
         content = content,

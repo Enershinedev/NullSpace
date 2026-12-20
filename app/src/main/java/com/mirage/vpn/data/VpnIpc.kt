@@ -51,7 +51,10 @@ object VpnIpc {
     private fun commandFile(context: Context) = File(context.noBackupFilesDir, "vpn.command")
 
     internal fun stopId(command: String?): Long? =
-        command?.takeIf { it.startsWith("stop:") }?.substringAfter(':')?.toLongOrNull()
+        command?.takeIf { it.startsWith("stop:") }?.substringAfter(':')?.trim()?.toLongOrNull()
+
+    internal fun startId(command: String?): Long? =
+        command?.takeIf { it.startsWith("start:") }?.substringAfter(':')?.trim()?.toLongOrNull()
 
     internal fun pendingStop(context: Context): Long? = runCatching {
         stopId(commandFile(context).takeIf { it.exists() }?.readText())
@@ -62,8 +65,7 @@ object VpnIpc {
     internal fun lastStartId(context: Context): Long? {
         val file = commandFile(context)
         if (!file.exists()) return null
-        val command = file.readText()
-        return if (command.startsWith("start:")) command.substringAfter(':').toLong() else null
+        return startId(file.readText())
     }
 
     private fun remember(context: Context, command: String) {
@@ -107,11 +109,6 @@ object VpnIpc {
 
     fun requestStateSync(context: Context) {
         val intent = Intent(ACTION_REQUEST_STATE).setPackage(context.packageName)
-        context.sendBroadcast(intent)
-    }
-
-    fun notifyStateChanged(context: Context) {
-        val intent = Intent(ACTION_STATE_CHANGED).setPackage(context.packageName)
         context.sendBroadcast(intent)
     }
 

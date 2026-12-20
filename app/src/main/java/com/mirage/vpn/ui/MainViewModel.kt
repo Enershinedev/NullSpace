@@ -14,14 +14,12 @@ import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupManager
-import com.mirage.vpn.data.GeoAssetsManager
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.ServerSortMode
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.SubscriptionManager
-import com.mirage.vpn.data.TrafficStatsFormatter
 import com.mirage.vpn.data.TrafficStatsSnapshot
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
@@ -36,6 +34,7 @@ import com.mirage.vpn.vpn.VpnStateSync
 import com.mirage.vpn.work.SubscriptionAutoUpdateScheduler
 import com.mirage.vpn.work.SubscriptionAutoUpdater
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -82,10 +81,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val needsVpnReconnect: Boolean
         get() = configChanged || VpnStateSync.needsFailoverReconnect(vpnState, settings.autoFailoverEnabled)
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
-        private set
-    var isUpdatingGeo by mutableStateOf(false)
-        private set
-    var geoAssetsAvailable by mutableStateOf(false)
         private set
     var uiNotice by mutableStateOf<String?>(null)
         private set
@@ -174,12 +169,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshVpnState()
         onLibraryBroadcastReceived()
         viewModelScope.launch(errors) {
-            val (freshSettings, hasGeo) = writes.withLock {
+            val freshSettings = writes.withLock {
                 withContext(Dispatchers.IO) {
-                    MirageStorage.readSettings(appCtx) to GeoAssetsManager.hasValidGeoFiles(appCtx)
+                    MirageStorage.readSettings(appCtx)
                 }
             }
-            geoAssetsAvailable = hasGeo
             if (freshSettings.autoUpdateEnabled) {
                 withContext(Dispatchers.IO) {
                     SubscriptionAutoUpdateScheduler.syncSchedule(
@@ -192,15 +186,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (now - lastCatchupCheckMs > 30_000L && AutoUpdateScheduleCalc.isOverdue(freshSettings, now)) {
                     lastCatchupCheckMs = now
                     SubscriptionAutoUpdater.runAutoUpdate(appCtx, trigger = "app_open_catchup")
-                }
-            }
-            if (GeoAssetsManager.shouldAutoUpdate(freshSettings, hasGeo)) {
-                launch {
-                    val res = GeoAssetsManager.downloadAll(appCtx)
-                    if (res.isSuccess) {
-                        geoAssetsAvailable = GeoAssetsManager.hasValidGeoFiles(appCtx)
-                        onLibraryBroadcastReceived()
-                    }
                 }
             }
         }
@@ -283,6 +268,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun migrateLegacyAppearance(accent: Int, amoled: Boolean) {
+        val safeAccent = accent.coerceIn(0, 3)
+        settings = settings.copy(accent = safeAccent, amoled = amoled)
+        settingsRevision++
+        saveChange {
+            MirageStorage.updateSettings(appCtx) { it.copy(accent = safeAccent, amoled = amoled) }
+        }
+    }
+
     fun updateSettings(updated: AppSettings) {
         val prev = settings
         val autoUpdateChanged =
@@ -291,6 +285,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.autoUpdateIntervalMinutes != prev.autoUpdateIntervalMinutes ||
                 updated.autoUpdateDailyHour != prev.autoUpdateDailyHour ||
                 updated.autoUpdateDailyMinute != prev.autoUpdateDailyMinute
+
+        val monitorChanged =
+            updated.monitorEnabled != prev.monitorEnabled ||
+                updated.checkIntervalSec != prev.checkIntervalSec ||
+                updated.notifyLoss != prev.notifyLoss ||
+                updated.notifyRecovery != prev.notifyRecovery
 
         val tunnelConfigChanged =
             updated.mtu != prev.mtu ||
@@ -315,12 +315,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.copy(
                     selectedProfileId = latest.selectedProfileId,
                     favoritesCollapsed = latest.favoritesCollapsed,
-                    geoLastUpdatedMs = latest.geoLastUpdatedMs,
                     lastAutoUpdateMs = latest.lastAutoUpdateMs,
                     nextAutoUpdateMs = latest.nextAutoUpdateMs,
                 )
             }
-            appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
+            if (monitorChanged) {
+                appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
+            }
             if (autoUpdateChanged) {
                 val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved)
                 MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
@@ -525,7 +526,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pingJob?.cancel()
         }
         isPinging = true
-        val job = viewModelScope.launch(errors) {
+        val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
                 MirageLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
                 val results = LatencyTester.testProfiles(
@@ -559,6 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         pingJob = job
+        job.start()
     }
 
     fun cancelUrlTest() {
@@ -596,26 +598,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateGeoAssets() {
-        if (isUpdatingGeo) return
-        viewModelScope.launch(errors) {
-            isUpdatingGeo = true
-            try {
-                val res = GeoAssetsManager.downloadAll(appCtx)
-                res.onSuccess { bytes ->
-                    val hasFiles = withContext(Dispatchers.IO) { GeoAssetsManager.hasValidGeoFiles(appCtx) }
-                    onLibraryBroadcastReceived()
-                    geoAssetsAvailable = hasFiles
-                    showMessage("Geo-базы обновлены (${TrafficStatsFormatter.formatBytes(bytes)})")
-                }.onFailure { err ->
-                    showMessage(err.message ?: "Ошибка обновления Geo-баз")
-                }
-            } finally {
-                isUpdatingGeo = false
-            }
-        }
-    }
-
     var pendingConnection by mutableStateOf<String?>(null)
         private set
 
@@ -635,12 +617,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Нет серверов для автовыбора")
             return
         }
-        autoSelectJob = viewModelScope.launch(errors) {
+        val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             val activeId = if (vpnState.state == VpnConnectionState.RUNNING) vpnState.profileId else null
             var best = FailoverSelector.pickFastestReachable(currentProfiles)
-            if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
-                isPinging = true
-                try {
+            try {
+                if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
+                    isPinging = true
                     val results = LatencyTester.testProfiles(
                         context = appCtx,
                         xrayEngine = xrayEngine,
@@ -657,28 +639,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     editLibrary { SubscriptionManager.applyPingResults(it, results) }
                     best = FailoverSelector.pickFastestReachable(profiles)
-                } catch (_: CancellationException) {
-                    showMessage("Автовыбор отменён")
-                    return@launch
-                } finally {
-                    if (pingJob === coroutineContext[Job]) {
-                        testingProfileIds = emptySet()
-                        isPinging = false
-                    }
+                }
+
+                coroutineContext.ensureActive()
+                val chosen = best
+                if (chosen != null) {
+                    selectProfile(chosen)
+                    showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                    pendingConnection = chosen.id
+                } else {
+                    showMessage("Не найдено доступных серверов")
+                }
+            } catch (_: CancellationException) {
+                showMessage("Автовыбор отменён")
+            } finally {
+                if (pingJob === coroutineContext[Job]) {
+                    testingProfileIds = emptySet()
+                    isPinging = false
+                    pingJob = null
+                }
+                if (autoSelectJob === coroutineContext[Job]) {
+                    autoSelectJob = null
                 }
             }
-
-            coroutineContext.ensureActive()
-            val chosen = best
-            if (chosen != null) {
-                selectProfile(chosen)
-                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
-                pendingConnection = chosen.id
-            } else {
-                showMessage("Не найдено доступных серверов")
-            }
         }
-        pingJob = autoSelectJob
+        autoSelectJob = job
+        pingJob = job
+        job.start()
     }
 
     fun exportBackup(writeText: suspend (String) -> Unit) {

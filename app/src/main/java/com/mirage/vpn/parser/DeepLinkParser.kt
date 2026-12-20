@@ -1,11 +1,10 @@
 package com.mirage.vpn.parser
 
 import java.net.URI
-import java.net.URLDecoder
 
 object DeepLinkParser {
 
-    private val directSchemes = listOf("vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://")
+    private val directSchemes = ShareLinkParsers.SUPPORTED_SCHEMES
 
     fun extractImportPayload(rawUri: String?): String? {
         val trimmed = rawUri?.trim().orEmpty()
@@ -22,18 +21,13 @@ object DeepLinkParser {
             for (pair in rawQuery.split('&')) {
                 val eq = pair.indexOf('=')
                 if (eq <= 0) continue
-                val key = decodePercentPreservingPlus(pair.substring(0, eq)).lowercase()
+                val key = ShareLinkParsers.percentDecode(pair.substring(0, eq)).lowercase()
                 if (key == "url" || key == "config") {
-                    val value = decodePercentPreservingPlus(pair.substring(eq + 1)).trim()
+                    val value = ShareLinkParsers.percentDecode(pair.substring(eq + 1)).trim()
                     if (value.isNotEmpty()) return value
                 }
             }
         }
         return null
     }
-
-    private fun decodePercentPreservingPlus(input: String): String =
-        runCatching {
-            URLDecoder.decode(input.replace("+", "%2B"), "UTF-8")
-        }.getOrDefault(input)
 }

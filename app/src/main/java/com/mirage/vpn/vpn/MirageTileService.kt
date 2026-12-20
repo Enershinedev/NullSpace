@@ -101,13 +101,11 @@ class MirageTileService : TileService() {
             VpnConnectionState.RUNNING, VpnConnectionState.STARTING -> Tile.STATE_ACTIVE
             VpnConnectionState.STOPPED, VpnConnectionState.STOPPING -> Tile.STATE_INACTIVE
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when (effective) {
-                VpnConnectionState.RUNNING -> overrideName ?: status.profileName.ifBlank { "Подключено" }
-                VpnConnectionState.STARTING -> "Подключение..."
-                VpnConnectionState.STOPPING -> "Отключение..."
-                VpnConnectionState.STOPPED -> "Отключено"
-            }
+        tile.subtitle = when (effective) {
+            VpnConnectionState.RUNNING -> overrideName ?: status.profileName.ifBlank { "Подключено" }
+            VpnConnectionState.STARTING -> "Подключение..."
+            VpnConnectionState.STOPPING -> "Отключение..."
+            VpnConnectionState.STOPPED -> "Отключено"
         }
         tile.updateTile()
     }

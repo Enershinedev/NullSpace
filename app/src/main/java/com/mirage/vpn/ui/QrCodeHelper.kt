@@ -47,16 +47,22 @@ object QrCodeHelper {
         } else {
             bitmap
         }
-        val w = working.width
-        val h = working.height
-        val pixels = IntArray(w * h)
-        working.getPixels(pixels, 0, w, 0, 0, w, h)
-        val source = RGBLuminanceSource(w, h, pixels)
-        val binary = BinaryBitmap(HybridBinarizer(source))
-        val hints = mapOf(
-            DecodeHintType.TRY_HARDER to true,
-            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-        )
-        MultiFormatReader().decode(binary, hints).text?.trim()?.takeIf { it.isNotEmpty() }
+        try {
+            val w = working.width
+            val h = working.height
+            val pixels = IntArray(w * h)
+            working.getPixels(pixels, 0, w, 0, 0, w, h)
+            val source = RGBLuminanceSource(w, h, pixels)
+            val binary = BinaryBitmap(HybridBinarizer(source))
+            val hints = mapOf(
+                DecodeHintType.TRY_HARDER to true,
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            )
+            MultiFormatReader().decode(binary, hints).text?.trim()?.takeIf { it.isNotEmpty() }
+        } finally {
+            if (working !== bitmap) {
+                working.recycle()
+            }
+        }
     }.getOrNull()
 }

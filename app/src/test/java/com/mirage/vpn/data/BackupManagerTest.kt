@@ -1,6 +1,9 @@
 package com.mirage.vpn.data
 
+import com.mirage.vpn.parser.NetworkValidators
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,12 +11,14 @@ import org.junit.Test
 class BackupManagerTest {
 
     @Test
-    fun legacyBypassIsIgnoredAndNotExportedAgain() {
-        val legacy = """{"backupVersion":1,"settings":{"bypassRu":true,"mtu":1280},"subscriptions":[],"profiles":[]}"""
+    fun legacyBypassAndGeoKeysAreIgnoredAndNotExportedAgain() {
+        val legacy = """{"backupVersion":1,"settings":{"bypassRu":true,"geoAutoUpdate":true,"geoLastUpdatedMs":123,"mtu":1280},"subscriptions":[],"profiles":[]}"""
         val restored = BackupManager.parseBackupJson(legacy).getOrThrow().settings
         assertEquals(AppSettings(mtu = 1280), restored)
         val exported = BackupManager.exportToJson(restored, emptyList(), emptyList())
         assertTrue("bypassRu" !in exported)
+        assertTrue("geoAutoUpdate" !in exported)
+        assertTrue("geoLastUpdatedMs" !in exported)
     }
 
     @Test
@@ -28,11 +33,11 @@ class BackupManagerTest {
             excludedApps = setOf("com.bank.app"),
             splitTunnelMode = SplitTunnelMode.INCLUDE,
             allowedApps = setOf("org.mozilla.firefox"),
-            geoAutoUpdate = true,
-            geoLastUpdatedMs = 123456L,
             autoConnectOnBoot = true,
             autoFailoverEnabled = true,
             selectedProfileId = "p1",
+            accent = 2,
+            amoled = true,
         )
         val subs = listOf(
             SubscriptionGroup(id = "sub_1", name = "MySub", url = "https://example.com/sub", isFavorite = true),
@@ -60,7 +65,8 @@ class BackupManagerTest {
         assertEquals(setOf("org.mozilla.firefox"), parsed.settings.allowedApps)
         assertEquals(true, parsed.settings.autoConnectOnBoot)
         assertEquals(true, parsed.settings.autoFailoverEnabled)
-        assertEquals(true, parsed.settings.geoAutoUpdate)
+        assertEquals(2, parsed.settings.accent)
+        assertEquals(true, parsed.settings.amoled)
         assertEquals("p1", parsed.settings.selectedProfileId)
         assertEquals(1, parsed.subscriptions.size)
         assertEquals("MySub", parsed.subscriptions[0].name)
@@ -86,5 +92,23 @@ class BackupManagerTest {
 
         val emptyProfiles = """{"backupVersion":1,"settings":{"selectedProfileId":"x"},"subscriptions":[],"profiles":[]}"""
         assertNull(BackupManager.parseBackupJson(emptyProfiles).getOrThrow().settings.selectedProfileId)
+    }
+
+    @Test
+    fun codecMigratesLegacySingleDnsAndCommandIdsRejectMalformedText() {
+        val (migrated, changed) = LibraryJsonCodec.parseSettings(
+            obj = JSONObject("""{"dnsServer":"1.1.1.1"}"""),
+            migrateLegacyDefaultDns = true,
+            includeRuntimeTimestamps = true,
+        )
+        assertTrue(changed)
+        assertEquals(NetworkValidators.DEFAULT_DNS_STRING, migrated.dnsServer)
+        assertFalse(migrated.dnsCustomSet)
+
+        assertEquals(42L, VpnIpc.startId("start:42"))
+        assertEquals(99L, VpnIpc.stopId("stop: 99\n"))
+        assertNull(VpnIpc.startId("start:"))
+        assertNull(VpnIpc.startId("start:corrupt"))
+        assertNull(VpnIpc.stopId("stop:corrupt"))
     }
 }

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -47,21 +49,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +81,9 @@ import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -140,7 +149,6 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val dnsValid = NetworkValidators.isValidDnsList(settings.dnsServer)
     val dateTimeFormat = remember { SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()) }
 
     Column(
@@ -183,7 +191,7 @@ fun SettingsScreen(
             }
         }
 
-        SettingsSection("Подключение", "Автозапуск и фоновая работа") {
+        SettingsSection("Подключение", "Автозапуск и фоновая работа", R.drawable.ic_power) {
             SwitchRow(
                 title = "Подключать после перезагрузки",
                 subtitle = "Автозапуск последнего выбранного профиля при загрузке Android",
@@ -237,7 +245,11 @@ fun SettingsScreen(
             }
         }
 
-        SettingsSection("Контроль соединения", if (settings.monitorEnabled) "Проверка каждые ${settings.checkIntervalSec} с" else "Мониторинг выключен") {
+        SettingsSection(
+            "Контроль соединения",
+            if (settings.monitorEnabled) "Проверка каждые ${settings.checkIntervalSec} с" else "Мониторинг выключен",
+            R.drawable.ic_pulse,
+        ) {
             SwitchRow(
                 title = "Контроль доступности сервера",
                 subtitle = "Проверять доступ в интернет через VPN даже без трафика",
@@ -274,7 +286,34 @@ fun SettingsScreen(
             )
         }
 
-        SettingsSection("Сеть и DNS", "DNS, локальная сеть, IPv6 и MTU") {
+        SettingsSection("Сеть и DNS", "DNS, локальная сеть, IPv6 и MTU", R.drawable.ic_servers) {
+            val focusManager = LocalFocusManager.current
+            var dnsDraft by remember(settings.dnsServer) { mutableStateOf(settings.dnsServer) }
+            val dnsValid = NetworkValidators.isValidDnsList(dnsDraft)
+            val latestDraft by rememberUpdatedState(dnsDraft)
+            val latestSettings by rememberUpdatedState(settings)
+            val latestOnUpdate by rememberUpdatedState(onUpdateSettings)
+            fun commitDns(raw: String) {
+                if (raw != latestSettings.dnsServer) {
+                    latestOnUpdate(
+                        latestSettings.copy(
+                            dnsServer = raw,
+                            dnsCustomSet = raw.trim() != NetworkValidators.DEFAULT_DNS_STRING,
+                        ),
+                    )
+                }
+            }
+            LaunchedEffect(dnsDraft) {
+                if (dnsDraft != settings.dnsServer) {
+                    delay(450L)
+                    commitDns(dnsDraft)
+                }
+            }
+            DisposableEffect(Unit) {
+                onDispose {
+                    commitDns(latestDraft)
+                }
+            }
             ReconnectHint()
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -286,9 +325,10 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING) {
+                if (dnsDraft != NetworkValidators.DEFAULT_DNS_STRING) {
                     TextButton(
                         onClick = {
+                            dnsDraft = NetworkValidators.DEFAULT_DNS_STRING
                             onUpdateSettings(
                                 settings.copy(
                                     dnsServer = NetworkValidators.DEFAULT_DNS_STRING,
@@ -314,8 +354,9 @@ fun SettingsScreen(
             ) {
                 dnsPresets.forEach { preset ->
                     FilterChip(
-                        selected = settings.dnsServer.trim() == preset.value,
+                        selected = dnsDraft.trim() == preset.value,
                         onClick = {
+                            dnsDraft = preset.value
                             onUpdateSettings(
                                 settings.copy(
                                     dnsServer = preset.value,
@@ -328,14 +369,9 @@ fun SettingsScreen(
                 }
             }
             OutlinedTextField(
-                value = settings.dnsServer,
+                value = dnsDraft,
                 onValueChange = { raw ->
-                    onUpdateSettings(
-                        settings.copy(
-                            dnsServer = raw,
-                            dnsCustomSet = raw.trim() != NetworkValidators.DEFAULT_DNS_STRING,
-                        ),
-                    )
+                    dnsDraft = raw
                 },
                 label = { Text("IPv4 через запятую") },
                 isError = !dnsValid,
@@ -349,6 +385,13 @@ fun SettingsScreen(
                     )
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        commitDns(dnsDraft)
+                        focusManager.clearFocus()
+                    },
+                ),
                 shape = MaterialTheme.shapes.small,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -424,8 +467,15 @@ fun SettingsScreen(
             }
         }
 
-        SettingsSection("Раздельное туннелирование", if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE)
-            "Только выбранные · ${settings.allowedApps.size}" else "Исключено приложений · ${settings.excludedApps.size}") {
+        SettingsSection(
+            "Раздельное туннелирование",
+            if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) {
+                "Только выбранные · ${settings.allowedApps.size}"
+            } else {
+                "Исключено приложений · ${settings.excludedApps.size}"
+            },
+            R.drawable.ic_swap,
+        ) {
             ReconnectHint()
             Row(
                 modifier = Modifier
@@ -466,17 +516,17 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (isIncludeMode) {
-                        "Выбрать приложения ($count)"
-                    } else {
-                        "Выбрать приложения ($count)"
-                    },
+                    text = "Выбрать приложения ($count)",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        SettingsSection("Подписки", if (settings.autoUpdateEnabled) "Автообновление включено" else "Обновление вручную") {
+        SettingsSection(
+            "Подписки",
+            if (settings.autoUpdateEnabled) "Автообновление включено" else "Обновление вручную",
+            R.drawable.ic_layers,
+        ) {
             SwitchRow(
                 title = "Автообновление подписок",
                 subtitle = "Только сетевые подписки, не разрывает активный VPN",
@@ -617,7 +667,7 @@ fun SettingsScreen(
             }
         }
 
-        SettingsSection("Оформление", "Цвет акцента и фон AMOLED") {
+        SettingsSection("Оформление", "Цвет акцента и фон AMOLED", R.drawable.ic_palette) {
             val names = listOf("Голубой", "Лайм", "Сиреневый", "Мятный")
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 accents.forEachIndexed { index, color ->
@@ -704,16 +754,13 @@ fun SettingsScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsSection(title: String, summary: String, content: @Composable () -> Unit) {
+private fun SettingsSection(
+    title: String,
+    summary: String,
+    @DrawableRes icon: Int,
+    content: @Composable () -> Unit,
+) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val icon = when (title) {
-        "Подключение" -> R.drawable.ic_power
-        "Контроль соединения" -> R.drawable.ic_pulse
-        "Сеть и DNS" -> R.drawable.ic_servers
-        "Раздельное туннелирование" -> R.drawable.ic_swap
-        "Оформление" -> R.drawable.ic_palette
-        else -> R.drawable.ic_layers
-    }
     Surface(onClick = { expanded = true }, shape = MaterialTheme.shapes.medium) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -929,27 +976,31 @@ private fun AppPickerDialog(
     var query by remember { mutableStateOf("") }
     var selected by remember(initialSelected, isIncludeMode) { mutableStateOf(initialSelected) }
 
-    val apps = remember {
-        val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(intent, 0)
-        }
-        resolved
-            .map { info ->
-                val pkg = info.activityInfo.packageName
-                val label = info.loadLabel(pm).toString()
-                InstalledAppItem(pkg, label)
+    var apps by remember { mutableStateOf<List<InstalledAppItem>?>(null) }
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
             }
-            .distinctBy { it.packageName }
-            .sortedBy { it.label.lowercase() }
+            resolved
+                .map { info ->
+                    val pkg = info.activityInfo.packageName
+                    val label = info.loadLabel(pm).toString()
+                    InstalledAppItem(pkg, label)
+                }
+                .distinctBy { it.packageName }
+                .sortedBy { it.label.lowercase() }
+        }
     }
 
     val filtered = remember(apps, query, selected) {
-        val base = if (query.isBlank()) apps else apps.filter {
+        val loaded = apps ?: return@remember emptyList()
+        val base = if (query.isBlank()) loaded else loaded.filter {
             it.label.contains(query, ignoreCase = true) ||
                 it.packageName.contains(query, ignoreCase = true)
         }
@@ -989,7 +1040,15 @@ private fun AppPickerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                if (apps == null) {
+                    Text(
+                        text = "Загрузка списка приложений…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MiragePalette.TextSecondary,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                     items(filtered, key = { it.packageName }) { app ->
                         val isSelf = app.packageName == selfPackage
                         val isChecked = if (isIncludeMode) {
@@ -1042,6 +1101,7 @@ private fun AppPickerDialog(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
                             }
                         }
                     }

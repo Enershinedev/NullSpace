@@ -1,0 +1,225 @@
+package com.mirage.vpn.vpn
+
+import com.mirage.vpn.core.ProbeVerdict
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class RecoveryCoordinatorTest {
+    private var time = 0L
+    private val wifi = PhysicalLink("a", "WIFI", true, "if1")
+    private val cell = PhysicalLink("b", "CELLULAR", true, "if2")
+    private val coordinator = RecoveryCoordinator { time }
+    private val budget = RecoveryBudget({ time }, { 100 })
+    private val outage = Outage()
+
+    private fun attach() {
+        assertTrue(coordinator.update(wifi))
+        time += coordinator.delayMs()
+        assertFalse(coordinator.take().roaming)
+    }
+
+    @Test fun singleHandoffProbesBeforeAnyRestart() {
+        attach()
+        coordinator.update(cell)
+        assertEquals(350L, coordinator.delayMs())
+        time += 350
+        val ticket = coordinator.take()
+        assertTrue(ticket.roaming)
+        assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.SUCCESS, false, false))
+        assertEquals(1, coordinator.finish(ticket, true)?.get("prevented"))
+        assertFalse(coordinator.take().roaming)
+    }
+
+    @Test fun capabilitiesAndInitialAddressesDoNotExtendDeadline() {
+        attach()
+        coordinator.update(cell.copy(signature = null))
+        time += 100
+        repeat(20) { assertFalse(coordinator.update(cell)) }
+        assertEquals(250L, coordinator.delayMs())
+        time += 250
+        val ticket = coordinator.take()
+        assertEquals(20, coordinator.finish(ticket, true)?.get("merged"))
+        assertFalse(coordinator.update(cell))
+        assertTrue(coordinator.valid(ticket))
+    }
+
+    @Test fun wifiCellWifiRejectsLateProbeEvenOnTheSameNetwork() {
+        attach()
+        val old = coordinator.take()
+        coordinator.update(cell)
+        time += 100
+        coordinator.update(wifi)
+        assertFalse(coordinator.valid(old))
+        assertNull(coordinator.finish(old, true))
+        time += 350
+        assertTrue(coordinator.take().roaming)
+    }
+
+    @Test fun linkChurnHasAHardDeadline() {
+        attach()
+        repeat(11) {
+            coordinator.update(wifi.copy(signature = "addr$it"))
+            if (it < 10) time += 100
+        }
+        assertEquals(0L, coordinator.delayMs())
+    }
+
+    @Test fun briefLossCancelsOldWorkAndSameWifiIsRechecked() {
+        attach()
+        val old = coordinator.take()
+        coordinator.update(PhysicalLink())
+        assertFalse(coordinator.valid(old))
+        time += 150
+        coordinator.update(wifi)
+        assertEquals(350L, coordinator.delayMs())
+        time += 350
+        assertTrue(coordinator.take().roaming)
+    }
+
+    @Test fun airplaneModeThenCaptiveWifiWaitsForValidationWithoutPolling() {
+        attach()
+        coordinator.update(PhysicalLink())
+        time += 1000
+        assertFalse(coordinator.take().ready)
+        assertEquals(Long.MAX_VALUE, coordinator.delayMs())
+        time += 86_400_000
+        coordinator.update(wifi.copy(validated = false))
+        time += 1000
+        val ticket = coordinator.take()
+        assertFalse(ticket.ready)
+        assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, true, true))
+        assertEquals(Long.MAX_VALUE, coordinator.delayMs())
+        assertEquals(Repair.WAIT, RecoveryCoordinator.action(Fault.HY2, false, true))
+        coordinator.update(wifi)
+        assertEquals(350L, coordinator.delayMs())
+    }
+
+    @Test fun eventDuringRepairCannotBeAcknowledgedByOldCompletion() {
+        attach()
+        coordinator.update(cell)
+        time += 350
+        val ticket = coordinator.take()
+        assertTrue(budget.claim(Fault.ROAMING, Repair.ENGINE, outage))
+        coordinator.update(wifi)
+        assertNull(coordinator.finish(ticket, false))
+        time += 2630
+        assertTrue(coordinator.take().roaming)
+        assertFalse(budget.claim(Fault.ROAMING, Repair.ENGINE, outage))
+    }
+
+    @Test fun localSourcesShareOneWakeAndInvalidateProbe() {
+        attach()
+        val old = coordinator.take()
+        assertTrue(coordinator.localSignal())
+        repeat(3) { assertFalse(coordinator.localSignal()) }
+        assertFalse(coordinator.valid(old))
+        val local = coordinator.take()
+        assertTrue(local.local)
+        assertFalse(coordinator.take().local)
+        assertEquals(3, coordinator.finish(local, false)?.get("prevented"))
+    }
+
+    @Test fun bridgeOnlyIfEngineSocksAndDescriptorAreGood() {
+        fun fault(tun: Boolean = true, core: Boolean = true, native: Boolean = false,
+                  hev: Boolean = true, socks: Boolean = true) =
+            RecoveryCoordinator.diagnose(tun, core, native, hev, socks)
+        assertNull(fault())
+        assertEquals(Fault.TUN, fault(tun = false))
+        assertEquals(Fault.XRAY, fault(core = false))
+        assertEquals(Fault.HY2, fault(core = false, native = true))
+        assertEquals(Fault.HEV, fault(hev = false))
+        assertEquals(Fault.SOCKS, fault(socks = false))
+        assertEquals(Fault.SOCKS, fault(hev = false, socks = false))
+        assertEquals(Repair.BRIDGE, RecoveryCoordinator.action(Fault.HEV, true, true))
+        assertEquals(Repair.PROFILE, RecoveryCoordinator.action(Fault.TUN, true, true))
+        assertEquals(Repair.PROFILE, RecoveryCoordinator.action(Fault.HY2, true, false))
+        for (f in listOf(Fault.XRAY, Fault.HY2, Fault.SOCKS)) {
+            assertEquals(Repair.ENGINE, RecoveryCoordinator.action(f, true, true))
+        }
+    }
+
+    @Test fun targetFailureNeverRepairsAndStallRequiresConfirmation() {
+        attach()
+        val regular = coordinator.take()
+        assertNull(RecoveryCoordinator.transportFault(regular, ProbeVerdict.TRANSPORT, true, false))
+        assertEquals(Fault.STALL, RecoveryCoordinator.transportFault(regular, ProbeVerdict.TRANSPORT, true, true))
+        coordinator.update(cell)
+        time += 350
+        val ticket = coordinator.take()
+        assertNull(RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TARGET, true, true))
+        assertEquals(Fault.ROAMING, RecoveryCoordinator.transportFault(ticket, ProbeVerdict.TRANSPORT, false, false))
+    }
+
+    @Test fun verifiedSuccessDoesNotBypassMonotonicCooldown() {
+        assertTrue(budget.claim(Fault.ROAMING, Repair.ENGINE, outage))
+        budget.verified()
+        time += 5099
+        assertFalse(budget.claim(Fault.ROAMING, Repair.ENGINE, outage))
+        time++
+        assertTrue(budget.claim(Fault.ROAMING, Repair.ENGINE, outage))
+        time += 6000
+        assertTrue(budget.claim(Fault.XRAY, Repair.ENGINE, outage))
+        time += 20000
+        assertFalse(budget.claim(Fault.STALL, Repair.ENGINE, outage))
+    }
+
+    @Test fun fullAndHeldLimitsSurviveCallbackRecreation() {
+        assertTrue(budget.claimFull())
+        time += 14999
+        assertFalse(budget.claimFull())
+        time++
+        assertTrue(budget.claimFull())
+        time += 60000
+        assertFalse(budget.claimFull())
+        assertTrue(budget.claimHeld())
+        assertFalse(budget.claimHeld())
+        budget.verified()
+        assertTrue(budget.claimHeld())
+    }
+
+    @Test fun stopWhileOfflineOrSettlingInvalidatesPendingRecovery() = runBlocking {
+        attach()
+        for (link in listOf(PhysicalLink(), cell)) {
+            val commands = TunnelCommands(this)
+            val started = CompletableDeferred<Long>()
+            commands.submit { started.complete(it) }
+            val id = started.await()
+            coordinator.update(link)
+            commands.submit { }
+            time += 5000
+            coordinator.update(wifi)
+            assertFalse(commands.submit(expected = id) { fail("late recovery after stop") })
+        }
+    }
+
+    @Test fun stopAndProfileSwitchInterruptRestartAndRejectLatePublication() = runBlocking {
+        for (successor in listOf("stop", "new profile")) {
+            val commands = TunnelCommands(this)
+            val entered = CompletableDeferred<Unit>()
+            val finished = CompletableDeferred<String>()
+            var worker: Job? = null
+            commands.submit { id ->
+                commands.commit(id) {
+                    worker = launch {
+                        entered.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            assertFalse(commands.commit(id) { fail("stale RUNNING") })
+                            assertFalse(commands.submit(expected = id) { fail("stale retry") })
+                        }
+                    }
+                }
+            }
+            entered.await()
+            commands.submit(onAccepted = { worker?.cancel() }) { finished.complete(successor) }
+            worker?.join()
+            assertEquals(successor, finished.await())
+        }
+    }
+}

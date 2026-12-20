@@ -11,6 +11,8 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 enum class LogLevel(val label: String) {
@@ -172,8 +174,6 @@ class RotatingFileLogWriter(
             if (f.exists()) f.delete()
         }
     }
-
-    fun activeFilePath(): String = activeFile.absolutePath
 }
 
 object MirageLogger {
@@ -186,6 +186,9 @@ object MirageLogger {
     private val lastNotifyMs = AtomicLong(0L)
     private val timestampFormat = ThreadLocal.withInitial {
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    }
+    private val ioExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "nullspace-log").apply { isDaemon = true }
     }
 
     @Volatile
@@ -261,13 +264,18 @@ object MirageLogger {
                 }
             }
         }
+        val appCtx = context.applicationContext
         runCatching {
-            writer(context).append(entry)
-        }
-        val now = System.currentTimeMillis()
-        val prev = lastNotifyMs.get()
-        if (now - prev >= NOTIFY_THROTTLE_MS && lastNotifyMs.compareAndSet(prev, now)) {
-            runCatching { VpnIpc.notifyLogsUpdated(context.applicationContext) }
+            ioExecutor.execute {
+                runCatching { writer(appCtx).append(entry) }
+                val now = System.currentTimeMillis()
+                val prev = lastNotifyMs.get()
+                if (now - prev >= NOTIFY_THROTTLE_MS && lastNotifyMs.compareAndSet(prev, now)) {
+                    runCatching { VpnIpc.notifyLogsUpdated(appCtx) }
+                }
+            }
+        }.onFailure {
+            runCatching { writer(appCtx).append(entry) }
         }
     }
 
@@ -337,13 +345,22 @@ object MirageLogger {
         }
     }
 
-    fun readRecentLines(context: Context, maxLines: Int = 400): List<String> =
-        runCatching { writer(context).readRecentLines(maxLines) }.getOrDefault(emptyList())
-
-    fun clear(context: Context) {
-        runCatching { writer(context).clear() }
-        runCatching { VpnIpc.notifyLogsUpdated(context.applicationContext) }
+    fun readRecentLines(context: Context, maxLines: Int = 400): List<String> {
+        val appCtx = context.applicationContext
+        return runCatching {
+            ioExecutor.submit(Callable { writer(appCtx).readRecentLines(maxLines) }).get()
+        }.getOrElse {
+            runCatching { writer(appCtx).readRecentLines(maxLines) }.getOrDefault(emptyList())
+        }
     }
 
-    fun logFilePath(context: Context): String = writer(context).activeFilePath()
+    fun clear(context: Context) {
+        val appCtx = context.applicationContext
+        runCatching {
+            ioExecutor.submit(Callable { writer(appCtx).clear() }).get()
+        }.onFailure {
+            runCatching { writer(appCtx).clear() }
+        }
+        runCatching { VpnIpc.notifyLogsUpdated(appCtx) }
+    }
 }

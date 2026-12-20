@@ -107,7 +107,7 @@ fun LogsScreen(
             IconButton(
                 onClick = {
                     val cm = context.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText("NullSpace Logs", filtered.joinToString("\n")))
+                    cm?.setPrimaryClip(ClipData.newPlainText("NullSpace Logs", logExportText(filtered)))
                     onCopied()
                 },
                 enabled = filtered.isNotEmpty(),

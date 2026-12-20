@@ -2,14 +2,12 @@ package com.mirage.vpn.data
 
 import android.content.Context
 import com.mirage.vpn.parser.NetworkValidators
-import com.mirage.vpn.parser.ShareLinkParsers
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.net.URL
 
 object MirageStorage {
 
@@ -112,68 +110,10 @@ object MirageStorage {
                 json.remove("bypassRu")
                 writeAtomic(file, json.toString())
             }
-            val excluded = buildSet {
-                val arr = json.optJSONArray("excludedApps")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val pkg = arr.optString(i)
-                        if (pkg.isNotBlank()) add(pkg)
-                    }
-                }
-            }
-            val allowed = buildSet {
-                val arr = json.optJSONArray("allowedApps")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val pkg = arr.optString(i)
-                        if (pkg.isNotBlank()) add(pkg)
-                    }
-                }
-            }
-            val splitMode = runCatching {
-                SplitTunnelMode.valueOf(json.optString("splitTunnelMode", SplitTunnelMode.EXCLUDE.name))
-            }.getOrDefault(SplitTunnelMode.EXCLUDE)
-            val rawDns = json.optString("dnsServer", NetworkValidators.DEFAULT_DNS_STRING)
-                .ifBlank { NetworkValidators.DEFAULT_DNS_STRING }
-            val hasCustomFlag = json.has("dnsCustomSet")
-            val shouldMigrateDns = !hasCustomFlag && rawDns.trim() == "1.1.1.1"
-            val effectiveDns = if (shouldMigrateDns) NetworkValidators.DEFAULT_DNS_STRING else rawDns
-            val effectiveCustomDns = if (hasCustomFlag) {
-                json.optBoolean("dnsCustomSet", false)
-            } else {
-                !shouldMigrateDns && rawDns.trim() != NetworkValidators.DEFAULT_DNS_STRING
-            }
-            val mode = runCatching {
-                AutoUpdateMode.valueOf(json.optString("autoUpdateMode", AutoUpdateMode.INTERVAL.name))
-            }.getOrDefault(AutoUpdateMode.INTERVAL)
-
-            val loaded = AppSettings(
-                mtu = json.optInt("mtu", 1240).coerceIn(1200, 1500),
-                dnsServer = effectiveDns,
-                dnsCustomSet = effectiveCustomDns,
-                ipv6Enabled = json.optBoolean("ipv6Enabled", false),
-                bypassLan = json.optBoolean("bypassLan", true),
-                hy2ViaXray = json.optBoolean("hy2ViaXray", true),
-                excludedApps = excluded,
-                splitTunnelMode = splitMode,
-                allowedApps = allowed,
-                geoAutoUpdate = json.optBoolean("geoAutoUpdate", false),
-                geoLastUpdatedMs = json.optLong("geoLastUpdatedMs", 0L),
-                autoConnectOnBoot = json.optBoolean("autoConnectOnBoot", false),
-                monitorEnabled = json.optBoolean("monitorEnabled", true),
-                notifyLoss = json.optBoolean("notifyLoss", true),
-                notifyRecovery = json.optBoolean("notifyRecovery", true),
-                checkIntervalSec = json.optInt("checkIntervalSec", 15).takeIf { it in checkIntervals } ?: 15,
-                autoFailoverEnabled = json.optBoolean("autoFailoverEnabled", false),
-                selectedProfileId = json.optString("selectedProfileId", "").ifBlank { null },
-                favoritesCollapsed = json.optBoolean("favoritesCollapsed", false),
-                autoUpdateEnabled = json.optBoolean("autoUpdateEnabled", false),
-                autoUpdateMode = mode,
-                autoUpdateIntervalMinutes = json.optInt("autoUpdateIntervalMinutes", 360).coerceIn(15, 7 * 24 * 60),
-                autoUpdateDailyHour = json.optInt("autoUpdateDailyHour", 4).coerceIn(0, 23),
-                autoUpdateDailyMinute = json.optInt("autoUpdateDailyMinute", 0).coerceIn(0, 59),
-                lastAutoUpdateMs = json.optLong("lastAutoUpdateMs", 0L),
-                nextAutoUpdateMs = json.optLong("nextAutoUpdateMs", 0L),
+            val (loaded, shouldMigrateDns) = LibraryJsonCodec.parseSettings(
+                obj = json,
+                migrateLegacyDefaultDns = true,
+                includeRuntimeTimestamps = true,
             )
             if (shouldMigrateDns) {
                 saveSettingsUnlocked(context, loaded)
@@ -203,39 +143,7 @@ object MirageStorage {
         }
 
     private fun saveSettingsUnlocked(context: Context, settings: AppSettings, staged: Boolean = false) {
-        val clamped = settings.copy(
-            mtu = settings.mtu.coerceIn(1200, 1500),
-            autoUpdateIntervalMinutes = settings.autoUpdateIntervalMinutes.coerceIn(15, 7 * 24 * 60),
-            autoUpdateDailyHour = settings.autoUpdateDailyHour.coerceIn(0, 23),
-            autoUpdateDailyMinute = settings.autoUpdateDailyMinute.coerceIn(0, 59),
-        )
-        val json = JSONObject()
-            .put("mtu", clamped.mtu)
-            .put("dnsServer", clamped.dnsServer)
-            .put("dnsCustomSet", clamped.dnsCustomSet)
-            .put("ipv6Enabled", clamped.ipv6Enabled)
-            .put("bypassLan", clamped.bypassLan)
-            .put("hy2ViaXray", clamped.hy2ViaXray)
-            .put("excludedApps", JSONArray(clamped.excludedApps.toList()))
-            .put("splitTunnelMode", clamped.splitTunnelMode.name)
-            .put("allowedApps", JSONArray(clamped.allowedApps.toList()))
-            .put("geoAutoUpdate", clamped.geoAutoUpdate)
-            .put("geoLastUpdatedMs", clamped.geoLastUpdatedMs)
-            .put("autoConnectOnBoot", clamped.autoConnectOnBoot)
-            .put("monitorEnabled", clamped.monitorEnabled)
-            .put("notifyLoss", clamped.notifyLoss)
-            .put("notifyRecovery", clamped.notifyRecovery)
-            .put("checkIntervalSec", clamped.checkIntervalSec)
-            .put("autoFailoverEnabled", clamped.autoFailoverEnabled)
-            .put("selectedProfileId", clamped.selectedProfileId ?: "")
-            .put("favoritesCollapsed", clamped.favoritesCollapsed)
-            .put("autoUpdateEnabled", clamped.autoUpdateEnabled)
-            .put("autoUpdateMode", clamped.autoUpdateMode.name)
-            .put("autoUpdateIntervalMinutes", clamped.autoUpdateIntervalMinutes)
-            .put("autoUpdateDailyHour", clamped.autoUpdateDailyHour)
-            .put("autoUpdateDailyMinute", clamped.autoUpdateDailyMinute)
-            .put("lastAutoUpdateMs", clamped.lastAutoUpdateMs)
-            .put("nextAutoUpdateMs", clamped.nextAutoUpdateMs)
+        val json = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = true)
         writeAtomic(settingsFile(context), json.toString(), staged)
     }
 
@@ -248,48 +156,7 @@ object MirageStorage {
         if (!file.exists()) return emptyList()
         return runCatching {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val proto = runCatching {
-                        ProfileProtocol.valueOf(obj.getString("protocol"))
-                    }.getOrDefault(ProfileProtocol.XRAY_JSON)
-                    val latency = if (obj.has("latencyMs") && !obj.isNull("latencyMs")) {
-                        obj.getLong("latencyMs")
-                    } else {
-                        null
-                    }
-                    val pingStatus = runCatching {
-                        PingStatus.valueOf(obj.optString("pingStatus", ""))
-                    }.getOrElse {
-                        if (latency != null && latency >= 0L) PingStatus.REACHABLE else PingStatus.UNTESTED
-                    }
-                    val rawUri = obj.optString("rawUri", "")
-                    val configJson = obj.getString("configJson")
-                    val dedupKey = obj.optString("dedupKey", "").ifBlank {
-                        ShareLinkParsers.canonicalDedupKey(rawUri, configJson)
-                    }
-                    add(
-                        VpnProfile(
-                            id = obj.getString("id"),
-                            name = obj.getString("name"),
-                            protocol = proto,
-                            address = obj.optString("address", ""),
-                            port = obj.optInt("port", 0),
-                            rawUri = rawUri,
-                            configJson = configJson,
-                            latencyMs = latency,
-                            subscriptionId = obj.optString("subscriptionId", SubscriptionGroup.MANUAL_GROUP_ID)
-                                .ifBlank { SubscriptionGroup.MANUAL_GROUP_ID },
-                            isFavorite = obj.optBoolean("isFavorite", false),
-                            pingStatus = pingStatus,
-                            lastPingError = obj.optString("lastPingError", "").ifBlank { null },
-                            originalOrder = obj.optInt("originalOrder", i),
-                            dedupKey = dedupKey,
-                        ),
-                    )
-                }
-            }
+            LibraryJsonCodec.parseProfiles(arr, skipInvalidEntries = false)
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения profiles.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }
@@ -300,29 +167,7 @@ object MirageStorage {
     }
 
     private fun saveProfilesUnlocked(context: Context, profiles: List<VpnProfile>, staged: Boolean = false) {
-        val arr = JSONArray()
-        for (p in profiles) {
-            val obj = JSONObject()
-                .put("id", p.id)
-                .put("name", p.name)
-                .put("protocol", p.protocol.name)
-                .put("address", p.address)
-                .put("port", p.port)
-                .put("rawUri", p.rawUri)
-                .put("configJson", p.configJson)
-                .put("subscriptionId", p.subscriptionId)
-                .put("isFavorite", p.isFavorite)
-                .put("pingStatus", p.pingStatus.name)
-                .put("lastPingError", p.lastPingError ?: "")
-                .put("originalOrder", p.originalOrder)
-                .put("dedupKey", p.dedupKey)
-            if (p.latencyMs != null) {
-                obj.put("latencyMs", p.latencyMs)
-            } else {
-                obj.put("latencyMs", JSONObject.NULL)
-            }
-            arr.put(obj)
-        }
+        val arr = LibraryJsonCodec.serializeProfiles(profiles)
         writeAtomic(profilesFile(context), arr.toString(), staged)
     }
 
@@ -333,32 +178,7 @@ object MirageStorage {
         }
         runCatching {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val sortMode = runCatching {
-                        ServerSortMode.valueOf(obj.optString("sortMode", ServerSortMode.DEFAULT.name))
-                    }.getOrDefault(ServerSortMode.DEFAULT)
-                    add(
-                        SubscriptionGroup(
-                            id = obj.getString("id"),
-                            name = obj.optString("name", "Подписка").ifBlank { "Подписка" },
-                            url = obj.optString("url", ""),
-                            isManual = obj.optBoolean("isManual", false),
-                            uploadBytes = obj.optLong("uploadBytes", 0L),
-                            downloadBytes = obj.optLong("downloadBytes", 0L),
-                            totalBytes = obj.optLong("totalBytes", 0L),
-                            expireEpochSec = obj.optLong("expireEpochSec", 0L),
-                            updateIntervalHours = obj.optInt("updateIntervalHours", 0),
-                            lastUpdatedMs = obj.optLong("lastUpdatedMs", 0L),
-                            isCollapsed = obj.optBoolean("isCollapsed", false),
-                            isFavorite = obj.optBoolean("isFavorite", false),
-                            sortMode = sortMode,
-                            customName = obj.optBoolean("customName", false),
-                        ),
-                    )
-                }
-            }
+            LibraryJsonCodec.parseSubscriptions(arr, skipInvalidEntries = false)
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения subscriptions.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }
@@ -369,43 +189,19 @@ object MirageStorage {
     }
 
     private fun saveSubscriptionsUnlocked(context: Context, groups: List<SubscriptionGroup>, staged: Boolean = false) {
-        val arr = JSONArray()
-        for (g in groups) {
-            arr.put(
-                JSONObject()
-                    .put("id", g.id)
-                    .put("name", g.name)
-                    .put("url", g.url)
-                    .put("isManual", g.isManual)
-                    .put("uploadBytes", g.uploadBytes)
-                    .put("downloadBytes", g.downloadBytes)
-                    .put("totalBytes", g.totalBytes)
-                    .put("expireEpochSec", g.expireEpochSec)
-                    .put("updateIntervalHours", g.updateIntervalHours)
-                    .put("lastUpdatedMs", g.lastUpdatedMs)
-                    .put("isCollapsed", g.isCollapsed)
-                    .put("isFavorite", g.isFavorite)
-                    .put("sortMode", g.sortMode.name)
-                    .put("customName", g.customName),
-            )
-        }
+        val arr = LibraryJsonCodec.serializeSubscriptions(groups)
         writeAtomic(subscriptionsFile(context), arr.toString(), staged)
     }
 
-    private fun deriveNameFromUrl(url: String): String {
-        val host = runCatching { URL(url).host }.getOrNull().orEmpty()
-        return host.ifBlank { "Подписка" }
-    }
-
     private fun migrateLegacyStorageUnlocked(context: Context): List<SubscriptionGroup> {
-        val legacy = readSubscription(context)
+        val legacy = readLegacySubscription(context)
         val existingProfiles = withFileLock(context, "profiles") { readProfilesUnlocked(context, strict = true) }
 
         val migratedGroups = if (legacy.url.isNotBlank() || legacy.title.isNotBlank()) {
             val subId = if (legacy.url.isNotBlank()) SubscriptionGroup.idForUrl(legacy.url) else "sub_legacy"
             val group = SubscriptionGroup(
                 id = subId,
-                name = legacy.title.ifBlank { deriveNameFromUrl(legacy.url) },
+                name = legacy.title.ifBlank { SubscriptionGroup.deriveNameFromUrl(legacy.url) },
                 url = SubscriptionGroup.normalizeUrl(legacy.url),
                 isManual = false,
                 uploadBytes = legacy.uploadBytes,
@@ -449,7 +245,7 @@ object MirageStorage {
         return migratedGroups
     }
 
-    fun readSubscription(context: Context): SubscriptionInfo = withFileLock(context, "subscription") {
+    private fun readLegacySubscription(context: Context): SubscriptionInfo = withFileLock(context, "subscription") {
         val file = subscriptionFile(context)
         if (!file.exists()) return@withFileLock SubscriptionInfo()
         runCatching {
@@ -467,19 +263,6 @@ object MirageStorage {
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения subscription.json", throwable = err)
         }.getOrDefault(SubscriptionInfo())
-    }
-
-    fun saveSubscription(context: Context, info: SubscriptionInfo) = withFileLock(context, "subscription") {
-        val json = JSONObject()
-            .put("url", info.url)
-            .put("title", info.title)
-            .put("uploadBytes", info.uploadBytes)
-            .put("downloadBytes", info.downloadBytes)
-            .put("totalBytes", info.totalBytes)
-            .put("expireEpochSec", info.expireEpochSec)
-            .put("updateIntervalHours", info.updateIntervalHours)
-            .put("lastUpdatedMs", info.lastUpdatedMs)
-        writeAtomic(subscriptionFile(context), json.toString())
     }
 
     fun readVpnState(context: Context, strict: Boolean = false): VpnStatusSnapshot = withFileLock(context, "vpn_state") {

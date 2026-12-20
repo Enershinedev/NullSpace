@@ -45,7 +45,6 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.vpn.TunPolicy
@@ -161,7 +160,7 @@ class MainActivity : ComponentActivity() {
         if (uri == null) return@registerForActivityResult
         viewModel.exportBackup { json ->
             withContext(Dispatchers.IO) {
-                contentResolver.openOutputStream(uri)?.use { out ->
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                     out.flush()
                 } ?: throw IllegalStateException("Не удалось открыть файл для записи")
@@ -288,10 +287,15 @@ class MainActivity : ComponentActivity() {
             intent?.dataString?.let(viewModel::handleDeepLink)
         }
         val appearance = getSharedPreferences("appearance", MODE_PRIVATE)
+        if (appearance.contains("accent") || appearance.contains("amoled")) {
+            val legacyAccent = appearance.getInt("accent", 0).coerceIn(0, 3)
+            val legacyAmoled = appearance.getBoolean("amoled", false)
+            viewModel.migrateLegacyAppearance(legacyAccent, legacyAmoled)
+            appearance.edit().clear().apply()
+        }
         setContent {
-            var accent by remember { mutableStateOf(appearance.getInt("accent", 0).coerceIn(0, 3)) }
-            var amoled by remember { mutableStateOf(appearance.getBoolean("amoled", false)) }
-            MirageTheme(accent, amoled) {
+            val settings = viewModel.settings
+            MirageTheme(settings.accent, settings.amoled) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val activityNotice by pendingUiNotice
@@ -381,7 +385,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val currentTab = viewModel.currentTab
-                val settings = viewModel.settings
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
 
@@ -487,12 +490,12 @@ class MainActivity : ComponentActivity() {
 
                             MirageTab.SETTINGS -> SettingsScreen(
                                 onLogs = openLogs,
-                                accent = accent,
-                                amoled = amoled,
+                                accent = settings.accent,
+                                amoled = settings.amoled,
                                 onAppearance = { index, black ->
-                                    accent = index
-                                    amoled = black
-                                    appearance.edit().putInt("accent", index).putBoolean("amoled", black).apply()
+                                    viewModel.updateSettings(
+                                        settings.copy(accent = index.coerceIn(0, 3), amoled = black),
+                                    )
                                 },
                                 settings = settings,
                                 needsReconnect = viewModel.needsVpnReconnect,

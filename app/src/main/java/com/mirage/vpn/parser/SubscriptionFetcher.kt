@@ -13,7 +13,6 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
 data class FetchedSubscription(
@@ -232,6 +231,6 @@ object SubscriptionFetcher {
             val b64 = value.substringAfter(":")
             return Base64Helper.decodeLenient(b64)?.trim().orEmpty()
         }
-        return runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
+        return ShareLinkParsers.percentDecode(value)
     }
 }
