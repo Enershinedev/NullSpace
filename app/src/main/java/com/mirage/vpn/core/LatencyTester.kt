@@ -9,6 +9,7 @@ import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.XrayConfigSanitizer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -16,6 +17,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -32,6 +34,8 @@ import kotlin.coroutines.coroutineContext
 object LatencyTester {
 
     const val TEST_URL = "https://www.gstatic.com/generate_204"
+    private const val SECONDARY_TEST_URL = "https://cp.cloudflare.com/generate_204"
+    private const val SECONDARY_DELAY_MS = 750L
     private const val TAG = "Ping"
     private const val XRAY_PING_CONCURRENCY = 10
     private val pendingProbeStops = mutableSetOf<Process>()
@@ -84,12 +88,42 @@ object LatencyTester {
         }
     }
 
-    internal inline fun probeEndpoints(probe: (String) -> ActiveProbe): ActiveProbe {
-        val first = probe(TEST_URL)
-        if (first.verdict == ProbeVerdict.SUCCESS || first.verdict == ProbeVerdict.LOCAL) return first
-        val second = probe("https://cp.cloudflare.com/generate_204")
-        // A reachable TLS/HTTP endpoint rules out two independent transport failures.
-        return if (first.verdict == ProbeVerdict.TARGET && second.verdict == ProbeVerdict.TRANSPORT) first else second
+    internal suspend fun probeEndpoints(
+        secondaryDelayMs: Long = SECONDARY_DELAY_MS,
+        probe: suspend (String) -> ActiveProbe,
+    ): ActiveProbe = coroutineScope {
+        val startSecondary = CompletableDeferred<Unit>()
+        val primary = async { probe(TEST_URL) }
+        val secondary = async {
+            // A quick remote failure needs no head start before trying the other target.
+            withTimeoutOrNull(secondaryDelayMs) { startSecondary.await() }
+            probe(SECONDARY_TEST_URL)
+        }
+        try {
+            select {
+                primary.onAwait { result ->
+                    if (result.verdict == ProbeVerdict.SUCCESS || result.verdict == ProbeVerdict.LOCAL) result
+                    else {
+                        startSecondary.complete(Unit)
+                        combineProbes(result, secondary.await())
+                    }
+                }
+                secondary.onAwait { result ->
+                    if (result.verdict == ProbeVerdict.SUCCESS) result
+                    else combineProbes(primary.await(), result)
+                }
+            }
+        } finally {
+            primary.cancel()
+            secondary.cancel()
+        }
+    }
+
+    private fun combineProbes(primary: ActiveProbe, secondary: ActiveProbe): ActiveProbe = when {
+        primary.verdict == ProbeVerdict.SUCCESS || primary.verdict == ProbeVerdict.LOCAL -> primary
+        // A target error rules out two independent transport failures.
+        primary.verdict == ProbeVerdict.TARGET && secondary.verdict == ProbeVerdict.TRANSPORT -> primary
+        else -> secondary
     }
 
     private fun performSocksHttp204(

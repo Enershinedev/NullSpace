@@ -1183,9 +1183,8 @@ class CoreVpnService : VpnService() {
                         wait = 0
                         return@synchronized
                     }
-                    // DNS failures that the engine exposes explicitly cannot identify a bad server.
                     val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
-                    val verdict = if (dns && probe.verdict == ProbeVerdict.TRANSPORT) ProbeVerdict.TARGET else probe.verdict
+                    val verdict = probe.verdict
                     if (verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
                         MirageLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
                             "stage" to probe.stage.name, "cause" to if (dns) "DNS" else verdict.name,

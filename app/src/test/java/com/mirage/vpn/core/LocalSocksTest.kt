@@ -2,6 +2,7 @@ package com.mirage.vpn.core
 
 import com.mirage.vpn.data.SocksCredentials
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.Rule
@@ -68,12 +69,14 @@ class LocalSocksTest {
         }
     }
 
-    @Test fun probeUsesIndependentEndpointOnlyAfterFailure() {
+    @Test fun fastPrimaryFailureStartsIndependentEndpointAndFastSuccessSkipsIt() = runBlocking {
         val calls = mutableListOf<String>()
-        val ms = LatencyTester.probeEndpoints {
-            calls.add(it)
-            if (calls.size == 1) ActiveProbe.failure(ProbeStage.CONNECT, java.io.IOException())
-            else ActiveProbe.success(12L)
+        val ms = withTimeout(2_000) {
+            LatencyTester.probeEndpoints(secondaryDelayMs = 60_000) {
+                calls.add(it)
+                if (calls.size == 1) ActiveProbe.failure(ProbeStage.CONNECT, IOException())
+                else ActiveProbe.success(12L)
+            }
         }
         assertEquals(12L, ms.result.getOrThrow())
         assertEquals(2, calls.map { java.net.URI(it).host }.distinct().size)

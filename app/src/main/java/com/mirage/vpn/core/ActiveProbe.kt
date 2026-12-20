@@ -1,6 +1,7 @@
 package com.mirage.vpn.core
 
 import java.io.IOException
+import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
 internal enum class ProbeVerdict { SUCCESS, LOCAL, TRANSPORT, TARGET }
@@ -10,7 +11,7 @@ internal enum class ProbeStage {
 
     fun classify(error: Throwable): ProbeVerdict = when {
         this == LOCAL -> ProbeVerdict.LOCAL
-        this == HTTP || error is SSLException -> ProbeVerdict.TARGET
+        this == HTTP || error is SSLException || error is UnknownHostException -> ProbeVerdict.TARGET
         this == CONNECT || error is IOException -> ProbeVerdict.TRANSPORT
         else -> ProbeVerdict.TARGET
     }

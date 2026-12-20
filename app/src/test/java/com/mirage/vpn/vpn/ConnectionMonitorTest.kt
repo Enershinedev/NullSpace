@@ -1,13 +1,19 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.ProbeStage
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth.*
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class ConnectionMonitorTest {
     private val monitor = ConnectionMonitor()
@@ -55,6 +61,19 @@ class ConnectionMonitorTest {
         assertEquals(HEALTHY, sample(ok = true))
         assertEquals(CHECKING, sample())
         assertEquals(PATH_UNAVAILABLE, sample())
+    }
+
+    @Test fun twoFailedEndpointsCountAsOneRoundAndTargetFailureBreaksTheSequence() = runBlocking {
+        val timeout = ActiveProbe.failure(ProbeStage.CONNECT, SocketTimeoutException())
+        val dns = ActiveProbe.failure(ProbeStage.CONNECT, UnknownHostException())
+        suspend fun round(primary: ActiveProbe): ProbeVerdict =
+            LatencyTester.probeEndpoints(secondaryDelayMs = 0) { url ->
+                if (url == LatencyTester.TEST_URL) primary else timeout
+            }.verdict
+        assertEquals(CHECKING, monitor.sample(1, 1, true, round(timeout)))
+        assertEquals(CHECKING, monitor.sample(1, 1, true, round(dns)))
+        assertEquals(CHECKING, monitor.sample(1, 1, true, round(timeout)))
+        assertEquals(PATH_UNAVAILABLE, monitor.sample(1, 1, true, round(timeout)))
     }
 
     @Test fun offlineIsNotAServerFailureAndUnvalidatedNetworkCanWork() {
