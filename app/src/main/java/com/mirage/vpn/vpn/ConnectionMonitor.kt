@@ -7,7 +7,7 @@ import com.mirage.vpn.data.VpnProfile
 /** A round covers both HTTPS destinations. Never combine different links or failure causes. */
 internal class ConnectionMonitor {
     private val failures = ProbeFailures()
-    private var lastFailure: ConnectionHealth? = null
+    private var lastFailure: Pair<ProbeVerdict, ConnectionHealth>? = null
 
     fun reset() {
         failures.reset()
@@ -31,11 +31,12 @@ internal class ConnectionMonitor {
             }
             verdict == ProbeVerdict.LOCAL -> ConnectionHealth.LOCAL_ERROR
             verdict == ProbeVerdict.TARGET -> ConnectionHealth.PROBE_ERROR
-            !validated -> ConnectionHealth.OFFLINE
+            !validated -> ConnectionHealth.PROBE_ERROR
             else -> ConnectionHealth.PATH_UNAVAILABLE
         }
-        if (lastFailure != cause) failures.reset()
-        lastFailure = cause
+        val failure = verdict to cause
+        if (lastFailure != failure) failures.reset()
+        lastFailure = failure
         val count = failures.record(revision, currentRevision, success = false, eligible = true)
         return if (count < 2) ConnectionHealth.CHECKING else cause
     }

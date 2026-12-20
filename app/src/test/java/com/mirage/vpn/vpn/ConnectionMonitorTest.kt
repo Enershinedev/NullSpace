@@ -77,12 +77,22 @@ class ConnectionMonitorTest {
         assertEquals(PATH_UNAVAILABLE, monitor.sample(1, 1, true, round(timeout)))
     }
 
-    @Test fun offlineIsNotAServerFailureAndUnvalidatedNetworkCanWork() {
+    @Test fun unvalidatedTransportFailuresDoNotProveOffline() {
         assertEquals(CHECKING, sample())
         assertEquals(CHECKING, sample(false))
-        assertEquals(OFFLINE, sample(false))
+        assertEquals(PROBE_ERROR, sample(false))
+        assertEquals(PROBE_ERROR, sample(false))
         assertEquals(HEALTHY, sample(false, true))
+        assertEquals(CHECKING, sample(false))
         assertEquals(CHECKING, sample())
+        assertEquals(PATH_UNAVAILABLE, sample())
+    }
+
+    @Test fun unvalidatedTransportAndTargetDoNotCombine() {
+        assertEquals(CHECKING, sample(false))
+        assertEquals(CHECKING, monitor.sample(1, 1, false, ProbeVerdict.TARGET))
+        assertEquals(CHECKING, sample(false))
+        assertEquals(PROBE_ERROR, sample(false))
     }
 
     @Test fun endpointFailureOnUnvalidatedNetworkRemainsAProbeError() {
