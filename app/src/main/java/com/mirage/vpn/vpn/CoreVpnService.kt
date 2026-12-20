@@ -67,8 +67,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -95,19 +93,7 @@ class CoreVpnService : VpnService() {
         private const val POST_RELOAD_VERIFY_DELAY_MS = 1_500L
         private const val POST_RELOAD_VERIFY_TIMEOUT_MS = 4_000
         private const val STALL_CHECK_INTERVAL_MS = 15_000L
-        private const val STALL_TX_THRESHOLD_BYTES = 8L * 1024L
-        private const val STALL_TUN_TX_THRESHOLD_BYTES = 4L * 1024L
         private const val HEALTH_LOG_INTERVAL_MS = 30L * 60L * 1000L
-
-        internal fun isStallSuspected(
-            tunTxDelta: Long,
-            tunRxDelta: Long,
-            uidTxDelta: Long,
-            uidRxDelta: Long,
-        ): Boolean =
-            (tunTxDelta > STALL_TUN_TX_THRESHOLD_BYTES && tunRxDelta == 0L) ||
-                (uidTxDelta > STALL_TX_THRESHOLD_BYTES && uidRxDelta == 0L)
-
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -128,6 +114,7 @@ class CoreVpnService : VpnService() {
 
     private var acceptedCommandId = 0L
     private var hevSession: HevSession? = null
+    @Volatile private var bridgeGeneration = 0L
     private var xrayConfigured = false
 
     private var engineLaunch: Any? = null
@@ -143,12 +130,11 @@ class CoreVpnService : VpnService() {
     @Volatile private var recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)
     private var budget = RecoveryBudget(SystemClock::elapsedRealtime)
     private var activeProbe: Job? = null
-    private val networkReady = MutableStateFlow(false)
 
     private val alerts by lazy { ConnectionAlerts(this) }
     private val outage = Outage()
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
-    @Volatile private var stallSuspected = false
+    @Volatile private var stallSignal: HevTrafficSample? = null
 
     private fun signalLocalFailure(id: Long) = synchronized(networkLock) {
         if (commands.isCurrent(id) && recovery.localSignal()) {
@@ -163,9 +149,6 @@ class CoreVpnService : VpnService() {
 
     @Volatile
     private var monitorJob: Job? = null
-
-    @Volatile
-    private var stallWatchdogJob: Job? = null
 
     @Volatile
     private var healthJob: Job? = null
@@ -389,8 +372,8 @@ class CoreVpnService : VpnService() {
 
     private fun cancelReloads() {
         monitorJob?.cancel()
-        stallWatchdogJob?.cancel()
-        stallSuspected = false
+        statsJob?.cancel()
+        stallSignal = null
     }
 
     private fun requestStart(
@@ -696,7 +679,6 @@ class CoreVpnService : VpnService() {
             VpnTiming.mark(opId, TimingStage.RUNNING_PUBLISHED)
             promoteToForeground("${profile.name} • MTU $effectiveMtu")
             startTrafficStatsLoop(profile.name)
-            startSilentStallWatchdog()
             startHealthLoop(sid)
             startConnectionMonitor(profile.id, settings, opId)
             MirageLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
@@ -804,18 +786,17 @@ class CoreVpnService : VpnService() {
         val session = checkNotNull(hevSession) { "Отсутствуют параметры HEV" }
         session.prepare()
         nativeCall { session.start(pfd.fd) }
+        bridgeGeneration++
     }
 
     private suspend fun stopInternalLocked(keepTun: Boolean = false, observeNetwork: Boolean = false) {
         statsJob?.cancel()
         statsJob = null
-        stallWatchdogJob?.cancel()
-        stallWatchdogJob = null
         healthJob?.cancel()
         healthJob = null
         monitorJob?.cancel()
         monitorJob = null
-        stallSuspected = false
+        stallSignal = null
         var failure: Throwable? = null
         suspend fun cleanup(action: suspend () -> Unit) {
             try {
@@ -883,136 +864,63 @@ class CoreVpnService : VpnService() {
         statsJob?.cancel()
         val id = currentSnapshot.operationId
         statsJob = serviceScope.launch {
-            var baseTxBytes = 0L
-            var baseRxBytes = 0L
-            var prevRawTx = 0L
-            var prevRawRx = 0L
-            var prevTx = 0L
-            var prevRx = 0L
-            var prevTimeMs = SystemClock.elapsedRealtime()
-            var initialized = false
-            var idlePublished = false
+            val telemetry = TrafficTelemetry()
+            val stallWindow = StallTrafficWindow(STALL_CHECK_INTERVAL_MS)
+            val uid = Process.myUid()
+            var lastPublished: TrafficStatsSnapshot? = null
             var tick = 0
             val nm = getSystemService(NotificationManager::class.java)
 
             while (isActive && currentState == VpnConnectionState.RUNNING) {
                 delay(1_000L)
                 if (!isActive || currentState != VpnConnectionState.RUNNING) break
-                // Do not mistake a deliberate stop inside a reload for a bridge crash.
+                // A restart owns stateMutex, so a stopped bridge here is unexpected.
                 if (!stateMutex.tryLock()) continue
-                val raw = try {
+                val sample = try {
                     if (!commands.isCurrent(id)) break
                     if (!HevTunnelBridge.isRunning()) {
                         signalLocalFailure(id)
                         continue
                     }
-                    runCatching { HevTunnelBridge.stats() }.getOrNull()
+                    val revision = synchronized(networkLock) { recovery.revision.takeIf { recovery.link.ready } }
+                    val raw = runCatching { HevTunnelBridge.stats() }.getOrNull()
+                    val stableRevision = synchronized(networkLock) {
+                        revision?.takeIf { it == recovery.revision && recovery.link.ready }
+                    }
+                    val sample = HevTrafficSample(
+                        SystemClock.elapsedRealtime(), bridgeGeneration, stableRevision, TrafficCounters.fromHev(raw),
+                    )
+                    if (stallWindow.record(sample) {
+                        val tx = TrafficStats.getUidTxBytes(uid)
+                        val rx = TrafficStats.getUidRxBytes(uid)
+                        if (tx >= 0 && rx >= 0) TrafficCounters(tx, rx) else null
+                    }) {
+                        synchronized(networkLock) {
+                            if (sample.networkRevision == recovery.revision && recovery.link.ready) {
+                                commands.commit(id) {
+                                    stallSignal = sample
+                                    monitorWake.trySend(Unit)
+                                }
+                            }
+                        }
+                    }
+                    sample
                 } finally {
                     stateMutex.unlock()
                 }
-                if (raw != null && raw.size >= 4) {
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val rawTx = raw[1].coerceAtLeast(0L)
-                    val rawRx = raw[3].coerceAtLeast(0L)
-                    if (initialized && rawTx < prevRawTx) {
-                        baseTxBytes += prevRawTx
-                    }
-                    if (initialized && rawRx < prevRawRx) {
-                        baseRxBytes += prevRawRx
-                    }
-                    prevRawTx = rawTx
-                    prevRawRx = rawRx
-                    val txBytes = baseTxBytes + rawTx
-                    val rxBytes = baseRxBytes + rawRx
-                    val txBps = if (initialized) {
-                        TrafficStatsFormatter.computeRateBytesPerSec(prevTx, txBytes, nowMs - prevTimeMs)
-                    } else {
-                        0L
-                    }
-                    val rxBps = if (initialized) {
-                        TrafficStatsFormatter.computeRateBytesPerSec(prevRx, rxBytes, nowMs - prevTimeMs)
-                    } else {
-                        0L
-                    }
-                    val unchangedIdle = initialized && txBytes == prevTx && rxBytes == prevRx && txBps == 0L && rxBps == 0L
-                    prevTx = txBytes
-                    prevRx = rxBytes
-                    prevTimeMs = nowMs
-                    initialized = true
-                    if (unchangedIdle && idlePublished) continue
-                    idlePublished = txBps == 0L && rxBps == 0L
 
-                    VpnIpc.notifyTrafficStats(
-                        applicationContext,
-                        TrafficStatsSnapshot(
-                            txBytes = txBytes,
-                            rxBytes = rxBytes,
-                            txBytesPerSec = txBps,
-                            rxBytesPerSec = rxBps,
-                        ),
-                    )
-                    tick++
-                    if ((idlePublished || tick % 3 == 0) && nm != null) {
-                        val text = "$profileName • ↓ ${TrafficStatsFormatter.formatRate(rxBps)} ↑ ${TrafficStatsFormatter.formatRate(txBps)}"
-                        runCatching { nm.notify(NOTIFICATION_ID, buildNotification(text)) }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun startSilentStallWatchdog() {
-        stallWatchdogJob?.cancel()
-        stallWatchdogJob = serviceScope.launch {
-            val uid = Process.myUid()
-            var prevUidTx = TrafficStats.getUidTxBytes(uid)
-            var prevUidRx = TrafficStats.getUidRxBytes(uid)
-            val initHev = runCatching { HevTunnelBridge.stats() }.getOrNull()
-            var prevTunTx = if (initHev != null && initHev.size >= 4) initHev[1].coerceAtLeast(0L) else -1L
-            var prevTunRx = if (initHev != null && initHev.size >= 4) initHev[3].coerceAtLeast(0L) else -1L
-
-            while (isActive && currentState == VpnConnectionState.RUNNING) {
-                networkReady.first { it }
-                delay(STALL_CHECK_INTERVAL_MS)
-                if (!isActive || currentState != VpnConnectionState.RUNNING) break
-
-                val curUidTx = TrafficStats.getUidTxBytes(uid)
-                val curUidRx = TrafficStats.getUidRxBytes(uid)
-                val curHev = runCatching { HevTunnelBridge.stats() }.getOrNull()
-                val curTunTx = if (curHev != null && curHev.size >= 4) curHev[1].coerceAtLeast(0L) else -1L
-                val curTunRx = if (curHev != null && curHev.size >= 4) curHev[3].coerceAtLeast(0L) else -1L
-
-                if (!recovery.link.ready || currentSnapshot.state != VpnConnectionState.RUNNING) {
-                    prevUidTx = curUidTx
-                    prevUidRx = curUidRx
-                    prevTunTx = curTunTx
-                    prevTunRx = curTunRx
-                    continue
-                }
-
-                if ((curTunTx >= 0L && prevTunTx >= 0L && curTunTx < prevTunTx) ||
-                    (curTunRx >= 0L && prevTunRx >= 0L && curTunRx < prevTunRx)
-                ) {
-                    prevUidTx = curUidTx
-                    prevUidRx = curUidRx
-                    prevTunTx = curTunTx
-                    prevTunRx = curTunRx
-                    continue
-                }
-
-                val tunTxDelta = if (prevTunTx >= 0L && curTunTx >= 0L) (curTunTx - prevTunTx).coerceAtLeast(0L) else 0L
-                val tunRxDelta = if (prevTunRx >= 0L && curTunRx >= 0L) (curTunRx - prevTunRx).coerceAtLeast(0L) else 0L
-                val uidTxDelta = if (prevUidTx >= 0L && curUidTx >= 0L) (curUidTx - prevUidTx).coerceAtLeast(0L) else 0L
-                val uidRxDelta = if (prevUidRx >= 0L && curUidRx >= 0L) (curUidRx - prevUidRx).coerceAtLeast(0L) else 0L
-
-                prevUidTx = curUidTx
-                prevUidRx = curUidRx
-                prevTunTx = curTunTx
-                prevTunRx = curTunRx
-
-                if (isStallSuspected(tunTxDelta, tunRxDelta, uidTxDelta, uidRxDelta)) {
-                    stallSuspected = true
-                    monitorWake.trySend(Unit)
+                val stats = telemetry.record(sample) ?: continue
+                val idle = stats.txBytesPerSec == 0L && stats.rxBytesPerSec == 0L
+                if (idle && stats == lastPublished) continue
+                if (!commands.isCurrent(id)) break
+                if (sample.bridgeGeneration != bridgeGeneration || currentSnapshot.state != VpnConnectionState.RUNNING) continue
+                VpnIpc.notifyTrafficStats(applicationContext, stats)
+                lastPublished = stats
+                tick++
+                if ((idle || tick % 3 == 0) && nm != null) {
+                    val tx = TrafficStatsFormatter.formatRate(stats.txBytesPerSec)
+                    val rx = TrafficStatsFormatter.formatRate(stats.rxBytesPerSec)
+                    runCatching { nm.notify(NOTIFICATION_ID, buildNotification("$profileName • ↓ $rx ↑ $tx")) }
                 }
             }
         }
@@ -1146,7 +1054,6 @@ class CoreVpnService : VpnService() {
                         socksSuccessRecorded = false
                         monitor.reset()
                         stall = false
-                        stallSuspected = false
                     }
                     wait = recovery.delayMs()
                     if (wait in 1 until Long.MAX_VALUE) null else recovery.take()
@@ -1174,8 +1081,13 @@ class CoreVpnService : VpnService() {
                     wait = Long.MAX_VALUE
                     continue
                 }
-                stall = stall || stallSuspected
-                stallSuspected = false
+                synchronized(networkLock) {
+                    val signal = stallSignal
+                    if (signal?.networkRevision == ticket.revision && signal.bridgeGeneration == bridgeGeneration) {
+                        stall = true
+                        stallSignal = null
+                    }
+                }
                 if (!regular && !stall && !verify && !ticket.roaming && outage.tried.isEmpty()) {
                     commands.commit(id) {
                         if (outage.failure == null && currentSnapshot.health != ConnectionHealth.HEALTHY) {
@@ -1405,7 +1317,7 @@ class CoreVpnService : VpnService() {
                         if (recovery.link.ready) TimingStage.NETWORK_VALIDATED else TimingStage.NETWORK_UNVALIDATED,
                         recovery.revision,
                     )
-                    networkReady.value = recovery.link.ready
+                    stallSignal = null
                     activeProbe?.cancel()
                     monitorWake.trySend(Unit)
                 }
@@ -1559,7 +1471,7 @@ class CoreVpnService : VpnService() {
             activeProbe?.cancel()
             activeProbe = null
             recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)
-            networkReady.value = false
+            stallSignal = null
             old
         }
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
