@@ -18,6 +18,8 @@ import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.PingStatus
+import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.ServerSortMode
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.SubscriptionManager
@@ -583,6 +585,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 MirageLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
                 showMessage(t.message ?: "Ошибка URL-теста")
+            } finally {
+                if (pingJob === coroutineContext[Job]) {
+                    testingProfileIds = emptySet()
+                    isPinging = false
+                    pingJob = null
+                }
+            }
+        }
+        pingJob = job
+        job.start()
+    }
+
+    fun startDeepProfileTest(profile: VpnProfile) {
+        if (pingJob?.isActive == true) return
+        val current = profiles.firstOrNull { it.id == profile.id } ?: return
+        if (current.pingStatus != PingStatus.INCONCLUSIVE) return
+        val probeSettings = settings
+        if (current.protocol == ProfileProtocol.HYSTERIA2 && !probeSettings.hy2ViaXray) return
+        isPinging = true
+        testingProfileIds = setOf(current.id)
+        val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
+            try {
+                val result = LatencyTester.testProfileDeep(appCtx, xrayEngine, current, probeSettings)
+                val probeContext = coroutineContext
+                editLibrary {
+                    probeContext.ensureActive()
+                    SubscriptionManager.applyPingResults(it, mapOf(current.id to result), mapOf(current.id to current))
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                showMessage(error.message ?: "Не удалось выполнить глубокую проверку")
             } finally {
                 if (pingJob === coroutineContext[Job]) {
                     testingProfileIds = emptySet()

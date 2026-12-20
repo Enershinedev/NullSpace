@@ -23,6 +23,13 @@ class NetworkPolicyTest {
         assertEquals(mapOf("valid" to 123), allowed.apps)
     }
 
+    @Test fun excludePolicyFiltersPackageAliasesOfTheVpnUid() {
+        val excluded = policy(AppSettings(splitTunnelMode = SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("self", "shared", "valid")))
+        assertFalse(excluded.includeOnly)
+        assertEquals(mapOf("valid" to 123), excluded.apps)
+    }
+
     @Test fun ipv6OffNeverAddsIpv6RoutesOrDns() {
         for (mtu in listOf(1200, 1240, 1280, 1500)) {
             for (lan in listOf(true, false)) {

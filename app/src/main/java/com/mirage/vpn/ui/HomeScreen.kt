@@ -70,6 +70,8 @@ fun HomeScreen(
     onRenameProfile: (VpnProfile, String) -> Unit,
     onDeleteProfile: (VpnProfile) -> Unit,
     onPingSingleProfile: (VpnProfile) -> Unit,
+    hy2ViaXray: Boolean,
+    onDeepProfileTest: (VpnProfile) -> Unit,
     onToggleSubscriptionCollapsed: (SubscriptionGroup) -> Unit,
     onToggleSubscriptionFavorite: (SubscriptionGroup) -> Unit,
     onRenameSubscription: (SubscriptionGroup, String) -> Unit,
@@ -132,6 +134,10 @@ fun HomeScreen(
             },
             onToggleFavorite = { onToggleProfileFavorite(profile) },
             onPingSingle = { onPingSingleProfile(profile) },
+            onDeepProbe = if (profile.pingStatus == PingStatus.INCONCLUSIVE &&
+                (profile.protocol != ProfileProtocol.HYSTERIA2 || hy2ViaXray)
+            ) ({ onDeepProfileTest(profile) }) else null,
+            enableDeepProbe = !isPinging,
             onRename = {
                 renameTarget = RenameTarget.Profile(profile)
                 renameInput = profile.name
@@ -182,7 +188,7 @@ fun HomeScreen(
         }
         if (isBusy || isPinging) {
             item("progress") {
-                if (isPinging) TextButton(onCancelPing) { Text("Остановить URL-тест") }
+                if (isPinging) TextButton(onCancelPing) { Text("Остановить проверку") }
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = MiragePalette.Connecting)
             }
         }
@@ -561,6 +567,8 @@ private fun ProfileItem(
     onSelect: () -> Unit,
     onToggleFavorite: () -> Unit,
     onPingSingle: () -> Unit,
+    onDeepProbe: (() -> Unit)?,
+    enableDeepProbe: Boolean,
     onRename: () -> Unit,
     onShareQr: () -> Unit,
     onDelete: () -> Unit,
@@ -606,6 +614,7 @@ private fun ProfileItem(
         Favorite(profile.isFavorite, profile.name, onToggleFavorite)
         Actions("Меню сервера ${profile.name}") {
             Action("Проверить (URL-тест)", run = onPingSingle)
+            if (onDeepProbe != null) Action("Глубоко проверить", enabled = enableDeepProbe, run = onDeepProbe)
             Action("Показать QR / Копировать", run = onShareQr)
             Action("Переименовать", run = onRename)
             Action("Удалить сервер", run = onDelete)

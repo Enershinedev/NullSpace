@@ -466,6 +466,8 @@ class MainActivity : ComponentActivity() {
                                 onToggleProfileFavorite = viewModel::toggleProfileFavorite,
                                 onRenameProfile = viewModel::renameProfile,
                                 onDeleteProfile = viewModel::deleteProfile,
+                                hy2ViaXray = settings.hy2ViaXray,
+                                onDeepProfileTest = viewModel::startDeepProfileTest,
                                 onPingSingleProfile = { profile ->
                                     viewModel.startUrlTest(listOf(profile), label = profile.name)
                                 },
