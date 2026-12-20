@@ -247,7 +247,11 @@ fun SettingsScreen(
 
         SettingsSection(
             "Контроль соединения",
-            if (settings.monitorEnabled) "Проверка каждые ${settings.checkIntervalSec} с" else "Мониторинг выключен",
+            when {
+                !settings.monitorEnabled -> "Мониторинг выключен"
+                settings.adaptiveMonitoring -> "Адаптивные проверки"
+                else -> "Проверка каждые ${settings.checkIntervalSec} с"
+            },
             R.drawable.ic_pulse,
         ) {
             SwitchRow(
@@ -256,7 +260,16 @@ fun SettingsScreen(
                 checked = settings.monitorEnabled,
                 onCheckedChange = { onUpdateSettings(settings.copy(monitorEnabled = it)) },
             )
-            Text("Интервал проверки", style = MaterialTheme.typography.titleMedium)
+            SwitchRow(
+                title = "Адаптивный интервал",
+                subtitle = "Здоровое соединение проверяется реже при двустороннем трафике, выключенном экране или Doze",
+                checked = settings.adaptiveMonitoring,
+                onCheckedChange = { onUpdateSettings(settings.copy(adaptiveMonitoring = it)) },
+            )
+            Text(
+                if (settings.adaptiveMonitoring) "Базовый интервал" else "Интервал проверки",
+                style = MaterialTheme.typography.titleMedium,
+            )
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
                 com.mirage.vpn.data.checkIntervals.forEach { seconds ->
                     FilterChip(

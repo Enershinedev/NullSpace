@@ -131,6 +131,7 @@ data class AppSettings(
     val notifyLoss: Boolean = true,
     val notifyRecovery: Boolean = true,
     val checkIntervalSec: Int = 15,
+    val adaptiveMonitoring: Boolean = false,
     val autoFailoverEnabled: Boolean = false,
     val selectedProfileId: String? = null,
     val favoritesCollapsed: Boolean = false,

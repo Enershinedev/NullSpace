@@ -135,6 +135,9 @@ class CoreVpnService : VpnService() {
     private val outage = Outage()
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var stallSignal: HevTrafficSample? = null
+    @Volatile private var trafficEvidence: HevActivityEvidence? = null
+    @Volatile private var adaptiveMonitorOperation: Long? = null
+    @Volatile private var dozeExits = 0L
 
     private fun signalLocalFailure(id: Long) = synchronized(networkLock) {
         if (commands.isCurrent(id) && recovery.localSignal()) {
@@ -196,6 +199,10 @@ class CoreVpnService : VpnService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
             val idle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode ?: false
+            if (!idle) {
+                dozeExits++
+                if (adaptiveMonitorOperation?.let(commands::isCurrent) == true) monitorWake.trySend(Unit)
+            }
             val params = LinkedHashMap<String, Any?>(2)
             params["idle"] = idle
             activeSessionId?.let { params["sid"] = it }
@@ -374,6 +381,7 @@ class CoreVpnService : VpnService() {
         monitorJob?.cancel()
         statsJob?.cancel()
         stallSignal = null
+        adaptiveMonitorOperation = null
     }
 
     private fun requestStart(
@@ -862,9 +870,11 @@ class CoreVpnService : VpnService() {
 
     private fun startTrafficStatsLoop(profileName: String) {
         statsJob?.cancel()
+        trafficEvidence = null
         val id = currentSnapshot.operationId
         statsJob = serviceScope.launch {
             val telemetry = TrafficTelemetry()
+            var activity: HevTrafficActivity? = null
             val stallWindow = StallTrafficWindow(STALL_CHECK_INTERVAL_MS)
             val uid = Process.myUid()
             var lastPublished: TrafficStatsSnapshot? = null
@@ -890,6 +900,13 @@ class CoreVpnService : VpnService() {
                     val sample = HevTrafficSample(
                         SystemClock.elapsedRealtime(), bridgeGeneration, stableRevision, TrafficCounters.fromHev(raw),
                     )
+                    if (adaptiveMonitorOperation == id) {
+                        val tracker = activity ?: HevTrafficActivity().also { activity = it }
+                        trafficEvidence = tracker.record(sample)
+                    } else if (activity != null) {
+                        activity = null
+                        trafficEvidence = null
+                    }
                     if (stallWindow.record(sample) {
                         val tx = TrafficStats.getUidTxBytes(uid)
                         val rx = TrafficStats.getUidRxBytes(uid)
@@ -1044,6 +1061,11 @@ class CoreVpnService : VpnService() {
             var verify = outage.failure != null
             var revision = -1L
             var socksSuccessRecorded = false
+            var lastVerifiedProbeStart: Long? = null
+            var lastAdaptive = initial.adaptiveMonitoring
+            var lastInterval = initial.checkIntervalSec
+            var seenDozeExits = dozeExits
+            val powerManager = getSystemService(PowerManager::class.java)
             while (isActive && commands.isCurrent(id)) {
                 if (wait == Long.MAX_VALUE) monitorWake.receive()
                 else if (wait > 0) withTimeoutOrNull(wait) { monitorWake.receive() }
@@ -1054,6 +1076,7 @@ class CoreVpnService : VpnService() {
                         socksSuccessRecorded = false
                         monitor.reset()
                         stall = false
+                        lastVerifiedProbeStart = null
                     }
                     wait = recovery.delayMs()
                     if (wait in 1 until Long.MAX_VALUE) null else recovery.take()
@@ -1061,8 +1084,17 @@ class CoreVpnService : VpnService() {
                 if (!commands.isCurrent(id)) break
                 val settings = MirageStorage.readSettings(applicationContext)
                 val regular = settings.monitorEnabled || initial.autoFailoverEnabled
-                if (!settings.monitorEnabled || !settings.notifyLoss) commands.commit(id) { alerts.clear() }
+                commands.commit(id) {
+                    adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
+                    if (!settings.monitorEnabled || !settings.notifyLoss) alerts.clear()
+                }
+                if (lastAdaptive != settings.adaptiveMonitoring || lastInterval != settings.checkIntervalSec) {
+                    lastVerifiedProbeStart = null
+                    lastAdaptive = settings.adaptiveMonitoring
+                    lastInterval = settings.checkIntervalSec
+                }
                 if (ticket.local) {
+                    lastVerifiedProbeStart = null
                     if (repair(id, ticket, null)) {
                         socksSuccessRecorded = false
                         monitor.reset()
@@ -1095,13 +1127,38 @@ class CoreVpnService : VpnService() {
                         }
                     }
                     monitor.reset()
+                    lastVerifiedProbeStart = null
                     wait = Long.MAX_VALUE
                     continue
                 }
 
                 val started = SystemClock.elapsedRealtime()
-                val probeStartedNs = VpnTiming.now()
-                val task = async(start = CoroutineStart.LAZY) { probeTunnel(id) }
+                val interval = settings.checkIntervalSec * 1000L
+                val currentDozeExits = dozeExits
+                val leftDoze = seenDozeExits != currentDozeExits
+                seenDozeExits = currentDozeExits
+                if (settings.adaptiveMonitoring && regular) {
+                    val power = when {
+                        powerManager?.isDeviceIdleMode == true -> MonitorPowerState.DOZE
+                        powerManager?.isInteractive == false -> MonitorPowerState.SCREEN_OFF
+                        else -> MonitorPowerState.INTERACTIVE
+                    }
+                    val postpone = adaptiveProbeDelayMs(
+                        interval, lastVerifiedProbeStart?.let { started - it },
+                        urgent = ticket.roaming || stall || verify || leftDoze || outage.failure != null,
+                        power = power,
+                        bidirectionalTraffic = trafficEvidence?.isBidirectional(started, ticket.revision, bridgeGeneration) == true,
+                    )
+                    if (postpone > 0) {
+                        wait = postpone
+                        continue
+                    }
+                }
+                lastVerifiedProbeStart = null
+                val task = async(start = CoroutineStart.LAZY) {
+                    VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision)
+                    probeTunnel(id)
+                }
                 synchronized(networkLock) {
                     if (recovery.valid(ticket)) activeProbe = task else task.cancel()
                 }
@@ -1116,7 +1173,6 @@ class CoreVpnService : VpnService() {
                 }
                 val probeFinishedNs = VpnTiming.now()
                 ensureActive()
-                val interval = settings.checkIntervalSec * 1000L
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var fault: Fault? = null
                 var promoteSelectedProfile = false
@@ -1139,7 +1195,6 @@ class CoreVpnService : VpnService() {
                     commands.commit(id) {
                         if (currentState != VpnConnectionState.RUNNING) return@commit
                         if (verdict != ProbeVerdict.SUCCESS || !socksSuccessRecorded) {
-                            VpnTiming.mark(id, TimingStage.PROBE_STARTED, revision, probeStartedNs)
                             val stage = when (verdict) {
                                 ProbeVerdict.SUCCESS -> TimingStage.SOCKS_RESPONSE
                                 ProbeVerdict.LOCAL -> TimingStage.PROBE_LOCAL_ERROR
@@ -1163,6 +1218,7 @@ class CoreVpnService : VpnService() {
                                 wait = 3_000L
                             }
                             ConnectionHealth.HEALTHY -> {
+                                lastVerifiedProbeStart = started
                                 if (outage.tried.isNotEmpty() && initial.selectedProfileId != profileId) {
                                     promoteSelectedProfile = true
                                 }

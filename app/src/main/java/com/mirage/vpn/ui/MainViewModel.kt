@@ -289,6 +289,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val monitorChanged =
             updated.monitorEnabled != prev.monitorEnabled ||
                 updated.checkIntervalSec != prev.checkIntervalSec ||
+                updated.adaptiveMonitoring != prev.adaptiveMonitoring ||
                 updated.notifyLoss != prev.notifyLoss ||
                 updated.notifyRecovery != prev.notifyRecovery
 

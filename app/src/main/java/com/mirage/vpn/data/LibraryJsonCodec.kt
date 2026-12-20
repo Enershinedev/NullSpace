@@ -30,6 +30,7 @@ internal object LibraryJsonCodec {
             .put("notifyLoss", clamped.notifyLoss)
             .put("notifyRecovery", clamped.notifyRecovery)
             .put("checkIntervalSec", clamped.checkIntervalSec)
+            .put("adaptiveMonitoring", clamped.adaptiveMonitoring)
             .put("autoFailoverEnabled", clamped.autoFailoverEnabled)
             .put("selectedProfileId", clamped.selectedProfileId ?: "")
             .put("favoritesCollapsed", clamped.favoritesCollapsed)
@@ -87,6 +88,7 @@ internal object LibraryJsonCodec {
             notifyLoss = obj.optBoolean("notifyLoss", true),
             notifyRecovery = obj.optBoolean("notifyRecovery", true),
             checkIntervalSec = obj.optInt("checkIntervalSec", 15).takeIf { it in checkIntervals } ?: 15,
+            adaptiveMonitoring = obj.optBoolean("adaptiveMonitoring", false),
             autoFailoverEnabled = obj.optBoolean("autoFailoverEnabled", false),
             selectedProfileId = obj.optString("selectedProfileId", "").ifBlank { null },
             favoritesCollapsed = obj.optBoolean("favoritesCollapsed", false),
