@@ -152,6 +152,7 @@ class CoreVpnService : VpnService() {
 
     private fun signalLocalFailure(id: Long) = synchronized(networkLock) {
         if (commands.isCurrent(id) && recovery.localSignal()) {
+            VpnTiming.mark(id, TimingStage.LOCAL_FAULT, recovery.revision)
             activeProbe?.cancel()
             monitorWake.trySend(Unit)
         }
@@ -254,6 +255,7 @@ class CoreVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val receivedNs = VpnTiming.now()
         val action = intent?.action ?: "null"
         MirageLogger.d(applicationContext, TAG, "onStartCommand", mapOf("action" to action, "startId" to startId, "state" to currentState.name))
         val commandId = intent?.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L) ?: 0L
@@ -270,7 +272,10 @@ class CoreVpnService : VpnService() {
                     // forward so it cannot be confused with a newly queued START.
                     val accepted = commandId.takeIf { it != 0L }
                         ?: runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
-                    requestStart(profileId, startId = startId, commandId = accepted)
+                    requestStart(
+                        profileId, startId = startId, commandId = accepted,
+                        receivedNs = receivedNs, dispatchedCommandId = commandId,
+                    )
                 }
             }
         }
@@ -397,6 +402,9 @@ class CoreVpnService : VpnService() {
         retryFromHeldTun: Boolean = false,
         automatic: Boolean = false,
         commandId: Long? = null,
+        receivedNs: Long = 0L,
+        dispatchedCommandId: Long = 0L,
+        queuedNs: Long = VpnTiming.now(),
     ): Boolean = commands.submit(startId, expected, onAccepted = {
         commandId?.let { acceptedCommandId = it }
         cancelReloads()
@@ -407,7 +415,14 @@ class CoreVpnService : VpnService() {
             budget = RecoveryBudget(SystemClock::elapsedRealtime)
         }
     }) { opId ->
-        startRequestedProfile(opId, profileId, failoverTriedIds, isInternalReconnect, retryFromHeldTun, automatic)
+        if (receivedNs != 0L) {
+            if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
+            VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
+        }
+        startRequestedProfile(
+            opId, profileId, failoverTriedIds, isInternalReconnect, retryFromHeldTun, automatic,
+            previousOp = expected, queuedNs = queuedNs,
+        )
     }
 
     private suspend fun startRequestedProfile(
@@ -418,6 +433,8 @@ class CoreVpnService : VpnService() {
         retryFromHeldTun: Boolean = false,
         automatic: Boolean = false,
         failover: FailoverDecision? = null,
+        previousOp: Long? = null,
+        queuedNs: Long,
     ): Boolean {
         val operation = checkNotNull(coroutineContext[Job])
         var opId = expected
@@ -434,6 +451,7 @@ class CoreVpnService : VpnService() {
                 stateMutex.withLock {
                     if (!commands.isCurrent(opId)) return@withLock
                     val started = SystemClock.elapsedRealtime()
+                    val lockedNs = VpnTiming.now()
                     val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
                     val target = profileId ?: settings.selectedProfileId
                     val profile = when {
@@ -467,6 +485,10 @@ class CoreVpnService : VpnService() {
                     }
                     checkNotNull(profile)
                     checkNotNull(policy)
+                    VpnTiming.mark(opId, TimingStage.START_QUEUED, atNs = queuedNs,
+                        previousOp = if (failover != null) expected else previousOp)
+                    VpnTiming.mark(opId, TimingStage.TUNNEL_LOCKED, atNs = lockedNs)
+                    VpnTiming.mark(opId, TimingStage.POLICY_READY)
                     selected = profile
                     if (currentState != VpnConnectionState.STOPPED || hasResources()) {
                         replacing = true
@@ -487,7 +509,9 @@ class CoreVpnService : VpnService() {
                             ))
                         }
                         if (!switching) return@withLock
+                        VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPING)
                         stopInternalLocked(keepTun = true, observeNetwork = automatic)
+                        VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPED)
                         replacing = false
                     }
                     if (settings.autoFailoverEnabled && !isInternalReconnect) {
@@ -498,11 +522,13 @@ class CoreVpnService : VpnService() {
             }
         } catch (cancelled: CancellationException) {
             // The successor (including onDestroy) owns cleanup under stateMutex.
+            if (admitted) VpnTiming.mark(opId, TimingStage.START_CANCELLED)
             throw cancelled
         } catch (err: Throwable) {
             val msg = err.message ?: err.javaClass.simpleName
             MirageLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
             if (!admitted) return false
+            VpnTiming.mark(opId, TimingStage.START_FAILED)
             val backup = next
             val failed = selected
             val badProfile = err is ProfileConfigException || (err is Exception && isXrayConfigFailure(err))
@@ -571,27 +597,34 @@ class CoreVpnService : VpnService() {
         }
         if (!accepted) return
         val tEngine = SystemClock.elapsedRealtime()
+        VpnTiming.mark(opId, TimingStage.SOCKS_PORT_SELECTING)
         val (plan, socksAuth) = withSocksPort(rollback = {
             stopInternalLocked(keepTun = true, observeNetwork = automatic)
         }) { auth ->
             if (automatic) ensureReady(opId)
+            VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
             var prepared = prepareEngineAndConfig(profile, auth, settings)
+            VpnTiming.mark(opId, TimingStage.CONFIG_READY)
             try {
                 if (automatic) ensureReady(opId)
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
                 stopInternalLocked(keepTun = true, observeNetwork = automatic)
+                VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
                 prepared = prepareEngineAndConfig(profile, auth, settings.copy(hy2ViaXray = false))
                     .copy(fallbackReason = e.message)
+                VpnTiming.mark(opId, TimingStage.CONFIG_READY)
                 if (automatic) ensureReady(opId)
                 startEngine(hysteriaEngine, prepared.config, auth.port, opId)
             }
             waitForSocksPort(auth, checkNotNull(activeEngine), timeoutMs = 4_000)
+            VpnTiming.mark(opId, TimingStage.SOCKS_AUTHENTICATED)
             prepared to auth
         }
         val engineStartMs = SystemClock.elapsedRealtime() - tEngine
         val engine = checkNotNull(activeEngine)
+        if (isHy2 && !plan.nativeHy2) VpnTiming.mark(opId, TimingStage.HY2_VIA_XRAY)
         val displayEngineName = if (isHy2 && !plan.nativeHy2) "Xray-core (Hy2)" else engine.name
         val socksPort = socksAuth.port
         activeConfigToRun = plan.config
@@ -601,7 +634,10 @@ class CoreVpnService : VpnService() {
         MirageStorage.saveActiveSocksAuth(applicationContext, socksAuth)
 
         val tTun = SystemClock.elapsedRealtime()
+        val previousTun = tunInterface
+        VpnTiming.mark(opId, TimingStage.TUN_ACQUIRING)
         val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, ::establishTunInterface)
+        VpnTiming.mark(opId, if (pfd === previousTun) TimingStage.TUN_REUSED else TimingStage.TUN_ESTABLISHED)
         val tunEstablishMs = SystemClock.elapsedRealtime() - tTun
         MirageLogger.i(
             applicationContext,
@@ -626,7 +662,9 @@ class CoreVpnService : VpnService() {
         hevSession = HevSession(File(cacheDir, "hev_tunnel.yml"), yaml)
 
         val tHev = SystemClock.elapsedRealtime()
+        VpnTiming.mark(opId, TimingStage.HEV_STARTING)
         startBridge()
+        VpnTiming.mark(opId, TimingStage.HEV_RUNNING)
         val hevStartMs = SystemClock.elapsedRealtime() - tHev
         check(nativeCall { engine.isRunning() }) { "Ядро остановилось при запуске HEV" }
         registerUnderlyingNetworkCallback()
@@ -655,6 +693,7 @@ class CoreVpnService : VpnService() {
                     operationId = opId,
                 ),
             )
+            VpnTiming.mark(opId, TimingStage.RUNNING_PUBLISHED)
             promoteToForeground("${profile.name} • MTU $effectiveMtu")
             startTrafficStatsLoop(profile.name)
             startSilentStallWatchdog()
@@ -750,11 +789,13 @@ class CoreVpnService : VpnService() {
                 }
             }
         }
+        VpnTiming.mark(id, if (engine === xrayEngine) TimingStage.XRAY_STARTING else TimingStage.HY2_STARTING)
         if (engine === xrayEngine) {
             nativeCall { engine.start(cfg, port).getOrThrow() }
         } else {
             engine.start(cfg, port).getOrThrow()
         }
+        VpnTiming.mark(id, TimingStage.CORE_START_RETURNED)
     }
 
     private suspend fun startBridge() {
@@ -1094,6 +1135,7 @@ class CoreVpnService : VpnService() {
             var stall = false
             var verify = outage.failure != null
             var revision = -1L
+            var socksSuccessRecorded = false
             while (isActive && commands.isCurrent(id)) {
                 if (wait == Long.MAX_VALUE) monitorWake.receive()
                 else if (wait > 0) withTimeoutOrNull(wait) { monitorWake.receive() }
@@ -1101,6 +1143,7 @@ class CoreVpnService : VpnService() {
                 val ticket = synchronized(networkLock) {
                     if (revision != recovery.revision) {
                         revision = recovery.revision
+                        socksSuccessRecorded = false
                         monitor.reset()
                         stall = false
                         stallSuspected = false
@@ -1114,6 +1157,7 @@ class CoreVpnService : VpnService() {
                 if (!settings.monitorEnabled || !settings.notifyLoss) commands.commit(id) { alerts.clear() }
                 if (ticket.local) {
                     if (repair(id, ticket, null)) {
+                        socksSuccessRecorded = false
                         monitor.reset()
                         verify = true
                         stall = false
@@ -1144,6 +1188,7 @@ class CoreVpnService : VpnService() {
                 }
 
                 val started = SystemClock.elapsedRealtime()
+                val probeStartedNs = VpnTiming.now()
                 val task = async(start = CoroutineStart.LAZY) { probeTunnel(id) }
                 synchronized(networkLock) {
                     if (recovery.valid(ticket)) activeProbe = task else task.cancel()
@@ -1157,6 +1202,7 @@ class CoreVpnService : VpnService() {
                 } finally {
                     synchronized(networkLock) { if (activeProbe === task) activeProbe = null }
                 }
+                val probeFinishedNs = VpnTiming.now()
                 ensureActive()
                 val interval = settings.checkIntervalSec * 1000L
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
@@ -1180,6 +1226,20 @@ class CoreVpnService : VpnService() {
                     val result = monitor.sample(revision, recovery.revision, ticket.ready, verdict) ?: return@synchronized
                     commands.commit(id) {
                         if (currentState != VpnConnectionState.RUNNING) return@commit
+                        if (verdict != ProbeVerdict.SUCCESS || !socksSuccessRecorded) {
+                            VpnTiming.mark(id, TimingStage.PROBE_STARTED, revision, probeStartedNs)
+                            val stage = when (verdict) {
+                                ProbeVerdict.SUCCESS -> TimingStage.SOCKS_RESPONSE
+                                ProbeVerdict.LOCAL -> TimingStage.PROBE_LOCAL_ERROR
+                                ProbeVerdict.TRANSPORT -> TimingStage.PROBE_TRANSPORT_ERROR
+                                ProbeVerdict.TARGET -> TimingStage.PROBE_TARGET_ERROR
+                            }
+                            VpnTiming.mark(id, stage, revision, probeFinishedNs)
+                            socksSuccessRecorded = verdict == ProbeVerdict.SUCCESS
+                        }
+                        if (result == ConnectionHealth.PATH_UNAVAILABLE) {
+                            VpnTiming.mark(id, TimingStage.PATH_FAILURE_CONFIRMED, revision)
+                        }
                         fault = RecoveryCoordinator.transportFault(ticket, verdict,
                             stall && !initial.autoFailoverEnabled, result == ConnectionHealth.PATH_UNAVAILABLE)
                         if (fault != null) return@commit
@@ -1235,14 +1295,18 @@ class CoreVpnService : VpnService() {
                 }
                 failover?.let { decision ->
                     // Admission cancels this monitor. The switching job has its own lifecycle.
+                    val queuedNs = VpnTiming.now()
                     attempted = serviceScope.async {
-                        startRequestedProfile(id, null, emptySet(), automatic = true, failover = decision)
+                        startRequestedProfile(
+                            id, null, emptySet(), automatic = true, failover = decision, queuedNs = queuedNs,
+                        )
                     }.await()
                 }
                 if (fault != null) {
                     stall = false
                     verify = true
                     if (repair(id, ticket, fault)) {
+                        socksSuccessRecorded = false
                         monitor.reset()
                         wait = POST_RELOAD_VERIFY_DELAY_MS
                     } else wait = 3_000
@@ -1336,6 +1400,11 @@ class CoreVpnService : VpnService() {
                 val link = selected.takeIf { usable || c == null }
                 val validated = usable && c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
                 if (recovery.update(PhysicalLink(link?.toString(), transport, validated, picked?.value?.signature))) {
+                    VpnTiming.mark(
+                        currentSnapshot.operationId,
+                        if (recovery.link.ready) TimingStage.NETWORK_VALIDATED else TimingStage.NETWORK_UNVALIDATED,
+                        recovery.revision,
+                    )
                     networkReady.value = recovery.link.ready
                     activeProbe?.cancel()
                     monitorWake.trySend(Unit)
@@ -1408,6 +1477,14 @@ class CoreVpnService : VpnService() {
                     }
                 }) return@withLock false
             }
+            val timingStage = when (action) {
+                Repair.BRIDGE -> TimingStage.BRIDGE_REPAIR
+                Repair.ENGINE -> TimingStage.ENGINE_REPAIR
+                Repair.PROFILE -> TimingStage.PROFILE_REPAIR
+                Repair.HOLD, Repair.WAIT -> TimingStage.HOLD_TUN
+                Repair.KEEP -> TimingStage.REPAIR_SKIPPED
+            }
+            VpnTiming.mark(id, timingStage, ticket.revision)
             when (action) {
                 Repair.KEEP -> {
                     reportRecovery(ticket, cause, action, "LIMIT", started)
@@ -1441,20 +1518,25 @@ class CoreVpnService : VpnService() {
                         ensureReady(id)
                         startEngine(engine, checkNotNull(activeConfigToRun), activeSocksPort, id)
                         waitForSocksPort(checkNotNull(activeSocksAuth), engine, timeoutMs = 3_000L)
+                        VpnTiming.mark(id, TimingStage.SOCKS_AUTHENTICATED, ticket.revision)
                     }
                     coroutineContext.ensureActive()
+                    VpnTiming.mark(id, TimingStage.HEV_STARTING, ticket.revision)
                     startBridge()
+                    VpnTiming.mark(id, TimingStage.HEV_RUNNING, ticket.revision)
                     check(nativeCall { engine.isRunning() })
                 }
                 commands.commit(id) {
                     publishState(previous.copy(health = ConnectionHealth.CHECKING))
                 }
+                VpnTiming.mark(id, TimingStage.REPAIR_LOCAL_READY, ticket.revision)
                 reportRecovery(ticket, cause, action, "LOCAL_READY", started)
                 true
             } catch (e: CancellationException) {
                 // A manual successor owns rollback, under the same mutex.
                 throw e
             } catch (_: Throwable) {
+                VpnTiming.mark(id, TimingStage.REPAIR_FAILED, ticket.revision)
                 reportRecovery(ticket, cause, action, "FAILED", started)
                 commands.commit(id) {
                     if (recovery.link.ready && budget.claimFull()) {
