@@ -1,11 +1,13 @@
 package com.mirage.vpn.core
 
 import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.vpn.TunnelCommands
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -65,8 +67,13 @@ class ActiveProbeTest {
     @Test fun secondaryCanSucceedWhilePrimaryIsPendingAndCancelsIt() = runBlocking {
         val primaryStarted = CompletableDeferred<Unit>()
         val primaryClosed = CompletableDeferred<Unit>()
+        val calls = mutableListOf<String>()
+        val events = mutableListOf<Pair<ProbeDestination, ProbeAttemptEvent>>()
         val response = withTimeout(3_000) {
-            LatencyTester.probeEndpoints(secondaryDelayMs = 50) { url ->
+            LatencyTester.probeEndpoints(secondaryDelayMs = 50, onAttempt = { target, event ->
+                events.add(target to event)
+            }) { url ->
+                calls.add(url)
                 if (url == LatencyTester.TEST_URL) {
                     try {
                         primaryStarted.complete(Unit)
@@ -81,7 +88,91 @@ class ActiveProbeTest {
             }
         }
         assertEquals(25L, response.result.getOrThrow())
+        assertEquals(ProbeDestination.SECONDARY, response.destination)
+        assertEquals(2, calls.size)
+        assertEquals(1, calls.count { it == LatencyTester.TEST_URL })
+        assertEquals(listOf(
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.SUCCESS,
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.CANCELLED,
+        ), events)
         assertTrue(primaryClosed.isCompleted)
+    }
+
+    @Test fun twoTransportTimeoutsReturnOneSecondaryFailure() = runBlocking {
+        val primaryError = SocketTimeoutException()
+        val secondaryError = SocketTimeoutException()
+        val events = mutableListOf<Pair<ProbeDestination, ProbeAttemptEvent>>()
+        val calls = mutableListOf<ProbeDestination>()
+        val result = withTimeout(2_000) {
+            LatencyTester.probeEndpoints(secondaryDelayMs = 60_000, onAttempt = { target, event ->
+                events.add(target to event)
+            }) { url ->
+                val primary = url == LatencyTester.TEST_URL
+                calls.add(if (primary) ProbeDestination.PRIMARY else ProbeDestination.SECONDARY)
+                ActiveProbe.failure(ProbeStage.CONNECT, if (primary) primaryError else secondaryError)
+            }
+        }
+        assertEquals(ProbeVerdict.TRANSPORT, result.verdict)
+        assertEquals(ProbeDestination.SECONDARY, result.destination)
+        assertSame(secondaryError, result.result.exceptionOrNull())
+        assertEquals(listOf(ProbeDestination.PRIMARY, ProbeDestination.SECONDARY), calls)
+        assertEquals(listOf(
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.TIMEOUT,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.TIMEOUT,
+        ), events)
+    }
+
+    @Test fun acceptedStopCancelsBothAttemptsWithoutPublishingOrRetrying() = runBlocking {
+        withTimeout(3_000) {
+            val monitorScope = this
+            val commands = TunnelCommands(this)
+            val monitorJob = CompletableDeferred<kotlinx.coroutines.Job>()
+            val bothStarted = CompletableDeferred<Unit>()
+            val calls = mutableListOf<ProbeDestination>()
+            val events = mutableListOf<Pair<ProbeDestination, ProbeAttemptEvent>>()
+            val cancelled = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            var publications = 0
+            assertTrue(commands.submit { id ->
+                monitorJob.complete(monitorScope.launch {
+                    try {
+                        LatencyTester.probeEndpoints(secondaryDelayMs = 0, onAttempt = { target, event ->
+                            events.add(target to event)
+                        }) { url ->
+                            calls.add(if (url == LatencyTester.TEST_URL) ProbeDestination.PRIMARY else ProbeDestination.SECONDARY)
+                            if (calls.size == 2) bothStarted.complete(Unit)
+                            awaitCancellation()
+                        }
+                        commands.commit(id) { publications++ }
+                    } catch (e: CancellationException) {
+                        cancelled.complete(Unit)
+                        throw e
+                    }
+                })
+            })
+            val monitor = monitorJob.await()
+            bothStarted.await()
+            assertTrue(commands.submit(onAccepted = { monitor.cancel() }) { stopped.complete(Unit) })
+            stopped.await()
+            monitor.join()
+            assertTrue(monitor.isCancelled)
+            assertTrue(cancelled.isCompleted)
+            assertEquals(0, publications)
+            assertEquals(listOf(ProbeDestination.PRIMARY, ProbeDestination.SECONDARY), calls)
+            assertEquals(listOf(
+                ProbeDestination.PRIMARY to ProbeAttemptEvent.STARTED,
+                ProbeDestination.SECONDARY to ProbeAttemptEvent.STARTED,
+            ), events.take(2))
+            assertEquals(4, events.size)
+            assertEquals(setOf(
+                ProbeDestination.PRIMARY to ProbeAttemptEvent.CANCELLED,
+                ProbeDestination.SECONDARY to ProbeAttemptEvent.CANCELLED,
+            ), events.drop(2).toSet())
+        }
     }
 
     @Test fun secondaryFailureWaitsForPrimaryInsteadOfReportingTransportFailureEarly() = runBlocking {

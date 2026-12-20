@@ -58,11 +58,15 @@ object LatencyTester {
         probeActive(auth?.takeIf { it.port == socksPort }, timeoutMs).result
     }
 
-    internal suspend fun probeActive(creds: SocksCredentials?, timeoutMs: Int): ActiveProbe {
+    internal suspend fun probeActive(
+        creds: SocksCredentials?,
+        timeoutMs: Int,
+        onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
+    ): ActiveProbe {
         if (creds == null || creds.port !in 1..65535 || creds.username.isBlank() || creds.password.isBlank()) {
             return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Нет данных активной сессии SOCKS5"))
         }
-        return probeEndpoints { url ->
+        return probeEndpoints(onAttempt = onAttempt) { url ->
             val stage = AtomicReference(ProbeStage.LOCAL)
             try {
                 // A socket read timeout restarts on every read. Also bound the whole attempt.
@@ -92,14 +96,27 @@ object LatencyTester {
 
     internal suspend fun probeEndpoints(
         secondaryDelayMs: Long = SECONDARY_DELAY_MS,
+        onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
         probe: suspend (String) -> ActiveProbe,
     ): ActiveProbe = coroutineScope {
+        suspend fun attempt(destination: ProbeDestination, url: String): ActiveProbe {
+            onAttempt?.invoke(destination, ProbeAttemptEvent.STARTED)
+            val result = try {
+                probe(url).copy(destination = destination)
+            } catch (e: CancellationException) {
+                onAttempt?.invoke(destination, ProbeAttemptEvent.CANCELLED)
+                throw e
+            }
+            if (onAttempt != null) onAttempt(destination, result.attemptEvent())
+            return result
+        }
+
         val startSecondary = CompletableDeferred<Unit>()
-        val primary = async { probe(TEST_URL).copy(destination = ProbeDestination.PRIMARY) }
+        val primary = async { attempt(ProbeDestination.PRIMARY, TEST_URL) }
         val secondary = async {
             // A quick remote failure needs no head start before trying the other target.
             withTimeoutOrNull(secondaryDelayMs) { startSecondary.await() }
-            probe(SECONDARY_TEST_URL).copy(destination = ProbeDestination.SECONDARY)
+            attempt(ProbeDestination.SECONDARY, SECONDARY_TEST_URL)
         }
         try {
             select {

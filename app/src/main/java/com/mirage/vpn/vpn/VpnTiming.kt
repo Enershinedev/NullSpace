@@ -3,6 +3,8 @@ package com.mirage.vpn.vpn
 import android.os.SystemClock
 import android.util.Log
 import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.core.ProbeAttemptEvent
+import com.mirage.vpn.core.ProbeDestination
 
 internal enum class TimingStage {
     COMMAND_SENT, COMMAND_RECEIVED, START_QUEUED, TUNNEL_LOCKED, POLICY_READY,
@@ -12,6 +14,11 @@ internal enum class TimingStage {
     START_CANCELLED, START_FAILED,
     NETWORK_VALIDATED, NETWORK_UNVALIDATED, LOCAL_FAULT,
     PROBE_STARTED, SOCKS_RESPONSE, PROBE_LOCAL_ERROR, PROBE_TRANSPORT_ERROR, PROBE_TARGET_ERROR,
+    PROBE_PRIMARY_STARTED, PROBE_PRIMARY_SUCCESS, PROBE_PRIMARY_TIMEOUT,
+    PROBE_PRIMARY_LOCAL, PROBE_PRIMARY_TRANSPORT, PROBE_PRIMARY_TARGET, PROBE_PRIMARY_CANCELLED,
+    PROBE_SECONDARY_STARTED, PROBE_SECONDARY_SUCCESS, PROBE_SECONDARY_TIMEOUT,
+    PROBE_SECONDARY_LOCAL, PROBE_SECONDARY_TRANSPORT, PROBE_SECONDARY_TARGET, PROBE_SECONDARY_CANCELLED,
+    PROBE_RESULT_PRIMARY, PROBE_RESULT_SECONDARY, PROBE_RESULT_LOCAL, PROBE_ROUND_CANCELLED,
     PATH_FAILURE_CONFIRMED, BRIDGE_REPAIR, ENGINE_REPAIR, PROFILE_REPAIR, HOLD_TUN,
     REPAIR_SKIPPED, REPAIR_LOCAL_READY, REPAIR_FAILED,
 }
@@ -26,9 +33,31 @@ internal object VpnTiming {
         revision: Long = -1,
         atNs: Long = now(),
         previousOp: Long? = null,
+        roundId: Long? = null,
     ) {
         if (!BuildConfig.DEBUG) return
         val parent = previousOp?.let { " previousOp=$it" }.orEmpty()
-        Log.d("NullSpaceTiming", "stage=${stage.name} op=$operationId revision=$revision atNs=$atNs$parent")
+        val round = roundId?.let { " roundId=$it" }.orEmpty()
+        Log.d("NullSpaceTiming", "stage=${stage.name} op=$operationId revision=$revision atNs=$atNs$parent$round")
+    }
+
+    fun markProbeAttempt(
+        operationId: Long,
+        revision: Long,
+        roundId: Long,
+        destination: ProbeDestination,
+        event: ProbeAttemptEvent,
+    ) {
+        val primary = destination == ProbeDestination.PRIMARY
+        val stage = when (event) {
+            ProbeAttemptEvent.STARTED -> if (primary) TimingStage.PROBE_PRIMARY_STARTED else TimingStage.PROBE_SECONDARY_STARTED
+            ProbeAttemptEvent.SUCCESS -> if (primary) TimingStage.PROBE_PRIMARY_SUCCESS else TimingStage.PROBE_SECONDARY_SUCCESS
+            ProbeAttemptEvent.TIMEOUT -> if (primary) TimingStage.PROBE_PRIMARY_TIMEOUT else TimingStage.PROBE_SECONDARY_TIMEOUT
+            ProbeAttemptEvent.LOCAL -> if (primary) TimingStage.PROBE_PRIMARY_LOCAL else TimingStage.PROBE_SECONDARY_LOCAL
+            ProbeAttemptEvent.TRANSPORT -> if (primary) TimingStage.PROBE_PRIMARY_TRANSPORT else TimingStage.PROBE_SECONDARY_TRANSPORT
+            ProbeAttemptEvent.TARGET -> if (primary) TimingStage.PROBE_PRIMARY_TARGET else TimingStage.PROBE_SECONDARY_TARGET
+            ProbeAttemptEvent.CANCELLED -> if (primary) TimingStage.PROBE_PRIMARY_CANCELLED else TimingStage.PROBE_SECONDARY_CANCELLED
+        }
+        mark(operationId, stage, revision, roundId = roundId)
     }
 }

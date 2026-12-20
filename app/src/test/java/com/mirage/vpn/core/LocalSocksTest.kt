@@ -71,18 +71,42 @@ class LocalSocksTest {
 
     @Test fun fastPrimaryFailureStartsIndependentEndpointAndFastSuccessSkipsIt() = runBlocking {
         val calls = mutableListOf<String>()
+        val events = mutableListOf<Pair<ProbeDestination, ProbeAttemptEvent>>()
         val ms = withTimeout(2_000) {
-            LatencyTester.probeEndpoints(secondaryDelayMs = 60_000) {
+            LatencyTester.probeEndpoints(secondaryDelayMs = 60_000, onAttempt = { target, event ->
+                events.add(target to event)
+            }) {
                 calls.add(it)
-                if (calls.size == 1) ActiveProbe.failure(ProbeStage.CONNECT, IOException())
-                else ActiveProbe.success(12L)
+                if (it == LatencyTester.TEST_URL) {
+                    ActiveProbe.failure(ProbeStage.CONNECT, java.net.SocketTimeoutException())
+                } else ActiveProbe.success(35L)
             }
         }
-        assertEquals(12L, ms.result.getOrThrow())
+        assertEquals(35L, ms.result.getOrThrow())
+        assertEquals(ProbeDestination.SECONDARY, ms.destination)
+        assertEquals(2, calls.size)
         assertEquals(2, calls.map { java.net.URI(it).host }.distinct().size)
+        assertEquals(listOf(
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.TIMEOUT,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.SECONDARY to ProbeAttemptEvent.SUCCESS,
+        ), events)
         calls.clear()
-        LatencyTester.probeEndpoints { calls.add(it); ActiveProbe.success(1L) }
-        assertEquals(1, calls.size)
+        events.clear()
+        val primary = LatencyTester.probeEndpoints(onAttempt = { target, event ->
+            events.add(target to event)
+        }) {
+            calls.add(it)
+            ActiveProbe.success(20L)
+        }
+        assertEquals(20L, primary.result.getOrThrow())
+        assertEquals(ProbeDestination.PRIMARY, primary.destination)
+        assertEquals(listOf(LatencyTester.TEST_URL), calls)
+        assertEquals(listOf(
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.STARTED,
+            ProbeDestination.PRIMARY to ProbeAttemptEvent.SUCCESS,
+        ), events)
     }
 
     @Test fun probeAndVpnCachesAreIsolatedAndRecentFilesRetained() {

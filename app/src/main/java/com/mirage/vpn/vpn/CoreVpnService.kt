@@ -36,7 +36,10 @@ import com.mirage.vpn.core.awaitAuthenticatedSocks
 import com.mirage.vpn.core.planEngine
 import com.mirage.vpn.core.isXrayConfigFailure
 import com.mirage.vpn.core.withSocksPort
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.ProbeAttemptEvent
+import com.mirage.vpn.core.ProbeDestination
 import com.mirage.vpn.core.ProbeStage
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.core.LatencyTester
@@ -1066,7 +1069,10 @@ class CoreVpnService : VpnService() {
         return RecoveryCoordinator.diagnose(tunOk, engineOk, engine === hysteriaEngine, hevOk, socksOk)
     }
 
-    private suspend fun probeTunnel(id: Long): ActiveProbe {
+    private suspend fun probeTunnel(
+        id: Long,
+        onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)?,
+    ): ActiveProbe {
         // A successful HTTP exchange bypasses HEV. Verify local resources independently.
         val auth = stateMutex.withLock {
             if (!commands.isCurrent(id)) throw CancellationException()
@@ -1082,7 +1088,7 @@ class CoreVpnService : VpnService() {
             if (!alive) return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
             activeSocksAuth
         }
-        return LatencyTester.probeActive(auth, POST_RELOAD_VERIFY_TIMEOUT_MS)
+        return LatencyTester.probeActive(auth, POST_RELOAD_VERIFY_TIMEOUT_MS, onAttempt)
     }
 
     // One consumer owns diagnosis and repair. Only a cancellable probe (never a teardown)
@@ -1104,6 +1110,7 @@ class CoreVpnService : VpnService() {
             var verify = outage.failure != null
             var revision = -1L
             var socksSuccessRecorded = false
+            var roundSequence = 0L
             var lastVerifiedProbeStart: Long? = null
             var lastAdaptive = initial.adaptiveMonitoring
             var lastInterval = initial.checkIntervalSec
@@ -1202,9 +1209,21 @@ class CoreVpnService : VpnService() {
                     }
                 }
                 lastVerifiedProbeStart = null
+                val roundId = ++roundSequence
                 val task = async(start = CoroutineStart.LAZY) {
-                    VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision)
-                    probeTunnel(id)
+                    VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision, roundId = roundId)
+                    val onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? =
+                        if (BuildConfig.DEBUG) {
+                            { destination, event ->
+                                VpnTiming.markProbeAttempt(id, ticket.revision, roundId, destination, event)
+                            }
+                        } else null
+                    try {
+                        probeTunnel(id, onAttempt)
+                    } catch (e: CancellationException) {
+                        VpnTiming.mark(id, TimingStage.PROBE_ROUND_CANCELLED, ticket.revision, roundId = roundId)
+                        throw e
+                    }
                 }
                 synchronized(networkLock) {
                     if (recovery.valid(ticket)) activeProbe = task else task.cancel()
@@ -1242,6 +1261,12 @@ class CoreVpnService : VpnService() {
                     val result = monitor.sample(revision, recovery.revision, ticket.ready, verdict) ?: return@synchronized
                     commands.commit(id) {
                         if (currentState != VpnConnectionState.RUNNING) return@commit
+                        val resultStage = when (probe.destination) {
+                            ProbeDestination.PRIMARY -> TimingStage.PROBE_RESULT_PRIMARY
+                            ProbeDestination.SECONDARY -> TimingStage.PROBE_RESULT_SECONDARY
+                            null -> TimingStage.PROBE_RESULT_LOCAL
+                        }
+                        VpnTiming.mark(id, resultStage, revision, probeFinishedNs, roundId = roundId)
                         if (verdict != ProbeVerdict.SUCCESS || !socksSuccessRecorded) {
                             val stage = when (verdict) {
                                 ProbeVerdict.SUCCESS -> TimingStage.SOCKS_RESPONSE
@@ -1249,7 +1274,7 @@ class CoreVpnService : VpnService() {
                                 ProbeVerdict.TRANSPORT -> TimingStage.PROBE_TRANSPORT_ERROR
                                 ProbeVerdict.TARGET -> TimingStage.PROBE_TARGET_ERROR
                             }
-                            VpnTiming.mark(id, stage, revision, probeFinishedNs)
+                            VpnTiming.mark(id, stage, revision, probeFinishedNs, roundId = roundId)
                             socksSuccessRecorded = verdict == ProbeVerdict.SUCCESS
                         }
                         if (result == ConnectionHealth.PATH_UNAVAILABLE) {
