@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth.*
 import com.mirage.vpn.data.PingStatus
@@ -11,7 +12,35 @@ import org.junit.Test
 class ConnectionMonitorTest {
     private val monitor = ConnectionMonitor()
     private fun sample(validated: Boolean = true, ok: Boolean = false, revision: Long = 1) =
-        monitor.sample(revision, revision, validated, ok)
+        monitor.sample(revision, revision, validated, if (ok) ProbeVerdict.SUCCESS else ProbeVerdict.TRANSPORT)
+
+    @Test fun localAndTargetFailuresCannotTriggerFailoverOrConfirmTransportLoss() {
+        assertEquals(CHECKING, sample())
+        for ((cause, state) in listOf(
+            ProbeVerdict.LOCAL to LOCAL_ERROR, ProbeVerdict.TARGET to PROBE_ERROR,
+        )) {
+            assertEquals(CHECKING, monitor.sample(1, 1, true, cause))
+            assertEquals(state, monitor.sample(1, 1, true, cause))
+            assertEquals(CHECKING, sample())
+        }
+        assertEquals(PATH_UNAVAILABLE, sample())
+        assertEquals(HEALTHY, sample(ok = true))
+    }
+
+    @Test fun localRepairAndAmbiguousFailoverAreBoundedUntilConfirmedSuccess() {
+        val outage = Outage()
+        outage.confirm(LOCAL_ERROR)
+        assertTrue(outage.claimLocalRepair())
+        assertFalse(outage.claimLocalRepair())
+        outage.confirm(PATH_UNAVAILABLE)
+        assertTrue(outage.canTryAlternative())
+        outage.switched(setOf("primary"))
+        assertFalse(outage.canTryAlternative())
+        assertFalse(outage.claimLocalRepair())
+        outage.recovered()
+        assertTrue(outage.canTryAlternative())
+        assertTrue(outage.claimLocalRepair())
+    }
 
     @Test fun defaultsAreIndependentOfFailover() {
         val settings = AppSettings()
@@ -24,7 +53,7 @@ class ConnectionMonitorTest {
         assertEquals(CHECKING, sample())
         assertEquals(HEALTHY, sample(ok = true))
         assertEquals(CHECKING, sample())
-        assertEquals(SERVER_DOWN, sample())
+        assertEquals(PATH_UNAVAILABLE, sample())
     }
 
     @Test fun offlineIsNotAServerFailureAndUnvalidatedNetworkCanWork() {
@@ -38,7 +67,7 @@ class ConnectionMonitorTest {
     @Test fun roamingAndStaleResultsResetConfirmation() {
         assertEquals(CHECKING, sample())
         assertEquals(CHECKING, sample(revision = 2))
-        assertNull(monitor.sample(2, 3, true, false))
+        assertNull(monitor.sample(2, 3, true, ProbeVerdict.TRANSPORT))
         assertEquals(CHECKING, sample(revision = 3))
         monitor.reset()
         assertEquals(CHECKING, sample(revision = 3))

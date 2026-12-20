@@ -11,16 +11,17 @@ internal data class EnginePlan(
     val nativeHy2: Boolean,
     val fallbackReason: String? = null,
 ) {
-    fun notice(settings: AppSettings): String {
+    fun notice(): String {
         if (!nativeHy2) return ""
         return buildString {
             if (fallbackReason != null) append("Переход на нативную Hysteria 2. ")
             append("DNS приложений задаёт Android. Имя сервера разрешает системная сеть. ")
             append("Перехват DNS в Xray недоступен.")
-            if (settings.bypassRu) append(" Обход RU отключён.")
         }
     }
 }
+
+internal class ProfileConfigException(message: String?, cause: Throwable? = null) : Exception(message, cause)
 
 // Use the same outbound selection and testXray validation for URL tests and VPN.
 // A null credential means pingBatch, which only reads the outbounds.
@@ -34,17 +35,23 @@ internal suspend fun planEngine(
     val raw = profile.configJson
     if (hy2) {
         val fields = Hysteria2ConfigHelper.validate(raw)
-        require(fields.ok) { fields.message }
+        if (!fields.ok) throw ProfileConfigException(fields.message)
         if (!settings.hy2ViaXray) return EnginePlan(raw, true)
     }
     val source = if (hy2) Hysteria2XrayConverter.toXrayOutboundConfig(raw).getOrElse {
         return EnginePlan(raw, true, it.message ?: "Ошибка конвертации Hy2")
     } else raw
-    val config = XrayConfigSanitizer.sanitize(source, auth?.port, settings, auth)
+    val config = try {
+        XrayConfigSanitizer.sanitize(source, auth?.port, settings, auth)
+    } catch (e: org.json.JSONException) {
+        throw ProfileConfigException(e.message, e)
+    } catch (e: IllegalArgumentException) {
+        throw ProfileConfigException(e.message, e)
+    }
     val validation = validate(config)
     if (validation.ok) return EnginePlan(config, false)
     if (hy2) return EnginePlan(raw, true, validation.message)
-    error("Ошибка конфига Xray: ${validation.message}")
+    throw ProfileConfigException("Ошибка конфига Xray: ${validation.message}")
 }
 
 // runXray reconstructs the instance. Only explicit configuration diagnostics

@@ -13,6 +13,7 @@ class ConnectionLabelTest {
         for (health in ConnectionHealth.entries) {
             val label = up.copy(health = health).labelAt(101)
             val tone = when (health) {
+                ConnectionHealth.LOCAL_ERROR, ConnectionHealth.PATH_UNAVAILABLE, ConnectionHealth.PROBE_ERROR,
                 ConnectionHealth.OFFLINE, ConnectionHealth.EXHAUSTED, ConnectionHealth.SERVER_DOWN -> Tone.FAILURE
                 ConnectionHealth.CHECKING, ConnectionHealth.SWITCHING, ConnectionHealth.RECONNECTING -> Tone.WAIT
                 ConnectionHealth.HEALTHY, ConnectionHealth.RESTORED -> Tone.CONNECTED

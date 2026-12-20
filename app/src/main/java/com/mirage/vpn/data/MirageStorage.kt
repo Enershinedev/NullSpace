@@ -107,6 +107,11 @@ object MirageStorage {
         if (!file.exists()) return AppSettings()
         return runCatching {
             val json = JSONObject(file.readText(Charsets.UTF_8))
+            // Drop the retired routing flag without rewriting unrelated settings.
+            if (json.has("bypassRu")) {
+                json.remove("bypassRu")
+                writeAtomic(file, json.toString())
+            }
             val excluded = buildSet {
                 val arr = json.optJSONArray("excludedApps")
                 if (arr != null) {
@@ -148,7 +153,6 @@ object MirageStorage {
                 dnsCustomSet = effectiveCustomDns,
                 ipv6Enabled = json.optBoolean("ipv6Enabled", false),
                 bypassLan = json.optBoolean("bypassLan", true),
-                bypassRu = json.optBoolean("bypassRu", false),
                 hy2ViaXray = json.optBoolean("hy2ViaXray", true),
                 excludedApps = excluded,
                 splitTunnelMode = splitMode,
@@ -211,7 +215,6 @@ object MirageStorage {
             .put("dnsCustomSet", clamped.dnsCustomSet)
             .put("ipv6Enabled", clamped.ipv6Enabled)
             .put("bypassLan", clamped.bypassLan)
-            .put("bypassRu", clamped.bypassRu)
             .put("hy2ViaXray", clamped.hy2ViaXray)
             .put("excludedApps", JSONArray(clamped.excludedApps.toList()))
             .put("splitTunnelMode", clamped.splitTunnelMode.name)
@@ -479,14 +482,12 @@ object MirageStorage {
         writeAtomic(subscriptionFile(context), json.toString())
     }
 
-    fun readVpnState(context: Context): VpnStatusSnapshot = withFileLock(context, "vpn_state") {
+    fun readVpnState(context: Context, strict: Boolean = false): VpnStatusSnapshot = withFileLock(context, "vpn_state") {
         val file = vpnStateFile(context)
         if (!file.exists()) return@withFileLock VpnStatusSnapshot()
         runCatching {
             val json = JSONObject(file.readText(Charsets.UTF_8))
-            val state = runCatching {
-                VpnConnectionState.valueOf(json.optString("state", "STOPPED"))
-            }.getOrDefault(VpnConnectionState.STOPPED)
+            val state = VpnConnectionState.valueOf(json.getString("state"))
             VpnStatusSnapshot(
                 state = state,
                 profileId = json.optString("profileId", "").ifBlank { null },
@@ -508,7 +509,7 @@ object MirageStorage {
             )
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения vpn_state.json", throwable = err)
-        }.getOrDefault(VpnStatusSnapshot())
+        }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }
     }
 
     fun saveVpnState(context: Context, snapshot: VpnStatusSnapshot) = withFileLock(context, "vpn_state") {

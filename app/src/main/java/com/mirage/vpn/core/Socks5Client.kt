@@ -82,7 +82,7 @@ object Socks5Client {
         }
     }
 
-    fun openTunnel(
+    internal fun openTunnel(
         proxyHost: String = "127.0.0.1",
         creds: SocksCredentials,
         targetHost: String,
@@ -90,12 +90,15 @@ object Socks5Client {
         connectTimeoutMs: Int = 5_000,
         readTimeoutMs: Int = 15_000,
         onSocket: (Socket) -> Unit = {},
+        onStage: (ProbeStage) -> Unit = {},
     ): Socket {
         require(targetPort in 1..65535) { "Некорректный порт назначения: $targetPort" }
         val sock = Socket()
         try {
+            onStage(ProbeStage.LOCAL)
             onSocket(sock)
             authenticate(sock, proxyHost, creds, connectTimeoutMs, readTimeoutMs)
+            onStage(ProbeStage.CONNECT)
             val out = sock.getOutputStream()
             val input = DataInputStream(sock.getInputStream())
             val cleanHost = targetHost.removePrefix("[").removeSuffix("]")
@@ -149,13 +152,14 @@ object Socks5Client {
         }
     }
 
-    fun httpGet(
+    internal fun httpGet(
         rawUrl: String,
         creds: SocksCredentials,
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Int = 15_000,
         maxBodyBytes: Int = 8 * 1024 * 1024,
         onSocket: (Socket) -> Unit = {},
+        onStage: (ProbeStage) -> Unit = {},
     ): SocksHttpResponse {
         var currentUrl = rawUrl
         for (redirectIdx in 0..MAX_REDIRECTS) {
@@ -187,11 +191,13 @@ object Socks5Client {
                 connectTimeoutMs = timeoutMs,
                 readTimeoutMs = timeoutMs,
                 onSocket = onSocket,
+                onStage = onStage,
             )
 
             var activeSock: Socket = rawSock
             try {
                 if (protocol == "https") {
+                    onStage(ProbeStage.TLS)
                     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                     val sslSock = factory.createSocket(rawSock, host, port, true) as SSLSocket
                     activeSock = sslSock
@@ -210,6 +216,7 @@ object Socks5Client {
                     }
                 }
 
+                onStage(ProbeStage.HTTP)
                 val reqBuilder = StringBuilder()
                 reqBuilder.append("GET ").append(pathAndQuery).append(" HTTP/1.1\r\n")
                 reqBuilder.append("Host: ").append(hostHeader).append("\r\n")

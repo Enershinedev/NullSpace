@@ -1,0 +1,53 @@
+package com.mirage.vpn.parser
+
+import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.data.VpnConnectionState.*
+import com.mirage.vpn.data.VpnStatusSnapshot
+import org.junit.Assert.*
+import org.junit.Test
+
+class SubscriptionRouteTest {
+    private val auth = SocksCredentials(12345, "user", "test")
+    private val active = VpnStatusSnapshot(state = RUNNING, servicePid = 7, socksPort = auth.port)
+
+    @Test fun directOnlyWhenStoppedAndNoStartPending() {
+        val route = SubscriptionRoute()
+        assertEquals("direct", route.fetch(VpnStatusSnapshot(), null, null, false, { "direct" }, { "proxy" }))
+        for (state in listOf(STARTING, STOPPING, STOPPED)) {
+            assertThrows(IllegalStateException::class.java) {
+                route.fetch(VpnStatusSnapshot(state = state), null, null, state == STOPPED,
+                    { fail("unexpected direct request") }, { fail("stale proxy") })
+            }
+        }
+    }
+
+    @Test fun blockedDeadOrMismatchedSessionDefersWithoutNetwork() {
+        for ((snapshot, pid, creds) in listOf(
+            Triple(active.copy(socksPort = 0), 7, auth),
+            Triple(active, null, auth), Triple(active, 8, auth),
+            Triple(active, 7, null), Triple(active, 7, auth.copy(port = 9876)),
+            Triple(active, 7, auth.copy(password = "")),
+        )) {
+            assertThrows(IllegalStateException::class.java) {
+                SubscriptionRoute().fetch(snapshot, pid, creds, false,
+                    { fail("unexpected direct request") }, { fail("stale proxy") })
+            }
+        }
+    }
+
+    @Test fun socksFailureAndUserAgentRetryCannotFallBackToDirect() {
+        val route = SubscriptionRoute()
+        var attempts = 0
+        assertThrows(java.io.IOException::class.java) {
+            route.fetch(active, 7, auth, false, { fail("direct") }) {
+                assertSame(auth, it)
+                attempts++
+                throw java.io.IOException()
+            }
+        }
+        assertEquals(1, attempts)
+        assertThrows(IllegalStateException::class.java) {
+            route.fetch(VpnStatusSnapshot(), null, null, false, { fail("direct retry") }, { fail("proxy") })
+        }
+    }
+}

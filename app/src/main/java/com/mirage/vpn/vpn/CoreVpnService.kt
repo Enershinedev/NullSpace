@@ -29,11 +29,15 @@ import com.mirage.vpn.core.HevSession
 import com.mirage.vpn.core.HevTunnelBridge
 import com.mirage.vpn.core.Hysteria2Engine
 import com.mirage.vpn.core.EnginePlan
+import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.cleanupLegacyHy2Files
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.core.planEngine
 import com.mirage.vpn.core.isXrayConfigFailure
 import com.mirage.vpn.core.withSocksPort
+import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.ProbeStage
+import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.core.LatencyTester
 import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.XrayCoreEngine
@@ -70,6 +74,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 class CoreVpnService : VpnService() {
@@ -310,7 +315,7 @@ class CoreVpnService : VpnService() {
         MirageLogger.d(applicationContext, TAG, "onStartCommand", mapOf("action" to action, "startId" to startId, "state" to currentState.name))
         val commandId = intent?.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L) ?: 0L
         when (intent?.action) {
-            VpnIpc.ACTION_STOP -> requestStop("ACTION_STOP", startId = startId, commandId = commandId)
+            VpnIpc.ACTION_STOP -> requestStop("ACTION_STOP", startId = startId, commandId = commandId.takeIf { it != 0L })
             VpnIpc.ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
                 val profileId = intent?.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
                 val pendingStop = if (commandId != 0L) VpnIpc.pendingStop(applicationContext) else null
@@ -318,7 +323,11 @@ class CoreVpnService : VpnService() {
                     promoteToForeground("Отключение...")
                     requestStop("STOP_BEFORE_START", startId = startId, commandId = pendingStop)
                 } else {
-                    requestStart(profileId, startId = startId, commandId = commandId)
+                    // Always-on launches have no command ID. Carry the last UI command
+                    // forward so it cannot be confused with a newly queued START.
+                    val accepted = commandId.takeIf { it != 0L }
+                        ?: runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
+                    requestStart(profileId, startId = startId, commandId = accepted)
                 }
             }
         }
@@ -446,6 +455,7 @@ class CoreVpnService : VpnService() {
         expected: Long? = null,
         failoverTriedIds: Set<String> = emptySet(),
         isInternalReconnect: Boolean = false,
+        retryFromHeldTun: Boolean = false,
         commandId: Long? = null,
     ): Boolean = commands.submit(startId, expected, onAccepted = {
         commandId?.let { acceptedCommandId = it }
@@ -459,6 +469,7 @@ class CoreVpnService : VpnService() {
     }) { opId ->
         var selected: VpnProfile? = null
         var next: VpnProfile? = null
+        val failedLink = currentUnderlyingNetwork?.takeIf { currentUnderlyingValidated }?.toString()
         var replacing = false
         try {
             // The budget includes queueing and teardown of the previous profile.
@@ -479,7 +490,7 @@ class CoreVpnService : VpnService() {
                         replacing = true
                         commands.commit(opId) {
                             if (failoverTriedIds.isNotEmpty() && !isInternalReconnect) {
-                                outage.confirm(ConnectionHealth.SERVER_DOWN)
+                                outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
                                 alerts.show(ConnectionHealth.SWITCHING, activeSessionId, settings)
                             }
                             transitionState(VpnConnectionState.STARTING, "switch", opId)
@@ -496,7 +507,7 @@ class CoreVpnService : VpnService() {
                         stopInternalLocked(keepTun = true)
                         replacing = false
                     }
-                    if (settings.autoFailoverEnabled) {
+                    if (settings.autoFailoverEnabled && !isInternalReconnect) {
                         next = Outage.next(profiles, profile.id, failoverTriedIds)
                     }
                     connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect)
@@ -510,10 +521,17 @@ class CoreVpnService : VpnService() {
             MirageLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
             val backup = next
             val failed = selected
-            if (backup != null && failed != null) {
+            val badProfile = err is ProfileConfigException || (err is Exception && isXrayConfigFailure(err))
+            if (badProfile && backup != null && failed != null) {
                 requestStart(backup.id, expected = opId, failoverTriedIds = failoverTriedIds + failed.id)
             } else {
-                holdOrStop(opId, msg, failed?.id ?: profileId, exhausted = !replacing && failed != null)
+                val temporary = isInternalReconnect && !retryFromHeldTun && !badProfile && failed != null &&
+                    !replacing && err !is IllegalArgumentException
+                holdOrStop(
+                    opId, msg, failed?.id ?: profileId,
+                    exhausted = badProfile && !isInternalReconnect && failed != null,
+                    recovery = if (temporary) HeldTunRecovery(failedLink) else null,
+                )
             }
         }
     }
@@ -539,7 +557,7 @@ class CoreVpnService : VpnService() {
                 alerts.show(ConnectionHealth.RECONNECTING, sid, settings)
             }
             if (failoverTriedIds.isNotEmpty() && !isInternalReconnect && outage.failure == null) {
-                outage.confirm(ConnectionHealth.SERVER_DOWN)
+                outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
                 alerts.show(ConnectionHealth.SWITCHING, sid, settings)
             }
             transitionState(
@@ -637,7 +655,7 @@ class CoreVpnService : VpnService() {
                     engineName = displayEngineName,
                     health = if (settings.monitorEnabled || settings.autoFailoverEnabled || outage.failure != null)
                         ConnectionHealth.CHECKING else ConnectionHealth.HEALTHY,
-                    networkNotice = plan.notice(settings),
+                    networkNotice = plan.notice(),
                     failoverActive = settings.autoFailoverEnabled,
                     mtu = effectiveMtu,
                     socksPort = socksPort,
@@ -712,7 +730,7 @@ class CoreVpnService : VpnService() {
                 xrayConfigured = false
             }
             hysteriaEngine.socksAuth = auth
-            MirageLogger.w(applicationContext, TAG, plan.notice(settings), mapOf("reason" to plan.fallbackReason))
+            MirageLogger.w(applicationContext, TAG, plan.notice(), mapOf("reason" to plan.fallbackReason))
         }
         return plan
     }
@@ -1009,6 +1027,7 @@ class CoreVpnService : VpnService() {
         message: String,
         profileId: String? = currentSnapshot.profileId,
         exhausted: Boolean = false,
+        recovery: HeldTunRecovery? = HeldTunRecovery(currentUnderlyingNetwork?.takeIf { currentUnderlyingValidated }?.toString()),
     ) {
         commands.submit(expected = id, onAccepted = ::cancelReloads) { op ->
             stateMutex.withLock {
@@ -1017,11 +1036,14 @@ class CoreVpnService : VpnService() {
                     requestStop("connect_error", message, expected = op)
                     return@withLock
                 }
-                runCatching { deadline(DISCONNECT_TIMEOUT_MS) { stopInternalLocked(keepTun = true) } }
+                val stopped = runCatching {
+                    deadline(DISCONNECT_TIMEOUT_MS) { stopInternalLocked(keepTun = true) }
+                }.isSuccess
+                coroutineContext.ensureActive()
                 val settings = MirageStorage.readSettings(applicationContext)
                 commands.commit(op) {
                     transitionState(VpnConnectionState.RUNNING, "blocked", op)
-                    val health = if (settings.autoFailoverEnabled && exhausted) ConnectionHealth.EXHAUSTED else ConnectionHealth.SERVER_DOWN
+                    val health = if (settings.autoFailoverEnabled && exhausted) ConnectionHealth.EXHAUSTED else ConnectionHealth.LOCAL_ERROR
                     publishState(currentSnapshot.copy(
                         state = VpnConnectionState.RUNNING, health = health, operationId = op,
                         failoverActive = settings.autoFailoverEnabled,
@@ -1031,8 +1053,45 @@ class CoreVpnService : VpnService() {
                     alerts.show(health, activeSessionId, settings)
                     promoteToForeground("Трафик заблокирован • Переподключите VPN")
                 }
+                if (stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
+                    // Only observe the physical link. There is no live bridge to hot-reload.
+                    runCatching {
+                        registerUnderlyingNetworkCallback { network, validated ->
+                            if (recovery.claim(network?.toString(), validated)) {
+                                commands.commit(op) {
+                                    requestStart(profileId, expected = op, failoverTriedIds = outage.tried,
+                                        isInternalReconnect = true, retryFromHeldTun = true)
+                                }
+                            }
+                        }
+                    }.onFailure { error ->
+                        MirageLogger.w(applicationContext, TAG, "Не удалось дождаться возврата сети", throwable = error)
+                    }
+                }
             }
         }
+    }
+
+    private suspend fun probeTunnel(id: Long): ActiveProbe {
+        // A successful HTTP exchange bypasses HEV. Verify local resources independently.
+        val auth = stateMutex.withLock {
+            if (!commands.isCurrent(id)) throw CancellationException()
+            val alive = try {
+                withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
+                    nativeCall {
+                        tunInterface?.fileDescriptor?.valid() == true && HevTunnelBridge.isRunning() &&
+                            activeEngine?.isRunning() == true
+                    }
+                } == true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!alive) return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
+            activeSocksAuth?.takeIf { it.port == activeSocksPort }
+        }
+        return LatencyTester.probeActive(auth, POST_RELOAD_VERIFY_TIMEOUT_MS)
     }
 
     private fun startConnectionMonitor(profileId: String, initial: AppSettings, id: Long) {
@@ -1075,16 +1134,12 @@ class CoreVpnService : VpnService() {
                 }
 
                 val validated = currentUnderlyingValidated && currentUnderlyingNetwork != null
-                val port = activeSocksPort
                 val started = SystemClock.elapsedRealtime()
-                val probe = if (port > 0) {
-                    LatencyTester.testActiveSocks5(applicationContext, port, POST_RELOAD_VERIFY_TIMEOUT_MS)
-                } else null
-                val ok = probe?.isSuccess == true
-                if (!ok && !currentSnapshot.health.failed) {
+                val probe = probeTunnel(id)
+                if (probe.verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
                     MirageLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
                         "transport" to currentUnderlyingTransport, "validated" to validated,
-                        "error" to probe?.exceptionOrNull()?.javaClass?.simpleName,
+                        "stage" to probe.stage.name, "cause" to probe.verdict.name,
                     ))
                 }
                 ensureActive()
@@ -1096,7 +1151,7 @@ class CoreVpnService : VpnService() {
                         wait = POST_RELOAD_VERIFY_DELAY_MS
                         return@synchronized
                     }
-                    val result = monitor.sample(revision, networkRevision, validated, ok) ?: return@synchronized
+                    val result = monitor.sample(revision, networkRevision, validated, probe.verdict) ?: return@synchronized
                     commands.commit(id) {
                         if (currentState != VpnConnectionState.RUNNING) return@commit
                         when (result) {
@@ -1122,13 +1177,22 @@ class CoreVpnService : VpnService() {
                                 stall = false
                                 verifyReload = false
                             }
-                            ConnectionHealth.OFFLINE -> {
+                            ConnectionHealth.LOCAL_ERROR -> {
+                                confirmLoss(result, settings)
+                                stall = false
+                                verifyReload = false
+                                if (outage.claimLocalRepair() && !scheduleFullReconnect("LOCAL_PROBE", id)) {
+                                    holdOrStop(id, "Не удалось восстановить локальный туннель")
+                                }
+                            }
+                            ConnectionHealth.PROBE_ERROR, ConnectionHealth.OFFLINE -> {
                                 if (regular) confirmLoss(result, settings)
                                 // A disconnected device cannot confirm that any backup has failed.
                                 stall = false
                                 verifyReload = false
                             }
-                            ConnectionHealth.SERVER_DOWN -> {
+                            ConnectionHealth.PATH_UNAVAILABLE -> {
+                                if (!outage.canTryAlternative()) attempted = true
                                 if (regular && (!initial.autoFailoverEnabled || attempted)) {
                                     confirmLoss(result, settings)
                                 }
@@ -1163,7 +1227,7 @@ class CoreVpnService : VpnService() {
         }
     }
 
-    private fun registerUnderlyingNetworkCallback() {
+    private fun registerUnderlyingNetworkCallback(onHeldNetwork: ((Network?, Boolean) -> Unit)? = null) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterUnderlyingNetworkCallback()
         // Track the best physical network without requesting it or binding traffic.
@@ -1213,10 +1277,10 @@ class CoreVpnService : VpnService() {
                     c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
                     else -> "OTHER"
                 }
-                updateUnderlyingNetwork(
-                    selected.takeIf { usable }, transport,
-                    usable && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), signature,
-                )
+                val link = selected.takeIf { usable }
+                val validated = usable && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (onHeldNetwork != null) onHeldNetwork(link, validated)
+                else updateUnderlyingNetwork(link, transport, validated, signature)
             }
         }
         synchronized(networkLock) { networkCallback = cb }

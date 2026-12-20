@@ -165,8 +165,12 @@ internal fun ConnectionPanel(
         }
         if (vpnState.lockdown) Text("Android блокирует соединения без VPN", color = MiragePalette.Connecting)
         if (isConnected && vpnState.health.failed) {
-            Text(if (vpnState.health == ConnectionHealth.OFFLINE) "Проверьте Wi-Fi или мобильную сеть"
-                else "Выберите другой сервер или повторите подключение",
+            Text(when (vpnState.health) {
+                ConnectionHealth.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
+                ConnectionHealth.LOCAL_ERROR -> "Повторите подключение к VPN"
+                ConnectionHealth.PROBE_ERROR -> "Дождитесь следующей проверки"
+                else -> "Выберите другой сервер или повторите подключение"
+            },
                 style = MaterialTheme.typography.bodyMedium)
         }
         if (needsReconnect) Text("Изменения вступят в силу после переподключения",

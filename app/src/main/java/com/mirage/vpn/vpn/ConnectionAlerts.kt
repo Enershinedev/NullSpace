@@ -68,7 +68,9 @@ internal class ConnectionAlerts(private val context: Context) {
             .setSilent(showingLoss)
         if (health.failed && health != ConnectionHealth.OFFLINE) {
             builder.addAction(0, "Переподключиться", command(RECONNECT))
-            builder.addAction(0, "Сменить сервер", command(SWITCH))
+            if (health != ConnectionHealth.LOCAL_ERROR && health != ConnectionHealth.PROBE_ERROR) {
+                builder.addAction(0, "Сменить сервер", command(SWITCH))
+            }
         }
         builder.addAction(0, "Открыть приложение", open)
         if (restored) builder.setTimeoutAfter(8_000L)

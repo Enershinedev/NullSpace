@@ -297,7 +297,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.dnsServer != prev.dnsServer ||
                 updated.ipv6Enabled != prev.ipv6Enabled ||
                 updated.bypassLan != prev.bypassLan ||
-                updated.bypassRu != prev.bypassRu ||
                 updated.excludedApps != prev.excludedApps ||
                 updated.splitTunnelMode != prev.splitTunnelMode ||
                 updated.allowedApps != prev.allowedApps ||

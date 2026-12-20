@@ -13,5 +13,5 @@ object GeoAssetsManager {
     ): Boolean = false
 
     suspend fun downloadAll(context: Context): Result<Long> =
-        Result.failure(IllegalStateException("Geo-базы отключены: используются встроенные RU-суффиксы"))
+        Result.failure(IllegalStateException("Geo-базы отключены"))
 }

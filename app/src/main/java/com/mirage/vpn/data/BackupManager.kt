@@ -74,7 +74,6 @@ object BackupManager {
         .put("dnsCustomSet", s.dnsCustomSet)
         .put("ipv6Enabled", s.ipv6Enabled)
         .put("bypassLan", s.bypassLan)
-        .put("bypassRu", s.bypassRu)
         .put("hy2ViaXray", s.hy2ViaXray)
         .put("excludedApps", JSONArray(s.excludedApps.toList()))
         .put("splitTunnelMode", s.splitTunnelMode.name)
@@ -129,7 +128,6 @@ object BackupManager {
             dnsCustomSet = obj.optBoolean("dnsCustomSet", false),
             ipv6Enabled = obj.optBoolean("ipv6Enabled", false),
             bypassLan = obj.optBoolean("bypassLan", true),
-            bypassRu = obj.optBoolean("bypassRu", false),
             hy2ViaXray = obj.optBoolean("hy2ViaXray", true),
             excludedApps = excluded,
             splitTunnelMode = splitMode,

@@ -11,12 +11,6 @@ object XrayConfigSanitizer {
     private val lanCidrs = (NetworkValidators.IPV4_LAN_PREFIXES + NetworkValidators.IPV6_LAN_PREFIXES)
         .map { (address, prefix) -> "$address/$prefix" }
 
-    private val ruDomains = listOf(
-        "domain:ru",
-        "domain:su",
-        "domain:xn--p1ai",
-    )
-
     private val reservedTags = mapOf(
         "direct" to setOf("freedom", "direct"),
         "block" to setOf("blackhole", "block"),
@@ -157,14 +151,6 @@ object XrayConfigSanitizer {
 
         val dnsServersList = NetworkValidators.sanitizeDnsList(settings.dnsServer, appendSecondaryFallback = true)
         val dnsServersJson = JSONArray()
-        if (settings.bypassRu) {
-            dnsServersJson.put(
-                JSONObject()
-                    .put("address", "77.88.8.8")
-                    .put("domains", JSONArray(ruDomains))
-                    .put("skipFallback", true),
-            )
-        }
         for (srv in dnsServersList) {
             dnsServersJson.put(srv)
         }
@@ -197,21 +183,6 @@ object XrayConfigSanitizer {
                 JSONObject()
                     .put("type", "field")
                     .put("ip", JSONArray(lanCidrs))
-                    .put("outboundTag", "direct"),
-            )
-        }
-        if (settings.bypassRu) {
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("ip", JSONArray().put("77.88.8.8/32"))
-                    .put("port", 53)
-                    .put("outboundTag", "direct"),
-            )
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("domain", JSONArray(ruDomains))
                     .put("outboundTag", "direct"),
             )
         }

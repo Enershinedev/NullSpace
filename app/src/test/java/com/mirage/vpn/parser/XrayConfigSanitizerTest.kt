@@ -66,7 +66,6 @@ class XrayConfigSanitizerTest {
             dnsServer = "8.8.8.8",
             ipv6Enabled = false,
             bypassLan = true,
-            bypassRu = true,
         )
 
         val sanitized = JSONObject(XrayConfigSanitizer.sanitize(raw, socksPort = 10808, settings = settings))
@@ -85,18 +84,16 @@ class XrayConfigSanitizerTest {
         val dns = sanitized.getJSONObject("dns")
         assertEquals("UseIPv4", dns.getString("queryStrategy"))
         val dnsServers = dns.getJSONArray("servers")
-        assertEquals("77.88.8.8", dnsServers.getJSONObject(0).getString("address"))
-        assertEquals("8.8.8.8", dnsServers.getString(1))
+        assertEquals(1, dnsServers.length())
+        assertEquals("8.8.8.8", dnsServers.getString(0))
 
         val rules = sanitized.getJSONObject("routing").getJSONArray("rules")
-        assertEquals(5, rules.length())
+        assertEquals(3, rules.length())
         assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
         assertEquals(53, rules.getJSONObject(0).getInt("port"))
         assertEquals("block", rules.getJSONObject(1).getString("outboundTag"))
         assertEquals("::/0", rules.getJSONObject(1).getJSONArray("ip").getString(0))
         assertEquals("direct", rules.getJSONObject(2).getString("outboundTag"))
-        assertEquals("direct", rules.getJSONObject(3).getString("outboundTag"))
-        assertEquals("direct", rules.getJSONObject(4).getString("outboundTag"))
     }
 
     @Test
@@ -120,7 +117,7 @@ class XrayConfigSanitizerTest {
             XrayConfigSanitizer.sanitize(
                 rawXrayJson = raw,
                 socksPort = 45123,
-                settings = AppSettings(ipv6Enabled = true, bypassLan = false, bypassRu = false),
+                settings = AppSettings(ipv6Enabled = true, bypassLan = false),
                 socksAuth = creds,
             ),
         )
@@ -211,9 +208,9 @@ class XrayConfigSanitizerTest {
     }
 
     @Test
-    fun sanitize_bypassRuUsesOnlyLightweightDomainSuffixesWithoutGeoAssets() {
+    fun sanitize_doesNotAddHiddenDnsOrDirectDomainRules() {
         val raw = """{"outbounds": [{"protocol": "vless", "settings": {}}]}"""
-        val settings = AppSettings(bypassRu = true, bypassLan = false, ipv6Enabled = true)
+        val settings = AppSettings(bypassLan = false, ipv6Enabled = true)
         val sanitizedText = XrayConfigSanitizer.sanitize(
             rawXrayJson = raw,
             socksPort = 10808,
@@ -224,20 +221,11 @@ class XrayConfigSanitizerTest {
         assertFalse(sanitizedText.contains("ext:"))
 
         val sanitized = JSONObject(sanitizedText)
-        val dnsDomains = sanitized.getJSONObject("dns").getJSONArray("servers").getJSONObject(0).getJSONArray("domains")
-        assertEquals(3, dnsDomains.length())
-        assertEquals("domain:ru", dnsDomains.getString(0))
-        assertEquals("domain:su", dnsDomains.getString(1))
-        assertEquals("domain:xn--p1ai", dnsDomains.getString(2))
-
+        assertFalse(sanitizedText.contains("77.88.8.8"))
+        assertFalse(sanitizedText.contains("domain:"))
         val rules = sanitized.getJSONObject("routing").getJSONArray("rules")
-        val ruRuleDomains = (0 until rules.length())
-            .mapNotNull { rules.getJSONObject(it).optJSONArray("domain") }
-            .single()
-        assertEquals(3, ruRuleDomains.length())
-        assertEquals("domain:ru", ruRuleDomains.getString(0))
-        assertEquals("domain:su", ruRuleDomains.getString(1))
-        assertEquals("domain:xn--p1ai", ruRuleDomains.getString(2))
+        assertEquals(1, rules.length())
+        assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
     }
 
     @Test

@@ -116,7 +116,6 @@ data class AppSettings(
     val dnsCustomSet: Boolean = false,
     val ipv6Enabled: Boolean = false,
     val bypassLan: Boolean = true,
-    val bypassRu: Boolean = false,
     val hy2ViaXray: Boolean = true,
     val excludedApps: Set<String> = emptySet(),
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE,
@@ -161,6 +160,9 @@ val checkIntervals = listOf(10, 15, 30, 60)
 enum class ConnectionHealth(val title: String, val failed: Boolean = false) {
     HEALTHY("Туннель активен"),
     CHECKING("Проверка соединения"),
+    LOCAL_ERROR("Ошибка локального туннеля", true),
+    PROBE_ERROR("Не удалось проверить доступ в интернет", true),
+    PATH_UNAVAILABLE("Нет доступа к интернету через VPN", true),
     SERVER_DOWN("VPN-сервер перестал отвечать", true),
     OFFLINE("Нет доступа к интернету", true),
     RECONNECTING("Переподключение"),

@@ -6,7 +6,7 @@ import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.SubscriptionInfo
-import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.VpnStateSync
 import java.io.ByteArrayOutputStream
@@ -54,7 +54,7 @@ object SubscriptionFetcher {
         return String(out.toByteArray(), StandardCharsets.UTF_8)
     }
 
-    fun fetch(url: String, userAgent: String = DEFAULT_USER_AGENT): FetchedSubscription {
+    private fun fetch(url: String, userAgent: String = DEFAULT_USER_AGENT): FetchedSubscription {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -84,7 +84,7 @@ object SubscriptionFetcher {
         }
     }
 
-    fun fetchViaSocks(
+    private fun fetchViaSocks(
         url: String,
         creds: SocksCredentials,
         userAgent: String = DEFAULT_USER_AGENT,
@@ -112,37 +112,21 @@ object SubscriptionFetcher {
         return FetchedSubscription(body = body, info = info)
     }
 
-    fun fetchSmart(
+    private fun SubscriptionRoute.fetchSmart(
         url: String,
-        userAgent: String = DEFAULT_USER_AGENT,
-        context: Context? = null,
+        userAgent: String,
+        context: Context,
     ): FetchedSubscription {
-        if (context != null && url.trim().startsWith("http://", ignoreCase = true)) {
-            MirageLogger.w(
-                context,
-                TAG,
-                "Небезопасная загрузка подписки по HTTP без TLS",
-                mapOf("url" to url),
-            )
+        if (url.trim().startsWith("http://", ignoreCase = true)) {
+            MirageLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
         }
-        if (context != null) {
-            val vpnState = MirageStorage.readVpnState(context)
-            val livePid = VpnStateSync.findVpnProcessPid(context)
-            val creds = MirageStorage.readActiveSocksAuth(context)
-            if (vpnState.state == VpnConnectionState.RUNNING && livePid != null && creds != null) {
-                val viaTunnel = runCatching { fetchViaSocks(url, creds, userAgent) }
-                if (viaTunnel.isSuccess) {
-                    return viaTunnel.getOrThrow()
-                }
-                MirageLogger.d(
-                    context,
-                    TAG,
-                    "Загрузка через туннель не удалась, fallback на прямой запрос",
-                    mapOf("url" to url, "err" to (viaTunnel.exceptionOrNull()?.message ?: "")),
-                )
-            }
-        }
-        return fetch(url, userAgent)
+        val snapshot = MirageStorage.readVpnState(context, strict = true)
+        return fetch(
+            snapshot, VpnStateSync.findVpnProcessPid(context), MirageStorage.readActiveSocksAuth(context),
+            startPending = VpnIpc.lastStartId(context)?.let { it != snapshot.commandId } == true,
+            direct = { SubscriptionFetcher.fetch(url, userAgent) },
+            viaTunnel = { fetchViaSocks(url, it, userAgent) },
+        )
     }
 
     fun fetchAndParse(
@@ -150,9 +134,11 @@ object SubscriptionFetcher {
         context: Context? = null,
         primaryUserAgent: String = DEFAULT_USER_AGENT,
         fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
-        fetcher: (String, String) -> FetchedSubscription = { u, ua -> fetchSmart(u, ua, context) },
+        fetcher: ((String, String) -> FetchedSubscription)? = null,
     ): FetchedSubscriptionProfiles {
-        val primary = fetcher(url, primaryUserAgent)
+        val route = SubscriptionRoute()
+        val request = fetcher ?: { u: String, ua: String -> route.fetchSmart(u, ua, requireNotNull(context)) }
+        val primary = request(url, primaryUserAgent)
         val primaryParsed = SubscriptionParser.parse(primary.body)
         if (primaryParsed.isNotEmpty()) {
             return FetchedSubscriptionProfiles(primary, primaryParsed, primaryUserAgent)
@@ -167,7 +153,7 @@ object SubscriptionFetcher {
                     mapOf("url" to url, "primaryUa" to primaryUserAgent, "fallbackUa" to fallbackUa),
                 )
             }
-            val retryResult = runCatching { fetcher(url, fallbackUa) }
+            val retryResult = runCatching { request(url, fallbackUa) }
             retryResult.onSuccess { retry ->
                 val retryParsed = SubscriptionParser.parse(retry.body)
                 if (retryParsed.isNotEmpty()) {

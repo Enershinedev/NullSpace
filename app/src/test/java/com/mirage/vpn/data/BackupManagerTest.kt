@@ -8,6 +8,15 @@ import org.junit.Test
 class BackupManagerTest {
 
     @Test
+    fun legacyBypassIsIgnoredAndNotExportedAgain() {
+        val legacy = """{"backupVersion":1,"settings":{"bypassRu":true,"mtu":1280},"subscriptions":[],"profiles":[]}"""
+        val restored = BackupManager.parseBackupJson(legacy).getOrThrow().settings
+        assertEquals(AppSettings(mtu = 1280), restored)
+        val exported = BackupManager.exportToJson(restored, emptyList(), emptyList())
+        assertTrue("bypassRu" !in exported)
+    }
+
+    @Test
     fun exportAndParse_roundTripPreservesSettingsSubsAndProfiles() {
         val settings = AppSettings(
             mtu = 1220,
@@ -15,7 +24,6 @@ class BackupManagerTest {
             dnsCustomSet = true,
             ipv6Enabled = true,
             bypassLan = true,
-            bypassRu = true,
             hy2ViaXray = false,
             excludedApps = setOf("com.bank.app"),
             splitTunnelMode = SplitTunnelMode.INCLUDE,

@@ -57,6 +57,15 @@ object VpnIpc {
         stopId(commandFile(context).takeIf { it.exists() }?.readText())
     }.getOrNull()
 
+    // The UI can request a refresh before the VPN process publishes STARTING.
+    @Synchronized
+    internal fun lastStartId(context: Context): Long? {
+        val file = commandFile(context)
+        if (!file.exists()) return null
+        val command = file.readText()
+        return if (command.startsWith("start:")) command.substringAfter(':').toLong() else null
+    }
+
     private fun remember(context: Context, command: String) {
         val file = commandFile(context)
         val temp = File(file.parentFile, "vpn.command.tmp")
@@ -67,7 +76,7 @@ object VpnIpc {
     @Synchronized
     fun startVpn(context: Context, profileId: String): Result<Unit> = runCatching {
         val id = SystemClock.elapsedRealtimeNanos()
-        val previous = pendingStop(context)
+        val previous = commandFile(context).takeIf { it.exists() }?.readText()
         remember(context, "start:$id")
         val intent = Intent(context, CoreVpnService::class.java).apply {
             action = ACTION_START
@@ -77,7 +86,7 @@ object VpnIpc {
         try {
             checkNotNull(ContextCompat.startForegroundService(context, intent))
         } catch (e: Exception) {
-            if (previous != null) remember(context, "stop:$previous")
+            if (previous != null) remember(context, previous) else commandFile(context).delete()
             throw e
         }
     }

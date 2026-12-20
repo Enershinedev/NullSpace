@@ -90,8 +90,23 @@ class Hy2PlanTest {
         }
     }
 
+    @Test fun onlyProfileErrorsAreEligibleForStartupFailover() = runBlocking {
+        val p = profile("host").copy(
+            protocol = com.mirage.vpn.data.ProfileProtocol.VLESS,
+            configJson = """{"outbounds":[{"protocol":"vless"}]}""",
+        )
+        val invalid = runCatching {
+            planEngine(p, AppSettings(), null) { CoreValidationResult(false, "bad config") }
+        }
+        assertTrue(invalid.exceptionOrNull() is ProfileConfigException)
+        val local = runCatching {
+            planEngine(p, AppSettings(), null) { throw java.io.IOException("local") }
+        }
+        assertTrue(local.exceptionOrNull() is java.io.IOException)
+    }
+
     @Test fun validationFallbackAndProbeUseSameChoice() = runBlocking {
-        val settings = AppSettings(bypassRu = true)
+        val settings = AppSettings()
         for (auth in listOf(null, SocksCredentials.generate(4321))) {
             val p = profile("host:443?mport=8443")
             val ok = planEngine(p, settings, auth) { CoreValidationResult(true, "ok") }
@@ -101,7 +116,7 @@ class Hy2PlanTest {
             val fallback = planEngine(p, settings, auth) { CoreValidationResult(false, "unsupported") }
             assertTrue(fallback.nativeHy2)
             assertEquals("unsupported", fallback.fallbackReason)
-            assertTrue(fallback.notice(settings).contains("RU"))
+            assertTrue(fallback.notice().contains("нативную Hysteria 2"))
             for (query in listOf("insecure=1", "obfs=gecko&obfs-password=testpass")) {
                 assertTrue(planEngine(profile("host?$query"), settings, auth) { error("unexpected") }.nativeHy2)
             }

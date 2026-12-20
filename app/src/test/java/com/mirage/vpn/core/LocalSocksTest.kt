@@ -72,13 +72,13 @@ class LocalSocksTest {
         val calls = mutableListOf<String>()
         val ms = LatencyTester.probeEndpoints {
             calls.add(it)
-            if (calls.size == 1) error("unreachable")
-            12L
+            if (calls.size == 1) ActiveProbe.failure(ProbeStage.CONNECT, java.io.IOException())
+            else ActiveProbe.success(12L)
         }
-        assertEquals(12L, ms)
+        assertEquals(12L, ms.result.getOrThrow())
         assertEquals(2, calls.map { java.net.URI(it).host }.distinct().size)
         calls.clear()
-        LatencyTester.probeEndpoints { calls.add(it); 1L }
+        LatencyTester.probeEndpoints { calls.add(it); ActiveProbe.success(1L) }
         assertEquals(1, calls.size)
     }
 

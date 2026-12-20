@@ -48,17 +48,22 @@ object LatencyTester {
         socksPort: Int,
         timeoutMs: Int = 4_500,
     ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            val creds = MirageStorage.readActiveSocksAuth(context)
-                ?.takeIf { it.port == socksPort }
-                ?: error("Нет данных активной сессии SOCKS5")
-            probeEndpoints { url ->
-                // Socket.soTimeout alone restarts at every SOCKS/TLS/HTTP read.
-                // Close the socket on deadline or cancellation, including during a switch.
-                withTimeoutOrNull(timeoutMs.toLong()) {
+        val auth = runCatching { MirageStorage.readActiveSocksAuth(context) }.getOrNull()
+        probeActive(auth?.takeIf { it.port == socksPort }, timeoutMs).result
+    }
+
+    internal suspend fun probeActive(creds: SocksCredentials?, timeoutMs: Int): ActiveProbe {
+        if (creds == null || creds.port !in 1..65535 || creds.username.isBlank() || creds.password.isBlank()) {
+            return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Нет данных активной сессии SOCKS5"))
+        }
+        return probeEndpoints { url ->
+            val stage = AtomicReference(ProbeStage.LOCAL)
+            try {
+                // A socket read timeout restarts on every read. Also bound the whole attempt.
+                val ms = withTimeoutOrNull(timeoutMs.toLong()) {
                     val socket = AtomicReference<Socket>()
                     val job = async(Dispatchers.IO) {
-                        performSocksHttp204(creds, timeoutMs, url) {
+                        performSocksHttp204(creds, timeoutMs, url, stage::set) {
                             socket.set(it)
                             ensureActive()
                         }
@@ -70,20 +75,27 @@ object LatencyTester {
                         runCatching { socket.get()?.close() }
                     }
                 } ?: throw SocketTimeoutException()
+                ActiveProbe.success(ms)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ActiveProbe.failure(stage.get(), e)
             }
         }
     }
 
-    internal inline fun probeEndpoints(probe: (String) -> Long): Long {
-        return try {
-            probe(TEST_URL)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            probe("https://cp.cloudflare.com/generate_204")
-        }
+    internal inline fun probeEndpoints(probe: (String) -> ActiveProbe): ActiveProbe {
+        val first = probe(TEST_URL)
+        if (first.verdict == ProbeVerdict.SUCCESS || first.verdict == ProbeVerdict.LOCAL) return first
+        val second = probe("https://cp.cloudflare.com/generate_204")
+        // A reachable TLS/HTTP endpoint rules out two independent transport failures.
+        return if (first.verdict == ProbeVerdict.TARGET && second.verdict == ProbeVerdict.TRANSPORT) first else second
     }
 
-    private fun performSocksHttp204(creds: SocksCredentials, timeoutMs: Int, url: String = TEST_URL, onSocket: (Socket) -> Unit = {}): Long {
+    private fun performSocksHttp204(
+        creds: SocksCredentials, timeoutMs: Int, url: String = TEST_URL,
+        onStage: (ProbeStage) -> Unit = {}, onSocket: (Socket) -> Unit = {},
+    ): Long {
         val startNs = System.nanoTime()
         val resp = Socks5Client.httpGet(
             rawUrl = url,
@@ -92,6 +104,7 @@ object LatencyTester {
             timeoutMs = timeoutMs,
             maxBodyBytes = 64 * 1024,
             onSocket = onSocket,
+            onStage = onStage,
         )
         check(resp.statusCode == HttpURLConnection.HTTP_NO_CONTENT) {
             "HTTP ${resp.statusCode} (ожидался 204)"
