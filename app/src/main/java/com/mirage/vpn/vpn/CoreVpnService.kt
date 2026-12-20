@@ -113,6 +113,9 @@ class CoreVpnService : VpnService() {
     )
 
     private var acceptedCommandId = 0L
+    private val statePersistence = VpnStatePersistence()
+    private val trafficObservation = TrafficObservation()
+    @Volatile private var deviceIdle = false
     private var hevSession: HevSession? = null
     @Volatile private var bridgeGeneration = 0L
     private var xrayConfigured = false
@@ -186,7 +189,17 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 }
-                VpnIpc.ACTION_REQUEST_STATE -> verifyLiveStateAndPublish()
+                VpnIpc.ACTION_REQUEST_STATE -> {
+                    if (intent.hasExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER)) {
+                        val active = intent.getBooleanExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER, false)
+                        trafficObservation.update(
+                            intent.getLongExtra(VpnIpc.EXTRA_OBSERVER_TIME_NS, 0L),
+                            active, SystemClock.elapsedRealtimeNanos(),
+                        )
+                        if (!active) return
+                    }
+                    verifyLiveStateAndPublish()
+                }
                 VpnIpc.ACTION_CMD_STOP -> {
                     val id = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0)
                     if (id == VpnIpc.pendingStop(applicationContext)) requestStop("IPC_CMD_STOP", commandId = id)
@@ -199,6 +212,7 @@ class CoreVpnService : VpnService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
             val idle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode ?: false
+            deviceIdle = idle
             if (!idle) {
                 dozeExits++
                 if (adaptiveMonitorOperation?.let(commands::isCurrent) == true) monitorWake.trySend(Unit)
@@ -212,6 +226,7 @@ class CoreVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        deviceIdle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             stateMutex.withLock {
                 // Yield even if we acquired the process lock on the main thread.
@@ -815,7 +830,6 @@ class CoreVpnService : VpnService() {
         }
 
         if (!observeNetwork) cleanup { unregisterUnderlyingNetworkCallback() }
-        cleanup { VpnIpc.notifyTrafficStats(applicationContext, TrafficStatsSnapshot()) }
         cleanup {
             hevSession?.let { session ->
                 try {
@@ -878,7 +892,9 @@ class CoreVpnService : VpnService() {
             val stallWindow = StallTrafficWindow(STALL_CHECK_INTERVAL_MS)
             val uid = Process.myUid()
             var lastPublished: TrafficStatsSnapshot? = null
-            var tick = 0
+            var lastObserver: Long? = null
+            var publishedGeneration = -1L
+            val notificationUpdates = TrafficNotificationUpdates()
             val nm = getSystemService(NotificationManager::class.java)
 
             while (isActive && currentState == VpnConnectionState.RUNNING) {
@@ -928,16 +944,24 @@ class CoreVpnService : VpnService() {
 
                 val stats = telemetry.record(sample) ?: continue
                 val idle = stats.txBytesPerSec == 0L && stats.rxBytesPerSec == 0L
-                if (idle && stats == lastPublished) continue
                 if (!commands.isCurrent(id)) break
                 if (sample.bridgeGeneration != bridgeGeneration || currentSnapshot.state != VpnConnectionState.RUNNING) continue
-                VpnIpc.notifyTrafficStats(applicationContext, stats)
-                lastPublished = stats
-                tick++
-                if ((idle || tick % 3 == 0) && nm != null) {
-                    val tx = TrafficStatsFormatter.formatRate(stats.txBytesPerSec)
-                    val rx = TrafficStatsFormatter.formatRate(stats.rxBytesPerSec)
-                    runCatching { nm.notify(NOTIFICATION_ID, buildNotification("$profileName • ↓ $rx ↑ $tx")) }
+                val observer = trafficObservation.tokenAt(SystemClock.elapsedRealtimeNanos())
+                if (observer != null && (!idle || stats != lastPublished ||
+                        observer != lastObserver || sample.bridgeGeneration != publishedGeneration)
+                ) {
+                    VpnIpc.notifyTrafficStats(applicationContext, stats, id)
+                    lastPublished = stats
+                    lastObserver = observer
+                    publishedGeneration = sample.bridgeGeneration
+                }
+                if (nm != null) {
+                    val text = notificationUpdates.next(sample.atMs, observer != null, deviceIdle, idle) {
+                        val tx = TrafficStatsFormatter.formatRate(stats.txBytesPerSec)
+                        val rx = TrafficStatsFormatter.formatRate(stats.rxBytesPerSec)
+                        "$profileName • ↓ $rx ↑ $tx"
+                    }
+                    if (text != null) runCatching { nm.notify(NOTIFICATION_ID, buildNotification(text)) }
                 }
             }
         }
@@ -1555,10 +1579,12 @@ class CoreVpnService : VpnService() {
             lockdown = runCatching { isLockdownEnabled }.getOrDefault(false),
             socksPort = if (snapshot.state == VpnConnectionState.RUNNING) snapshot.socksPort else 0,
             servicePid = Process.myPid(),
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = maxOf(System.currentTimeMillis(), currentSnapshot.updatedAtMs + 1L),
         )
         currentSnapshot = normalized
-        runCatching { MirageStorage.saveVpnState(applicationContext, normalized) }
+        runCatching {
+            statePersistence.saveIfChanged(normalized) { MirageStorage.saveVpnState(applicationContext, it) }
+        }
             .onFailure { MirageLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", throwable = it) }
         VpnIpc.notifyStateChanged(applicationContext, normalized)
     }

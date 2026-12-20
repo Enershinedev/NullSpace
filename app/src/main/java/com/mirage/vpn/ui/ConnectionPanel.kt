@@ -18,8 +18,12 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
+import com.mirage.vpn.vpn.VpnStateSync
 import kotlinx.coroutines.delay
 
 @Composable
@@ -59,7 +63,7 @@ internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionLabel = when {
         ConnectionLabel(health.title, Tone.WAIT)
     state == VpnConnectionState.STARTING -> ConnectionLabel("Подключение…", Tone.WAIT)
     !errorMessage.isNullOrBlank() -> ConnectionLabel("Сбой соединения", Tone.FAILURE)
-    now - updatedAtMs > 15_000L -> ConnectionLabel("Проверка соединения", Tone.WAIT)
+    now - updatedAtMs > VpnStateSync.LIVE_STATE_FRESH_MS -> ConnectionLabel("Проверка соединения", Tone.WAIT)
     health == ConnectionHealth.RESTORED -> ConnectionLabel(health.title, Tone.CONNECTED)
     else -> ConnectionLabel("VPN подключён", Tone.CONNECTED)
 }
@@ -85,11 +89,14 @@ internal fun ConnectionPanel(
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
     var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(isConnected, vpnState.connectedSinceMs) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, isConnected, vpnState.connectedSinceMs) {
         if (!isConnected) return@LaunchedEffect
-        while (true) {
-            sessionNowMs = System.currentTimeMillis()
-            delay(1_000L)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                sessionNowMs = System.currentTimeMillis()
+                delay(1_000L)
+            }
         }
     }
     val sessionDurationText = if (isConnected && vpnState.connectedSinceMs > 0L) {

@@ -60,7 +60,7 @@ class MirageTileService : TileService() {
         MirageLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
         if (status.state == VpnConnectionState.RUNNING || status.state == VpnConnectionState.STARTING) {
             VpnIpc.stopVpn(applicationContext)
-            refreshTile(forceState = VpnConnectionState.STOPPING)
+            refreshTile(forceState = VpnConnectionState.STOPPING, overrideSnapshot = status)
             return
         }
 
@@ -76,11 +76,11 @@ class MirageTileService : TileService() {
         if (prepareIntent == null && profile != null) {
             VpnIpc.startVpn(applicationContext, profile.id)
                 .onSuccess {
-                    refreshTile(forceState = VpnConnectionState.STARTING, overrideName = profile.name)
+                    refreshTile(forceState = VpnConnectionState.STARTING, overrideSnapshot = status)
                 }
                 .onFailure { err ->
                     MirageLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), err)
-                    refreshTile(forceState = VpnConnectionState.STOPPED)
+                    refreshTile(forceState = VpnConnectionState.STOPPED, overrideSnapshot = status)
                 }
         } else {
             MirageLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to (prepareIntent != null), "hasProfile" to (profile != null)))
@@ -90,23 +90,25 @@ class MirageTileService : TileService() {
 
     private fun refreshTile(
         forceState: VpnConnectionState? = null,
-        overrideName: String? = null,
         overrideSnapshot: VpnStatusSnapshot? = null,
     ) {
         val tile = qsTile ?: return
         val status = overrideSnapshot ?: VpnStateSync.reconcile(applicationContext).snapshot
         val effective = forceState ?: status.state
 
-        tile.state = when (effective) {
+        val state = when (effective) {
             VpnConnectionState.RUNNING, VpnConnectionState.STARTING -> Tile.STATE_ACTIVE
             VpnConnectionState.STOPPED, VpnConnectionState.STOPPING -> Tile.STATE_INACTIVE
         }
-        tile.subtitle = when (effective) {
-            VpnConnectionState.RUNNING -> overrideName ?: status.profileName.ifBlank { "Подключено" }
+        val subtitle = when (effective) {
+            VpnConnectionState.RUNNING -> status.profileName.ifBlank { "Подключено" }
             VpnConnectionState.STARTING -> "Подключение..."
             VpnConnectionState.STOPPING -> "Отключение..."
             VpnConnectionState.STOPPED -> "Отключено"
         }
+        if (tile.state == state && tile.subtitle?.toString() == subtitle) return
+        tile.state = state
+        tile.subtitle = subtitle
         tile.updateTile()
     }
 

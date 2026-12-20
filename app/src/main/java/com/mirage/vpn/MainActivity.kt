@@ -317,6 +317,8 @@ class MainActivity : ComponentActivity() {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
                             viewModel.onResumeSync()
+                        } else if (event == Lifecycle.Event.ON_PAUSE) {
+                            viewModel.onPauseSync()
                         } else if (event == Lifecycle.Event.ON_STOP) {
                             viewModel.cancelAutoSelection()
                         }
@@ -332,9 +334,7 @@ class MainActivity : ComponentActivity() {
                     lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                         while (true) {
                             delay(5_000)
-                            if (viewModel.vpnState.state != VpnConnectionState.STOPPED) {
-                                viewModel.refreshVpnState()
-                            }
+                            viewModel.pollVpnState()
                         }
                     }
                 }

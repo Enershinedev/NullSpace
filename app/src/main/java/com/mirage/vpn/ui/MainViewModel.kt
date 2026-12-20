@@ -1,6 +1,7 @@
 package com.mirage.vpn.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -21,6 +22,7 @@ import com.mirage.vpn.data.ServerSortMode
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.SubscriptionManager
 import com.mirage.vpn.data.TrafficStatsSnapshot
+import com.mirage.vpn.data.TrafficStatsUpdate
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
@@ -95,6 +97,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val writes = Mutex()
     private var stateRevision = 0L
+    private var observingTraffic = false
+    private var lastStateRequestMs = 0L
     private var settingsRevision = 0L
     private var saveFailed = false
     private val errors = CoroutineExceptionHandler { _, error ->
@@ -158,14 +162,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshVpnState() {
         val revision = stateRevision
-        VpnIpc.requestStateSync(appCtx)
+        requestLiveState()
         viewModelScope.launch(errors) {
             val snapshot = withContext(Dispatchers.IO) { VpnStateSync.reconcile(appCtx).snapshot }
             if (revision == stateRevision && VpnStateSync.accepts(vpnState, snapshot)) applyVpnState(snapshot)
         }
     }
 
+    private fun requestLiveState() {
+        lastStateRequestMs = SystemClock.elapsedRealtime()
+        VpnIpc.requestStateSync(appCtx, observeTraffic = true.takeIf { observingTraffic })
+    }
+
+    fun pollVpnState() {
+        if (!observingTraffic || vpnState.state == VpnConnectionState.STOPPED) return
+        if (System.currentTimeMillis() - vpnState.updatedAtMs >= VpnStateSync.LIVE_STATE_FRESH_MS) {
+            refreshVpnState()
+        } else if (SystemClock.elapsedRealtime() - lastStateRequestMs >= 9_000L) {
+            requestLiveState()
+        }
+    }
+
     fun onResumeSync() {
+        observingTraffic = true
         refreshVpnState()
         onLibraryBroadcastReceived()
         viewModelScope.launch(errors) {
@@ -194,6 +213,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onPauseSync() {
+        observingTraffic = false
+        VpnIpc.requestStateSync(appCtx, observeTraffic = false)
+    }
+
     fun onStateChangedBroadcast(parsed: VpnStatusSnapshot?) {
         if (parsed == null) {
             refreshVpnState()
@@ -203,15 +227,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyVpnState(parsed)
     }
 
-    fun onTrafficStatsBroadcast(stats: TrafficStatsSnapshot?) {
-        if (stats != null && vpnState.state == VpnConnectionState.RUNNING) {
-            trafficStats = stats
+    internal fun onTrafficStatsBroadcast(update: TrafficStatsUpdate?) {
+        if (observingTraffic && update?.matches(vpnState) == true) {
+            trafficStats = update.stats
         }
     }
 
     fun onLogsBroadcastReceived() {
         logsDirty = true
-        if (currentTab == MirageTab.LOGS) {
+        if (observingTraffic && currentTab == MirageTab.LOGS) {
             scheduleLogReload(immediate = false)
         }
     }
@@ -231,12 +255,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyVpnState(snapshot: VpnStatusSnapshot) {
+        val previous = vpnState
+        val newSession = previous.servicePid != snapshot.servicePid || previous.operationId != snapshot.operationId
+        val hasTunnel = snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0
         stateRevision++
         vpnState = snapshot
-        if (snapshot.state != VpnConnectionState.RUNNING) {
+        if (!hasTunnel || newSession) {
             tunnelLatency = null
             trafficStats = TrafficStatsSnapshot()
         }
+        if (observingTraffic && hasTunnel &&
+            (newSession || previous.state != VpnConnectionState.RUNNING || previous.socksPort == 0)
+        ) requestLiveState()
         if (snapshot.state == VpnConnectionState.STOPPED ||
             (snapshot.state == VpnConnectionState.STARTING && snapshot.connectedSinceMs == 0L)) {
             configChanged = false

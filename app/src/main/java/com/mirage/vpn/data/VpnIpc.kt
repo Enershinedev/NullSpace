@@ -45,6 +45,8 @@ object VpnIpc {
     private const val EXTRA_LOCKDOWN = "extra_lockdown"
     private const val EXTRA_FAILOVER = "extra_failover"
     private const val EXTRA_NOTICE = "extra_network_notice"
+    internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
+    internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
 
     // Activity, tile and boot receiver share the app process. Publish before
     // dispatch so even a STOP sent before :vpn exists supersedes a queued START.
@@ -107,8 +109,13 @@ object VpnIpc {
         }
     }
 
-    fun requestStateSync(context: Context) {
-        val intent = Intent(ACTION_REQUEST_STATE).setPackage(context.packageName)
+    fun requestStateSync(context: Context, observeTraffic: Boolean? = null) {
+        val intent = Intent(ACTION_REQUEST_STATE).setPackage(context.packageName).apply {
+            if (observeTraffic != null) {
+                putExtra(EXTRA_TRAFFIC_OBSERVER, observeTraffic)
+                putExtra(EXTRA_OBSERVER_TIME_NS, SystemClock.elapsedRealtimeNanos())
+            }
+        }
         context.sendBroadcast(intent)
     }
 
@@ -170,8 +177,10 @@ object VpnIpc {
         context.sendBroadcast(intent)
     }
 
-    fun notifyTrafficStats(context: Context, stats: TrafficStatsSnapshot) {
+    internal fun notifyTrafficStats(context: Context, stats: TrafficStatsSnapshot, operationId: Long) {
         val intent = Intent(ACTION_TRAFFIC_STATS).setPackage(context.packageName).apply {
+            putExtra(EXTRA_SERVICE_PID, android.os.Process.myPid())
+            putExtra(EXTRA_OPERATION_ID, operationId)
             putExtra(EXTRA_TX_BYTES, stats.txBytes)
             putExtra(EXTRA_RX_BYTES, stats.rxBytes)
             putExtra(EXTRA_TX_BPS, stats.txBytesPerSec)
@@ -180,14 +189,17 @@ object VpnIpc {
         context.sendBroadcast(intent)
     }
 
-    fun parseTrafficStatsFromIntent(intent: Intent?): TrafficStatsSnapshot? {
-        if (intent == null || !intent.hasExtra(EXTRA_TX_BYTES)) return null
-        return TrafficStatsSnapshot(
+    internal fun parseTrafficStatsFromIntent(intent: Intent?): TrafficStatsUpdate? {
+        if (intent == null || !intent.hasExtra(EXTRA_TX_BYTES) ||
+            !intent.hasExtra(EXTRA_SERVICE_PID) || !intent.hasExtra(EXTRA_OPERATION_ID)
+        ) return null
+        val stats = TrafficStatsSnapshot(
             txBytes = intent.getLongExtra(EXTRA_TX_BYTES, 0L).coerceAtLeast(0L),
             rxBytes = intent.getLongExtra(EXTRA_RX_BYTES, 0L).coerceAtLeast(0L),
             txBytesPerSec = intent.getLongExtra(EXTRA_TX_BPS, 0L).coerceAtLeast(0L),
             rxBytesPerSec = intent.getLongExtra(EXTRA_RX_BPS, 0L).coerceAtLeast(0L),
         )
+        return TrafficStatsUpdate(stats, intent.getIntExtra(EXTRA_SERVICE_PID, 0), intent.getLongExtra(EXTRA_OPERATION_ID, 0L))
     }
 
     fun registerInternalReceiver(

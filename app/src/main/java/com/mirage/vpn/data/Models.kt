@@ -116,6 +116,16 @@ data class TrafficStatsSnapshot(
     val rxBytesPerSec: Long = 0L,
 )
 
+internal data class TrafficStatsUpdate(
+    val stats: TrafficStatsSnapshot,
+    val servicePid: Int,
+    val operationId: Long,
+) {
+    fun matches(snapshot: VpnStatusSnapshot): Boolean =
+        snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0 &&
+            snapshot.servicePid == servicePid && snapshot.operationId == operationId
+}
+
 data class AppSettings(
     val mtu: Int = 1240,
     val dnsServer: String = NetworkValidators.DEFAULT_DNS_STRING,
