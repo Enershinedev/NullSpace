@@ -266,6 +266,12 @@ fun SettingsScreen(
                 checked = settings.adaptiveMonitoring,
                 onCheckedChange = { onUpdateSettings(settings.copy(adaptiveMonitoring = it)) },
             )
+            SwitchRow(
+                title = "Диагностика качества",
+                subtitle = "Сохранять локальную историю и отмечать признаки ухудшения в журнале",
+                checked = settings.qualityDiagnosticsEnabled,
+                onCheckedChange = { onUpdateSettings(settings.copy(qualityDiagnosticsEnabled = it)) },
+            )
             Text(
                 if (settings.adaptiveMonitoring) "Базовый интервал" else "Интервал проверки",
                 style = MaterialTheme.typography.titleMedium,

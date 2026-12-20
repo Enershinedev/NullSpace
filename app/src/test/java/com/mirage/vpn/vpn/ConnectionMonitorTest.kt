@@ -54,6 +54,7 @@ class ConnectionMonitorTest {
         assertFalse(settings.autoFailoverEnabled)
         assertEquals(15, settings.checkIntervalSec)
         assertFalse(settings.adaptiveMonitoring)
+        assertFalse(settings.qualityDiagnosticsEnabled)
     }
 
     @Test fun twoFailuresWithoutTrafficAndNoAlertForTransientLoss() {
@@ -120,17 +121,20 @@ class ConnectionMonitorTest {
 
     @Test fun monitoringSettingsSurviveBackupAndRejectInvalidIntervals() {
         val settings = AppSettings(monitorEnabled = false, notifyLoss = false,
-            notifyRecovery = false, checkIntervalSec = 60, adaptiveMonitoring = true)
+            notifyRecovery = false, checkIntervalSec = 60, adaptiveMonitoring = true, qualityDiagnosticsEnabled = true)
         val backup = com.mirage.vpn.data.BackupManager
         val json = backup.exportToJson(settings, emptyList(), emptyList())
         val restored = backup.parseBackupJson(json).getOrThrow().settings
         assertFalse(restored.monitorEnabled || restored.notifyLoss || restored.notifyRecovery)
         assertEquals(60, restored.checkIntervalSec)
         assertTrue(restored.adaptiveMonitoring)
+        assertTrue(restored.qualityDiagnosticsEnabled)
         val legacy = org.json.JSONObject(json)
         legacy.getJSONObject("settings").remove("adaptiveMonitoring")
+        legacy.getJSONObject("settings").remove("qualityDiagnosticsEnabled")
         val legacySettings = com.mirage.vpn.data.BackupManager.parseBackupJson(legacy.toString()).getOrThrow().settings
         assertFalse(legacySettings.adaptiveMonitoring)
+        assertFalse(legacySettings.qualityDiagnosticsEnabled)
         assertEquals(60, legacySettings.checkIntervalSec)
         val invalid = backup.exportToJson(settings.copy(checkIntervalSec = 0), emptyList(), emptyList())
         assertEquals(15, backup.parseBackupJson(invalid).getOrThrow().settings.checkIntervalSec)

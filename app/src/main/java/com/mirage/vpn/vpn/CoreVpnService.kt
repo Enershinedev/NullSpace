@@ -50,6 +50,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.TrafficStatsFormatter
@@ -99,6 +100,7 @@ class CoreVpnService : VpnService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val qualityHistory by lazy { QualityHistoryWriter(noBackupFilesDir, serviceScope) }
     private val commands = TunnelCommands(serviceScope)
 
     private val xrayEngine by lazy { XrayCoreEngine(applicationContext) }
@@ -712,7 +714,8 @@ class CoreVpnService : VpnService() {
             promoteToForeground("${profile.name} • MTU $effectiveMtu")
             startTrafficStatsLoop(profile.name)
             startHealthLoop(sid)
-            startConnectionMonitor(profile.id, settings, opId)
+            val qualityEngine = if (plan.nativeHy2) PingEngine.NATIVE_HY2 else PingEngine.XRAY
+            startConnectionMonitor(profile.id, settings, opId, qualityEngine, connectStartMs)
             MirageLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
         }
         if (commands.isCurrent(opId)) MirageLogger.logHealthSnapshot(applicationContext, "start", sid)
@@ -1084,10 +1087,17 @@ class CoreVpnService : VpnService() {
 
     // One consumer owns diagnosis and repair. Only a cancellable probe (never a teardown)
     // is interrupted by a link callback. No delay or external request owns stateMutex.
-    private fun startConnectionMonitor(profileId: String, initial: AppSettings, id: Long) {
+    private fun startConnectionMonitor(
+        profileId: String,
+        initial: AppSettings,
+        id: Long,
+        qualityEngine: PingEngine,
+        connectStartMs: Long,
+    ) {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             val monitor = ConnectionMonitor()
+            var quality = if (initial.qualityDiagnosticsEnabled) ConnectionQualityObserver(connectStartMs) else null
             var wait = POST_RELOAD_VERIFY_DELAY_MS
             var attempted = false
             var stall = false
@@ -1116,6 +1126,7 @@ class CoreVpnService : VpnService() {
                 } ?: continue
                 if (!commands.isCurrent(id)) break
                 val settings = MirageStorage.readSettings(applicationContext)
+                quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
                 val regular = settings.monitorEnabled || initial.autoFailoverEnabled
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
@@ -1127,6 +1138,7 @@ class CoreVpnService : VpnService() {
                     lastInterval = settings.checkIntervalSec
                 }
                 if (ticket.local) {
+                    quality?.resetLatency()
                     lastVerifiedProbeStart = null
                     if (repair(id, ticket, null)) {
                         socksSuccessRecorded = false
@@ -1146,13 +1158,15 @@ class CoreVpnService : VpnService() {
                     wait = Long.MAX_VALUE
                     continue
                 }
-                synchronized(networkLock) {
+                val passiveWarning = synchronized(networkLock) {
                     val signal = stallSignal
                     if (signal?.networkRevision == ticket.revision && signal.bridgeGeneration == bridgeGeneration) {
                         stall = true
                         stallSignal = null
-                    }
+                        quality?.observeStall(ticket.revision, signal.atMs)
+                    } else null
                 }
+                passiveWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 if (!regular && !stall && !verify && !ticket.roaming && outage.tried.isEmpty()) {
                     commands.commit(id) {
                         if (outage.failure == null && currentSnapshot.health != ConnectionHealth.HEALTHY) {
@@ -1210,6 +1224,8 @@ class CoreVpnService : VpnService() {
                 var fault: Fault? = null
                 var promoteSelectedProfile = false
                 var failover: FailoverDecision? = null
+                var qualityWarning: QualityWarning? = null
+                var qualityEntry: QualityHistoryEntry? = null
                 synchronized(networkLock) {
                     if (!recovery.valid(ticket)) {
                         monitor.reset()
@@ -1238,6 +1254,23 @@ class CoreVpnService : VpnService() {
                         }
                         if (result == ConnectionHealth.PATH_UNAVAILABLE) {
                             VpnTiming.mark(id, TimingStage.PATH_FAILURE_CONFIRMED, revision)
+                        }
+                        quality?.takeIf { ticket.ready }?.let { observer ->
+                            val responseMs = probe.result.getOrNull()
+                            val observation = observer.observeRound(
+                                revision, SystemClock.elapsedRealtime(), verdict,
+                                result == ConnectionHealth.PATH_UNAVAILABLE, ticket.roaming,
+                                probe.destination, responseMs,
+                            )
+                            qualityWarning = observation.warning
+                            val milestone = observation.milestone
+                            val network = if (milestone != null) recovery.link.pingNetworkType else null
+                            if (milestone != null && network != null) {
+                                qualityEntry = QualityHistoryEntry(
+                                    profileId, network, qualityEngine, milestone, System.currentTimeMillis(),
+                                    responseMs, observation.durationMs,
+                                )
+                            }
                         }
                         fault = RecoveryCoordinator.transportFault(ticket, verdict,
                             stall && !initial.autoFailoverEnabled, result == ConnectionHealth.PATH_UNAVAILABLE)
@@ -1287,6 +1320,14 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 }
+                qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
+                qualityEntry?.let { entry ->
+                    qualityHistory.record(entry)
+                    MirageLogger.d(applicationContext, "Quality", "История качества VPN", mapOf(
+                        "event" to entry.milestone.name, "op" to id, "revision" to ticket.revision,
+                        "network" to entry.network.name, "engine" to entry.engine.name,
+                    ))
+                }
                 if (promoteSelectedProfile && commands.isCurrent(id)) {
                     MirageStorage.updateSettings(applicationContext) {
                         if (it.selectedProfileId == initial.selectedProfileId) it.copy(selectedProfileId = profileId) else it
@@ -1306,6 +1347,7 @@ class CoreVpnService : VpnService() {
                     stall = false
                     verify = true
                     if (repair(id, ticket, fault)) {
+                        quality?.resetLatency()
                         socksSuccessRecorded = false
                         monitor.reset()
                         wait = POST_RELOAD_VERIFY_DELAY_MS
@@ -1313,6 +1355,12 @@ class CoreVpnService : VpnService() {
                 }
             }
         }
+    }
+
+    private fun logQualityWarning(opId: Long, revision: Long, warning: QualityWarning) {
+        MirageLogger.i(applicationContext, "Quality", "Признак ухудшения соединения", mapOf(
+            "warning" to warning.name, "op" to opId, "revision" to revision,
+        ))
     }
 
     private data class CandidateLink(

@@ -5,6 +5,7 @@ import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
 internal enum class ProbeVerdict { SUCCESS, LOCAL, TRANSPORT, TARGET }
+internal enum class ProbeDestination { PRIMARY, SECONDARY }
 
 internal enum class ProbeStage {
     LOCAL, CONNECT, TLS, HTTP;
@@ -20,6 +21,7 @@ internal enum class ProbeStage {
 internal data class ActiveProbe(
     val stage: ProbeStage,
     val result: Result<Long>,
+    val destination: ProbeDestination? = null,
 ) {
     val verdict = result.exceptionOrNull()?.let(stage::classify) ?: ProbeVerdict.SUCCESS
 

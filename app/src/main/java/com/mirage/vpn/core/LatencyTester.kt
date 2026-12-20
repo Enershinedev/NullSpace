@@ -95,11 +95,11 @@ object LatencyTester {
         probe: suspend (String) -> ActiveProbe,
     ): ActiveProbe = coroutineScope {
         val startSecondary = CompletableDeferred<Unit>()
-        val primary = async { probe(TEST_URL) }
+        val primary = async { probe(TEST_URL).copy(destination = ProbeDestination.PRIMARY) }
         val secondary = async {
             // A quick remote failure needs no head start before trying the other target.
             withTimeoutOrNull(secondaryDelayMs) { startSecondary.await() }
-            probe(SECONDARY_TEST_URL)
+            probe(SECONDARY_TEST_URL).copy(destination = ProbeDestination.SECONDARY)
         }
         try {
             select {
