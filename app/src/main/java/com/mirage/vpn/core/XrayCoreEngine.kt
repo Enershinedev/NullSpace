@@ -1,7 +1,7 @@
 package com.mirage.vpn.core
 
 import android.content.Context
-import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.parser.NetworkValidators
 import go.Seq
 import kotlinx.coroutines.Dispatchers
@@ -260,7 +260,7 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
                 .mapCatching { XrayInvokeCodec.parsePingResults(it, items.size) }
 
         pingWithSingleFallback(targets, ::ping) {
-            MirageLogger.w(appContext, "Xray", "Пакетный URL-тест не выполнен, повтор по одному профилю",
+            NullSpaceLogger.w(appContext, "Xray", "Пакетный URL-тест не выполнен, повтор по одному профилю",
                 mapOf("count" to targets.size))
         }
     }

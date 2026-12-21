@@ -142,6 +142,11 @@ class SubscriptionManagerTest {
         val measured = SubscriptionManager.applyPingResults(state, ping, tested)
         assertEquals(measurement, measured.profiles.single().pingMeasurement)
 
+        val deleted = LibraryState(emptyList(), emptyList(), null)
+        assertEquals(deleted, SubscriptionManager.applyPingResults(deleted, ping, tested))
+        val future = p.copy(pingMeasurement = measurement.copy(measuredAtMs = Long.MAX_VALUE))
+        assertEquals(measured, SubscriptionManager.applyPingResults(state.copy(profiles = listOf(future)), ping, tested))
+
         val older = mapOf(p.id to PingProbeResult(5, measurement = measurement.copy(measuredAtMs = 900)))
         assertEquals(measured, SubscriptionManager.applyPingResults(measured, older, tested))
         val changed = state.copy(profiles = listOf(p.copy(configJson = "{}")))

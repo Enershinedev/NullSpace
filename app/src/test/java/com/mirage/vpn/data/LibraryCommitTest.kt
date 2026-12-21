@@ -13,7 +13,7 @@ class LibraryCommitTest {
     fun interruptedStagingLeavesOriginalFilesAlone() {
         val profiles = folder.newFile("profiles.json").apply { writeText("original") }
         folder.newFile("profiles.json.pending").writeText("incomplete")
-        MirageStorage.completeCommit(folder.root)
+        NullSpaceStorage.completeCommit(folder.root)
         assertEquals("original", profiles.readText())
     }
 
@@ -24,7 +24,7 @@ class LibraryCommitTest {
         folder.newFile("profiles.json.pending").writeText("new profiles")
         folder.newFile("settings.json.pending").writeText("new selection")
         val marker = folder.newFile(".library.commit")
-        repeat(2) { MirageStorage.completeCommit(folder.root) }
+        repeat(2) { NullSpaceStorage.completeCommit(folder.root) }
         assertFalse(marker.exists())
         assertEquals("new groups", subscriptions.readText())
         assertEquals("new profiles", profiles.readText())

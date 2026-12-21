@@ -1,7 +1,7 @@
 package com.mirage.vpn.core
 
 import android.content.Context
-import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.SocksCredentials
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +91,7 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                 .start()
             readHy2Version(startedProc)
         }.getOrElse { err ->
-            MirageLogger.w(appContext, "Hy2", "Ошибка получения версии Hysteria 2", throwable = err)
+            NullSpaceLogger.w(appContext, "Hy2", "Ошибка получения версии Hysteria 2", throwable = err)
             "error: ${err.message}"
         }
     }
@@ -135,15 +135,15 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                                 lines.forEach { line ->
                                     if (isBindConflict(line)) conflict.set(true)
                                     if (line.contains("error", ignoreCase = true) || line.contains("fatal", ignoreCase = true)) {
-                                        MirageLogger.w(appContext, "Hy2", line)
+                                        NullSpaceLogger.w(appContext, "Hy2", line)
                                     } else {
-                                        MirageLogger.d(appContext, "Hy2", line)
+                                        NullSpaceLogger.d(appContext, "Hy2", line)
                                     }
                                 }
                             }
                         }.onFailure { err ->
                             if (!stopping.get()) {
-                                MirageLogger.w(appContext, "Hy2", "Прервано чтение stdout Hysteria 2", throwable = err)
+                                NullSpaceLogger.w(appContext, "Hy2", "Прервано чтение stdout Hysteria 2", throwable = err)
                             }
                         }
                     }
@@ -151,19 +151,19 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                     val reportExit = onUnexpectedExit
                     exitWatchJob = ioScope.launch {
                         val code = runCatching { proc.waitFor() }.getOrElse { err ->
-                            MirageLogger.w(appContext, "Hy2", "Ошибка ожидания процесса Hysteria 2", throwable = err)
+                            NullSpaceLogger.w(appContext, "Hy2", "Ошибка ожидания процесса Hysteria 2", throwable = err)
                             -1
                         }
                         mutex.withLock watch@{
                             if (stopping.get() || process !== proc) return@watch
                             // waitFor can fail even while the child is still alive.
                             if (!proc.isAlive) process = null
-                            MirageLogger.e(appContext, "Hy2", "Процесс Hysteria 2 завершился неожиданно", mapOf("exitCode" to code))
+                            NullSpaceLogger.e(appContext, "Hy2", "Процесс Hysteria 2 завершился неожиданно", mapOf("exitCode" to code))
                             reportExit?.invoke(code)
                         }
                     }
                 }.onFailure { err ->
-                    MirageLogger.e(appContext, "Hy2", "Ошибка запуска Hysteria 2", throwable = err)
+                    NullSpaceLogger.e(appContext, "Hy2", "Ошибка запуска Hysteria 2", throwable = err)
                     stopInternal()
                 }
             }

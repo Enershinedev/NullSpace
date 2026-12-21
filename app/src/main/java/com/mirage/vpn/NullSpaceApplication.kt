@@ -7,7 +7,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.Build
 import android.os.Process
-import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.NullSpaceLogger
 import java.util.concurrent.atomic.AtomicBoolean
 
 class NullSpaceApplication : Application() {
@@ -17,7 +17,7 @@ class NullSpaceApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
-        MirageLogger.i(
+        NullSpaceLogger.i(
             this,
             "SYS",
             "Старт приложения",
@@ -41,7 +41,7 @@ class NullSpaceApplication : Application() {
             ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "COMPLETE"
             else -> return
         }
-        MirageLogger.w(
+        NullSpaceLogger.w(
             this,
             "SYS",
             "Давление памяти системы (onTrimMemory)",
@@ -53,7 +53,7 @@ class NullSpaceApplication : Application() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             if (crashHandling.compareAndSet(false, true)) {
-                MirageLogger.eSync(
+                NullSpaceLogger.eSync(
                     applicationContext,
                     "Crash",
                     "Необработанное исключение",
@@ -89,9 +89,9 @@ class NullSpaceApplication : Application() {
                 info.reason == ApplicationExitInfo.REASON_USER_REQUESTED ||
                 info.reason == ApplicationExitInfo.REASON_USER_STOPPED
             if (isNormal) {
-                MirageLogger.i(this, "Exit", "Предыдущее завершение процесса", params)
+                NullSpaceLogger.i(this, "Exit", "Предыдущее завершение процесса", params)
             } else {
-                MirageLogger.w(this, "Exit", "Предыдущее завершение процесса", params)
+                NullSpaceLogger.w(this, "Exit", "Предыдущее завершение процесса", params)
             }
         }
     }

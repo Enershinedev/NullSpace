@@ -9,7 +9,7 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-object MirageStorage {
+object NullSpaceStorage {
 
     private const val TAG = "Storage"
     private val lock = Any()
@@ -118,7 +118,7 @@ object MirageStorage {
             )
             if (shouldMigrateDns) {
                 saveSettingsUnlocked(context, loaded)
-                MirageLogger.i(
+                NullSpaceLogger.i(
                     context,
                     TAG,
                     "Мягкая миграция DNS по умолчанию",
@@ -127,7 +127,7 @@ object MirageStorage {
             }
             loaded
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения settings.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения settings.json", throwable = err)
         }.getOrElse { if (strict) throw it else AppSettings() }
     }
 
@@ -167,7 +167,7 @@ object MirageStorage {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
             LibraryJsonCodec.parseProfiles(arr)
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения profiles.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения profiles.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }
     }
 
@@ -189,7 +189,7 @@ object MirageStorage {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
             LibraryJsonCodec.parseSubscriptions(arr)
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения subscriptions.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscriptions.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }
     }
 
@@ -226,7 +226,7 @@ object MirageStorage {
                 }
                 withFileLock(context, "profiles") { saveProfilesUnlocked(context, updatedProfiles) }
             }
-            MirageLogger.i(
+            NullSpaceLogger.i(
                 context,
                 TAG,
                 "Миграция подписки в новый формат",
@@ -239,7 +239,7 @@ object MirageStorage {
                 p.copy(subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID, originalOrder = idx)
             }
             withFileLock(context, "profiles") { saveProfilesUnlocked(context, updatedProfiles) }
-            MirageLogger.i(
+            NullSpaceLogger.i(
                 context,
                 TAG,
                 "Миграция локальных профилей в группу отдельных ключей",
@@ -270,7 +270,7 @@ object MirageStorage {
                 lastUpdatedMs = json.optLong("lastUpdatedMs", 0L),
             )
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения subscription.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscription.json", throwable = err)
         }.getOrDefault(SubscriptionInfo())
     }
 
@@ -300,7 +300,7 @@ object MirageStorage {
                 failoverActive = json.optBoolean("failoverActive"),
             )
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения vpn_state.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения vpn_state.json", throwable = err)
         }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }
     }
 
@@ -349,7 +349,7 @@ object MirageStorage {
             val pass = json.optString("password", "")
             if (port <= 0) null else SocksCredentials(port, user, pass)
         }.onFailure { err ->
-            MirageLogger.w(context, TAG, "Ошибка чтения active_socks_auth.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения active_socks_auth.json", throwable = err)
         }.getOrNull()
     }
 }

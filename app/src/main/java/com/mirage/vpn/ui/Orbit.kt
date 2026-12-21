@@ -29,16 +29,16 @@ import androidx.compose.ui.unit.dp
 import com.mirage.vpn.R
 
 @Composable
-internal fun OrbitNavigation(tab: MirageTab, needsReconnect: Boolean, select: (MirageTab) -> Unit) {
+internal fun OrbitNavigation(tab: NullSpaceTab, needsReconnect: Boolean, select: (NullSpaceTab) -> Unit) {
     Row(
         Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(24.dp)).background(MiragePalette.ServerSurface).padding(4.dp),
+            .clip(RoundedCornerShape(24.dp)).background(NullSpacePalette.ServerSurface).padding(4.dp),
     ) {
-        listOf(MirageTab.HOME, MirageTab.SERVERS, MirageTab.SETTINGS).forEach { page ->
+        listOf(NullSpaceTab.HOME, NullSpaceTab.SERVERS, NullSpaceTab.SETTINGS).forEach { page ->
             val selected = tab == page
             val primary = MaterialTheme.colorScheme.primary
-            val color = if (selected) primary else MiragePalette.TextSecondary
+            val color = if (selected) primary else NullSpacePalette.TextSecondary
             Column(
                 Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
                     .background(if (selected) primary.copy(alpha = 0.14f) else Color.Transparent)
@@ -46,7 +46,7 @@ internal fun OrbitNavigation(tab: MirageTab, needsReconnect: Boolean, select: (M
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 BadgedBox(badge = {
-                    if (page == MirageTab.SETTINGS && needsReconnect) Badge(containerColor = MiragePalette.Connecting)
+                    if (page == NullSpaceTab.SETTINGS && needsReconnect) Badge(containerColor = NullSpacePalette.Connecting)
                 }) { Icon(painterResource(page.iconRes), null, tint = color, modifier = Modifier.size(20.dp)) }
                 Text(page.title, color = color, style = MaterialTheme.typography.labelMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)

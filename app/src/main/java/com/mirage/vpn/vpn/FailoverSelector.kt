@@ -14,13 +14,21 @@ internal data class FailoverPingContext(
 object FailoverSelector {
     private const val PING_FRESH_MS = 30L * 60L * 1000L
 
-    fun pickFastestReachable(
+    internal fun pickFastestReachable(
         profiles: List<VpnProfile>,
+        context: FailoverPingContext,
+        fromCurrentRun: Boolean = false,
         excludeIds: Set<String> = emptySet(),
     ): VpnProfile? = profiles
         .asSequence()
         .filter { it.id !in excludeIds }
-        .filter { it.pingStatus == PingStatus.REACHABLE && it.latencyMs != null && it.latencyMs >= 0L }
+        .filter { profile ->
+            val rank = rank(profile, context)
+            val compatible = profile.protocol != ProfileProtocol.HYSTERIA2 ||
+                (context.hy2ViaXray != null && profile.pingMeasurement?.hy2ViaXray == context.hy2ViaXray)
+            compatible && (rank == Rank.CURRENT_NETWORK ||
+                (fromCurrentRun && context.networkType == null && rank == Rank.UNKNOWN_NETWORK))
+        }
         .minByOrNull { it.latencyMs!! }
 
     internal fun pickNextFailoverCandidate(

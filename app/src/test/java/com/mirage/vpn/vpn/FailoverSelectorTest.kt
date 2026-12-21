@@ -36,10 +36,35 @@ class FailoverSelectorTest {
             profile("p1", PingStatus.REACHABLE, 120L),
             profile("p2", PingStatus.REACHABLE, 45L),
             profile("p3", PingStatus.CONFIG_ERROR, null),
-        )
-        assertEquals("p2", FailoverSelector.pickFastestReachable(list)?.id)
-        assertEquals("p1", FailoverSelector.pickFastestReachable(list, excludeIds = setOf("p2"))?.id)
-        assertNull(FailoverSelector.pickFastestReachable(listOf(profile("p3", PingStatus.UNTESTED))))
+        ).map { it.copy(pingMeasurement = PingMeasurement(999, PingNetworkType.WIFI)) }
+        val context = FailoverPingContext(PingNetworkType.WIFI, nowMs = 1000)
+        assertEquals("p2", FailoverSelector.pickFastestReachable(list, context)?.id)
+        assertEquals("p1", FailoverSelector.pickFastestReachable(list, context, excludeIds = setOf("p2"))?.id)
+        assertNull(FailoverSelector.pickFastestReachable(listOf(profile("p3", PingStatus.UNTESTED)), context))
+    }
+
+    @Test fun fastestRequiresFreshCurrentNetworkAndCompatibleHy2ForBothMethods() {
+        val now = 4_000_000L
+        val context = FailoverPingContext(PingNetworkType.CELLULAR, true, now)
+        for (method in PingMethod.values()) {
+            val ping = PingMeasurement(now - 1, context.networkType, method = method)
+            val lte = profile("lte", PingStatus.REACHABLE, 80).copy(pingMeasurement = ping)
+            val wifi = ping.copy(networkType = PingNetworkType.WIFI)
+            val hy2 = lte.copy(protocol = ProfileProtocol.HYSTERIA2, latencyMs = 1)
+            val invalid = listOf(
+                profile("old", PingStatus.REACHABLE, 20).copy(pingMeasurement = wifi.copy(measuredAtMs = 1)),
+                profile("wifi", PingStatus.REACHABLE, 10).copy(pingMeasurement = wifi),
+                lte.copy(pingMeasurement = ping.copy(measuredAtMs = now - 1_800_000)),
+                lte.copy(pingMeasurement = ping.copy(measuredAtMs = now + 1)),
+                lte.copy(pingMeasurement = null),
+                lte.copy(pingMeasurement = ping.copy(networkType = null)),
+                hy2, hy2.copy(pingMeasurement = ping.copy(hy2ViaXray = false)),
+            )
+            assertNull(FailoverSelector.pickFastestReachable(invalid, context))
+            assertEquals(lte, FailoverSelector.pickFastestReachable(invalid + lte, context))
+            val fast = hy2.copy(pingMeasurement = ping.copy(hy2ViaXray = true))
+            assertEquals(fast, FailoverSelector.pickFastestReachable(listOf(lte, fast), context))
+        }
     }
 
     @Test

@@ -7,7 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-class MirageLoggerTest {
+class NullSpaceLoggerTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -37,7 +37,7 @@ class MirageLoggerTest {
 
     @Test
     fun formatEntry_includesTimestampLevelTagThreadParamsAndStacktrace() {
-        val entry = MirageLogger.formatEntry(
+        val entry = NullSpaceLogger.formatEntry(
             level = LogLevel.ERROR,
             tag = "VPN",
             message = "Connect failed",
@@ -86,7 +86,7 @@ class MirageLoggerTest {
 
     @Test
     fun formatEntry_preservesShortHexSessionSidWhileSanitizerStillRedactsRealitySid() {
-        val entry = MirageLogger.formatEntry(
+        val entry = NullSpaceLogger.formatEntry(
             level = LogLevel.INFO,
             tag = "VPN",
             message = "Туннель активен",

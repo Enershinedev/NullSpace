@@ -106,12 +106,12 @@ object VpnIpc {
         val id = SystemClock.elapsedRealtimeNanos()
         stopRequests.value = id
         runCatching { remember(context, "stop:$id") }.onFailure {
-            MirageLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
+            NullSpaceLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
         }
         val intent = Intent(context, CoreVpnService::class.java)
             .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
         runCatching { checkNotNull(context.startService(intent)) }.onFailure {
-            MirageLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
+            NullSpaceLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
             context.sendBroadcast(Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id))
         }
     }

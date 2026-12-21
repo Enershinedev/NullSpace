@@ -62,7 +62,7 @@
         </service>
 
         <service
-            android:name=".vpn.MirageTileService"
+            android:name=".vpn.NullSpaceTileService"
             android:exported="true"
             android:icon="@drawable/ic_vpn_tile"
             android:label="@string/app_name"

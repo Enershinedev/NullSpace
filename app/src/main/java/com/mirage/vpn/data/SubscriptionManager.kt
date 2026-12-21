@@ -240,12 +240,13 @@ object SubscriptionManager {
         testedProfiles: Map<String, VpnProfile>,
     ): LibraryState {
         if (results.isEmpty()) return state
+        val nowMs = System.currentTimeMillis()
         return state.copy(
             profiles = state.profiles.map { p ->
                 val res = results[p.id] ?: return@map p
                 val tested = testedProfiles[p.id] ?: return@map p
                 if (!p.hasSameConnectionConfig(tested)) return@map p
-                val previousTime = p.pingMeasurement?.measuredAtMs
+                val previousTime = p.pingMeasurement?.measuredAtMs?.takeIf { it in 1..nowMs }
                 val resultTime = res.measurement?.measuredAtMs
                 if (previousTime != null && (resultTime == null || resultTime < previousTime)) return@map p
                 if (res.delayMs != null && res.delayMs >= 0L) {

@@ -69,7 +69,7 @@ fun LogsScreen(
             TextButton({
                 confirmClear = false
                 onClear()
-            }) { Text("Очистить", color = MiragePalette.Error) }
+            }) { Text("Очистить", color = NullSpacePalette.Error) }
         },
         dismissButton = { TextButton({ confirmClear = false }) { Text("Отмена") } },
     )
@@ -95,7 +95,7 @@ fun LogsScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Логи", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold)
-            Text("${filtered.size}", color = MiragePalette.TextSecondary)
+            Text("${filtered.size}", color = NullSpacePalette.TextSecondary)
             IconButton(onBack) { Icon(painterResource(R.drawable.ic_close), "Закрыть журнал") }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -127,21 +127,21 @@ fun LogsScreen(
             if (logs.isNotEmpty()) TextButton({ filter = LogFilter.ALL }) { Text("Показать все") }
         } else {
             LazyColumn(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-                .background(MiragePalette.CardSurface), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                .background(NullSpacePalette.CardSurface), contentPadding = PaddingValues(horizontal = 16.dp)) {
                 items(filtered.asReversed()) { line ->
                     val match = remember(line) { header.find(line) }
                     Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (match != null) {
                             val (time, level) = match.destructured
                             val tint = when (level) {
-                                "ERROR" -> MiragePalette.Error
-                                "WARN" -> MiragePalette.Connecting
+                                "ERROR" -> NullSpacePalette.Error
+                                "WARN" -> NullSpacePalette.Connecting
                                 "INFO" -> MaterialTheme.colorScheme.primary
-                                else -> MiragePalette.TextSecondary
+                                else -> NullSpacePalette.TextSecondary
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(level, color = tint, style = MaterialTheme.typography.labelMedium)
-                                Text(time, color = MiragePalette.TextSecondary, fontFamily = FontFamily.Monospace,
+                                Text(time, color = NullSpacePalette.TextSecondary, fontFamily = FontFamily.Monospace,
                                     style = MaterialTheme.typography.bodySmall)
                             }
                         }

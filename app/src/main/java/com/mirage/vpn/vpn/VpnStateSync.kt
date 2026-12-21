@@ -4,8 +4,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 
@@ -139,7 +139,7 @@ object VpnStateSync {
     }
 
     fun reconcile(context: Context): ReconcileResult = synchronized(reconcileLock) {
-        val saved = MirageStorage.readVpnState(context)
+        val saved = NullSpaceStorage.readVpnState(context)
         val livePid = findVpnProcessPid(context)
         val systemVpnActive = isSystemVpnActive(context)
         val nowMs = System.currentTimeMillis()
@@ -151,7 +151,7 @@ object VpnStateSync {
         )
         if (result.corrected || result.reason != null) {
             val ageMs = if (saved.updatedAtMs > 0L) nowMs - saved.updatedAtMs else -1L
-            MirageLogger.w(
+            NullSpaceLogger.w(
                 context,
                 "StateSync",
                 "Обнаружен рассинхрон состояния VPN",

@@ -21,8 +21,8 @@ import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.ServerSortMode
@@ -38,7 +38,8 @@ import com.mirage.vpn.parser.BatchImportParser
 import com.mirage.vpn.parser.DeepLinkParser
 import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.SubscriptionFetcher
-import com.mirage.vpn.vpn.FailoverSelector
+import com.mirage.vpn.vpn.FailoverPingContext
+import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.vpn.VpnStateSync
 import com.mirage.vpn.work.SubscriptionAutoUpdateScheduler
 import com.mirage.vpn.work.SubscriptionAutoUpdater
@@ -67,7 +68,7 @@ internal fun ActiveProbe.tunnelTestFailureLabel(): String = when {
     else -> "Не получен ожидаемый HTTPS-ответ"
 }
 
-enum class MirageTab(val title: String, @DrawableRes val iconRes: Int) {
+enum class NullSpaceTab(val title: String, @DrawableRes val iconRes: Int) {
     HOME("Главная", R.drawable.ic_home),
     SERVERS("Серверы", R.drawable.ic_servers),
     SETTINGS("Настройки", R.drawable.ic_tab_settings),
@@ -79,7 +80,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appCtx = application.applicationContext
     private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
 
-    var currentTab by mutableStateOf(MirageTab.HOME)
+    var currentTab by mutableStateOf(NullSpaceTab.HOME)
         private set
     private val settingsEdits = SettingsEdits()
     val settings: AppSettings get() = settingsEdits.value
@@ -134,7 +135,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeSession = { vpnState.activeSession() },
         stopSession = { VpnIpc.stopVpnSession(appCtx, it) },
         onFailure = {
-            MirageLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
             showMessage("Не удалось сохранить изменения в списке серверов и подписок. Повторите попытку.")
         },
     )
@@ -156,7 +157,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val previous = settingsEdits.confirmed
                 val result = settingsEdits.save(revision) { withContext(Dispatchers.IO) { action() } }
                 result.onFailure {
-                    MirageLogger.w(appCtx, "UI", "Не удалось сохранить настройки", throwable = it)
+                    NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", throwable = it)
                 }
                 result.onSuccess { onSaved(previous, it) }
             }
@@ -164,7 +165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun editLibrary(transform: (LibraryState) -> LibraryState): LibraryEdit = writes.withLock {
-        val saved = withContext(Dispatchers.IO) { MirageStorage.editLibrary(appCtx, transform = transform) }
+        val saved = withContext(Dispatchers.IO) { NullSpaceStorage.editLibrary(appCtx, transform = transform) }
         subscriptions = saved.after.subscriptions
         profiles = saved.after.profiles
         settingsEdits.confirm(settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId))
@@ -195,9 +196,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    fun selectTab(tab: MirageTab) {
+    fun selectTab(tab: NullSpaceTab) {
         currentTab = tab
-        if (tab == MirageTab.LOGS && (logsDirty || logs.isEmpty())) {
+        if (tab == NullSpaceTab.LOGS && (logsDirty || logs.isEmpty())) {
             scheduleLogReload(immediate = true)
         }
     }
@@ -232,7 +233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val freshSettings = writes.withLock {
                 withContext(Dispatchers.IO) {
-                    val saved = MirageStorage.readSettings(appCtx)
+                    val saved = NullSpaceStorage.readSettings(appCtx)
                     if (saved.autoUpdateEnabled) {
                         SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, forceReschedule = false)
                     }
@@ -247,7 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (currentTab == MirageTab.LOGS && logsDirty) {
+        if (currentTab == NullSpaceTab.LOGS && logsDirty) {
             scheduleLogReload(immediate = true)
         }
     }
@@ -274,7 +275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onLogsBroadcastReceived() {
         logsDirty = true
-        if (observingTraffic && currentTab == MirageTab.LOGS) {
+        if (observingTraffic && currentTab == NullSpaceTab.LOGS) {
             scheduleLogReload(immediate = false)
         }
     }
@@ -283,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             writes.withLock {
                 val (subs, profs, freshSettings) = withContext(Dispatchers.IO) {
-                    MirageStorage.readLibrary(appCtx)
+                    NullSpaceStorage.readLibrary(appCtx)
                 }
                 subscriptions = subs
                 profiles = profs
@@ -319,7 +320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(200L)
             }
             val recent = withContext(Dispatchers.IO) {
-                MirageLogger.readRecentLines(appCtx)
+                NullSpaceLogger.readRecentLines(appCtx)
             }
             logs = recent
             logsDirty = false
@@ -333,20 +334,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         logs = emptyList()
         logsDirty = false
         viewModelScope.launch(Dispatchers.IO + errors) {
-            MirageLogger.clear(appCtx)
+            NullSpaceLogger.clear(appCtx)
         }
     }
 
     fun migrateLegacyAppearance(accent: Int, amoled: Boolean) {
         val safeAccent = accent.coerceIn(0, 3)
         saveChange(settings.copy(accent = safeAccent, amoled = amoled)) {
-            MirageStorage.updateSettings(appCtx) { it.copy(accent = safeAccent, amoled = amoled) }
+            NullSpaceStorage.updateSettings(appCtx) { it.copy(accent = safeAccent, amoled = amoled) }
         }
     }
 
     fun updateSettings(updated: AppSettings) {
         saveChange(updated, onSaved = ::applySavedSettings) {
-            MirageStorage.updateSettings(appCtx) { latest ->
+            NullSpaceStorage.updateSettings(appCtx) { latest ->
                 updated.copy(
                     selectedProfileId = latest.selectedProfileId,
                     favoritesCollapsed = latest.favoritesCollapsed,
@@ -395,10 +396,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             operationResult {
                 withContext(Dispatchers.IO) {
                     val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, updated)
-                    MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
+                    NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
                 }
             }.onSuccess(settingsEdits::confirm).onFailure {
-                MirageLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", throwable = it)
+                NullSpaceLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", throwable = it)
                 showMessage("Не удалось обновить расписание подписок")
             }
         }
@@ -411,14 +412,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveSelectedProfile(profile: VpnProfile, onSaved: () -> Unit = {}) {
         saveChange(settings.copy(selectedProfileId = profile.id), onSaved = { _, _ -> onSaved() }) {
-            MirageStorage.selectProfile(appCtx, profile.id)
+            NullSpaceStorage.selectProfile(appCtx, profile.id)
         }
     }
 
     fun toggleFavoritesCollapsed() {
         val nextValue = !settings.favoritesCollapsed
         saveChange(settings.copy(favoritesCollapsed = nextValue)) {
-            MirageStorage.updateSettings(appCtx) { it.copy(favoritesCollapsed = nextValue) }
+            NullSpaceStorage.updateSettings(appCtx) { it.copy(favoritesCollapsed = nextValue) }
         }
     }
 
@@ -435,7 +436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val saved = commitLibraryState { SubscriptionManager.renameProfile(it, profile.id, newName) }
             if (saved.getOrNull()?.changed == true) {
-                MirageLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName.trim()))
+                NullSpaceLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName.trim()))
             }
         }
     }
@@ -443,7 +444,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProfile(profile: VpnProfile) {
         viewModelScope.launch(errors) {
             libraryEdits.delete({ SubscriptionManager.deleteProfile(it, profile.id) }) {
-                MirageLogger.i(appCtx, "UI", "Сервер удалён", mapOf("profileId" to profile.id))
+                NullSpaceLogger.i(appCtx, "UI", "Сервер удалён", mapOf("profileId" to profile.id))
                 showMessage("Сервер удалён")
             }
         }
@@ -465,7 +466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val saved = commitLibraryState { SubscriptionManager.renameSubscription(it, group.id, newName) }
             if (saved.getOrNull()?.changed == true) {
-                MirageLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName.trim()))
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName.trim()))
             }
         }
     }
@@ -473,7 +474,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSubscription(group: SubscriptionGroup) {
         viewModelScope.launch(errors) {
             libraryEdits.delete({ SubscriptionManager.deleteSubscription(it, group.id) }) {
-                MirageLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
                 showMessage("Подписка удалена")
             }
         }
@@ -493,7 +494,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     BatchImportParser.parse(rawInput)
                 }
                 if (parsedBatch.subscriptionUrls.isEmpty() && parsedBatch.manualProfiles.isEmpty()) {
-                    MirageLogger.w(appCtx, "Sub", "Импорт не распознан", mapOf("invalidLines" to parsedBatch.invalidLines))
+                    NullSpaceLogger.w(appCtx, "Sub", "Импорт не распознан", mapOf("invalidLines" to parsedBatch.invalidLines))
                     showMessage("Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку.")
                     return@launch
                 }
@@ -516,7 +517,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         downloads += result.copy(fetched = result.fetched.copy(body = ""))
                     }.onFailure { err ->
                         failedUrls++
-                        MirageLogger.e(
+                        NullSpaceLogger.e(
                             appCtx,
                             "Sub",
                             "Ошибка загрузки подписки: ${err.message}",
@@ -558,7 +559,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (t: Throwable) {
-                MirageLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
+                NullSpaceLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
                 showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
             } finally {
                 isBusy = false
@@ -582,12 +583,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     SubscriptionManager.refreshExisting(current, group, fetched, parsed)
                         ?: error("Подписка удалена или уже обновлена")
                 }
-                MirageLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
                 showMessage("Обновлено серверов: ${parsed.size}")
             } catch (error: CancellationException) {
                 throw error
             } catch (err: Throwable) {
-                MirageLogger.e(appCtx, "Sub", "Ошибка обновления подписки", mapOf("subId" to group.id, "url" to group.url), err)
+                NullSpaceLogger.e(appCtx, "Sub", "Ошибка обновления подписки", mapOf("subId" to group.id, "url" to group.url), err)
                 showMessage(err.message ?: "Ошибка обновления подписки")
             } finally {
                 isBusy = false
@@ -602,7 +603,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelAutoSelection()
         if (pingJob?.isActive == true) {
-            MirageLogger.i(appCtx, "Ping", "Перезапуск URL-теста: отмена предыдущего")
+            NullSpaceLogger.i(appCtx, "Ping", "Перезапуск URL-теста: отмена предыдущего")
             pingJob?.cancel()
         }
         isManualPinging = true
@@ -610,7 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val testedProfiles = targets.associateBy { it.id }
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                MirageLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
+                NullSpaceLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
                 val results = LatencyTester.testProfiles(
                     context = appCtx,
                     xrayEngine = xrayEngine,
@@ -624,10 +625,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
             } catch (error: CancellationException) {
-                MirageLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
+                NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
                 throw error
             } catch (t: Throwable) {
-                MirageLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
+                NullSpaceLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
                 showMessage(t.message ?: "Ошибка URL-теста")
             } finally {
                 if (pingJob === coroutineContext[Job]) {
@@ -698,12 +699,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
                 tunnelLatency = probe.result.fold(
                     onSuccess = { ms ->
-                        MirageLogger.i(appCtx, "Ping", "URL-тест активного туннеля", mapOf("ms" to ms))
+                        NullSpaceLogger.i(appCtx, "Ping", "URL-тест активного туннеля", mapOf("ms" to ms))
                         "$ms мс"
                     },
                     onFailure = {
                         probe.tunnelTestFailureLabel().also { label ->
-                            MirageLogger.w(appCtx, "Ping", "Сбой URL-теста туннеля", mapOf("type" to label))
+                            NullSpaceLogger.w(appCtx, "Ping", "Сбой URL-теста туннеля", mapOf("type" to label))
                         }
                     },
                 )
@@ -711,7 +712,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw error
             } catch (error: Exception) {
                 if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
-                MirageLogger.w(appCtx, "Ping", "Исключение при URL-тесте", mapOf("type" to error.javaClass.simpleName))
+                NullSpaceLogger.w(appCtx, "Ping", "Исключение при URL-тесте", mapOf("type" to error.javaClass.simpleName))
                 tunnelLatency = "Не удалось выполнить проверку"
             }
         }
@@ -763,42 +764,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelAutoSelection()
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
-        val activeId = if (vpnState.state == VpnConnectionState.RUNNING) vpnState.profileId else null
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                var best = FailoverSelector.pickFastestReachable(currentProfiles)
-                if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
-                    automaticConnection.startPing(generation)
-                    val testedProfiles = currentProfiles.associateBy { it.id }
-                    val results = LatencyTester.testProfiles(
-                        context = appCtx,
-                        xrayEngine = xrayEngine,
-                        profiles = currentProfiles,
-                        settings = settings,
-                        maxConcurrency = 5,
-                        timeoutSec = 4,
-                        onProfileStarting = { ids -> automaticConnection.updateTestingProfiles(generation, started = ids) },
-                    )
-                    cancelAutoSelectionIfStopped()
-                    if (!automaticConnection.isCurrent(generation)) return@launch
-                    editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
-                    best = FailoverSelector.pickFastestReachable(profiles)
-                }
-
+                val chosen = automaticConnection.findFastest(
+                    generation, currentProfiles,
+                    context = { FailoverPingContext(currentPingNetworkType(appCtx), settings.hy2ViaXray) },
+                    test = { candidates ->
+                        LatencyTester.testProfiles(
+                            context = appCtx,
+                            xrayEngine = xrayEngine,
+                            profiles = candidates,
+                            settings = settings,
+                            maxConcurrency = 5,
+                            timeoutSec = 4,
+                            onProfileStarting = { ids ->
+                                automaticConnection.updateTestingProfiles(generation, started = ids)
+                            },
+                        )
+                    },
+                    apply = { results, tested ->
+                        cancelAutoSelectionIfStopped()
+                        coroutineContext.ensureActive()
+                        editLibrary { SubscriptionManager.applyPingResults(it, results, tested) }.after.profiles
+                    },
+                )
                 coroutineContext.ensureActive()
                 cancelAutoSelectionIfStopped()
                 if (!automaticConnection.isCurrent(generation)) return@launch
-                val chosen = best
                 if (chosen != null) {
                     automaticConnection.publish(generation, chosen.id) {
                         saveSelectedProfile(chosen) {
                             if (automaticConnection.isCurrent(generation)) {
-                                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} мс)")
                             }
                         }
                     }
                 } else {
-                    showMessage("Не найдено доступных серверов")
+                    showMessage("Доступность серверов не подтверждена")
                 }
             } finally {
                 automaticConnection.finishSelection(generation)
@@ -817,13 +819,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             try {
                 val (groups, entries, savedSettings) = writes.withLock {
-                    withContext(Dispatchers.IO) { MirageStorage.readLibrary(appCtx) }
+                    withContext(Dispatchers.IO) { NullSpaceStorage.readLibrary(appCtx) }
                 }
                 val json = withContext(Dispatchers.Default) {
                     BackupManager.exportToJson(savedSettings, groups, entries)
                 }
                 writeText(json)
-                MirageLogger.i(appCtx, "Backup", "Резервная копия экспортирована", mapOf("profiles" to entries.size, "subs" to groups.size))
+                NullSpaceLogger.i(appCtx, "Backup", "Резервная копия экспортирована", mapOf("profiles" to entries.size, "subs" to groups.size))
                 showMessage("Резервная копия сохранена")
             } catch (e: CancellationException) {
                 throw e
@@ -865,14 +867,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 writes.withLock {
                     val restored = try {
                         withContext(Dispatchers.IO) {
-                            MirageStorage.editLibrary(appCtx, replacementSettings = payload.settings) {
+                            NullSpaceStorage.editLibrary(appCtx, replacementSettings = payload.settings) {
                                 LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
                             }
                         }.after
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        MirageLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
+                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
                         showMessage("Не удалось завершить запись библиотеки")
                         return@withLock
                     }
@@ -888,17 +890,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val scheduleIssue = try {
                         val updated = withContext(Dispatchers.IO) {
                             val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, payload.settings)
-                            MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                            NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
                         }
                         settingsEdits.confirm(updated)
                         null
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        MirageLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", throwable = e)
+                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", throwable = e)
                         "Не удалось синхронизировать расписание автообновления."
                     }
-                    MirageLogger.i(
+                    NullSpaceLogger.i(
                         appCtx,
                         "Backup",
                         "Резервная копия восстановлена",
@@ -914,8 +916,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleDeepLink(rawUri: String?) {
         val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
-        currentTab = MirageTab.SERVERS
-        MirageLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to rawUri?.substringBefore("://")))
+        currentTab = NullSpaceTab.SERVERS
+        NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to rawUri?.substringBefore("://")))
         importBatch(payload)
     }
 

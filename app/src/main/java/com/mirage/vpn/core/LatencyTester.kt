@@ -7,8 +7,8 @@ import android.net.NetworkCapabilities
 import android.os.SystemClock
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AppSettings
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.PingMeasurement
 import com.mirage.vpn.data.PingMethod
@@ -61,7 +61,7 @@ object LatencyTester {
         socksPort: Int,
         timeoutMs: Int = 4_500,
     ): ActiveProbe = withContext(Dispatchers.IO) {
-        val auth = runCatching { MirageStorage.readActiveSocksAuth(context) }.getOrNull()
+        val auth = runCatching { NullSpaceStorage.readActiveSocksAuth(context) }.getOrNull()
         probeActive(auth?.takeIf { it.port == socksPort }, timeoutMs)
     }
 
@@ -307,7 +307,7 @@ object LatencyTester {
         val durationMs = SystemClock.elapsedRealtime() - startMs
         val reachable = allResults.values.count { it.delayMs != null }
         val unreachable = allResults.size - reachable
-        MirageLogger.i(
+        NullSpaceLogger.i(
             context,
             TAG,
             "URL-тест завершён",

@@ -5,8 +5,8 @@ import android.os.SystemClock
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.SubscriptionGroup
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.SubscriptionManager
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
@@ -36,7 +36,7 @@ object SubscriptionAutoUpdater {
     ): AutoUpdateRunResult = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         if (!runMutex.tryLock()) {
-            MirageLogger.d(appCtx, TAG, "Автообновление уже выполняется, пропуск", mapOf("trigger" to trigger))
+            NullSpaceLogger.d(appCtx, TAG, "Автообновление уже выполняется, пропуск", mapOf("trigger" to trigger))
             return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = true)
         }
         try {
@@ -47,11 +47,11 @@ object SubscriptionAutoUpdater {
     }
 
     private fun runMutexLocked(appCtx: Context, trigger: String, allowRetry: Boolean): AutoUpdateRunResult {
-        if (!MirageStorage.readSettings(appCtx).autoUpdateEnabled) return AutoUpdateRunResult(0, 0, 0, skipped = true)
+        if (!NullSpaceStorage.readSettings(appCtx).autoUpdateEnabled) return AutoUpdateRunResult(0, 0, 0, skipped = true)
         val startMs = SystemClock.elapsedRealtime()
-        val urlSubs = MirageStorage.readSubscriptions(appCtx).filter { !it.isManual && it.url.isNotBlank() }
+        val urlSubs = NullSpaceStorage.readSubscriptions(appCtx).filter { !it.isManual && it.url.isNotBlank() }
 
-        MirageLogger.i(
+        NullSpaceLogger.i(
             appCtx,
             TAG,
             "Старт автообновления подписок",
@@ -68,7 +68,7 @@ object SubscriptionAutoUpdater {
                 fetchedResults.add(Triple(sub, res.fetched.copy(body = ""), res.profiles))
             }.onFailure { err ->
                 failedCount++
-                MirageLogger.w(
+                NullSpaceLogger.w(
                     appCtx,
                     TAG,
                     "Ошибка автообновления подписки",
@@ -80,8 +80,8 @@ object SubscriptionAutoUpdater {
 
         var updatedCount = 0
         if (fetchedResults.isNotEmpty()) {
-            MirageStorage.editLibrary(appCtx) { current ->
-                if (!MirageStorage.readSettings(appCtx).autoUpdateEnabled) return@editLibrary current
+            NullSpaceStorage.editLibrary(appCtx) { current ->
+                if (!NullSpaceStorage.readSettings(appCtx).autoUpdateEnabled) return@editLibrary current
                 fetchedResults.fold(current) { state, (original, fetched, profiles) ->
                     val next = SubscriptionManager.refreshExisting(state, original, fetched, profiles)
                     if (next != null) updatedCount++
@@ -92,7 +92,7 @@ object SubscriptionAutoUpdater {
         val retry = allowRetry && failedCount > 0 && failedCount == urlSubs.size
         if (retry) return AutoUpdateRunResult(urlSubs.size, updatedCount, failedCount, retry = true)
         val nowMs = System.currentTimeMillis()
-        MirageStorage.updateSettings(appCtx) { latest ->
+        NullSpaceStorage.updateSettings(appCtx) { latest ->
             val saved = if (updatedCount > 0) latest.copy(lastAutoUpdateMs = nowMs) else latest
             if (saved.autoUpdateEnabled && saved.autoUpdateMode == AutoUpdateMode.DAILY_TIME) {
                 SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, appendDaily = trigger == "workmanager")
@@ -104,7 +104,7 @@ object SubscriptionAutoUpdater {
         VpnIpc.notifyLibraryUpdated(appCtx)
 
         val durationMs = SystemClock.elapsedRealtime() - startMs
-        MirageLogger.i(
+        NullSpaceLogger.i(
             appCtx,
             TAG,
             "Автообновление подписок завершено",

@@ -10,8 +10,8 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.mirage.vpn.MainActivity
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnStatusSnapshot
@@ -27,7 +27,7 @@ internal fun VpnStatusSnapshot.quickSettingsAt(now: Long) = QuickSettingsPresent
     subtitle = labelAt(now).title,
 )
 
-class MirageTileService : TileService() {
+class NullSpaceTileService : TileService() {
 
     private var receiverRegistered = false
 
@@ -58,7 +58,7 @@ class MirageTileService : TileService() {
     override fun onStopListening() {
         if (receiverRegistered) {
             runCatching { applicationContext.unregisterReceiver(stateReceiver) }.onFailure { err ->
-                MirageLogger.w(applicationContext, "Tile", "Ошибка unregisterReceiver", throwable = err)
+                NullSpaceLogger.w(applicationContext, "Tile", "Ошибка unregisterReceiver", throwable = err)
             }
             receiverRegistered = false
         }
@@ -68,7 +68,7 @@ class MirageTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val status = VpnStateSync.reconcile(applicationContext).snapshot
-        MirageLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
+        NullSpaceLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
         if (status.state.canStopFromTile()) {
             VpnIpc.stopVpn(applicationContext)
             refreshTile(forceState = VpnConnectionState.STOPPING, overrideSnapshot = status)
@@ -77,8 +77,8 @@ class MirageTileService : TileService() {
         if (status.state == VpnConnectionState.STOPPING) return
 
         val prepareIntent = VpnService.prepare(applicationContext)
-        val (_, profiles, settings) = runCatching { MirageStorage.readLibrary(applicationContext) }.getOrElse {
-            MirageLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
+        val (_, profiles, settings) = runCatching { NullSpaceStorage.readLibrary(applicationContext) }.getOrElse {
+            NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
             openMainActivity()
             return
         }
@@ -91,11 +91,11 @@ class MirageTileService : TileService() {
                     refreshTile(forceState = VpnConnectionState.STARTING, overrideSnapshot = status)
                 }
                 .onFailure { err ->
-                    MirageLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), err)
+                    NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), err)
                     refreshTile(forceState = VpnConnectionState.STOPPED, overrideSnapshot = status)
                 }
         } else {
-            MirageLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to (prepareIntent != null), "hasProfile" to (profile != null)))
+            NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to (prepareIntent != null), "hasProfile" to (profile != null)))
             openMainActivity()
         }
     }

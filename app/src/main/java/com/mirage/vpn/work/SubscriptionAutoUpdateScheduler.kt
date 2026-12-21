@@ -13,7 +13,7 @@ import androidx.work.await
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
-import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.NullSpaceLogger
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -48,7 +48,7 @@ object SubscriptionAutoUpdateScheduler {
         if (!settings.autoUpdateEnabled) {
             val operations = listOf(wm.cancelUniqueWork(WORK_PERIODIC), wm.cancelUniqueWork(WORK_DAILY))
             if (forceReschedule) {
-                MirageLogger.i(appCtx, TAG, "Расписание автообновления отключено")
+                NullSpaceLogger.i(appCtx, TAG, "Расписание автообновления отключено")
             }
             return settings.copy(nextAutoUpdateMs = 0L) to operations
         }
@@ -76,7 +76,7 @@ object SubscriptionAutoUpdateScheduler {
                 }
                 val enqueue = wm.enqueueUniquePeriodicWork(WORK_PERIODIC, policy, request)
                 if (forceReschedule) {
-                    MirageLogger.i(
+                    NullSpaceLogger.i(
                         appCtx,
                         TAG,
                         "Запланировано периодическое автообновление",
@@ -102,7 +102,7 @@ object SubscriptionAutoUpdateScheduler {
                 }
                 val enqueue = wm.enqueueUniqueWork(WORK_DAILY, policy, request)
                 if (forceReschedule) {
-                    MirageLogger.i(
+                    NullSpaceLogger.i(
                         appCtx,
                         TAG,
                         "Запланировано ежедневное автообновление",

@@ -207,7 +207,7 @@ fun HomeScreen(
         if (isBusy || isPinging) {
             item("progress") {
                 if (isPinging) TextButton(onCancelPing) { Text("Остановить проверку") }
-                else Text("Обработка данных…", Modifier.padding(8.dp), color = MiragePalette.Connecting)
+                else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
             }
         }
         if (!home && profiles.isNotEmpty()) {
@@ -226,8 +226,8 @@ fun HomeScreen(
                     keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                     shape = MaterialTheme.shapes.medium,
                     colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MiragePalette.CardSurface,
-                        unfocusedContainerColor = MiragePalette.CardSurface,
+                        focusedContainerColor = NullSpacePalette.CardSurface,
+                        unfocusedContainerColor = NullSpacePalette.CardSurface,
                         focusedIndicatorColor = Color.Transparent,
                         unfocusedIndicatorColor = Color.Transparent,
                     ),
@@ -501,7 +501,7 @@ private fun Favorite(active: Boolean, label: String, toggle: () -> Unit) {
         Icon(
             painterResource(if (active) R.drawable.ic_star_filled else R.drawable.ic_star_outline),
             "Избранное, $label", Modifier.size(20.dp),
-            tint = if (active) MiragePalette.FavoriteGold else MiragePalette.TextMuted,
+            tint = if (active) NullSpacePalette.FavoriteGold else NullSpacePalette.TextMuted,
         )
     }
 }
@@ -540,7 +540,7 @@ private fun SubscriptionGroupHeader(
         }.joinToString(" · ")
     }
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(MaterialTheme.shapes.medium)
-        .background(MiragePalette.CardSurface).padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
+        .background(NullSpacePalette.CardSurface).padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(R.drawable.ic_layers), null, Modifier.padding(end = 8.dp).size(20.dp),
                 tint = MaterialTheme.colorScheme.primary)
@@ -560,7 +560,7 @@ private fun SubscriptionGroupHeader(
                     ServerSortMode.entries.forEach { mode ->
                         DropdownMenuItem(
                             text = { Text(mode.displayName, color = if (mode == group.sortMode)
-                                MaterialTheme.colorScheme.primary else MiragePalette.TextPrimary) },
+                                MaterialTheme.colorScheme.primary else NullSpacePalette.TextPrimary) },
                             onClick = {
                                 sort = false
                                 onChangeSort(mode)
@@ -578,7 +578,7 @@ private fun SubscriptionGroupHeader(
             )
         }
         Text(summary, Modifier.padding(bottom = 4.dp),
-            color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
+            color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(if (isPinging) onCancelPing else onPingGroup, Modifier.weight(1f),
                 enabled = isPinging || allProfiles.isNotEmpty(), contentPadding = PaddingValues(8.dp)) {
@@ -626,7 +626,7 @@ private fun ProfileItem(
     ).joinToString(" · ")
     Row(
         Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-            .background(if (isSelected) MiragePalette.ServerSelectedSurface else MiragePalette.ServerSurface)
+            .background(if (isSelected) NullSpacePalette.ServerSelectedSurface else NullSpacePalette.ServerSurface)
             .clickable(onClickLabel = "Выбрать сервер", onClick = onSelect)
             .semantics { selected = isSelected }
             .padding(start = 12.dp),
@@ -636,22 +636,26 @@ private fun ProfileItem(
             Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.titleSmall)
             Text(caption, style = MaterialTheme.typography.bodySmall,
-                color = if (isSelected || activeCaption != null) MaterialTheme.colorScheme.primary else MiragePalette.TextSecondary,
+                color = if (isSelected || activeCaption != null) MaterialTheme.colorScheme.primary else NullSpacePalette.TextSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (pingNote != null) Text(pingNote, style = MaterialTheme.typography.bodySmall,
-                color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) MiragePalette.Error else MiragePalette.TextSecondary)
+                color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) NullSpacePalette.Error else NullSpacePalette.TextSecondary)
         }
         Box(Modifier.sizeIn(minWidth = 48.dp, maxWidth = 88.dp, minHeight = 48.dp)
             .clickable(onClickLabel = "URL-тест сервера", onClick = onPingSingle),
             contentAlignment = Alignment.Center) {
             Text(latency, style = MaterialTheme.typography.labelMedium,
                 color = when {
-                    isTesting -> MiragePalette.Connecting
-                    else -> MiragePalette.TextSecondary
+                    isTesting -> NullSpacePalette.Connecting
+                    else -> NullSpacePalette.TextSecondary
                 })
         }
         Favorite(profile.isFavorite, profile.name, onToggleFavorite)
         Actions("Меню сервера ${profile.name}") {
+            if (profile.pingStatus != PingStatus.UNTESTED) {
+                Text(profile.pingMeasurement.details(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
+            }
             Action("Проверить (URL-тест)", run = onPingSingle)
             if (onDeepProbe != null) Action("Глубоко проверить", enabled = enableDeepProbe, run = onDeepProbe)
             Action("Показать QR / Копировать", run = onShareQr)
@@ -709,7 +713,7 @@ private fun QrShareDialog(
                     Text(
                         text = if (loading) "Генерация QR-кода…" else "Слишком длинные данные для QR-кода",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.TextSecondary,
+                        color = NullSpacePalette.TextSecondary,
                     )
                 }
             }

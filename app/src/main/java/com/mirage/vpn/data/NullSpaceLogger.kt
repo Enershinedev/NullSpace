@@ -176,7 +176,7 @@ class RotatingFileLogWriter(
     }
 }
 
-object MirageLogger {
+object NullSpaceLogger {
 
     private const val MAX_FILE_BYTES = 512L * 1024L
     private const val MAX_ARCHIVES = 3

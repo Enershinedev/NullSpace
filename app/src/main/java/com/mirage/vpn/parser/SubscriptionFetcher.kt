@@ -2,8 +2,8 @@ package com.mirage.vpn.parser
 
 import android.content.Context
 import com.mirage.vpn.core.Socks5Client
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.SubscriptionInfo
 import com.mirage.vpn.data.VpnIpc
@@ -121,11 +121,11 @@ object SubscriptionFetcher {
         context: Context,
     ): FetchedSubscription {
         if (url.trim().startsWith("http://", ignoreCase = true)) {
-            MirageLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
+            NullSpaceLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
         }
-        val snapshot = MirageStorage.readVpnState(context, strict = true)
+        val snapshot = NullSpaceStorage.readVpnState(context, strict = true)
         return fetch(
-            snapshot, VpnStateSync.findVpnProcessPid(context), MirageStorage.readActiveSocksAuth(context),
+            snapshot, VpnStateSync.findVpnProcessPid(context), NullSpaceStorage.readActiveSocksAuth(context),
             startPending = VpnIpc.lastStartId(context)?.let { it != snapshot.commandId } == true,
             direct = { SubscriptionFetcher.fetch(url, userAgent) },
             viaTunnel = { fetchViaSocks(url, it, userAgent) },
@@ -149,7 +149,7 @@ object SubscriptionFetcher {
 
         for (fallbackUa in fallbackUserAgents) {
             if (context != null) {
-                MirageLogger.w(
+                NullSpaceLogger.w(
                     context,
                     TAG,
                     "Ответ подписки не в формате подписки, повтор с fallback User-Agent",
@@ -161,7 +161,7 @@ object SubscriptionFetcher {
                 val retryParsed = SubscriptionParser.parse(retry.body)
                 if (retryParsed.isNotEmpty()) {
                     if (context != null) {
-                        MirageLogger.i(
+                        NullSpaceLogger.i(
                             context,
                             TAG,
                             "Подписка загружена через fallback User-Agent",
@@ -172,7 +172,7 @@ object SubscriptionFetcher {
                 }
             }.onFailure { err ->
                 if (context != null) {
-                    MirageLogger.w(
+                    NullSpaceLogger.w(
                         context,
                         TAG,
                         "Fallback User-Agent не сработал",

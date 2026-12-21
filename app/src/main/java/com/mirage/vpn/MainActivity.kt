@@ -47,7 +47,7 @@ import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.mirage.vpn.data.BackupManager
-import com.mirage.vpn.data.MirageLogger
+import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.vpn.TunPolicy
@@ -56,8 +56,8 @@ import com.mirage.vpn.ui.BackupRestoreDialog
 import com.mirage.vpn.ui.HomeScreen
 import com.mirage.vpn.ui.LogsScreen
 import com.mirage.vpn.ui.MainViewModel
-import com.mirage.vpn.ui.MirageTab
-import com.mirage.vpn.ui.MirageTheme
+import com.mirage.vpn.ui.NullSpaceTab
+import com.mirage.vpn.ui.NullSpaceTheme
 import com.mirage.vpn.ui.QrCodeHelper
 import com.mirage.vpn.ui.SettingsScreen
 import kotlinx.coroutines.Dispatchers
@@ -87,11 +87,11 @@ class MainActivity : ComponentActivity() {
         pendingStart = null
         if (!canStartVpn(request)) return@registerForActivityResult
         if (result.resultCode == RESULT_OK) {
-            MirageLogger.i(applicationContext, "Perm", "Разрешение VPN получено", mapOf("profileId" to request.profileId))
+            NullSpaceLogger.i(applicationContext, "Perm", "Разрешение VPN получено", mapOf("profileId" to request.profileId))
             dispatchVpnStart(request)
         } else {
             request.automatic?.let(viewModel::finishAutomaticStart)
-            MirageLogger.w(applicationContext, "Perm", "Пользователь отклонил разрешение VPN", mapOf("resultCode" to result.resultCode))
+            NullSpaceLogger.w(applicationContext, "Perm", "Пользователь отклонил разрешение VPN", mapOf("resultCode" to result.resultCode))
             pendingUiNotice.value = "Разрешение VPN не предоставлено"
         }
     }
@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        MirageLogger.i(applicationContext, "Perm", "Результат POST_NOTIFICATIONS", mapOf("granted" to granted))
+        NullSpaceLogger.i(applicationContext, "Perm", "Результат POST_NOTIFICATIONS", mapOf("granted" to granted))
         val request = pendingStart ?: return@registerForActivityResult
         if (canStartVpn(request)) launchVpnWithPrepare(request) else pendingStart = null
     }
@@ -198,7 +198,7 @@ class MainActivity : ComponentActivity() {
         val res = VpnIpc.startVpn(applicationContext, profileId)
         res.onFailure { err ->
             val msg = err.message ?: "Не удалось запустить VPN-сервис"
-            MirageLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId), err)
+            NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId), err)
             viewModel.showMessage(msg)
             viewModel.refreshVpnState()
         }
@@ -326,7 +326,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val settings = viewModel.settings
-            MirageTheme(settings.accent, settings.amoled) {
+            NullSpaceTheme(settings.accent, settings.amoled) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val activityNotice by pendingUiNotice
@@ -413,7 +413,7 @@ class MainActivity : ComponentActivity() {
                     VpnIpc.requestStateSync(this@MainActivity)
                     onDispose {
                         runCatching { unregisterReceiver(receiver) }.onFailure { err ->
-                            MirageLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", throwable = err)
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", throwable = err)
                         }
                     }
                 }
@@ -443,28 +443,28 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                var previous by rememberSaveable { mutableStateOf(MirageTab.HOME) }
+                var previous by rememberSaveable { mutableStateOf(NullSpaceTab.HOME) }
                 val openLogs = {
                     previous = currentTab
-                    viewModel.selectTab(MirageTab.LOGS)
+                    viewModel.selectTab(NullSpaceTab.LOGS)
                 }
-                BackHandler(currentTab != MirageTab.HOME) {
-                    viewModel.selectTab(if (currentTab == MirageTab.LOGS) previous else MirageTab.HOME)
+                BackHandler(currentTab != NullSpaceTab.HOME) {
+                    viewModel.selectTab(if (currentTab == NullSpaceTab.LOGS) previous else NullSpaceTab.HOME)
                 }
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        OrbitNavigation(if (currentTab == MirageTab.LOGS) previous else currentTab,
+                        OrbitNavigation(if (currentTab == NullSpaceTab.LOGS) previous else currentTab,
                             viewModel.needsVpnReconnect) { viewModel.selectTab(it) }
                     },
                 ) { innerPadding ->
                     Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
                         when (currentTab) {
-                            MirageTab.HOME, MirageTab.SERVERS -> HomeScreen(
-                                home = currentTab == MirageTab.HOME,
+                            NullSpaceTab.HOME, NullSpaceTab.SERVERS -> HomeScreen(
+                                home = currentTab == NullSpaceTab.HOME,
                                 onLogs = openLogs,
-                                onServers = { viewModel.selectTab(MirageTab.SERVERS) },
+                                onServers = { viewModel.selectTab(NullSpaceTab.SERVERS) },
                                 vpnState = vpnState,
                                 trafficStats = viewModel.trafficStats,
                                 dns = settings.dnsServer,
@@ -480,9 +480,9 @@ class MainActivity : ComponentActivity() {
                                 onToggleConnect = {
                                     val now = System.currentTimeMillis()
                                     if (!viewModel.markToggleClick(now)) {
-                                        MirageLogger.d(this@MainActivity, "UI", "Нажатие кнопки подключения проигнорировано (debounce)", mapOf("state" to vpnState.state.name))
+                                        NullSpaceLogger.d(this@MainActivity, "UI", "Нажатие кнопки подключения проигнорировано (debounce)", mapOf("state" to vpnState.state.name))
                                     } else {
-                                        MirageLogger.i(this@MainActivity, "UI", "Нажатие кнопки подключения", mapOf("state" to vpnState.state.name, "profileId" to settings.selectedProfileId))
+                                        NullSpaceLogger.i(this@MainActivity, "UI", "Нажатие кнопки подключения", mapOf("state" to vpnState.state.name, "profileId" to settings.selectedProfileId))
                                         if (vpnState.state == VpnConnectionState.RUNNING ||
                                             vpnState.state == VpnConnectionState.STARTING
                                         ) {
@@ -495,10 +495,10 @@ class MainActivity : ComponentActivity() {
                                             if (target != null) {
                                                 startVpnFlow(target.id)
                                             } else {
-                                                MirageLogger.w(this@MainActivity, "UI", "Нажатие подключения без доступных профилей")
+                                                NullSpaceLogger.w(this@MainActivity, "UI", "Нажатие подключения без доступных профилей")
                                             }
                                         } else {
-                                            MirageLogger.w(this@MainActivity, "UI", "Нажатие проигнорировано в состоянии STOPPING")
+                                            NullSpaceLogger.w(this@MainActivity, "UI", "Нажатие проигнорировано в состоянии STOPPING")
                                         }
                                     }
                                 },
@@ -517,7 +517,7 @@ class MainActivity : ComponentActivity() {
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
                                         startVpnFlow(profile.id)
                                     }
-                                    viewModel.selectTab(MirageTab.HOME)
+                                    viewModel.selectTab(NullSpaceTab.HOME)
                                 },
                                 onToggleProfileFavorite = viewModel::toggleProfileFavorite,
                                 onRenameProfile = viewModel::renameProfile,
@@ -546,7 +546,7 @@ class MainActivity : ComponentActivity() {
                                 onCopied = { viewModel.showMessage("Скопировано в буфер") },
                             )
 
-                            MirageTab.SETTINGS -> SettingsScreen(
+                            NullSpaceTab.SETTINGS -> SettingsScreen(
                                 onLogs = openLogs,
                                 accent = settings.accent,
                                 amoled = settings.amoled,
@@ -575,7 +575,7 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
 
-                            MirageTab.LOGS -> LogsScreen(
+                            NullSpaceTab.LOGS -> LogsScreen(
                                 logs = viewModel.logs,
                                 onBack = { viewModel.selectTab(previous) },
                                 onExport = { lines ->

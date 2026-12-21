@@ -8,7 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-object MiragePalette {
+object NullSpacePalette {
     val Background = Color(0xFF060A11)
 
     val CardSurface = Color(0xFF121B28)
@@ -33,55 +33,55 @@ object MiragePalette {
     val OnErrorContainer = Color(0xFFFECACA)
 }
 
-private val MirageDarkColors = darkColorScheme(
-    primary = MiragePalette.Primary,
+private val NullSpaceDarkColors = darkColorScheme(
+    primary = NullSpacePalette.Primary,
     onPrimary = Color(0xFF062133),
     primaryContainer = Color(0xFF0E2F44),
     onPrimaryContainer = Color(0xFFBAE6FD),
-    secondaryContainer = MiragePalette.ServerSelectedSurface,
-    onSecondaryContainer = MiragePalette.Primary,
-    secondary = MiragePalette.Primary,
-    surfaceContainer = MiragePalette.CardSurface,
-    surfaceContainerHigh = MiragePalette.SurfaceElevated,
+    secondaryContainer = NullSpacePalette.ServerSelectedSurface,
+    onSecondaryContainer = NullSpacePalette.Primary,
+    secondary = NullSpacePalette.Primary,
+    surfaceContainer = NullSpacePalette.CardSurface,
+    surfaceContainerHigh = NullSpacePalette.SurfaceElevated,
     onSecondary = Color(0xFF032B1E),
-    tertiary = MiragePalette.Connecting,
-    background = MiragePalette.Background,
-    onBackground = MiragePalette.TextPrimary,
-    surface = MiragePalette.CardSurface,
-    onSurface = MiragePalette.TextPrimary,
-    surfaceVariant = MiragePalette.SurfaceElevated,
-    onSurfaceVariant = MiragePalette.TextSecondary,
-    outline = MiragePalette.CardBorder,
-    outlineVariant = MiragePalette.BorderSubtle,
-    error = MiragePalette.Error,
-    errorContainer = MiragePalette.ErrorContainer,
-    onErrorContainer = MiragePalette.OnErrorContainer,
+    tertiary = NullSpacePalette.Connecting,
+    background = NullSpacePalette.Background,
+    onBackground = NullSpacePalette.TextPrimary,
+    surface = NullSpacePalette.CardSurface,
+    onSurface = NullSpacePalette.TextPrimary,
+    surfaceVariant = NullSpacePalette.SurfaceElevated,
+    onSurfaceVariant = NullSpacePalette.TextSecondary,
+    outline = NullSpacePalette.CardBorder,
+    outlineVariant = NullSpacePalette.BorderSubtle,
+    error = NullSpacePalette.Error,
+    errorContainer = NullSpacePalette.ErrorContainer,
+    onErrorContainer = NullSpacePalette.OnErrorContainer,
 )
 
-private val MirageShapes = Shapes(
+private val NullSpaceShapes = Shapes(
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(20.dp),
     large = RoundedCornerShape(20.dp),
 )
 
-internal val accents = listOf(MiragePalette.Primary, Color(0xFFBDE650), Color(0xFFBCA4FF), Color(0xFF65E6BC))
+internal val accents = listOf(NullSpacePalette.Primary, Color(0xFFBDE650), Color(0xFFBCA4FF), Color(0xFF65E6BC))
 
 @Composable
-fun MirageTheme(
+fun NullSpaceTheme(
     accent: Int = 0,
     amoled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val chosen = accents[accent.coerceIn(0, accents.lastIndex)]
     MaterialTheme(
-        colorScheme = MirageDarkColors.copy(
+        colorScheme = NullSpaceDarkColors.copy(
             primary = chosen,
             secondary = chosen,
-            background = if (amoled) Color.Black else MiragePalette.Background,
+            background = if (amoled) Color.Black else NullSpacePalette.Background,
             secondaryContainer = chosen.copy(alpha = 0.14f),
             onSecondaryContainer = chosen,
         ),
-        shapes = MirageShapes,
+        shapes = NullSpaceShapes,
         content = content,
     )
 }

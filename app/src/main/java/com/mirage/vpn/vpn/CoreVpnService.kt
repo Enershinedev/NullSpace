@@ -51,8 +51,8 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
-import com.mirage.vpn.data.MirageLogger
-import com.mirage.vpn.data.MirageStorage
+import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
@@ -190,7 +190,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                     } else serviceScope.launch {
-                        val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
+                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
                         commands.commit(id) {
                             if (!currentSnapshot.acceptsAlertAction(ConnectionAlerts.SWITCH, session, activeSessionId)) return@commit
                             val context = FailoverPingContext(recovery.link.pingNetworkType, settings.hy2ViaXray)
@@ -227,7 +227,7 @@ class CoreVpnService : VpnService() {
                     val lastStart = try {
                         VpnIpc.lastStartId(applicationContext)
                     } catch (error: IOException) {
-                        MirageLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
+                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
                         return
                     }
                     if (lastStart == null || lastStart <= session.commandId) {
@@ -250,7 +250,7 @@ class CoreVpnService : VpnService() {
             val params = LinkedHashMap<String, Any?>(2)
             params["idle"] = idle
             activeSessionId?.let { params["sid"] = it }
-            MirageLogger.i(applicationContext, "SYS", "Смена режима Doze", params)
+            NullSpaceLogger.i(applicationContext, "SYS", "Смена режима Doze", params)
         }
     }
 
@@ -262,7 +262,7 @@ class CoreVpnService : VpnService() {
                 // Yield even if we acquired the process lock on the main thread.
                 kotlinx.coroutines.yield()
                 cleanupLegacyHy2Files(cacheDir)
-                MirageStorage.saveActiveSocksAuth(applicationContext, null)
+                NullSpaceStorage.saveActiveSocksAuth(applicationContext, null)
             }
         }
         ensureNotificationChannel()
@@ -285,15 +285,15 @@ class CoreVpnService : VpnService() {
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }.onFailure { err ->
-            MirageLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(dozeReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(dozeReceiver)", throwable = err)
         }
-        MirageLogger.i(applicationContext, TAG, "CoreVpnService создан", mapOf("pid" to Process.myPid()))
+        NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService создан", mapOf("pid" to Process.myPid()))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val receivedNs = VpnTiming.now()
         val action = intent?.action ?: "null"
-        MirageLogger.d(applicationContext, TAG, "onStartCommand", mapOf("action" to action, "startId" to startId, "state" to currentState.name))
+        NullSpaceLogger.d(applicationContext, TAG, "onStartCommand", mapOf("action" to action, "startId" to startId, "state" to currentState.name))
         val commandId = intent?.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L) ?: 0L
         when (intent?.action) {
             VpnIpc.ACTION_STOP -> requestStop("ACTION_STOP", startId = startId, commandId = commandId.takeIf { it != 0L })
@@ -319,22 +319,22 @@ class CoreVpnService : VpnService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        MirageLogger.i(applicationContext, TAG, "Задача приложения смахнута (onTaskRemoved)", mapOf("state" to currentState.name))
+        NullSpaceLogger.i(applicationContext, TAG, "Задача приложения смахнута (onTaskRemoved)", mapOf("state" to currentState.name))
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onRevoke() {
-        MirageLogger.w(applicationContext, TAG, "Система отозвала разрешение VPN (onRevoke)", mapOf("state" to currentState.name))
+        NullSpaceLogger.w(applicationContext, TAG, "Система отозвала разрешение VPN (onRevoke)", mapOf("state" to currentState.name))
         requestStop(initiator = "ON_REVOKE")
     }
 
     override fun onDestroy() {
-        MirageLogger.i(applicationContext, TAG, "CoreVpnService уничтожается (onDestroy)", mapOf("state" to currentState.name))
+        NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService уничтожается (onDestroy)", mapOf("state" to currentState.name))
         runCatching { unregisterReceiver(commandReceiver) }.onFailure { err ->
-            MirageLogger.w(applicationContext, TAG, "Ошибка unregisterReceiver(commandReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, TAG, "Ошибка unregisterReceiver(commandReceiver)", throwable = err)
         }
         runCatching { unregisterReceiver(dozeReceiver) }.onFailure { err ->
-            MirageLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", throwable = err)
         }
         commands.close()
         alerts.clear()
@@ -355,7 +355,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                     }.onFailure { err ->
-                        MirageLogger.e(applicationContext, TAG, "Не завершена очистка VPN", throwable = err)
+                        NullSpaceLogger.e(applicationContext, TAG, "Не завершена очистка VPN", throwable = err)
                         if (hevSession != null || activeEngine != null || hysteriaEngine.isRunning()) {
                             resetStalledVpnProcess()
                         }
@@ -417,7 +417,7 @@ class CoreVpnService : VpnService() {
         params["opId"] = opId
         activeSessionId?.let { params["sid"] = it }
         if (durationMs != null) params["durationMs"] = durationMs
-        MirageLogger.i(applicationContext, TAG, "Смена состояния VPN", params)
+        NullSpaceLogger.i(applicationContext, TAG, "Смена состояния VPN", params)
     }
 
     private fun cancelReloads() {
@@ -486,7 +486,7 @@ class CoreVpnService : VpnService() {
                     if (!commands.isCurrent(opId)) return@withLock
                     val started = SystemClock.elapsedRealtime()
                     val lockedNs = VpnTiming.now()
-                    val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
+                    val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
                     val target = profileId ?: settings.selectedProfileId
                     val observedNetwork = recovery.link.pingNetworkType
                     val pingContext by lazy(LazyThreadSafetyMode.NONE) {
@@ -518,7 +518,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                         if (!applied) {
-                            MirageLogger.d(applicationContext, TAG, "Автоматическая смена профиля отменена: состояние изменилось")
+                            NullSpaceLogger.d(applicationContext, TAG, "Автоматическая смена профиля отменена: состояние изменилось")
                         }
                         if (exhausted) commands.commit(expected) { confirmLoss(ConnectionHealth.EXHAUSTED, settings) }
                         if (!admitted) return@withLock
@@ -566,7 +566,7 @@ class CoreVpnService : VpnService() {
             throw cancelled
         } catch (err: Throwable) {
             val msg = err.message ?: err.javaClass.simpleName
-            MirageLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
+            NullSpaceLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
             if (!admitted) return false
             VpnTiming.mark(opId, TimingStage.START_FAILED)
             val backup = next
@@ -671,7 +671,7 @@ class CoreVpnService : VpnService() {
         activeSocksPort = socksPort
         activeSocksAuth = socksAuth
         activeBootstrapDns = settings.dnsServer
-        MirageStorage.saveActiveSocksAuth(applicationContext, socksAuth)
+        NullSpaceStorage.saveActiveSocksAuth(applicationContext, socksAuth)
 
         val tTun = SystemClock.elapsedRealtime()
         val previousTun = tunInterface
@@ -679,7 +679,7 @@ class CoreVpnService : VpnService() {
         val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, ::establishTunInterface)
         VpnTiming.mark(opId, if (pfd === previousTun) TimingStage.TUN_REUSED else TimingStage.TUN_ESTABLISHED)
         val tunEstablishMs = SystemClock.elapsedRealtime() - tTun
-        MirageLogger.i(
+        NullSpaceLogger.i(
             applicationContext,
             TAG,
             "TUN-интерфейс открыт",
@@ -713,9 +713,9 @@ class CoreVpnService : VpnService() {
         commands.commit(opId) {
             transitionState(VpnConnectionState.RUNNING, initiator = "startTunnel", opId = opId, durationMs = totalMs)
             if (totalMs > 5_000L) {
-                MirageLogger.w(applicationContext, TAG, "Медленное подключение VPN", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
+                NullSpaceLogger.w(applicationContext, TAG, "Медленное подключение VPN", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
             } else {
-                MirageLogger.d(applicationContext, TAG, "Тайминги запуска", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
+                NullSpaceLogger.d(applicationContext, TAG, "Тайминги запуска", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
             }
             publishState(
                 VpnStatusSnapshot(
@@ -739,9 +739,9 @@ class CoreVpnService : VpnService() {
             startHealthLoop(sid)
             val qualityEngine = if (plan.nativeHy2) PingEngine.NATIVE_HY2 else PingEngine.XRAY
             startConnectionMonitor(profile.id, settings, opId, qualityEngine, connectStartMs)
-            MirageLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
+            NullSpaceLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
         }
-        if (commands.isCurrent(opId)) MirageLogger.logHealthSnapshot(applicationContext, "start", sid)
+        if (commands.isCurrent(opId)) NullSpaceLogger.logHealthSnapshot(applicationContext, "start", sid)
     }
 
     private fun requestStop(
@@ -772,7 +772,7 @@ class CoreVpnService : VpnService() {
             throw cancelled
         } catch (err: Throwable) {
             failure = "Не подтверждена остановка VPN: ${err.message}"
-            MirageLogger.e(applicationContext, TAG, failure, throwable = err)
+            NullSpaceLogger.e(applicationContext, TAG, failure, throwable = err)
         }
         commands.commit(opId) { latestStartId ->
             transitionState(VpnConnectionState.STOPPED, initiator, opId)
@@ -801,7 +801,7 @@ class CoreVpnService : VpnService() {
                 xrayConfigured = false
             }
             hysteriaEngine.socksAuth = auth
-            MirageLogger.w(applicationContext, TAG, plan.notice(), mapOf("reason" to plan.fallbackReason))
+            NullSpaceLogger.w(applicationContext, TAG, plan.notice(), mapOf("reason" to plan.fallbackReason))
         }
         return plan
     }
@@ -885,7 +885,7 @@ class CoreVpnService : VpnService() {
         activeSocksPort = 0
         activeSocksAuth = null
         hysteriaEngine.socksAuth = null
-        cleanup { MirageStorage.saveActiveSocksAuth(applicationContext, null) }
+        cleanup { NullSpaceStorage.saveActiveSocksAuth(applicationContext, null) }
         if (xrayConfigured && activeEngine == null) {
             cleanup {
                 nativeCall { xrayEngine.registerDialerController(null) }
@@ -1008,7 +1008,7 @@ class CoreVpnService : VpnService() {
             while (isActive && currentState == VpnConnectionState.RUNNING) {
                 delay(HEALTH_LOG_INTERVAL_MS)
                 if (!isActive || currentState != VpnConnectionState.RUNNING) break
-                MirageLogger.logHealthSnapshot(applicationContext, "periodic", sessionId)
+                NullSpaceLogger.logHealthSnapshot(applicationContext, "periodic", sessionId)
             }
         }
     }
@@ -1021,7 +1021,7 @@ class CoreVpnService : VpnService() {
         if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
         if (changed || rechecked) {
             alerts.show(health, activeSessionId, settings)
-            MirageLogger.w(applicationContext, TAG, health.title)
+            NullSpaceLogger.w(applicationContext, TAG, health.title)
         }
     }
 
@@ -1045,7 +1045,7 @@ class CoreVpnService : VpnService() {
                     deadline(DISCONNECT_TIMEOUT_MS) { stopInternalLocked(keepTun = true) }
                 }.isSuccess
                 coroutineContext.ensureActive()
-                val settings = MirageStorage.readSettings(applicationContext)
+                val settings = NullSpaceStorage.readSettings(applicationContext)
                 commands.commit(op) {
                     transitionState(VpnConnectionState.RUNNING, "blocked", op)
                     val health = if (settings.autoFailoverEnabled && exhausted) ConnectionHealth.EXHAUSTED else ConnectionHealth.LOCAL_ERROR
@@ -1071,7 +1071,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                     }.onFailure { error ->
-                        MirageLogger.w(applicationContext, TAG, "Не удалось дождаться возврата сети", throwable = error)
+                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось дождаться возврата сети", throwable = error)
                     }
                 }
             }
@@ -1157,7 +1157,7 @@ class CoreVpnService : VpnService() {
                     if (wait in 1 until Long.MAX_VALUE) null else recovery.take()
                 } ?: continue
                 if (!commands.isCurrent(id)) break
-                val settings = MirageStorage.readSettings(applicationContext)
+                val settings = NullSpaceStorage.readSettings(applicationContext)
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
                 val regular = settings.runsRegularProbes(initial.autoFailoverEnabled)
                 commands.commit(id) {
@@ -1286,7 +1286,7 @@ class CoreVpnService : VpnService() {
                     val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
                     val verdict = probe.verdict
                     if (verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
-                        MirageLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
+                        NullSpaceLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
                             "stage" to probe.stage.name, "cause" to if (dns) "DNS" else verdict.name,
                         ))
                     }
@@ -1351,7 +1351,7 @@ class CoreVpnService : VpnService() {
                                 if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
                                 if (health == ConnectionHealth.RESTORED) {
                                     alerts.show(health, activeSessionId, settings)
-                                    MirageLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
+                                    NullSpaceLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
                                 }
                                 budget.verified()
                                 attempted = false
@@ -1385,7 +1385,7 @@ class CoreVpnService : VpnService() {
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 qualityEntry?.let { entry ->
                     qualityHistory.record(entry)
-                    MirageLogger.d(applicationContext, "Quality", "История качества VPN", mapOf(
+                    NullSpaceLogger.d(applicationContext, "Quality", "История качества VPN", mapOf(
                         "event" to entry.milestone.name, "op" to id, "revision" to ticket.revision,
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
@@ -1393,12 +1393,12 @@ class CoreVpnService : VpnService() {
                 if (promoteSelectedProfile) {
                     commands.commit(id) {
                         runCatching {
-                            MirageStorage.updateSettings(applicationContext) {
+                            NullSpaceStorage.updateSettings(applicationContext) {
                                 if (it.selectedProfileId == initial.selectedProfileId) it.copy(selectedProfileId = profileId) else it
                             }
                             VpnIpc.notifyLibraryUpdated(applicationContext)
                         }.onFailure { error ->
-                            MirageLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", throwable = error)
+                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", throwable = error)
                         }
                     }
                 }
@@ -1432,7 +1432,7 @@ class CoreVpnService : VpnService() {
     }
 
     private fun logQualityWarning(opId: Long, revision: Long, warning: QualityWarning) {
-        MirageLogger.i(applicationContext, "Quality", "Признак ухудшения соединения", mapOf(
+        NullSpaceLogger.i(applicationContext, "Quality", "Признак ухудшения соединения", mapOf(
             "warning" to warning.name, "op" to opId, "revision" to revision,
         ))
     }
@@ -1558,7 +1558,7 @@ class CoreVpnService : VpnService() {
         ticket: RecoveryCoordinator.Ticket, cause: Fault, action: Repair, result: String, started: Long,
     ) {
         val stats = synchronized(networkLock) { recovery.finish(ticket, action == Repair.KEEP) }
-        MirageLogger.i(applicationContext, "NET", "Восстановление VPN", stats.orEmpty() + mapOf(
+        NullSpaceLogger.i(applicationContext, "NET", "Восстановление VPN", stats.orEmpty() + mapOf(
             "cause" to cause.name, "action" to action.name, "result" to result,
             "durationMs" to SystemClock.elapsedRealtime() - started,
         ))
@@ -1579,7 +1579,7 @@ class CoreVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                MirageLogger.w(applicationContext, TAG, "Не удалось проверить состояние туннеля", throwable = e)
+                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить состояние туннеля", throwable = e)
                 return@withLock false
             }
             val cause = local ?: hint?.takeIf { it == Fault.STALL || it == Fault.ROAMING }
@@ -1598,7 +1598,7 @@ class CoreVpnService : VpnService() {
                     }
                     if (action == Repair.ENGINE || action == Repair.BRIDGE || action == Repair.PROFILE) {
                         outage.beginRepair(cause)
-                        MirageLogger.i(applicationContext, TAG, ConnectionHealth.RECONNECTING.title,
+                        NullSpaceLogger.i(applicationContext, TAG, ConnectionHealth.RECONNECTING.title,
                             mapOf("cause" to cause.name, "action" to action.name, "op" to id))
                     }
                     if (action == Repair.ENGINE || action == Repair.BRIDGE) {
@@ -1694,7 +1694,7 @@ class CoreVpnService : VpnService() {
         }
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         runCatching { cm.unregisterNetworkCallback(cb) }.onFailure { err ->
-            MirageLogger.w(applicationContext, "NET", "Ошибка unregisterNetworkCallback", throwable = err)
+            NullSpaceLogger.w(applicationContext, "NET", "Ошибка unregisterNetworkCallback", throwable = err)
         }
     }
 
@@ -1723,9 +1723,9 @@ class CoreVpnService : VpnService() {
         )
         currentSnapshot = normalized
         runCatching {
-            statePersistence.saveIfChanged(normalized) { MirageStorage.saveVpnState(applicationContext, it) }
+            statePersistence.saveIfChanged(normalized) { NullSpaceStorage.saveVpnState(applicationContext, it) }
         }
-            .onFailure { MirageLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", throwable = it) }
+            .onFailure { NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", throwable = it) }
         VpnIpc.notifyStateChanged(applicationContext, normalized)
     }
 

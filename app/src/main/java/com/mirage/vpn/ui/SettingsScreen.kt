@@ -190,7 +190,7 @@ fun SettingsScreen(
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(containerColor = MiragePalette.CardSurface),
+                colors = CardDefaults.cardColors(containerColor = NullSpacePalette.CardSurface),
             ) {
                 Row(
                     modifier = Modifier
@@ -202,7 +202,7 @@ fun SettingsScreen(
                     Text(
                         text = "Параметры сети изменены. Переподключите VPN для применения.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.Connecting,
+                        color = NullSpacePalette.Connecting,
                         modifier = Modifier
                             .weight(1f)
                             .padding(end = 10.dp),
@@ -236,7 +236,7 @@ fun SettingsScreen(
                 }
             }
             if (ignoringBattery) {
-                Text("Фоновая работа без ограничений", color = MiragePalette.TextSecondary)
+                Text("Фоновая работа без ограничений", color = NullSpacePalette.TextSecondary)
             } else {
                 Text(
                     text = "Фоновая работа ограничена",
@@ -246,7 +246,7 @@ fun SettingsScreen(
                 Text(
                     text = "Система может останавливать VPN или автообновление в фоне.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.Connecting,
+                    color = NullSpacePalette.Connecting,
                 )
                 Button(
                     onClick = {
@@ -391,7 +391,7 @@ fun SettingsScreen(
             Text(
                 text = "Первый IPv4 используется Xray для разрешения имени сервера. Нативная Hysteria 2 использует системную сеть.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MiragePalette.TextSecondary,
+                color = NullSpacePalette.TextSecondary,
             )
             Row(
                 modifier = Modifier
@@ -509,7 +509,7 @@ fun SettingsScreen(
                         "Диапазон 1200–1500 (по умолчанию 1240 для мобильных сетей)."
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
+                    color = NullSpacePalette.TextSecondary,
                 )
             }
         }
@@ -550,12 +550,12 @@ fun SettingsScreen(
                     "Из VPN исключены выбранные приложения ($count) и NullSpace."
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = MiragePalette.TextSecondary,
+                color = NullSpacePalette.TextSecondary,
             )
             Text(
                 text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите постоянное VPN-подключение и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MiragePalette.TextSecondary,
+                color = NullSpacePalette.TextSecondary,
             )
             OutlinedButton(
                 onClick = { showAppPicker = true },
@@ -636,7 +636,7 @@ fun SettingsScreen(
                     }
                 } else {
                     Surface(
-                        color = MiragePalette.ServerSurface,
+                        color = NullSpacePalette.ServerSurface,
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -679,12 +679,12 @@ fun SettingsScreen(
                     Text(
                         text = "Последнее обновление: $lastText",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.TextSecondary,
+                        color = NullSpacePalette.TextSecondary,
                     )
                     Text(
                         text = "Следующее по расписанию: $nextText",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.TextMuted,
+                        color = NullSpacePalette.TextMuted,
                     )
                 }
             }
@@ -692,7 +692,7 @@ fun SettingsScreen(
                 Text(
                     text = "Сохраняет подписки, серверы, избранное и все настройки в единый JSON-файл.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MiragePalette.TextSecondary,
+                    color = NullSpacePalette.TextSecondary,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -741,8 +741,8 @@ fun SettingsScreen(
             }
         }
         Text("NullSpace ${BuildConfig.VERSION_NAME} · Сборка ${BuildConfig.VERSION_CODE}",
-            color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
-        Text("Xray-core + Hysteria 2", color = MiragePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
+            color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
+        Text("Xray-core + Hysteria 2", color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
     }
 
     if (showCustomIntervalDialog) {
@@ -846,7 +846,7 @@ private fun SettingsSection(
             Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleSmall)
-                Text(summary, style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
+                Text(summary, style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
             }
             Icon(painterResource(R.drawable.ic_chevron_right), null)
         }
@@ -876,7 +876,7 @@ private fun Advanced(title: String, content: @Composable () -> Unit) {
 @Composable
 private fun ReconnectHint() {
     Text("Изменения применятся при следующем подключении VPN",
-        style = MaterialTheme.typography.bodySmall, color = MiragePalette.Connecting)
+        style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting)
 }
 
 private fun formatIntervalLabel(minutes: Int): String {
@@ -937,7 +937,7 @@ private fun CustomIntervalDialog(
                         "Минимум 15 минут, максимум 7 дней"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (valid) MiragePalette.TextSecondary else MiragePalette.Error,
+                    color = if (valid) NullSpacePalette.TextSecondary else NullSpacePalette.Error,
                 )
             }
         },
@@ -995,7 +995,7 @@ private fun DailyTimeDialog(
                     Text(
                         text = "Укажите корректное время от 00:00 до 23:59",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.Error,
+                        color = NullSpacePalette.Error,
                     )
                 }
             }
@@ -1035,7 +1035,7 @@ private fun SwitchRow(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = MiragePalette.TextSecondary,
+                color = NullSpacePalette.TextSecondary,
                 softWrap = true,
             )
         }
@@ -1101,7 +1101,7 @@ private fun AppPickerDialog(
                     Text(
                         text = "Выбрано: ${selected.size}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MiragePalette.TextSecondary,
+                        color = NullSpacePalette.TextSecondary,
                     )
                     if (selected.isNotEmpty()) {
                         TextButton(
@@ -1123,7 +1123,7 @@ private fun AppPickerDialog(
                     Text(
                         text = "Загрузка списка приложений…",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MiragePalette.TextSecondary,
+                        color = NullSpacePalette.TextSecondary,
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                 } else {
@@ -1176,7 +1176,7 @@ private fun AppPickerDialog(
                                 Text(
                                     text = app.packageName,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MiragePalette.TextSecondary,
+                                    color = NullSpacePalette.TextSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
