@@ -1151,7 +1151,7 @@ class CoreVpnService : VpnService() {
                 if (ticket.local) {
                     quality?.resetLatency()
                     lastVerifiedProbeStart = null
-                    if (repair(id, ticket, null)) {
+                    if (repair(id, ticket, null, settings)) {
                         socksSuccessRecorded = false
                         monitor.reset()
                         verify = true
@@ -1303,7 +1303,10 @@ class CoreVpnService : VpnService() {
                         }
                         fault = RecoveryCoordinator.transportFault(ticket, verdict,
                             stall && !initial.autoFailoverEnabled, result == ConnectionHealth.PATH_UNAVAILABLE)
-                        if (fault != null) return@commit
+                        if (fault != null) {
+                            if (regular) confirmLoss(result, settings)
+                            return@commit
+                        }
                         when (result) {
                             ConnectionHealth.CHECKING -> {
                                 if (regular && monitor.checkingHealth == ConnectionHealth.PROBE_ERROR) {
@@ -1316,10 +1319,12 @@ class CoreVpnService : VpnService() {
                             ConnectionHealth.HEALTHY -> {
                                 lastVerifiedProbeStart = started
                                 promoteSelectedProfile = outage.canPromote(initial.selectedProfileId, profileId)
-                                val restored = outage.recovered()
-                                val health = if (restored) ConnectionHealth.RESTORED else result
+                                val health = outage.verifiedHealth()
                                 if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
-                                if (restored) alerts.show(health, activeSessionId, settings)
+                                if (health == ConnectionHealth.RESTORED) {
+                                    alerts.show(health, activeSessionId, settings)
+                                    MirageLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
+                                }
                                 budget.verified()
                                 attempted = false
                                 stall = false
@@ -1337,7 +1342,7 @@ class CoreVpnService : VpnService() {
                             ConnectionHealth.PATH_UNAVAILABLE -> {
                                 verify = false
                                 if (!outage.canTryAlternative()) attempted = true
-                                if (regular && (!initial.autoFailoverEnabled || attempted)) confirmLoss(result, settings)
+                                if (regular) confirmLoss(result, settings)
                                 if (initial.autoFailoverEnabled && !attempted) {
                                     failover = FailoverDecision(recovery, ticket, profileId, outage.tried)
                                 }
@@ -1381,7 +1386,7 @@ class CoreVpnService : VpnService() {
                 if (fault != null) {
                     stall = false
                     verify = true
-                    if (repair(id, ticket, fault)) {
+                    if (repair(id, ticket, fault, settings)) {
                         quality?.resetLatency()
                         socksSuccessRecorded = false
                         monitor.reset()
@@ -1527,7 +1532,7 @@ class CoreVpnService : VpnService() {
 
     // Only the monitor enters here. Re-read all local resources after acquiring the process lock,
     // including authenticated SOCKS before deciding that HEV alone can be repaired.
-    private suspend fun repair(id: Long, ticket: RecoveryCoordinator.Ticket, hint: Fault?): Boolean =
+    private suspend fun repair(id: Long, ticket: RecoveryCoordinator.Ticket, hint: Fault?, settings: AppSettings): Boolean =
         stateMutex.withLock {
             if (!commands.isCurrent(id) || currentState != VpnConnectionState.RUNNING) return@withLock false
             val started = SystemClock.elapsedRealtime()
@@ -1555,7 +1560,13 @@ class CoreVpnService : VpnService() {
                     if (action != Repair.WAIT && !budget.claim(cause, action, outage)) {
                         action = if (local == null) Repair.KEEP else Repair.HOLD
                     }
+                    if (action == Repair.ENGINE || action == Repair.BRIDGE || action == Repair.PROFILE) {
+                        outage.beginRepair(cause)
+                        MirageLogger.i(applicationContext, TAG, ConnectionHealth.RECONNECTING.title,
+                            mapOf("cause" to cause.name, "action" to action.name, "op" to id))
+                    }
                     if (action == Repair.ENGINE || action == Repair.BRIDGE) {
+                        alerts.show(ConnectionHealth.RECONNECTING, activeSessionId, settings)
                         publishState(previous.copy(state = VpnConnectionState.STARTING, health = ConnectionHealth.RECONNECTING))
                     }
                 }) return@withLock false

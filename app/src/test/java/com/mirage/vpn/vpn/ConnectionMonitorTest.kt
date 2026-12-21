@@ -161,6 +161,20 @@ class ConnectionMonitorTest {
         assertTrue(outage.claimStallRepair())
     }
 
+    @Test fun repairWithoutPreviousAlertRestoresOnceOnlyAfterSuccessfulVerification() {
+        for (cause in Fault.entries) {
+            val outage = Outage()
+            assertEquals(HEALTHY, outage.verifiedHealth())
+            outage.beginRepair(cause)
+            val external = cause == Fault.ROAMING || cause == Fault.STALL
+            assertEquals(if (external) PATH_UNAVAILABLE else LOCAL_ERROR, outage.failure)
+            outage.switched(emptySet())
+            assertNotNull(outage.failure)
+            assertEquals(RESTORED, outage.verifiedHealth())
+            assertEquals(HEALTHY, outage.verifiedHealth())
+        }
+    }
+
     @Test fun monitoringSettingsSurviveBackupAndRejectInvalidIntervals() {
         val settings = AppSettings(monitorEnabled = false, notifyLoss = false,
             notifyRecovery = false, checkIntervalSec = 60, adaptiveMonitoring = true, qualityDiagnosticsEnabled = true)

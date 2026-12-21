@@ -79,6 +79,13 @@ internal class Outage {
         return true
     }
 
+    fun beginRepair(fault: Fault) {
+        val external = fault == Fault.ROAMING || fault == Fault.STALL
+        confirm(if (external) ConnectionHealth.PATH_UNAVAILABLE else ConnectionHealth.LOCAL_ERROR)
+    }
+
+    fun verifiedHealth() = if (recovered()) ConnectionHealth.RESTORED else ConnectionHealth.HEALTHY
+
     fun switched(ids: Set<String>) {
         tried = ids
     }
