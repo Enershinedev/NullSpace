@@ -83,6 +83,10 @@ internal class Outage {
         tried = ids
     }
 
+    // The selection can already have changed in the UI when a queued backup reads settings.
+    fun canPromote(selected: String?, verified: String) =
+        tried.isNotEmpty() && verified !in tried && (selected == null || selected in tried)
+
     fun recovered(): Boolean {
         val wasDown = failure != null
         repairedStall = false

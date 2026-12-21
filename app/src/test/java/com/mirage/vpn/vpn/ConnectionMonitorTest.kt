@@ -141,6 +141,16 @@ class ConnectionMonitorTest {
         assertTrue(outage.confirm(SERVER_DOWN))
     }
 
+    @Test fun backupVerificationPreservesManualSelectionMadeBeforeBackupStarted() {
+        val outage = Outage()
+        outage.switched(setOf("primary"))
+        assertTrue(outage.canPromote("primary", "backup"))
+        assertFalse(outage.canPromote("manual", "backup"))
+        assertFalse(outage.canPromote("primary", "primary"))
+        outage.recovered()
+        assertFalse(outage.canPromote("primary", "backup"))
+    }
+
     @Test fun stallRepairCannotLoopAcrossInternalReconnects() {
         val outage = Outage()
         outage.confirm(SERVER_DOWN)

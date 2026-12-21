@@ -178,17 +178,20 @@ class CoreVpnService : VpnService() {
                 VpnIpc.ACTION_MONITOR_CHANGED -> monitorWake.trySend(Unit)
                 ConnectionAlerts.RECONNECT, ConnectionAlerts.SWITCH -> {
                     val snapshot = currentSnapshot
-                    if (snapshot.state != VpnConnectionState.RUNNING || !snapshot.health.failed ||
-                        intent.getStringExtra(ConnectionAlerts.SESSION) != activeSessionId
-                    ) return
+                    val session = intent.identifier
+                    if (!snapshot.acceptsAlertAction(intent.action, session, activeSessionId)) return
                     val profile = snapshot.profileId ?: return
                     val id = snapshot.operationId
                     if (intent.action == ConnectionAlerts.RECONNECT) {
-                        requestStart(profile, expected = id, isInternalReconnect = true)
+                        commands.commit(id) {
+                            if (currentSnapshot.acceptsAlertAction(ConnectionAlerts.RECONNECT, session, activeSessionId)) {
+                                requestStart(profile, expected = id, isInternalReconnect = true)
+                            }
+                        }
                     } else serviceScope.launch {
                         val (_, profiles, settings) = MirageStorage.readLibrary(applicationContext)
                         commands.commit(id) {
-                            if (!currentSnapshot.health.failed) return@commit
+                            if (!currentSnapshot.acceptsAlertAction(ConnectionAlerts.SWITCH, session, activeSessionId)) return@commit
                             val context = FailoverPingContext(recovery.link.pingNetworkType, settings.hy2ViaXray)
                             val next = FailoverSelector.pickNextFailoverCandidate(profiles, setOf(profile), context)
                             if (next != null) {
@@ -1312,9 +1315,7 @@ class CoreVpnService : VpnService() {
                             }
                             ConnectionHealth.HEALTHY -> {
                                 lastVerifiedProbeStart = started
-                                if (outage.tried.isNotEmpty() && initial.selectedProfileId != profileId) {
-                                    promoteSelectedProfile = true
-                                }
+                                promoteSelectedProfile = outage.canPromote(initial.selectedProfileId, profileId)
                                 val restored = outage.recovered()
                                 val health = if (restored) ConnectionHealth.RESTORED else result
                                 if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
@@ -1356,11 +1357,17 @@ class CoreVpnService : VpnService() {
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
                 }
-                if (promoteSelectedProfile && commands.isCurrent(id)) {
-                    MirageStorage.updateSettings(applicationContext) {
-                        if (it.selectedProfileId == initial.selectedProfileId) it.copy(selectedProfileId = profileId) else it
+                if (promoteSelectedProfile) {
+                    commands.commit(id) {
+                        runCatching {
+                            MirageStorage.updateSettings(applicationContext) {
+                                if (it.selectedProfileId == initial.selectedProfileId) it.copy(selectedProfileId = profileId) else it
+                            }
+                            VpnIpc.notifyLibraryUpdated(applicationContext)
+                        }.onFailure { error ->
+                            MirageLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", throwable = error)
+                        }
                     }
-                    VpnIpc.notifyLibraryUpdated(applicationContext)
                 }
                 failover?.let { decision ->
                     // Admission cancels this monitor. The switching job has its own lifecycle.

@@ -1,6 +1,7 @@
 package com.mirage.vpn.vpn
 
 import com.mirage.vpn.data.PingMeasurement
+import com.mirage.vpn.data.PingMethod
 import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
@@ -100,5 +101,20 @@ class FailoverSelectorTest {
         val context = FailoverPingContext(hy2ViaXray = true, nowMs = 2_000)
         assertEquals("legacy", FailoverSelector.pickNextFailoverCandidate(listOf(oldMode, legacy), emptySet(), context)?.id)
         assertEquals("hy2", FailoverSelector.pickNextFailoverCandidate(listOf(oldMode), emptySet(), context)?.id)
+    }
+
+    @Test fun manualSocksHttpsUsesSameFreshnessAndExclusionsAsUrlTest() {
+        val context = FailoverPingContext(PingNetworkType.CELLULAR, nowMs = 2_000_000)
+        val manual = profile("manual", PingStatus.REACHABLE, 110).copy(
+            pingMeasurement = PingMeasurement(1_999_900, context.networkType, method = PingMethod.SOCKS_HTTPS))
+        val other = profile("other", PingStatus.REACHABLE, 5).copy(
+            pingMeasurement = PingMeasurement(1_999_900, PingNetworkType.WIFI, method = PingMethod.URL_TEST))
+        val invalid = manual.copy(id = "invalid", latencyMs = 1, pingStatus = PingStatus.CONFIG_ERROR)
+        fun next(candidate: VpnProfile, tried: Set<String> = emptySet()) =
+            Outage.next(listOf(other, invalid, candidate), "active", tried, context)?.id
+        assertEquals("manual", next(manual))
+        assertEquals("other", next(manual, setOf("manual")))
+        assertEquals("other", next(manual.copy(pingMeasurement = manual.pingMeasurement!!.copy(measuredAtMs = 200_000))))
+        assertNull(next(manual, setOf("manual", "other")))
     }
 }

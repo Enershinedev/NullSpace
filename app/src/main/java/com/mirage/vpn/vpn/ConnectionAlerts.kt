@@ -14,12 +14,23 @@ import com.mirage.vpn.MainActivity
 import com.mirage.vpn.R
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth
+import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnStatusSnapshot
+
+internal fun ConnectionHealth.allowsAlertAction(action: String?): Boolean = when (action) {
+    ConnectionAlerts.RECONNECT -> failed && this != ConnectionHealth.OFFLINE
+    ConnectionAlerts.SWITCH -> this == ConnectionHealth.PATH_UNAVAILABLE ||
+        this == ConnectionHealth.SERVER_DOWN || this == ConnectionHealth.EXHAUSTED
+    else -> false
+}
+
+internal fun VpnStatusSnapshot.acceptsAlertAction(action: String?, session: String?, active: String?) =
+    state == VpnConnectionState.RUNNING && session != null && session == active && health.allowsAlertAction(action)
 
 internal class ConnectionAlerts(private val context: Context) {
     companion object {
         const val RECONNECT = "com.mirage.vpn.action.RECONNECT"
         const val SWITCH = "com.mirage.vpn.action.SWITCH"
-        const val SESSION = "session"
         private const val CHANNEL = "nullspace_connection"
         private const val ID = 1002
     }
@@ -56,7 +67,8 @@ internal class ConnectionAlerts(private val context: Context) {
             context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags,
         )
         fun command(action: String) = PendingIntent.getBroadcast(
-            context, 0, Intent(action).setPackage(context.packageName).putExtra(SESSION, session), flags,
+            // Extras are ignored when Android matches a PendingIntent for UPDATE_CURRENT.
+            context, 0, Intent(action).setPackage(context.packageName).setIdentifier(session), flags,
         )
         if (restored || !showingLoss) clear()
         val builder = NotificationCompat.Builder(context, CHANNEL)
@@ -66,9 +78,9 @@ internal class ConnectionAlerts(private val context: Context) {
             .setAutoCancel(true)
             .setOnlyAlertOnce(!restored)
             .setSilent(showingLoss)
-        if (health.failed && health != ConnectionHealth.OFFLINE) {
+        if (health.allowsAlertAction(RECONNECT)) {
             builder.addAction(0, "Переподключиться", command(RECONNECT))
-            if (health != ConnectionHealth.LOCAL_ERROR && health != ConnectionHealth.PROBE_ERROR) {
+            if (health.allowsAlertAction(SWITCH)) {
                 builder.addAction(0, "Сменить сервер", command(SWITCH))
             }
         }
