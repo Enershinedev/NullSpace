@@ -21,6 +21,16 @@ class MonitorScheduleTest {
         assertEquals(0L, adaptiveProbeDelayMs(60_000L, 180_000L, false, DOZE, true))
     }
 
+    @Test fun longIdleRespectsBaseRechecksAndExitIsUrgent() {
+        for (elapsed in 15_000L..105_000L step 15_000L) {
+            assertEquals(15_000L, adaptiveProbeDelayMs(base, elapsed, false, DOZE, true))
+        }
+        assertEquals(1L, adaptiveProbeDelayMs(base, 119_999L, false, DOZE, false))
+        assertEquals(0L, adaptiveProbeDelayMs(base, 120_000L, false, DOZE, false))
+        assertEquals(0L, adaptiveProbeDelayMs(base, 10L, true, SCREEN_OFF, true))
+        assertEquals(0L, adaptiveProbeDelayMs(base, null, false, DOZE, true))
+    }
+
     @Test fun urgentEventsAndUnverifiedConnectionsAreNeverPostponed() {
         for (power in MonitorPowerState.entries) {
             assertEquals(0L, adaptiveProbeDelayMs(base, null, false, power, true))
