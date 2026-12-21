@@ -24,6 +24,47 @@ class ActiveProbeTest {
         assertEquals(ProbeVerdict.LOCAL, LatencyTester.probeActive(null, 500).verdict)
     }
 
+    @Test fun probeStopsAtHeadersEvenIfPeerKeepsConnectionOpenOrRedirects() {
+        for (code in listOf(204, 302)) {
+            val location = if (code == 302) "Location: https://example.org/other\r\n" else ""
+            val headers = "HTTP/1.1 $code Test\r\n${location}\r\n".byteInputStream()
+            val input = object : java.io.InputStream() {
+                override fun read(): Int = headers.read().also { if (it == -1) throw SocketTimeoutException() }
+            }
+            assertEquals(code, Socks5Client.readStatusResponse(input).statusCode)
+        }
+    }
+
+    @Test fun lateLocalTimeoutCannotDiscardAnAlreadyRunningSuccessfulSecondary() = runBlocking {
+        val secondaryStarted = CompletableDeferred<Unit>()
+        val primaryFailed = CompletableDeferred<Unit>()
+        val result = LatencyTester.probeEndpoints(secondaryDelayMs = 0, onAttempt = { target, event ->
+            if (target == ProbeDestination.PRIMARY && event == ProbeAttemptEvent.TIMEOUT) primaryFailed.complete(Unit)
+        }) { url ->
+            if (url == LatencyTester.TEST_URL) {
+                secondaryStarted.await()
+                ActiveProbe.failure(ProbeStage.LOCAL, SocketTimeoutException())
+            } else {
+                secondaryStarted.complete(Unit)
+                primaryFailed.await()
+                kotlinx.coroutines.yield()
+                ActiveProbe.success(45L)
+            }
+        }
+        assertEquals(ProbeVerdict.SUCCESS, result.verdict)
+        assertEquals(ProbeDestination.SECONDARY, result.destination)
+    }
+
+    @Test fun transportTimeoutAndSuccessInEitherOrderVerifyTheTunnel() = runBlocking {
+        for (primaryWins in listOf(false, true)) {
+            val result = LatencyTester.probeEndpoints(secondaryDelayMs = 0) { url ->
+                if ((url == LatencyTester.TEST_URL) == primaryWins) ActiveProbe.success(42)
+                else ActiveProbe.failure(ProbeStage.TLS, SocketTimeoutException())
+            }
+            assertEquals(ProbeVerdict.SUCCESS, result.verdict)
+        }
+    }
+
     @Test fun authenticationFailureDoesNotProbeSecondTarget() = runBlocking {
         ServerSocket(0).use { server ->
             val t = thread(isDaemon = true) {

@@ -16,7 +16,6 @@ import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.XrayConfigSanitizer
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -116,21 +115,18 @@ object LatencyTester {
             return result
         }
 
-        val startSecondary = CompletableDeferred<Unit>()
         val primary = async { attempt(ProbeDestination.PRIMARY, TEST_URL) }
-        val secondary = async {
-            // A quick remote failure needs no head start before trying the other target.
-            withTimeoutOrNull(secondaryDelayMs) { startSecondary.await() }
-            attempt(ProbeDestination.SECONDARY, SECONDARY_TEST_URL)
+        val early = withTimeoutOrNull(secondaryDelayMs) { primary.await() }
+        if (early?.verdict == ProbeVerdict.SUCCESS || early?.verdict == ProbeVerdict.LOCAL) {
+            return@coroutineScope early
         }
+        // Once both attempts are underway only a success can stop the other attempt.
+        val secondary = async { attempt(ProbeDestination.SECONDARY, SECONDARY_TEST_URL) }
         try {
             select {
                 primary.onAwait { result ->
-                    if (result.verdict == ProbeVerdict.SUCCESS || result.verdict == ProbeVerdict.LOCAL) result
-                    else {
-                        startSecondary.complete(Unit)
-                        combineProbes(result, secondary.await())
-                    }
+                    if (result.verdict == ProbeVerdict.SUCCESS) result
+                    else combineProbes(result, secondary.await())
                 }
                 secondary.onAwait { result ->
                     if (result.verdict == ProbeVerdict.SUCCESS) result
@@ -144,6 +140,7 @@ object LatencyTester {
     }
 
     private fun combineProbes(primary: ActiveProbe, secondary: ActiveProbe): ActiveProbe = when {
+        secondary.verdict == ProbeVerdict.SUCCESS -> secondary
         primary.verdict == ProbeVerdict.SUCCESS || primary.verdict == ProbeVerdict.LOCAL -> primary
         // A target error rules out two independent transport failures.
         primary.verdict == ProbeVerdict.TARGET && secondary.verdict == ProbeVerdict.TRANSPORT -> primary
@@ -160,7 +157,7 @@ object LatencyTester {
             creds = creds,
             headers = mapOf("User-Agent" to "NullSpace/${BuildConfig.VERSION_NAME}"),
             timeoutMs = timeoutMs,
-            maxBodyBytes = 64 * 1024,
+            statusOnly = true,
             onSocket = onSocket,
             onStage = onStage,
         )

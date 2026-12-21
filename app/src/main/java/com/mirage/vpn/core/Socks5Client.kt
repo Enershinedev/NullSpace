@@ -158,6 +158,7 @@ object Socks5Client {
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Int = 15_000,
         maxBodyBytes: Int = 8 * 1024 * 1024,
+        statusOnly: Boolean = false,
         onSocket: (Socket) -> Unit = {},
         onStage: (ProbeStage) -> Unit = {},
     ): SocksHttpResponse {
@@ -235,7 +236,11 @@ object Socks5Client {
                 out.flush()
 
                 val inp = activeSock.getInputStream()
-                val (statusCode, respHeaders) = readHttpResponseHeaders(inp)
+                // A monitor checks this exact destination. Never follow a redirect or
+                // wait for the peer to close a bodyless 204 connection.
+                val response = readStatusResponse(inp)
+                if (statusOnly || response.statusCode == 204) return response
+                val (statusCode, respHeaders) = response
                 if (statusCode in listOf(301, 302, 303, 307, 308)) {
                     val location = respHeaders["location"]
                     if (!location.isNullOrBlank() && redirectIdx < MAX_REDIRECTS) {
@@ -249,12 +254,7 @@ object Socks5Client {
                     }
                 }
 
-                val bodyBytes = readHttpBody(inp, respHeaders, maxBodyBytes)
-                return SocksHttpResponse(
-                    statusCode = statusCode,
-                    headers = respHeaders,
-                    body = bodyBytes,
-                )
+                return response.copy(body = readHttpBody(inp, respHeaders, maxBodyBytes))
             } finally {
                 runCatching { activeSock.close() }
                 if (activeSock !== rawSock) {
@@ -265,7 +265,7 @@ object Socks5Client {
         throw IllegalStateException("Слишком много HTTP-редиректов")
     }
 
-    private fun readHttpResponseHeaders(inp: InputStream): Pair<Int, Map<String, String>> {
+    internal fun readStatusResponse(inp: InputStream): SocksHttpResponse {
         val headerBuf = ByteArrayOutputStream(1024)
         var state = 0
         while (true) {
@@ -302,7 +302,7 @@ object Socks5Client {
                 headerMap[key] = value
             }
         }
-        return code to headerMap
+        return SocksHttpResponse(code, headerMap, ByteArray(0))
     }
 
     private fun readHttpBody(
