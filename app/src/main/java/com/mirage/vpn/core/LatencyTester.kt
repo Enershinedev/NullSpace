@@ -16,6 +16,8 @@ import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.XrayConfigSanitizer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -24,11 +26,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.Socket
@@ -77,17 +79,11 @@ object LatencyTester {
                 // A socket read timeout restarts on every read. Also bound the whole attempt.
                 val ms = withTimeoutOrNull(timeoutMs.toLong()) {
                     val socket = AtomicReference<Socket>()
-                    val job = async(Dispatchers.IO) {
+                    awaitProbeIo(close = { runCatching { socket.get()?.close() } }) {
                         performSocksHttp204(creds, timeoutMs, url, stage::set) {
                             socket.set(it)
                             ensureActive()
                         }
-                    }
-                    try {
-                        job.await()
-                    } finally {
-                        job.cancel()
-                        runCatching { socket.get()?.close() }
                     }
                 } ?: throw SocketTimeoutException()
                 ActiveProbe.success(ms)
@@ -98,6 +94,19 @@ object LatencyTester {
             }
         }
     }
+
+    // Only await() delivers I/O errors. An exception raised by close after cancellation
+    // must not replace the outer timeout with a spurious TLS or transport failure.
+    internal suspend fun awaitProbeIo(close: () -> Unit, request: suspend CoroutineScope.() -> Long): Long =
+        supervisorScope {
+            val job = async(Dispatchers.IO) { request() }
+            try {
+                job.await()
+            } finally {
+                job.cancel()
+                close()
+            }
+        }
 
     internal suspend fun probeEndpoints(
         secondaryDelayMs: Long = SECONDARY_DELAY_MS,

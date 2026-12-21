@@ -88,6 +88,36 @@ class ActiveProbeTest {
         assertEquals(listOf(ProbeAttemptEvent.STARTED, ProbeAttemptEvent.CANCELLED), events)
     }
 
+    @Test fun deadlineCancellationCannotTurnIntoATlsErrorFromClosingTheSocket() = runBlocking {
+        kotlinx.coroutines.supervisorScope {
+            val started = CompletableDeferred<Unit>()
+            val closed = CompletableDeferred<Unit>()
+            val attempt = async {
+                LatencyTester.awaitProbeIo(close = { closed.complete(Unit) }) {
+                    started.complete(Unit)
+                    // Simulate a blocking TLS read unblocked by close at the deadline.
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        closed.await()
+                        throw SSLHandshakeException("socket closed")
+                    }
+                }
+            }
+            started.await()
+            attempt.cancel(CancellationException("deadline"))
+            assertTrue(runCatching { attempt.await() }.exceptionOrNull() is CancellationException)
+            assertTrue(closed.isCompleted)
+        }
+    }
+
+    @Test fun genuineTlsFailureStillReachesTheClassifierBeforeDeadline() = runBlocking {
+        val error = SSLHandshakeException("certificate")
+        val result = runCatching { LatencyTester.awaitProbeIo(close = {}) { throw error } }
+        val received = checkNotNull(result.exceptionOrNull())
+        assertTrue(received is SSLHandshakeException)
+        assertEquals(error.message, received.message)
+        assertEquals(ProbeVerdict.TARGET, ProbeStage.TLS.classify(received))
+    }
+
     @Test fun authenticationFailureDoesNotProbeSecondTarget() = runBlocking {
         ServerSocket(0).use { server ->
             val t = thread(isDaemon = true) {
