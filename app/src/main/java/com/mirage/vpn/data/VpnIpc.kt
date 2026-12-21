@@ -10,6 +10,8 @@ import android.os.SystemClock
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 object VpnIpc {
 
@@ -47,6 +49,9 @@ object VpnIpc {
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
+
+    private val stopRequests = MutableStateFlow(0L)
+    internal val latestStopRequest = stopRequests.asStateFlow()
 
     // Activity, tile and boot receiver share the app process. Publish before
     // dispatch so even a STOP sent before :vpn exists supersedes a queued START.
@@ -98,6 +103,7 @@ object VpnIpc {
     @Synchronized
     fun stopVpn(context: Context) {
         val id = SystemClock.elapsedRealtimeNanos()
+        stopRequests.value = id
         runCatching { remember(context, "stop:$id") }.onFailure {
             MirageLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
         }

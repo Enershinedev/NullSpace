@@ -73,6 +73,10 @@
         </service>
 
         <receiver
+            android:name=".vpn.VpnStopReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".vpn.BootCompletedReceiver"
             android:exported="true">
             <intent-filter>

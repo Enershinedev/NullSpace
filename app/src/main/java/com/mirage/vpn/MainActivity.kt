@@ -48,6 +48,7 @@ import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.vpn.TunPolicy
+import com.mirage.vpn.ui.AutomaticConnection
 import com.mirage.vpn.ui.HomeScreen
 import com.mirage.vpn.ui.LogsScreen
 import com.mirage.vpn.ui.MainViewModel
@@ -66,22 +67,27 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val KEY_PENDING_PROFILE_ID = "pending_profile_id"
+        private const val KEY_PENDING_AUTO_GENERATION = "pending_auto_generation"
     }
 
+    private data class VpnStart(val profileId: String, val automatic: AutomaticConnection.Request? = null)
+
     private var startPreparation: kotlinx.coroutines.Job? = null
-    private var pendingProfileIdToStart: String? = null
+    private var pendingStart: VpnStart? = null
     private val pendingUiNotice = mutableStateOf<String?>(null)
     private val viewModel by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val profileId = pendingProfileIdToStart
-        pendingProfileIdToStart = null
-        if (result.resultCode == RESULT_OK && profileId != null) {
-            MirageLogger.i(applicationContext, "Perm", "Разрешение VPN получено", mapOf("profileId" to profileId))
-            startServiceSafe(profileId)
-        } else if (result.resultCode != RESULT_OK) {
+        val request = pendingStart ?: return@registerForActivityResult
+        pendingStart = null
+        if (!canStartVpn(request)) return@registerForActivityResult
+        if (result.resultCode == RESULT_OK) {
+            MirageLogger.i(applicationContext, "Perm", "Разрешение VPN получено", mapOf("profileId" to request.profileId))
+            dispatchVpnStart(request)
+        } else {
+            request.automatic?.let(viewModel::finishAutomaticStart)
             MirageLogger.w(applicationContext, "Perm", "Пользователь отклонил разрешение VPN", mapOf("resultCode" to result.resultCode))
             pendingUiNotice.value = "Разрешение VPN не предоставлено"
         }
@@ -91,8 +97,8 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         MirageLogger.i(applicationContext, "Perm", "Результат POST_NOTIFICATIONS", mapOf("granted" to granted))
-        val profileId = pendingProfileIdToStart ?: return@registerForActivityResult
-        launchVpnWithPrepare(profileId)
+        val request = pendingStart ?: return@registerForActivityResult
+        if (canStartVpn(request)) launchVpnWithPrepare(request) else pendingStart = null
     }
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -205,27 +211,50 @@ class MainActivity : ComponentActivity() {
         return res.isSuccess
     }
 
-    private fun startVpnFlow(profileId: String) {
+    private fun clearStartPreparation() {
         startPreparation?.cancel()
-        startPreparation = lifecycleScope.launch {
-            if (!viewModel.awaitSaved()) {
-                viewModel.showMessage("Сначала сохраните настройки")
-                return@launch
-            }
-            val settings = viewModel.settings
-            if (settings.splitTunnelMode == com.mirage.vpn.data.SplitTunnelMode.INCLUDE) {
-                val validation = withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings) } }
-                if (validation.isFailure) {
-                    viewModel.showMessage(validation.exceptionOrNull()?.message ?: "Проверьте список приложений")
-                    return@launch
-                }
-            }
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) requestPermissions(profileId)
+        startPreparation = null
+        pendingStart = null
+    }
+
+    private fun canStartVpn(request: VpnStart): Boolean =
+        request.automatic == null || request.automatic == viewModel.currentAutomaticStart()
+
+    private fun dispatchVpnStart(request: VpnStart) {
+        if (request.automatic == null || viewModel.finishAutomaticStart(request.automatic)) {
+            startServiceSafe(request.profileId)
         }
     }
 
-    private fun requestPermissions(profileId: String) {
-        pendingProfileIdToStart = profileId
+    private fun startVpnFlow(profileId: String, automatic: AutomaticConnection.Request? = null) {
+        if (automatic == null) viewModel.cancelAutoSelection()
+        clearStartPreparation()
+        val request = VpnStart(profileId, automatic)
+        startPreparation = lifecycleScope.launch {
+            try {
+                if (!viewModel.awaitSaved()) {
+                    if (canStartVpn(request)) viewModel.showMessage("Сначала сохраните настройки")
+                    return@launch
+                }
+                val settings = viewModel.settings
+                if (settings.splitTunnelMode == com.mirage.vpn.data.SplitTunnelMode.INCLUDE) {
+                    val validation = withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings) } }
+                    if (validation.isFailure) {
+                        if (canStartVpn(request)) viewModel.showMessage(validation.exceptionOrNull()?.message ?: "Проверьте список приложений")
+                        return@launch
+                    }
+                }
+                if (canStartVpn(request) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    requestPermissions(request)
+                }
+            } finally {
+                if (automatic != null && pendingStart != request) viewModel.finishAutomaticStart(automatic)
+            }
+        }
+    }
+
+    private fun requestPermissions(request: VpnStart) {
+        pendingStart = request
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -236,17 +265,16 @@ class MainActivity : ComponentActivity() {
                 return
             }
         }
-        launchVpnWithPrepare(profileId)
+        launchVpnWithPrepare(request)
     }
 
-    private fun launchVpnWithPrepare(profileId: String) {
+    private fun launchVpnWithPrepare(request: VpnStart) {
         val prepareIntent = VpnService.prepare(applicationContext)
         if (prepareIntent != null) {
-            pendingProfileIdToStart = profileId
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            pendingProfileIdToStart = null
-            startServiceSafe(profileId)
+            pendingStart = null
+            dispatchVpnStart(request)
         }
     }
 
@@ -267,7 +295,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString(KEY_PENDING_PROFILE_ID, pendingProfileIdToStart)
+        pendingStart?.let { request ->
+            outState.putString(KEY_PENDING_PROFILE_ID, request.profileId)
+            request.automatic?.let { outState.putLong(KEY_PENDING_AUTO_GENERATION, it.generation) }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -282,7 +313,14 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        pendingProfileIdToStart = savedInstanceState?.getString(KEY_PENDING_PROFILE_ID)
+        savedInstanceState?.getString(KEY_PENDING_PROFILE_ID)?.let { profileId ->
+            if (savedInstanceState.containsKey(KEY_PENDING_AUTO_GENERATION)) {
+                val automatic = AutomaticConnection.Request(savedInstanceState.getLong(KEY_PENDING_AUTO_GENERATION), profileId)
+                if (viewModel.currentAutomaticStart() == automatic) pendingStart = VpnStart(profileId, automatic)
+            } else {
+                pendingStart = VpnStart(profileId)
+            }
+        }
         if (savedInstanceState == null) {
             intent?.dataString?.let(viewModel::handleDeepLink)
         }
@@ -320,7 +358,7 @@ class MainActivity : ComponentActivity() {
                         } else if (event == Lifecycle.Event.ON_PAUSE) {
                             viewModel.onPauseSync()
                         } else if (event == Lifecycle.Event.ON_STOP) {
-                            viewModel.cancelAutoSelection()
+                            viewModel.cancelUnclaimedAutoSelection()
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -338,11 +376,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                LaunchedEffect(viewModel.pendingConnection, lifecycleOwner) {
-                    val id = viewModel.pendingConnection ?: return@LaunchedEffect
-                    viewModel.consumeConnection()
+                val pendingConnection = viewModel.pendingConnection
+                LaunchedEffect(pendingConnection, lifecycleOwner) {
+                    val request = pendingConnection ?: return@LaunchedEffect
+                    if (!viewModel.claimConnection(request)) return@LaunchedEffect
                     if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                        startVpnFlow(id)
+                        startVpnFlow(request.profileId, request)
+                    } else {
+                        viewModel.finishAutomaticStart(request)
                     }
                 }
 
@@ -431,8 +472,8 @@ class MainActivity : ComponentActivity() {
                                         if (vpnState.state == VpnConnectionState.RUNNING ||
                                             vpnState.state == VpnConnectionState.STARTING
                                         ) {
-                                            startPreparation?.cancel()
-                                            pendingProfileIdToStart = null
+                                            viewModel.cancelAutoSelection()
+                                            clearStartPreparation()
                                             VpnIpc.stopVpn(applicationContext)
                                         } else if (vpnState.state == VpnConnectionState.STOPPED) {
                                             val target = profiles.firstOrNull { it.id == settings.selectedProfileId }
@@ -457,6 +498,7 @@ class MainActivity : ComponentActivity() {
                                 onScanQrCamera = { launchQrScanner() },
                                 onScanQrGallery = { qrGalleryLauncher.launch("image/*") },
                                 onSelectProfile = { profile ->
+                                    clearStartPreparation()
                                     viewModel.selectProfile(profile)
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
                                         startVpnFlow(profile.id)

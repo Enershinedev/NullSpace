@@ -75,10 +75,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var isBusy by mutableStateOf(false)
         private set
-    var isPinging by mutableStateOf(false)
-        private set
-    var testingProfileIds by mutableStateOf<Set<String>>(emptySet())
-        private set
+    private val automaticConnection = AutomaticConnection()
+    private var isManualPinging by mutableStateOf(false)
+    private var manualTestingProfileIds by mutableStateOf<Set<String>>(emptySet())
+    val isPinging: Boolean get() = isManualPinging || automaticConnection.isPinging
+    val testingProfileIds: Set<String> get() = manualTestingProfileIds + automaticConnection.testingProfileIds
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
     private var configChanged by mutableStateOf(false)
@@ -93,6 +94,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var pingJob: Job? = null
+    private var autoSelectJob: Job? = null
     private var logReloadJob: Job? = null
     private var logsDirty = true
     private var lastCatchupCheckMs = 0L
@@ -137,6 +139,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        viewModelScope.launch {
+            VpnIpc.latestStopRequest.collect {
+                cancelAutoSelectionIfStopped()
+            }
+        }
         onLibraryBroadcastReceived()
         refreshVpnState()
     }
@@ -262,6 +269,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val hasTunnel = snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0
         stateRevision++
         vpnState = snapshot
+        cancelAutoSelectionIfStopped()
         if (!hasTunnel || newSession) {
             tunnelLatency = null
             trafficStats = TrafficStatsSnapshot()
@@ -366,6 +374,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectProfile(profile: VpnProfile) {
+        cancelAutoSelection()
+        saveSelectedProfile(profile)
+    }
+
+    private fun saveSelectedProfile(profile: VpnProfile) {
         val updated = settings.copy(selectedProfileId = profile.id)
         settings = updated
         settingsRevision++
@@ -554,11 +567,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Нет серверов для проверки")
             return
         }
+        cancelAutoSelection()
         if (pingJob?.isActive == true) {
             MirageLogger.i(appCtx, "Ping", "Перезапуск URL-теста: отмена предыдущего")
             pingJob?.cancel()
         }
-        isPinging = true
+        isManualPinging = true
+        manualTestingProfileIds = emptySet()
         val testedProfiles = targets.associateBy { it.id }
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
@@ -571,10 +586,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     maxConcurrency = 5,
                     timeoutSec = 4,
                     onProfileStarting = { ids ->
-                        testingProfileIds = testingProfileIds + ids
+                        manualTestingProfileIds = manualTestingProfileIds + ids
                     },
                     onBatchResult = { batch ->
-                        testingProfileIds = testingProfileIds - batch.keys
+                        manualTestingProfileIds = manualTestingProfileIds - batch.keys
                         val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
                         profiles = updatedState.profiles
                     },
@@ -587,8 +602,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showMessage(t.message ?: "Ошибка URL-теста")
             } finally {
                 if (pingJob === coroutineContext[Job]) {
-                    testingProfileIds = emptySet()
-                    isPinging = false
+                    manualTestingProfileIds = emptySet()
+                    isManualPinging = false
                     pingJob = null
                 }
             }
@@ -598,13 +613,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startDeepProfileTest(profile: VpnProfile) {
-        if (pingJob?.isActive == true) return
+        if (pingJob?.isActive == true || autoSelectJob?.isActive == true) return
         val current = profiles.firstOrNull { it.id == profile.id } ?: return
         if (current.pingStatus != PingStatus.INCONCLUSIVE) return
         val probeSettings = settings
         if (current.protocol == ProfileProtocol.HYSTERIA2 && !probeSettings.hy2ViaXray) return
-        isPinging = true
-        testingProfileIds = setOf(current.id)
+        isManualPinging = true
+        manualTestingProfileIds = setOf(current.id)
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
                 val result = LatencyTester.testProfileDeep(appCtx, xrayEngine, current, probeSettings)
@@ -619,8 +634,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showMessage(error.message ?: "Не удалось выполнить глубокую проверку")
             } finally {
                 if (pingJob === coroutineContext[Job]) {
-                    testingProfileIds = emptySet()
-                    isPinging = false
+                    manualTestingProfileIds = emptySet()
+                    isManualPinging = false
                     pingJob = null
                 }
             }
@@ -630,10 +645,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelUrlTest() {
+        val cancelledAutoSelection = cancelAutoSelection()
         if (pingJob?.isActive == true) {
-            pingJob?.cancel()
-            testingProfileIds = emptySet()
-            isPinging = false
+            val job = pingJob
+            pingJob = null
+            job?.cancel()
+            manualTestingProfileIds = emptySet()
+            isManualPinging = false
+            showMessage("Проверка остановлена")
+        } else if (cancelledAutoSelection) {
             showMessage("Проверка остановлена")
         }
     }
@@ -664,31 +684,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    var pendingConnection by mutableStateOf<String?>(null)
-        private set
+    internal val pendingConnection: AutomaticConnection.Request? get() = automaticConnection.pending
 
-    private var autoSelectJob: Job? = null
-
-    fun cancelAutoSelection() {
-        autoSelectJob?.cancel()
-        pendingConnection = null
+    fun cancelAutoSelection(): Boolean {
+        val cancelled = automaticConnection.cancel()
+        cancelAutoSelectionJob()
+        return cancelled
     }
 
-    fun consumeConnection() { pendingConnection = null }
+    private fun cancelAutoSelectionJob() {
+        val job = autoSelectJob
+        autoSelectJob = null
+        job?.cancel()
+    }
+
+    fun cancelUnclaimedAutoSelection() {
+        if (automaticConnection.claimed == null) cancelAutoSelection()
+    }
+
+    private fun cancelAutoSelectionIfStopped() {
+        if (automaticConnection.cancelIfStopped(vpnState.state, VpnIpc.latestStopRequest.value)) cancelAutoSelectionJob()
+    }
+
+    internal fun claimConnection(request: AutomaticConnection.Request): Boolean {
+        cancelAutoSelectionIfStopped()
+        return automaticConnection.claim(request)
+    }
+
+    internal fun currentAutomaticStart(): AutomaticConnection.Request? {
+        cancelAutoSelectionIfStopped()
+        return automaticConnection.claimed
+    }
+
+    internal fun finishAutomaticStart(request: AutomaticConnection.Request): Boolean {
+        cancelAutoSelectionIfStopped()
+        return automaticConnection.finishStart(request)
+    }
 
     fun autoSelectFastest() {
-        if (pingJob?.isActive == true) return
+        if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
         val currentProfiles = profiles
         if (currentProfiles.isEmpty()) {
             showMessage("Нет серверов для автовыбора")
             return
         }
+        cancelAutoSelection()
+        val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
+        val activeId = if (vpnState.state == VpnConnectionState.RUNNING) vpnState.profileId else null
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
-            val activeId = if (vpnState.state == VpnConnectionState.RUNNING) vpnState.profileId else null
-            var best = FailoverSelector.pickFastestReachable(currentProfiles)
             try {
+                var best = FailoverSelector.pickFastestReachable(currentProfiles)
                 if (best == null || (best.id == activeId && currentProfiles.size > 1)) {
-                    isPinging = true
+                    automaticConnection.startPing(generation)
                     val testedProfiles = currentProfiles.associateBy { it.id }
                     val results = LatencyTester.testProfiles(
                         context = appCtx,
@@ -697,41 +744,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         settings = settings,
                         maxConcurrency = 5,
                         timeoutSec = 4,
-                        onProfileStarting = { ids -> testingProfileIds = testingProfileIds + ids },
+                        onProfileStarting = { ids -> automaticConnection.updateTestingProfiles(generation, started = ids) },
                         onBatchResult = { batch ->
-                            testingProfileIds = testingProfileIds - batch.keys
-                            val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
-                            profiles = updatedState.profiles
+                            if (automaticConnection.isCurrent(generation)) {
+                                automaticConnection.updateTestingProfiles(generation, finished = batch.keys)
+                                val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
+                                profiles = updatedState.profiles
+                            }
                         },
                     )
+                    cancelAutoSelectionIfStopped()
+                    if (!automaticConnection.isCurrent(generation)) return@launch
                     editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
                     best = FailoverSelector.pickFastestReachable(profiles)
                 }
 
                 coroutineContext.ensureActive()
+                cancelAutoSelectionIfStopped()
+                if (!automaticConnection.isCurrent(generation)) return@launch
                 val chosen = best
                 if (chosen != null) {
-                    selectProfile(chosen)
-                    showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
-                    pendingConnection = chosen.id
+                    if (automaticConnection.publish(generation, chosen.id) { saveSelectedProfile(chosen) }) {
+                        showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                    }
                 } else {
                     showMessage("Не найдено доступных серверов")
                 }
-            } catch (_: CancellationException) {
-                showMessage("Автовыбор отменён")
             } finally {
-                if (pingJob === coroutineContext[Job]) {
-                    testingProfileIds = emptySet()
-                    isPinging = false
-                    pingJob = null
-                }
+                automaticConnection.finishSelection(generation)
                 if (autoSelectJob === coroutineContext[Job]) {
                     autoSelectJob = null
                 }
             }
         }
         autoSelectJob = job
-        pingJob = job
         job.start()
     }
 

@@ -1716,10 +1716,10 @@ class CoreVpnService : VpnService() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = PendingIntent.getService(
+        val stopIntent = PendingIntent.getBroadcast(
             this,
             1,
-            Intent(this, CoreVpnService::class.java).setAction(VpnIpc.ACTION_STOP),
+            Intent(this, VpnStopReceiver::class.java).setAction(VpnIpc.ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
