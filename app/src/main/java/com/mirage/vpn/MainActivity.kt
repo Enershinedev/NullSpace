@@ -49,6 +49,7 @@ import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.ui.AutomaticConnection
+import com.mirage.vpn.ui.BackupRestoreDialog
 import com.mirage.vpn.ui.HomeScreen
 import com.mirage.vpn.ui.LogsScreen
 import com.mirage.vpn.ui.MainViewModel
@@ -58,7 +59,6 @@ import com.mirage.vpn.ui.QrCodeHelper
 import com.mirage.vpn.ui.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import androidx.lifecycle.repeatOnLifecycle
-import com.mirage.vpn.parser.SubscriptionFetcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -178,17 +178,8 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
-        lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                runCatching {
-                    contentResolver.openInputStream(uri)?.use { inp ->
-                        SubscriptionFetcher.readBoundedUtf8(inp, label = "резервной копии")
-                    } ?: throw IllegalStateException("Не удалось прочитать файл")
-                }
-            }
-            raw.onSuccess { viewModel.importBackup(it) }
-                .onFailure { viewModel.showMessage(it.message ?: "Ошибка чтения файла") }
-        }
+        val resolver = contentResolver
+        viewModel.importBackup { resolver.openInputStream(uri) }
     }
 
     private fun launchQrScanner() {
@@ -429,6 +420,16 @@ class MainActivity : ComponentActivity() {
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
 
+                viewModel.backupRestorePreview?.let { preview ->
+                    BackupRestoreDialog(
+                        preview = preview,
+                        currentProfiles = profiles.size,
+                        currentGroups = subscriptions.size,
+                        onConfirm = { viewModel.finishBackupRestore(preview, confirmed = true) },
+                        onDismiss = { viewModel.finishBackupRestore(preview, confirmed = false) },
+                    )
+                }
+
                 var previous by rememberSaveable { mutableStateOf(MirageTab.HOME) }
                 val openLogs = {
                     previous = currentTab
@@ -550,6 +551,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onUpdateSettings = viewModel::updateSettings,
+                                backupInProgress = viewModel.backupInProgress,
                                 onExportBackup = {
                                     exportBackupLauncher.launch(BackupManager.defaultBackupFileName())
                                 },

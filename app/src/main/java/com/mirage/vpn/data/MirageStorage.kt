@@ -156,7 +156,7 @@ object MirageStorage {
         if (!file.exists()) return emptyList()
         return runCatching {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
-            LibraryJsonCodec.parseProfiles(arr, skipInvalidEntries = false)
+            LibraryJsonCodec.parseProfiles(arr)
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения profiles.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }
@@ -178,7 +178,7 @@ object MirageStorage {
         }
         runCatching {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
-            LibraryJsonCodec.parseSubscriptions(arr, skipInvalidEntries = false)
+            LibraryJsonCodec.parseSubscriptions(arr)
         }.onFailure { err ->
             MirageLogger.w(context, TAG, "Ошибка чтения subscriptions.json", throwable = err)
         }.getOrElse { if (strict) throw it else emptyList() }

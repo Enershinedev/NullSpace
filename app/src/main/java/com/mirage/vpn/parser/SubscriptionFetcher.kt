@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
 data class FetchedSubscription(
@@ -37,6 +38,7 @@ object SubscriptionFetcher {
         input: InputStream,
         maxBytes: Int = MAX_SUBSCRIPTION_BYTES,
         label: String = "подписки",
+        strictUtf8: Boolean = false,
     ): String {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
@@ -50,7 +52,9 @@ object SubscriptionFetcher {
             }
             out.write(buf, 0, read)
         }
-        return String(out.toByteArray(), StandardCharsets.UTF_8)
+        val bytes = out.toByteArray()
+        return if (strictUtf8) StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+        else String(bytes, StandardCharsets.UTF_8)
     }
 
     private fun fetch(url: String, userAgent: String = DEFAULT_USER_AGENT): FetchedSubscription {

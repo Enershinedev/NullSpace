@@ -1,12 +1,16 @@
 package com.mirage.vpn.data
 
 import com.mirage.vpn.parser.NetworkValidators
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class BackupManagerTest {
 
@@ -115,9 +119,139 @@ class BackupManagerTest {
         """.trimIndent()
         val parsed = BackupManager.parseBackupJson(missingSelected).getOrThrow()
         assertEquals("p2", parsed.settings.selectedProfileId)
+        assertEquals(SubscriptionGroup.manualGroup(), parsed.subscriptions.single())
+        assertEquals(SubscriptionGroup.MANUAL_GROUP_ID, parsed.profiles.single().subscriptionId)
+        assertEquals(ProfileProtocol.XRAY_JSON, parsed.profiles.single().protocol)
 
         val emptyProfiles = """{"backupVersion":1,"settings":{"selectedProfileId":"x"},"subscriptions":[],"profiles":[]}"""
         assertNull(BackupManager.parseBackupJson(emptyProfiles).getOrThrow().settings.selectedProfileId)
+    }
+
+    @Test
+    fun damagedProfileRejectsBackupEvenWithValidProfiles() {
+        val damagedEntries = listOf(
+            JSONObject.NULL,
+            profile().put("id", " "),
+            profile().put("name", JSONArray()),
+            profile().apply { remove("configJson") },
+            profile().put("configJson", JSONObject()),
+            profile().put("configJson", "{"),
+            profile().put("configJson", "{} garbage"),
+            profile().put("subscriptionId", 1),
+            profile().put("protocol", "unknown"),
+        )
+        for (entry in damagedEntries) {
+            val root = backup(profiles = JSONArray().put(profile("ok")).put(entry))
+            val failure = BackupManager.parseBackupJson(root.toString()).exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("Профиль №2"))
+        }
+    }
+
+    @Test
+    fun rejectsDamagedGroupsAndUnresolvedReferences() {
+        val damagedGroups = listOf(
+            "bad",
+            group().put("id", 1),
+            group().put("name", " "),
+            group().apply { remove("url") },
+            group().put("url", "invalid"),
+            group().put("isManual", true),
+            group().put("id", SubscriptionGroup.MANUAL_GROUP_ID).put("isManual", false),
+        )
+        for (entry in damagedGroups) {
+            val root = backup(groups = JSONArray().put(group("ok")).put(entry))
+            val failure = BackupManager.parseBackupJson(root.toString()).exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("Группа №2"))
+        }
+        val orphan = profile().put("subscriptionId", "missing")
+        val root = backup(profiles = JSONArray().put(orphan))
+        assertTrue(BackupManager.parseBackupJson(root.toString()).isFailure)
+    }
+
+    @Test
+    fun legacyGroupsAndManualProfilesAreKept() {
+        val legacy = group("sub_legacy").put("url", "")
+        val manual = group(SubscriptionGroup.MANUAL_GROUP_ID).apply { remove("url") }
+        val groups = JSONArray().put(legacy).put(manual)
+        val root = backup(groups, JSONArray().put(profile().put("subscriptionId", "")))
+        val restored = BackupManager.parseBackupJson(root.toString()).getOrThrow()
+        assertEquals(listOf("sub_legacy", SubscriptionGroup.MANUAL_GROUP_ID), restored.subscriptions.map { it.id })
+        assertTrue(restored.subscriptions.last().isManual)
+        assertEquals(SubscriptionGroup.MANUAL_GROUP_ID, restored.profiles.single().subscriptionId)
+        assertEquals(restored.profiles.single().id, restored.settings.selectedProfileId)
+    }
+
+    @Test
+    fun rejectsDuplicateIdsInEitherCollection() {
+        val duplicateProfiles = backup(profiles = JSONArray().put(profile()).put(profile()))
+        val duplicateGroups = backup(groups = JSONArray().put(group()).put(group()))
+        assertTrue(BackupManager.parseBackupJson(duplicateProfiles.toString()).isFailure)
+        assertTrue(BackupManager.parseBackupJson(duplicateGroups.toString()).isFailure)
+    }
+
+    @Test
+    fun rejectsIncompleteBackupAndTrailingContent() {
+        val complete = backup().toString()
+        assertTrue(BackupManager.parseBackupJson(complete.dropLast(1)).isFailure)
+        assertTrue(BackupManager.parseBackupJson("$complete {}").isFailure)
+        for (field in listOf("settings", "subscriptions", "profiles")) {
+            val incomplete = backup().apply { remove(field) }
+            assertTrue(BackupManager.parseBackupJson(incomplete.toString()).isFailure)
+        }
+    }
+
+    @Test
+    fun emptyBackupRequiresConfirmationAndCancellationConsumesThePreview() {
+        val empty = BackupManager.parseBackupJson(backup().toString()).getOrThrow()
+        val cancelled = BackupRestorePreview(empty)
+        assertTrue(cancelled.clearsLibrary)
+        assertEquals(0, cancelled.profileCount)
+        assertEquals(0, cancelled.groupCount)
+        assertNull(cancelled.finish(confirmed = false))
+        assertNull(cancelled.finish(confirmed = true))
+        assertSame(empty, BackupRestorePreview(empty).finish(confirmed = true))
+    }
+
+    @Test
+    fun previewConsumesTheSameValidatedRecordsAtMostOnce() {
+        val root = backup(profiles = JSONArray().put(profile()))
+        val payload = BackupManager.parseBackupJson(root.toString()).getOrThrow()
+        val preview = BackupRestorePreview(payload)
+        assertFalse(preview.clearsLibrary)
+        val chosen = checkNotNull(preview.finish(confirmed = true))
+        assertEquals(preview.profileCount, chosen.profiles.size)
+        assertEquals(preview.groupCount, chosen.subscriptions.size)
+        assertSame(payload, chosen)
+        assertNull(preview.finish(confirmed = true))
+    }
+
+    @Test
+    fun exportAndImportEnforceTheSameUtf8ByteLimit() {
+        val base = BackupManager.exportToJson(AppSettings(dnsServer = ""), emptyList(), emptyList(), nowMs = 0)
+        val available = BackupManager.MAX_BACKUP_BYTES - base.toByteArray(Charsets.UTF_8).size
+        val text = "я".repeat(available / 2) + "a".repeat(available % 2)
+        val settings = AppSettings(dnsServer = text)
+        val exact = BackupManager.exportToJson(settings, emptyList(), emptyList(), nowMs = 0).toByteArray(Charsets.UTF_8)
+        assertEquals(BackupManager.MAX_BACKUP_BYTES, exact.size)
+        val imported = ByteArrayInputStream(exact).use(BackupManager::readBackup)
+        assertTrue(text == imported.settings.dnsServer)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            BackupManager.exportToJson(settings.copy(dnsServer = text + "a"), emptyList(), emptyList(), nowMs = 0)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ByteArrayInputStream(exact + ' '.code.toByte()).use(BackupManager::readBackup)
+        }
+    }
+
+    @Test
+    fun rejectsMalformedUtf8InsteadOfRepairingBackup() {
+        val valid = backup(profiles = JSONArray().put(profile())).toString().toByteArray(Charsets.UTF_8)
+        val offset = valid.indexOf('N'.code.toByte())
+        valid[offset] = 0xC0.toByte()
+        assertThrows(IllegalArgumentException::class.java) {
+            ByteArrayInputStream(valid).use(BackupManager::readBackup)
+        }
     }
 
     @Test
@@ -137,4 +271,20 @@ class BackupManagerTest {
         assertNull(VpnIpc.startId("start:corrupt"))
         assertNull(VpnIpc.stopId("stop:corrupt"))
     }
+
+    private fun backup(groups: JSONArray = JSONArray(), profiles: JSONArray = JSONArray()) = JSONObject()
+        .put("backupVersion", 1)
+        .put("settings", JSONObject())
+        .put("subscriptions", groups)
+        .put("profiles", profiles)
+
+    private fun group(id: String = "sub_1") = JSONObject()
+        .put("id", id)
+        .put("name", "Example")
+        .put("url", "https://example.com/sub")
+
+    private fun profile(id: String = "p1") = JSONObject()
+        .put("id", id)
+        .put("name", "NL")
+        .put("configJson", "{}")
 }

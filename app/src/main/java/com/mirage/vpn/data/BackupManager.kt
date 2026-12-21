@@ -1,6 +1,10 @@
 package com.mirage.vpn.data
 
+import com.mirage.vpn.parser.SubscriptionFetcher
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.InputStream
+import java.nio.charset.CharacterCodingException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -12,9 +16,25 @@ data class BackupPayload(
     val exportedAtMs: Long,
 )
 
+internal class BackupRestorePreview(payload: BackupPayload) {
+    val profileCount = payload.profiles.size
+    val groupCount = payload.subscriptions.size
+    val clearsLibrary = profileCount == 0 && groupCount == 0
+
+    private var pendingPayload: BackupPayload? = payload
+
+    fun finish(confirmed: Boolean): BackupPayload? {
+        val payload = pendingPayload
+        pendingPayload = null
+        return payload.takeIf { confirmed }
+    }
+}
+
 object BackupManager {
 
     const val BACKUP_VERSION = 1
+    private const val MAX_BACKUP_MIB = 32
+    internal const val MAX_BACKUP_BYTES = MAX_BACKUP_MIB * 1024 * 1024
 
     fun defaultBackupFileName(nowMs: Long = System.currentTimeMillis()): String {
         val fmt = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
@@ -33,35 +53,77 @@ object BackupManager {
             .put("settings", LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = false))
             .put("subscriptions", LibraryJsonCodec.serializeSubscriptions(subscriptions))
             .put("profiles", LibraryJsonCodec.serializeProfiles(profiles))
-        return root.toString(2)
+        validateBackup(root)
+        return root.toString(2).also(::requireWithinSize)
     }
 
     fun parseBackupJson(rawJson: String): Result<BackupPayload> = runCatching {
-        require(rawJson.isNotBlank()) { "Файл резервной копии пуст" }
-        val root = JSONObject(rawJson)
-        val version = root.optInt("backupVersion", 0)
-        require(version in 1..BACKUP_VERSION) {
-            "Неподдерживаемая версия резервной копии: $version"
-        }
+        requireWithinSize(rawJson)
+        parseBackup(rawJson)
+    }
 
+    internal fun readBackup(input: InputStream): BackupPayload {
+        val rawJson = try {
+            SubscriptionFetcher.readBoundedUtf8(input, MAX_BACKUP_BYTES, "резервной копии", strictUtf8 = true)
+        } catch (_: CharacterCodingException) {
+            throw IllegalArgumentException("Резервная копия должна быть в кодировке UTF-8")
+        }
+        return parseBackup(rawJson)
+    }
+
+    private fun requireWithinSize(json: String) {
+        require(json.length <= MAX_BACKUP_BYTES && json.toByteArray(Charsets.UTF_8).size <= MAX_BACKUP_BYTES) {
+            "Размер резервной копии превышает лимит ($MAX_BACKUP_MIB МБ)"
+        }
+    }
+
+    private fun parseBackup(rawJson: String): BackupPayload {
+        require(rawJson.isNotBlank()) { "Файл резервной копии пуст" }
+        val root = try {
+            LibraryJsonCodec.readJsonObject(rawJson.removePrefix("\uFEFF"))
+        } catch (_: JSONException) {
+            throw IllegalArgumentException("Некорректный JSON резервной копии")
+        }
+        require(root.opt("backupVersion") == BACKUP_VERSION) { "Неподдерживаемая версия резервной копии" }
+        return validateBackup(root)
+    }
+
+    private fun validateBackup(root: JSONObject): BackupPayload {
+        val settings = requireNotNull(root.optJSONObject("settings")) {
+            "В резервной копии отсутствуют или повреждены настройки"
+        }
         val subsArr = root.optJSONArray("subscriptions")
             ?: throw IllegalArgumentException("В резервной копии отсутствует список подписок")
         val profsArr = root.optJSONArray("profiles")
             ?: throw IllegalArgumentException("В резервной копии отсутствует список серверов")
 
-        val subscriptions = LibraryJsonCodec.parseSubscriptions(subsArr, skipInvalidEntries = true)
-        val profiles = LibraryJsonCodec.parseProfiles(profsArr, skipInvalidEntries = true)
+        var subscriptions = LibraryJsonCodec.parseSubscriptions(subsArr, fromBackup = true)
+        val profiles = LibraryJsonCodec.parseProfiles(profsArr, fromBackup = true)
+        val profileIds = HashSet<String>()
+        val subscriptionIds = HashSet<String>()
+        for ((index, group) in subscriptions.withIndex()) {
+            require(subscriptionIds.add(group.id)) { "Группа №${index + 1}: повторяющийся идентификатор" }
+        }
+        for ((index, profile) in profiles.withIndex()) {
+            require(profileIds.add(profile.id)) { "Профиль №${index + 1}: повторяющийся идентификатор" }
+            require(profile.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID ||
+                profile.subscriptionId in subscriptionIds) {
+                "Профиль №${index + 1}: отсутствует его группа подписки"
+            }
+        }
+        if (SubscriptionGroup.MANUAL_GROUP_ID !in subscriptionIds &&
+            profiles.any { it.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID }) {
+            subscriptions = subscriptions + SubscriptionGroup.manualGroup()
+        }
         val (rawSettings, _) = LibraryJsonCodec.parseSettings(
-            obj = root.optJSONObject("settings"),
+            obj = settings,
             migrateLegacyDefaultDns = false,
             includeRuntimeTimestamps = false,
         )
 
-        val resolvedSelected = rawSettings.selectedProfileId?.takeIf { id ->
-            profiles.any { it.id == id }
-        } ?: profiles.firstOrNull()?.id
+        val resolvedSelected = rawSettings.selectedProfileId?.takeIf { it in profileIds } ?: profiles.firstOrNull()?.id
 
-        BackupPayload(
+        return BackupPayload(
             settings = rawSettings.copy(selectedProfileId = resolvedSelected),
             subscriptions = subscriptions,
             profiles = profiles,

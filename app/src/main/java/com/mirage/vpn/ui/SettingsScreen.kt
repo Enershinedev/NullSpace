@@ -78,6 +78,7 @@ import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
+import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.R
@@ -127,12 +128,33 @@ fun SettingsScreen(
     onUpdateSettings: (AppSettings) -> Unit,
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
+    backupInProgress: Boolean = false,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var showAppPicker by remember { mutableStateOf(false) }
     var showCustomIntervalDialog by remember { mutableStateOf(false) }
     var showDailyTimeDialog by remember { mutableStateOf(false) }
+    var showBackupExportDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showBackupExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupExportDialog = false },
+            title = { Text("Экспорт резервной копии") },
+            text = {
+                Text("Файл содержит данные подключения, включая адреса подписок и ключи доступа. Храните его в безопасном месте.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBackupExportDialog = false
+                    onExportBackup()
+                }) { Text("Продолжить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBackupExportDialog = false }) { Text("Отмена") }
+            },
+        )
+    }
 
     val pm = remember { context.getSystemService(PowerManager::class.java) }
     var ignoringBattery by remember {
@@ -671,13 +693,15 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
-                        onClick = onExportBackup,
+                        onClick = { showBackupExportDialog = true },
+                        enabled = !backupInProgress,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("Экспорт JSON", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onImportBackup,
+                        enabled = !backupInProgress,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("Импорт JSON", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -769,6 +793,36 @@ fun SettingsScreen(
             },
         )
     }
+}
+
+@Composable
+internal fun BackupRestoreDialog(
+    preview: BackupRestorePreview,
+    currentProfiles: Int,
+    currentGroups: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Восстановление резервной копии") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Сейчас в библиотеке: профилей $currentProfiles, групп $currentGroups.")
+                Text("Будет восстановлено профилей: ${preview.profileCount}, групп: ${preview.groupCount}.")
+                Text("Восстановление полностью заменит текущую библиотеку и настройки.")
+                if (preview.clearsLibrary) {
+                    Text("Копия пуста. Продолжение удалит все текущие профили и группы.")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(if (preview.clearsLibrary) "Очистить библиотеку" else "Восстановить")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

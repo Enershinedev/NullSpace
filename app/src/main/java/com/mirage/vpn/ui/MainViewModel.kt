@@ -15,6 +15,7 @@ import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupManager
+import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
@@ -48,6 +49,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.InputStream
 
 enum class MirageTab(val title: String, @DrawableRes val iconRes: Int) {
     HOME("Главная", R.drawable.ic_home),
@@ -88,6 +90,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
         private set
     var uiNotice by mutableStateOf<String?>(null)
+        private set
+    internal var backupRestorePreview by mutableStateOf<BackupRestorePreview?>(null)
+        private set
+    internal var backupInProgress by mutableStateOf(false)
         private set
 
     var lastToggleClickMs by mutableLongStateOf(0L)
@@ -199,17 +205,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val freshSettings = writes.withLock {
                 withContext(Dispatchers.IO) {
-                    MirageStorage.readSettings(appCtx)
+                    val saved = MirageStorage.readSettings(appCtx)
+                    if (saved.autoUpdateEnabled) {
+                        SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, forceReschedule = false)
+                    }
+                    saved
                 }
             }
             if (freshSettings.autoUpdateEnabled) {
-                withContext(Dispatchers.IO) {
-                    SubscriptionAutoUpdateScheduler.syncSchedule(
-                        appCtx,
-                        freshSettings,
-                        forceReschedule = false,
-                    )
-                }
                 val now = System.currentTimeMillis()
                 if (now - lastCatchupCheckMs > 30_000L && AutoUpdateScheduleCalc.isOverdue(freshSettings, now)) {
                     lastCatchupCheckMs = now
@@ -782,64 +785,104 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportBackup(writeText: suspend (String) -> Unit) {
+        if (backupInProgress || backupRestorePreview != null) return
+        backupInProgress = true
         viewModelScope.launch(errors) {
-            isBusy = true
             try {
+                val (groups, entries, savedSettings) = writes.withLock {
+                    withContext(Dispatchers.IO) { MirageStorage.readLibrary(appCtx) }
+                }
                 val json = withContext(Dispatchers.Default) {
-                    BackupManager.exportToJson(
-                        settings = settings,
-                        subscriptions = subscriptions,
-                        profiles = profiles,
-                    )
+                    BackupManager.exportToJson(savedSettings, groups, entries)
                 }
                 writeText(json)
-                MirageLogger.i(appCtx, "Backup", "Резервная копия экспортирована", mapOf("profiles" to profiles.size, "subs" to subscriptions.size))
+                MirageLogger.i(appCtx, "Backup", "Резервная копия экспортирована", mapOf("profiles" to entries.size, "subs" to groups.size))
                 showMessage("Резервная копия сохранена")
-            } catch (t: Throwable) {
-                MirageLogger.e(appCtx, "Backup", "Ошибка экспорта резервной копии", throwable = t)
-                showMessage(t.message ?: "Ошибка экспорта")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Ошибка экспорта резервной копии")
             } finally {
-                isBusy = false
+                backupInProgress = false
             }
         }
     }
 
-    fun importBackup(rawJson: String) {
+    internal fun importBackup(openInput: () -> InputStream?) {
+        if (backupInProgress || backupRestorePreview != null) return
+        backupInProgress = true
         viewModelScope.launch(errors) {
-            isBusy = true
             try {
-                val payload = withContext(Dispatchers.Default) {
-                    BackupManager.parseBackupJson(rawJson).getOrThrow()
+                val payload = withContext(Dispatchers.IO) {
+                    val input = checkNotNull(openInput()) { "Не удалось открыть резервную копию" }
+                    input.use(BackupManager::readBackup)
                 }
-                writes.withLock {
-                    val finalSettings = withContext(Dispatchers.IO) {
-                        MirageStorage.editLibrary(appCtx, payload.settings) {
-                            LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
-                        }
-                        val synced = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, payload.settings)
-                        MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
-                    }
-                    settings = finalSettings
-                    subscriptions = payload.subscriptions
-                    profiles = payload.profiles
-                    saveFailed = false
-                }
-                if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
-                    configChanged = true
-                }
-                VpnIpc.notifyLibraryUpdated(appCtx)
-                MirageLogger.i(
-                    appCtx,
-                    "Backup",
-                    "Резервная копия восстановлена",
-                    mapOf("profiles" to payload.profiles.size, "subs" to payload.subscriptions.size),
-                )
-                showMessage("Восстановлено: подписок ${payload.subscriptions.size}, серверов ${payload.profiles.size}")
-            } catch (t: Throwable) {
-                MirageLogger.e(appCtx, "Backup", "Ошибка импорта резервной копии", throwable = t)
-                showMessage(t.message ?: "Некорректный файл резервной копии")
+                backupRestorePreview = BackupRestorePreview(payload)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Не удалось прочитать резервную копию")
             } finally {
-                isBusy = false
+                backupInProgress = false
+            }
+        }
+    }
+
+    internal fun finishBackupRestore(preview: BackupRestorePreview, confirmed: Boolean) {
+        if (backupRestorePreview !== preview) return
+        backupRestorePreview = null
+        val payload = preview.finish(confirmed) ?: return
+        backupInProgress = true
+        viewModelScope.launch(errors) {
+            try {
+                writes.withLock {
+                    val revision = ++settingsRevision
+                    val restored = try {
+                        withContext(Dispatchers.IO) {
+                            MirageStorage.editLibrary(appCtx, replacementSettings = payload.settings) {
+                                LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        MirageLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
+                        onLibraryBroadcastReceived()
+                        showMessage("Не удалось завершить запись библиотеки")
+                        return@withLock
+                    }
+                    subscriptions = restored.subscriptions
+                    profiles = restored.profiles
+                    if (revision == settingsRevision) settings = payload.settings
+                    saveFailed = false
+                    if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
+                        configChanged = true
+                    }
+                    VpnIpc.notifyLibraryUpdated(appCtx)
+                    val summary = "Восстановлено групп: ${restored.subscriptions.size}, профилей: ${restored.profiles.size}"
+                    val scheduleIssue = try {
+                        val updated = withContext(Dispatchers.IO) {
+                            val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, payload.settings)
+                            MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                        }
+                        if (revision == settingsRevision) settings = updated
+                        null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        MirageLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", throwable = e)
+                        "Не удалось синхронизировать расписание автообновления."
+                    }
+                    MirageLogger.i(
+                        appCtx,
+                        "Backup",
+                        "Резервная копия восстановлена",
+                        mapOf("profiles" to restored.profiles.size, "groups" to restored.subscriptions.size),
+                    )
+                    showMessage(if (scheduleIssue == null) summary else "$summary. $scheduleIssue")
+                }
+            } finally {
+                backupInProgress = false
             }
         }
     }

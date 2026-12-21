@@ -6,8 +6,10 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.await
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
@@ -26,17 +28,29 @@ object SubscriptionAutoUpdateScheduler {
         settings: AppSettings,
         forceReschedule: Boolean = true,
         appendDaily: Boolean = false,
-    ): AppSettings {
+    ): AppSettings = schedule(context, settings, forceReschedule, appendDaily).first
+
+    suspend fun syncRestoredSchedule(context: Context, settings: AppSettings): AppSettings {
+        val (updated, operations) = schedule(context, settings, forceReschedule = true, appendDaily = false)
+        for (operation in operations) operation.await()
+        return updated
+    }
+
+    private fun schedule(
+        context: Context,
+        settings: AppSettings,
+        forceReschedule: Boolean,
+        appendDaily: Boolean,
+    ): Pair<AppSettings, List<Operation>> {
         val appCtx = context.applicationContext
         val wm = WorkManager.getInstance(appCtx)
 
         if (!settings.autoUpdateEnabled) {
-            wm.cancelUniqueWork(WORK_PERIODIC)
-            wm.cancelUniqueWork(WORK_DAILY)
+            val operations = listOf(wm.cancelUniqueWork(WORK_PERIODIC), wm.cancelUniqueWork(WORK_DAILY))
             if (forceReschedule) {
                 MirageLogger.i(appCtx, TAG, "Расписание автообновления отключено")
             }
-            return settings.copy(nextAutoUpdateMs = 0L)
+            return settings.copy(nextAutoUpdateMs = 0L) to operations
         }
 
         val constraints = Constraints.Builder()
@@ -45,9 +59,9 @@ object SubscriptionAutoUpdateScheduler {
         val nowMs = System.currentTimeMillis()
         val nextMs = AutoUpdateScheduleCalc.computeNextRunMs(settings, nowMs)
 
-        when (settings.autoUpdateMode) {
+        val operations = when (settings.autoUpdateMode) {
             AutoUpdateMode.INTERVAL -> {
-                wm.cancelUniqueWork(WORK_DAILY)
+                val cancel = wm.cancelUniqueWork(WORK_DAILY)
                 val intervalMin = AutoUpdateScheduleCalc.clampIntervalMinutes(settings.autoUpdateIntervalMinutes)
                 val request = PeriodicWorkRequestBuilder<SubscriptionAutoUpdateWorker>(
                     intervalMin.toLong(),
@@ -60,7 +74,7 @@ object SubscriptionAutoUpdateScheduler {
                 } else {
                     ExistingPeriodicWorkPolicy.KEEP
                 }
-                wm.enqueueUniquePeriodicWork(WORK_PERIODIC, policy, request)
+                val enqueue = wm.enqueueUniquePeriodicWork(WORK_PERIODIC, policy, request)
                 if (forceReschedule) {
                     MirageLogger.i(
                         appCtx,
@@ -69,10 +83,11 @@ object SubscriptionAutoUpdateScheduler {
                         mapOf("intervalMin" to intervalMin),
                     )
                 }
+                listOf(cancel, enqueue)
             }
 
             AutoUpdateMode.DAILY_TIME -> {
-                wm.cancelUniqueWork(WORK_PERIODIC)
+                val cancel = wm.cancelUniqueWork(WORK_PERIODIC)
                 val delayMs = (nextMs - nowMs).coerceAtLeast(60_000L)
                 val request = OneTimeWorkRequestBuilder<SubscriptionAutoUpdateWorker>()
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
@@ -85,7 +100,7 @@ object SubscriptionAutoUpdateScheduler {
                 } else {
                     ExistingWorkPolicy.KEEP
                 }
-                wm.enqueueUniqueWork(WORK_DAILY, policy, request)
+                val enqueue = wm.enqueueUniqueWork(WORK_DAILY, policy, request)
                 if (forceReschedule) {
                     MirageLogger.i(
                         appCtx,
@@ -101,9 +116,10 @@ object SubscriptionAutoUpdateScheduler {
                         ),
                     )
                 }
+                listOf(cancel, enqueue)
             }
         }
 
-        return settings.copy(nextAutoUpdateMs = nextMs)
+        return settings.copy(nextAutoUpdateMs = nextMs) to operations
     }
 }
