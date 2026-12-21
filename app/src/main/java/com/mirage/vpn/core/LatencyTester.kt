@@ -56,13 +56,13 @@ object LatencyTester {
         pendingProbeStops.isEmpty()
     }
 
-    suspend fun testActiveSocks5(
+    internal suspend fun testActiveSocks5(
         context: Context,
         socksPort: Int,
         timeoutMs: Int = 4_500,
-    ): Result<Long> = withContext(Dispatchers.IO) {
+    ): ActiveProbe = withContext(Dispatchers.IO) {
         val auth = runCatching { MirageStorage.readActiveSocksAuth(context) }.getOrNull()
-        probeActive(auth?.takeIf { it.port == socksPort }, timeoutMs).result
+        probeActive(auth?.takeIf { it.port == socksPort }, timeoutMs)
     }
 
     internal suspend fun probeActive(

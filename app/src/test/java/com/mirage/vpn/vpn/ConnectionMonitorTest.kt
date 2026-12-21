@@ -8,7 +8,9 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth.*
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnStatusSnapshot
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -55,6 +57,42 @@ class ConnectionMonitorTest {
         assertEquals(15, settings.checkIntervalSec)
         assertFalse(settings.adaptiveMonitoring)
         assertFalse(settings.qualityDiagnosticsEnabled)
+    }
+
+    @Test fun pausingRegularProbesRetiresRemoteWarningUntilAnHttpsSuccess() {
+        val outage = Outage()
+        assertEquals(CHECKING, monitor.sample(1, 1, true, ProbeVerdict.TARGET))
+        assertEquals(PROBE_ERROR, monitor.sample(1, 1, true, ProbeVerdict.TARGET))
+        outage.confirm(PROBE_ERROR)
+        val snapshot = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, socksPort = 1080, health = PROBE_ERROR)
+        val settings = AppSettings(monitorEnabled = false)
+
+        assertFalse(settings.runsRegularProbes(failoverActive = false))
+        assertEquals(UNVERIFIED, snapshot.healthWithoutRegularProbes(physicalNetworkPresent = true, failure = outage.failure))
+        assertEquals(PROBE_ERROR, outage.failure)
+
+        monitor.reset()
+        assertEquals(HEALTHY, sample(ok = true))
+        assertEquals(RESTORED, outage.verifiedHealth())
+        assertEquals(HEALTHY, sample(ok = true))
+        assertEquals(HEALTHY, outage.verifiedHealth())
+    }
+
+    @Test fun disablingMonitoringKeepsRegularProbesWhenFailoverIsActive() {
+        val settings = AppSettings(monitorEnabled = false, autoFailoverEnabled = false)
+        assertTrue(settings.runsRegularProbes(failoverActive = true))
+        assertFalse(settings.copy(autoFailoverEnabled = true).runsRegularProbes(failoverActive = false))
+        assertEquals(CHECKING, sample())
+        assertEquals(PATH_UNAVAILABLE, sample())
+    }
+
+    @Test fun pausingRegularProbesPreservesLocalFailureAndHeldTun() {
+        val localError = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, socksPort = 1080, health = LOCAL_ERROR)
+        assertEquals(LOCAL_ERROR, localError.healthWithoutRegularProbes(true, LOCAL_ERROR))
+        assertEquals(LOCAL_ERROR, localError.copy(health = CHECKING).healthWithoutRegularProbes(true, LOCAL_ERROR))
+        assertEquals(EXHAUSTED, localError.copy(socksPort = 0, health = EXHAUSTED)
+            .healthWithoutRegularProbes(true, EXHAUSTED))
+        assertEquals(OFFLINE, localError.copy(health = PROBE_ERROR).healthWithoutRegularProbes(false, PROBE_ERROR))
     }
 
     @Test fun twoFailuresWithoutTrafficAndNoAlertForTransientLoss() {

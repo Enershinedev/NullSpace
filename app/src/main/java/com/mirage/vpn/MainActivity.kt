@@ -556,6 +556,8 @@ class MainActivity : ComponentActivity() {
                                     )
                                 },
                                 settings = settings,
+                                failoverChecking = vpnState.state == VpnConnectionState.RUNNING &&
+                                    vpnState.socksPort > 0 && vpnState.failoverActive,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 onReconnectNow = {
                                     val targetId = vpnState.profileId ?: settings.selectedProfileId

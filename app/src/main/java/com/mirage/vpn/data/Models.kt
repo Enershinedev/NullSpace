@@ -196,12 +196,13 @@ val checkIntervals = listOf(10, 15, 30, 60)
 
 enum class ConnectionHealth(val title: String, val failed: Boolean = false) {
     HEALTHY("Туннель активен"),
+    UNVERIFIED("Доступ через VPN не подтверждён"),
     CHECKING("Проверка соединения"),
     LOCAL_ERROR("Ошибка локального туннеля", true),
     PROBE_ERROR("Не удалось проверить доступ в интернет", true),
     PATH_UNAVAILABLE("Нет доступа к интернету через VPN", true),
     SERVER_DOWN("VPN-сервер перестал отвечать", true),
-    OFFLINE("Нет доступа к интернету", true),
+    OFFLINE("Нет физической сети", true),
     RECONNECTING("Переподключение"),
     SWITCHING("Переключение на резервный сервер"),
     EXHAUSTED("Не удалось найти доступный сервер", true),

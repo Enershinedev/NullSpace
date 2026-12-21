@@ -10,7 +10,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mirage.vpn.R
+import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
@@ -18,6 +20,7 @@ import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
+import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
 import com.mirage.vpn.data.PingStatus
@@ -51,6 +54,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.InputStream
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+
+internal fun ActiveProbe.tunnelTestFailureLabel(): String = when {
+    verdict == ProbeVerdict.LOCAL -> "Локальный туннель недоступен"
+    result.exceptionOrNull() is SocketTimeoutException -> "Время ожидания истекло"
+    result.exceptionOrNull() is UnknownHostException -> "Ошибка DNS"
+    result.exceptionOrNull() is SSLException -> "Ошибка TLS"
+    verdict == ProbeVerdict.TRANSPORT -> "Не удалось связаться с сервером"
+    else -> "Не получен ожидаемый HTTPS-ответ"
+}
 
 enum class MirageTab(val title: String, @DrawableRes val iconRes: Int) {
     HOME("Главная", R.drawable.ic_home),
@@ -203,7 +218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pollVpnState() {
         if (!observingTraffic || vpnState.state == VpnConnectionState.STOPPED) return
-        if (System.currentTimeMillis() - vpnState.updatedAtMs >= VpnStateSync.LIVE_STATE_FRESH_MS) {
+        if (System.currentTimeMillis() - vpnState.updatedAtMs >= LIVE_STATE_FRESH_MS) {
             refreshVpnState()
         } else if (SystemClock.elapsedRealtime() - lastStateRequestMs >= 9_000L) {
             requestLiveState()
@@ -674,28 +689,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testActiveTunnel() {
         val port = vpnState.socksPort
-        if (port <= 0) return
-        val id = vpnState.operationId
+        if (vpnState.state != VpnConnectionState.RUNNING || port <= 0 || tunnelLatency == "…") return
+        val session = vpnState.activeSession() ?: return
+        tunnelLatency = "…"
         viewModelScope.launch(errors) {
-            tunnelLatency = "..."
             try {
-                val res = LatencyTester.testActiveSocks5(appCtx, port)
-                if (vpnState.operationId != id || vpnState.socksPort != port) return@launch
-                tunnelLatency = res.fold(
+                val probe = LatencyTester.testActiveSocks5(appCtx, port)
+                if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
+                tunnelLatency = probe.result.fold(
                     onSuccess = { ms ->
                         MirageLogger.i(appCtx, "Ping", "URL-тест активного туннеля", mapOf("ms" to ms))
-                        "${ms} ms"
+                        "$ms мс"
                     },
-                    onFailure = { err ->
-                        MirageLogger.w(appCtx, "Ping", "Сбой URL-теста туннеля", throwable = err)
-                        "ошибка"
+                    onFailure = {
+                        probe.tunnelTestFailureLabel().also { label ->
+                            MirageLogger.w(appCtx, "Ping", "Сбой URL-теста туннеля", mapOf("type" to label))
+                        }
                     },
                 )
             } catch (error: CancellationException) {
                 throw error
-            } catch (t: Throwable) {
-                MirageLogger.e(appCtx, "Ping", "Исключение при URL-тесте", throwable = t)
-                tunnelLatency = "ошибка"
+            } catch (error: Exception) {
+                if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
+                MirageLogger.w(appCtx, "Ping", "Исключение при URL-тесте", mapOf("type" to error.javaClass.simpleName))
+                tunnelLatency = "Не удалось выполнить проверку"
             }
         }
     }

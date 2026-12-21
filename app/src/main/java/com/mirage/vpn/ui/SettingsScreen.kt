@@ -123,6 +123,7 @@ fun SettingsScreen(
     onAppearance: (Int, Boolean) -> Unit,
     onLogs: () -> Unit,
     settings: AppSettings,
+    failoverChecking: Boolean = false,
     needsReconnect: Boolean = false,
     onReconnectNow: () -> Unit = {},
     onUpdateSettings: (AppSettings) -> Unit,
@@ -270,6 +271,7 @@ fun SettingsScreen(
         SettingsSection(
             "Контроль соединения",
             when {
+                !settings.monitorEnabled && failoverChecking -> "Проверки для автопереключения"
                 !settings.monitorEnabled -> "Мониторинг выключен"
                 settings.adaptiveMonitoring -> "Адаптивные проверки"
                 else -> "Проверка каждые ${settings.checkIntervalSec} с"
@@ -278,7 +280,11 @@ fun SettingsScreen(
         ) {
             SwitchRow(
                 title = "Контроль доступности сервера",
-                subtitle = "Проверять доступ в интернет через VPN даже без трафика",
+                subtitle = if (!settings.monitorEnabled && failoverChecking) {
+                    "Автопереключение в текущем подключении продолжает проверять доступ через VPN даже без трафика"
+                } else {
+                    "Проверять доступ в интернет через VPN даже без трафика. При активном автопереключении проверки продолжаются и после выключения."
+                },
                 checked = settings.monitorEnabled,
                 onCheckedChange = { onUpdateSettings(settings.copy(monitorEnabled = it)) },
             )

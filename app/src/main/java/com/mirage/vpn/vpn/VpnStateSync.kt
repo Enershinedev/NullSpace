@@ -17,7 +17,6 @@ data class ReconcileResult(
 
 object VpnStateSync {
 
-    internal const val LIVE_STATE_FRESH_MS = 15_000L
     const val STARTING_STALE_MS = 18_000L
     const val STOPPING_STALE_MS = 10_000L
     private val reconcileLock = Any()

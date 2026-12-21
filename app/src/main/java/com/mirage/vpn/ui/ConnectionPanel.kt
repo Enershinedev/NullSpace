@@ -18,13 +18,8 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
-import com.mirage.vpn.vpn.VpnStateSync
-import kotlinx.coroutines.delay
 
 @Composable
 internal fun Disclosure(
@@ -49,28 +44,10 @@ internal fun Disclosure(
     }
 }
 
-internal enum class Tone { IDLE, WAIT, FAILURE, CONNECTED }
-internal data class ConnectionLabel(val title: String, val tone: Tone)
-
-internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionLabel = when {
-    state == VpnConnectionState.STOPPING -> ConnectionLabel("Отключение…", Tone.WAIT)
-    state == VpnConnectionState.STOPPED -> if (errorMessage.isNullOrBlank()) {
-        ConnectionLabel("VPN отключён", Tone.IDLE)
-    } else ConnectionLabel("Ошибка подключения", Tone.FAILURE)
-    health.failed -> ConnectionLabel(health.title, Tone.FAILURE)
-    state == VpnConnectionState.RUNNING && socksPort == 0 -> ConnectionLabel("Трафик заблокирован", Tone.FAILURE)
-    health in listOf(ConnectionHealth.RECONNECTING, ConnectionHealth.SWITCHING, ConnectionHealth.CHECKING) ->
-        ConnectionLabel(health.title, Tone.WAIT)
-    state == VpnConnectionState.STARTING -> ConnectionLabel("Подключение…", Tone.WAIT)
-    !errorMessage.isNullOrBlank() -> ConnectionLabel("Сбой соединения", Tone.FAILURE)
-    now - updatedAtMs > VpnStateSync.LIVE_STATE_FRESH_MS -> ConnectionLabel("Проверка соединения", Tone.WAIT)
-    health == ConnectionHealth.RESTORED -> ConnectionLabel(health.title, Tone.CONNECTED)
-    else -> ConnectionLabel("VPN подключён", Tone.CONNECTED)
-}
-
 @Composable
 internal fun ConnectionPanel(
     vpnState: VpnStatusSnapshot,
+    sessionNowMs: Long,
     selected: VpnProfile?,
     active: VpnProfile?,
     traffic: TrafficStatsSnapshot,
@@ -88,17 +65,6 @@ internal fun ConnectionPanel(
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
-    var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, isConnected, vpnState.connectedSinceMs) {
-        if (!isConnected) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                sessionNowMs = System.currentTimeMillis()
-                delay(1_000L)
-            }
-        }
-    }
     val sessionDurationText = if (isConnected && vpnState.connectedSinceMs > 0L) {
         TrafficStatsFormatter.formatDuration(sessionNowMs - vpnState.connectedSinceMs)
     } else {
@@ -139,7 +105,12 @@ internal fun ConnectionPanel(
                 Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
                     Text(current?.name ?: vpnState.profileName.ifBlank { "Сервер не указан" },
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(listOfNotNull(current?.protocol?.displayName, if (isConnected) "В туннеле" else "Выбран")
+                    Text(listOfNotNull(current?.protocol?.displayName,
+                        when {
+                            isConnected -> label.activeProfileCaption
+                            stopped -> "Выбран"
+                            else -> label.title
+                        })
                         .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
                 }
                 val pingNote = current?.pingStatus?.failureLabel()
@@ -166,17 +137,22 @@ internal fun ConnectionPanel(
                     contentDescription = "Сессия ${sessionDurationText.orEmpty()}, приём $rx, передача $tx"
                 }, style = MaterialTheme.typography.bodySmall, color = MiragePalette.TextSecondary)
         }
-        if (!vpnState.errorMessage.isNullOrBlank()) {
+        if (vpnState.state != VpnConnectionState.STOPPING && !vpnState.errorMessage.isNullOrBlank() &&
+            vpnState.errorMessage != label.title
+        ) {
             Text(vpnState.errorMessage, color = MiragePalette.Error, style = MaterialTheme.typography.bodyMedium)
-        } else if (isConnected && vpnState.socksPort == 0 && vpnState.health.failed) {
-            Text("Трафик заблокирован", color = MiragePalette.Error)
         }
         if (vpnState.lockdown) Text("Android блокирует соединения без VPN", color = MiragePalette.Connecting)
-        if (isConnected && vpnState.health.failed) {
-            Text(when (vpnState.health) {
-                ConnectionHealth.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
-                ConnectionHealth.LOCAL_ERROR -> "Повторите подключение к VPN"
-                ConnectionHealth.PROBE_ERROR -> "Дождитесь следующей проверки"
+        if (label == ConnectionPresentation.UNVERIFIED) {
+            Text("Проверьте доступ через URL-тест в деталях подключения",
+                style = MaterialTheme.typography.bodyMedium)
+        }
+        if (isConnected && label.tone == Tone.FAILURE) {
+            Text(when (label) {
+                ConnectionPresentation.BLOCKED -> "Переподключите или отключите VPN"
+                ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
+                ConnectionPresentation.LOCAL_ERROR -> "Повторите подключение к VPN"
+                ConnectionPresentation.PROBE_ERROR -> "Дождитесь проверки или запустите URL-тест в деталях подключения"
                 else -> "Выберите другой сервер или повторите подключение"
             },
                 style = MaterialTheme.typography.bodyMedium)

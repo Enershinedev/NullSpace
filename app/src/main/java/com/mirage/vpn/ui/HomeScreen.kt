@@ -30,8 +30,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
+import kotlinx.coroutines.delay
 
 private sealed interface RenameTarget {
     data class Group(val group: SubscriptionGroup) : RenameTarget
@@ -102,6 +106,17 @@ fun HomeScreen(
     val filtering = !home && (query.isNotBlank() || protocol != null || favorites || reachable)
     val selected = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
     val running = vpnState.state == VpnConnectionState.RUNNING
+    var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, running, vpnState.connectedSinceMs) {
+        if (!running) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                sessionNowMs = System.currentTimeMillis()
+                delay(1_000L)
+            }
+        }
+    }
     val groups = remember(subscriptions) { SubscriptionManager.orderedSubscriptions(subscriptions) }
     val names = remember(groups) { groups.associate { it.id to it.name } }
     val byGroup = remember(profiles) { profiles.groupBy { it.subscriptionId } }
@@ -127,7 +142,9 @@ fun HomeScreen(
             profile = profile,
             subtitlePrefix = if (pinnedRow) names[profile.subscriptionId] else null,
             isSelected = selected?.id == profile.id,
-            isActivelyConnected = running && vpnState.profileId == profile.id,
+            activeCaption = if (running && vpnState.profileId == profile.id) {
+                vpnState.labelAt(sessionNowMs).activeProfileCaption
+            } else null,
             isTesting = profile.id in testingProfileIds,
             onSelect = {
                 focus.clearFocus()
@@ -181,7 +198,7 @@ fun HomeScreen(
         }
         if (home) item("connection") {
             ConnectionPanel(
-                vpnState, selected, profiles.firstOrNull { it.id == vpnState.profileId },
+                vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
                 trafficStats, dns, needsReconnect, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
                 onServers, onPingSingleProfile, testingProfileIds,
@@ -584,7 +601,7 @@ private fun ProfileItem(
     profile: VpnProfile,
     subtitlePrefix: String?,
     isSelected: Boolean,
-    isActivelyConnected: Boolean,
+    activeCaption: String?,
     isTesting: Boolean,
     onSelect: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -603,7 +620,7 @@ private fun ProfileItem(
     val pingNote = if (isTesting) null else profile.pingStatus.failureLabel()
     val caption = listOfNotNull(
         profile.protocol.displayName,
-        if (isActivelyConnected) "В туннеле" else null,
+        activeCaption,
         if (isSelected) "Выбран" else null,
         subtitlePrefix,
     ).joinToString(" · ")
@@ -619,7 +636,7 @@ private fun ProfileItem(
             Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.titleSmall)
             Text(caption, style = MaterialTheme.typography.bodySmall,
-                color = if (isSelected || isActivelyConnected) MaterialTheme.colorScheme.primary else MiragePalette.TextSecondary,
+                color = if (isSelected || activeCaption != null) MaterialTheme.colorScheme.primary else MiragePalette.TextSecondary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (pingNote != null) Text(pingNote, style = MaterialTheme.typography.bodySmall,
                 color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) MiragePalette.Error else MiragePalette.TextSecondary)

@@ -723,8 +723,8 @@ class CoreVpnService : VpnService() {
                     profileId = profile.id,
                     profileName = profile.name,
                     engineName = displayEngineName,
-                    health = if (settings.monitorEnabled || settings.autoFailoverEnabled || outage.failure != null)
-                        ConnectionHealth.CHECKING else ConnectionHealth.HEALTHY,
+                    health = if (settings.runsRegularProbes(settings.autoFailoverEnabled) || outage.failure != null)
+                        ConnectionHealth.CHECKING else ConnectionHealth.UNVERIFIED,
                     networkNotice = plan.notice(),
                     failoverActive = settings.autoFailoverEnabled,
                     mtu = effectiveMtu,
@@ -1159,7 +1159,7 @@ class CoreVpnService : VpnService() {
                 if (!commands.isCurrent(id)) break
                 val settings = MirageStorage.readSettings(applicationContext)
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
-                val regular = settings.monitorEnabled || initial.autoFailoverEnabled
+                val regular = settings.runsRegularProbes(initial.autoFailoverEnabled)
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
                     if (!settings.monitorEnabled || !settings.notifyLoss) alerts.clear()
@@ -1185,6 +1185,7 @@ class CoreVpnService : VpnService() {
                     synchronized(networkLock) {
                         if (recovery.valid(ticket)) commands.commit(id) {
                             if (regular) confirmLoss(ConnectionHealth.OFFLINE, settings)
+                            else publishPausedProbeHealth(physicalNetworkPresent = false)
                         }
                     }
                     wait = Long.MAX_VALUE
@@ -1200,9 +1201,9 @@ class CoreVpnService : VpnService() {
                 }
                 passiveWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 if (!regular && !stall && !verify && !ticket.roaming && outage.tried.isEmpty()) {
-                    commands.commit(id) {
-                        if (outage.failure == null && currentSnapshot.health != ConnectionHealth.HEALTHY) {
-                            publishState(currentSnapshot.copy(health = ConnectionHealth.HEALTHY))
+                    synchronized(networkLock) {
+                        if (recovery.valid(ticket)) commands.commit(id) {
+                            publishPausedProbeHealth(physicalNetworkPresent = true)
                         }
                     }
                     monitor.reset()
@@ -1251,7 +1252,13 @@ class CoreVpnService : VpnService() {
                     }
                 }
                 synchronized(networkLock) {
-                    if (recovery.valid(ticket)) activeProbe = task else task.cancel()
+                    val admitted = recovery.valid(ticket) && commands.commit(id) {
+                        if (currentSnapshot.health == ConnectionHealth.UNVERIFIED) {
+                            publishState(currentSnapshot.copy(health = ConnectionHealth.CHECKING))
+                        }
+                        activeProbe = task
+                    }
+                    if (!admitted) task.cancel()
                 }
                 val probe = try {
                     task.await()
@@ -1416,6 +1423,12 @@ class CoreVpnService : VpnService() {
                 }
             }
         }
+    }
+
+    // Called with a current network ticket under the command generation lock.
+    private fun publishPausedProbeHealth(physicalNetworkPresent: Boolean) {
+        val health = currentSnapshot.healthWithoutRegularProbes(physicalNetworkPresent, outage.failure)
+        if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
     }
 
     private fun logQualityWarning(opId: Long, revision: Long, warning: QualityWarning) {

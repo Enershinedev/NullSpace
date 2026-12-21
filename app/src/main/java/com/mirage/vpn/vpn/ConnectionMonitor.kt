@@ -1,8 +1,25 @@
 package com.mirage.vpn.vpn
 
 import com.mirage.vpn.core.ProbeVerdict
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth
+import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnStatusSnapshot
+
+internal fun AppSettings.runsRegularProbes(failoverActive: Boolean) = monitorEnabled || failoverActive
+
+// Keep the incident for the next successful HTTPS round, even when its warning is retired.
+internal fun VpnStatusSnapshot.healthWithoutRegularProbes(
+    physicalNetworkPresent: Boolean,
+    failure: ConnectionHealth?,
+): ConnectionHealth = when {
+    state != VpnConnectionState.RUNNING || socksPort == 0 -> health
+    health == ConnectionHealth.LOCAL_ERROR || failure == ConnectionHealth.LOCAL_ERROR -> ConnectionHealth.LOCAL_ERROR
+    !physicalNetworkPresent -> ConnectionHealth.OFFLINE
+    health == ConnectionHealth.HEALTHY || health == ConnectionHealth.RESTORED -> health
+    else -> ConnectionHealth.UNVERIFIED
+}
 
 /** A round covers both HTTPS destinations. Never combine different links or failure causes. */
 internal class ConnectionMonitor {
