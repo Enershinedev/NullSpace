@@ -59,6 +59,28 @@ class HevSessionTest {
     }
 
     @Test
+    fun workerExitStillRequiresConfirmedStopBeforeReuse() = runBlocking {
+        val bridge = Bridge()
+        val file = folder.newFile()
+        val session = HevSession(file, "session-yaml", bridge)
+        session.prepare()
+        session.start(19)
+        bridge.running = false
+        assertTrue(runCatching { session.prepare() }.isFailure)
+        bridge.confirmStop = false
+        assertTrue(runCatching { session.stop() }.isFailure)
+        assertTrue(runCatching { session.prepare() }.isFailure)
+        bridge.confirmStop = true
+        session.stop()
+        session.prepare()
+        session.start(19)
+        assertTrue(bridge.running)
+        session.stop()
+        session.deleteConfig()
+        assertFalse(file.exists())
+    }
+
+    @Test
     fun invalidFdAndEarlyThreadExitFailStartup() = runBlocking {
         val bridge = Bridge().apply { exitOnStart = true }
         val session = HevSession(folder.newFile(), "session-yaml", bridge)
