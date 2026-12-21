@@ -58,17 +58,18 @@ object MirageStorage {
             readSettingsUnlocked(context, strict = true))
     }
 
-    fun editLibrary(
+    internal fun editLibrary(
         context: Context,
         replacementSettings: AppSettings? = null,
         transform: (LibraryState) -> LibraryState,
-    ): LibraryState = withFileLock(context, "library") {
+    ): LibraryEdit = withFileLock(context, "library") {
         val settings = replacementSettings ?: readSettingsUnlocked(context, strict = true)
         val current = if (replacementSettings == null) {
             LibraryState(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true), settings.selectedProfileId)
         } else LibraryState(emptyList(), emptyList(), null)
         val next = transform(current)
-        if (replacementSettings == null && current == next) return@withFileLock current
+        val edit = LibraryEdit(current, next)
+        if (replacementSettings == null && !edit.changed) return@withFileLock edit
         // No marker means an earlier staging attempt failed before commit.
         for (name in libraryFiles) {
             val file = File(context.filesDir, "$name.pending")
@@ -82,7 +83,7 @@ object MirageStorage {
             saveSettingsUnlocked(context, settings.copy(selectedProfileId = next.selectedProfileId), staged = true)
         writeAtomic(File(context.filesDir, ".library.commit"), "ready")
         completeCommit(context.filesDir)
-        next
+        edit
     }
 
     private fun writeAtomic(target: File, content: String, staged: Boolean = false) {
@@ -140,6 +141,14 @@ object MirageStorage {
             val updated = transform(current)
             saveSettingsUnlocked(context, updated)
             updated
+        }
+
+    internal fun selectProfile(context: Context, profileId: String): AppSettings =
+        updateSettings(context) { current ->
+            check(readProfilesUnlocked(context, strict = true).any { it.id == profileId }) {
+                "Сервер уже удалён"
+            }
+            current.copy(selectedProfileId = profileId)
         }
 
     private fun saveSettingsUnlocked(context: Context, settings: AppSettings, staged: Boolean = false) {

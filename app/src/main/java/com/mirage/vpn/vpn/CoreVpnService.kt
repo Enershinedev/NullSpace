@@ -79,6 +79,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
@@ -215,6 +216,24 @@ class CoreVpnService : VpnService() {
                     val id = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0)
                     if (id == VpnIpc.pendingStop(applicationContext)) requestStop("IPC_CMD_STOP", commandId = id)
                 }
+                VpnIpc.ACTION_STOP_SESSION -> {
+                    val session = currentSnapshot.activeSession() ?: return
+                    if (session.profileId != intent.getStringExtra(VpnIpc.EXTRA_PROFILE_ID) ||
+                        session.servicePid != intent.getIntExtra(VpnIpc.EXTRA_SERVICE_PID, 0) ||
+                        session.operationId != intent.getLongExtra(VpnIpc.EXTRA_OPERATION_ID, 0L) ||
+                        session.commandId != intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L)
+                    ) return
+                    // A UI or tile start can be queued before STARTING is published.
+                    val lastStart = try {
+                        VpnIpc.lastStartId(applicationContext)
+                    } catch (error: IOException) {
+                        MirageLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
+                        return
+                    }
+                    if (lastStart == null || lastStart <= session.commandId) {
+                        requestStop("PROFILE_REMOVED", expected = session.operationId)
+                    }
+                }
             }
         }
     }
@@ -253,6 +272,7 @@ class CoreVpnService : VpnService() {
             commandReceiver,
             VpnIpc.ACTION_REQUEST_STATE,
             VpnIpc.ACTION_CMD_STOP,
+            VpnIpc.ACTION_STOP_SESSION,
             VpnIpc.ACTION_MONITOR_CHANGED,
             ConnectionAlerts.RECONNECT,
             ConnectionAlerts.SWITCH,

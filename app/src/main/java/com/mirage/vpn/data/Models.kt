@@ -237,4 +237,16 @@ data class VpnStatusSnapshot(
     val networkNotice: String = "",
     val health: ConnectionHealth = ConnectionHealth.HEALTHY,
     val failoverActive: Boolean = false,
+) {
+    internal fun activeSession(): VpnSession? {
+        if (state != VpnConnectionState.RUNNING && state != VpnConnectionState.STARTING) return null
+        return profileId?.let { VpnSession(it, servicePid, operationId, commandId) }
+    }
+}
+
+internal data class VpnSession(
+    val profileId: String,
+    val servicePid: Int,
+    val operationId: Long,
+    val commandId: Long,
 )

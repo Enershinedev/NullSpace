@@ -16,6 +16,7 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.BackupRestorePreview
+import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.MirageLogger
 import com.mirage.vpn.data.MirageStorage
@@ -65,8 +66,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     var currentTab by mutableStateOf(MirageTab.HOME)
         private set
-    var settings by mutableStateOf(AppSettings())
-        private set
+    private val settingsEdits = SettingsEdits()
+    val settings: AppSettings get() = settingsEdits.value
+    internal val settingsSaveFailed: Boolean get() = settingsEdits.saveFailed
     var subscriptions by mutableStateOf<List<SubscriptionGroup>>(emptyList())
         private set
     var profiles by mutableStateOf<List<VpnProfile>>(emptyList())
@@ -109,39 +111,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var stateRevision = 0L
     private var observingTraffic = false
     private var lastStateRequestMs = 0L
-    private var settingsRevision = 0L
-    private var saveFailed = false
     private val errors = CoroutineExceptionHandler { _, error ->
         viewModelScope.launch { showMessage(error.message ?: "Не удалось выполнить операцию") }
     }
+    private val libraryEdits = LibraryEdits(
+        write = ::editLibrary,
+        activeSession = { vpnState.activeSession() },
+        stopSession = { VpnIpc.stopVpnSession(appCtx, it) },
+        onFailure = {
+            MirageLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
+            showMessage("Не удалось сохранить изменения в списке серверов и подписок. Повторите попытку.")
+        },
+    )
 
-    suspend fun awaitSaved(): Boolean = writes.withLock { !saveFailed }
+    suspend fun awaitSaved(): Boolean = writes.withLock { !settingsSaveFailed }
 
-    private fun saveChange(action: () -> Unit) {
+    internal fun useSavedSettings() {
+        viewModelScope.launch { writes.withLock { settingsEdits.acknowledgeFailure() } }
+    }
+
+    private fun saveChange(
+        updated: AppSettings,
+        onSaved: suspend (previous: AppSettings, saved: AppSettings) -> Unit = { _, _ -> },
+        action: () -> AppSettings,
+    ) {
+        val revision = settingsEdits.stage(updated)
         viewModelScope.launch(errors) {
             writes.withLock {
-                try {
-                    withContext(Dispatchers.IO) { action() }
-                    saveFailed = false
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    saveFailed = true
-                    onLibraryBroadcastReceived()
-                    showMessage("Не удалось сохранить изменения: " + e.message)
+                val previous = settingsEdits.confirmed
+                val result = settingsEdits.save(revision) { withContext(Dispatchers.IO) { action() } }
+                result.onFailure {
+                    MirageLogger.w(appCtx, "UI", "Не удалось сохранить настройки", throwable = it)
                 }
+                result.onSuccess { onSaved(previous, it) }
             }
         }
     }
 
-    private suspend fun editLibrary(transform: (LibraryState) -> LibraryState) {
-        writes.withLock {
-            val revision = settingsRevision
-            val next = withContext(Dispatchers.IO) { MirageStorage.editLibrary(appCtx, transform = transform) }
-            subscriptions = next.subscriptions
-            profiles = next.profiles
-            if (revision == settingsRevision) settings = settings.copy(selectedProfileId = next.selectedProfileId)
-        }
+    private suspend fun editLibrary(transform: (LibraryState) -> LibraryState): LibraryEdit = writes.withLock {
+        val saved = withContext(Dispatchers.IO) { MirageStorage.editLibrary(appCtx, transform = transform) }
+        subscriptions = saved.after.subscriptions
+        profiles = saved.after.profiles
+        settingsEdits.confirm(settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId))
+        saved
     }
 
     init {
@@ -255,13 +267,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onLibraryBroadcastReceived() {
         viewModelScope.launch(errors) {
             writes.withLock {
-                val revision = settingsRevision
                 val (subs, profs, freshSettings) = withContext(Dispatchers.IO) {
                     MirageStorage.readLibrary(appCtx)
                 }
                 subscriptions = subs
                 profiles = profs
-                if (revision == settingsRevision) settings = freshSettings
+                settingsEdits.confirm(freshSettings)
             }
         }
     }
@@ -313,15 +324,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun migrateLegacyAppearance(accent: Int, amoled: Boolean) {
         val safeAccent = accent.coerceIn(0, 3)
-        settings = settings.copy(accent = safeAccent, amoled = amoled)
-        settingsRevision++
-        saveChange {
+        saveChange(settings.copy(accent = safeAccent, amoled = amoled)) {
             MirageStorage.updateSettings(appCtx) { it.copy(accent = safeAccent, amoled = amoled) }
         }
     }
 
     fun updateSettings(updated: AppSettings) {
-        val prev = settings
+        saveChange(updated, onSaved = ::applySavedSettings) {
+            MirageStorage.updateSettings(appCtx) { latest ->
+                updated.copy(
+                    selectedProfileId = latest.selectedProfileId,
+                    favoritesCollapsed = latest.favoritesCollapsed,
+                    lastAutoUpdateMs = latest.lastAutoUpdateMs,
+                    nextAutoUpdateMs = latest.nextAutoUpdateMs,
+                )
+            }
+        }
+    }
+
+    private suspend fun applySavedSettings(prev: AppSettings, updated: AppSettings) {
         val autoUpdateChanged =
             updated.autoUpdateEnabled != prev.autoUpdateEnabled ||
                 updated.autoUpdateMode != prev.autoUpdateMode ||
@@ -346,32 +367,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.allowedApps != prev.allowedApps ||
                 updated.hy2ViaXray != prev.hy2ViaXray
 
-        settings = updated
         if (tunnelConfigChanged &&
             (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING)
         ) {
             configChanged = true
         }
 
-        settingsRevision++
-        saveChange {
-            val saved = MirageStorage.updateSettings(appCtx) { latest ->
-                updated.copy(
-                    selectedProfileId = latest.selectedProfileId,
-                    favoritesCollapsed = latest.favoritesCollapsed,
-                    lastAutoUpdateMs = latest.lastAutoUpdateMs,
-                    nextAutoUpdateMs = latest.nextAutoUpdateMs,
-                )
-            }
-            if (monitorChanged) {
-                appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
-            }
-            if (autoUpdateChanged) {
-                val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved)
-                MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
-                viewModelScope.launch(errors) {
-                    settings = settings.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs)
+        if (monitorChanged) {
+            appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
+        }
+        if (autoUpdateChanged) {
+            operationResult {
+                withContext(Dispatchers.IO) {
+                    val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, updated)
+                    MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
                 }
+            }.onSuccess(settingsEdits::confirm).onFailure {
+                MirageLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", throwable = it)
+                showMessage("Не удалось обновить расписание подписок")
             }
         }
     }
@@ -381,82 +394,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         saveSelectedProfile(profile)
     }
 
-    private fun saveSelectedProfile(profile: VpnProfile) {
-        val updated = settings.copy(selectedProfileId = profile.id)
-        settings = updated
-        settingsRevision++
-        saveChange {
-            MirageStorage.updateSettings(appCtx) { it.copy(selectedProfileId = profile.id) }
+    private fun saveSelectedProfile(profile: VpnProfile, onSaved: () -> Unit = {}) {
+        saveChange(settings.copy(selectedProfileId = profile.id), onSaved = { _, _ -> onSaved() }) {
+            MirageStorage.selectProfile(appCtx, profile.id)
         }
     }
 
     fun toggleFavoritesCollapsed() {
         val nextValue = !settings.favoritesCollapsed
-        settings = settings.copy(favoritesCollapsed = nextValue)
-        settingsRevision++
-        saveChange {
+        saveChange(settings.copy(favoritesCollapsed = nextValue)) {
             MirageStorage.updateSettings(appCtx) { it.copy(favoritesCollapsed = nextValue) }
         }
     }
 
-    private fun currentLibraryState() = LibraryState(
-        subscriptions = subscriptions,
-        profiles = profiles,
-        selectedProfileId = settings.selectedProfileId,
-    )
-
-    private fun commitLibraryState(transform: (LibraryState) -> LibraryState) {
-        viewModelScope.launch(errors) { editLibrary(transform) }
-    }
+    private suspend fun commitLibraryState(transform: (LibraryState) -> LibraryState): Result<LibraryEdit> =
+        libraryEdits.commit(transform)
 
     fun toggleProfileFavorite(profile: VpnProfile) {
-        commitLibraryState { SubscriptionManager.toggleProfileFavorite(it, profile.id) }
+        viewModelScope.launch(errors) {
+            commitLibraryState { SubscriptionManager.toggleProfileFavorite(it, profile.id) }
+        }
     }
 
     fun renameProfile(profile: VpnProfile, newName: String) {
-        commitLibraryState { SubscriptionManager.renameProfile(it, profile.id, newName) }
-        MirageLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName))
+        viewModelScope.launch(errors) {
+            val saved = commitLibraryState { SubscriptionManager.renameProfile(it, profile.id, newName) }
+            if (saved.getOrNull()?.changed == true) {
+                MirageLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName.trim()))
+            }
+        }
     }
 
     fun deleteProfile(profile: VpnProfile) {
-        val activeRemoved = (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) &&
-            vpnState.profileId == profile.id
-        commitLibraryState { SubscriptionManager.deleteProfile(it, profile.id) }
-        MirageLogger.i(appCtx, "UI", "Сервер удалён", mapOf("profileId" to profile.id))
-        if (activeRemoved) {
-            VpnIpc.stopVpn(appCtx)
-            showMessage("Активный сервер удалён, VPN отключён")
+        viewModelScope.launch(errors) {
+            libraryEdits.delete({ SubscriptionManager.deleteProfile(it, profile.id) }) {
+                MirageLogger.i(appCtx, "UI", "Сервер удалён", mapOf("profileId" to profile.id))
+                showMessage("Сервер удалён")
+            }
         }
     }
 
     fun toggleSubscriptionCollapsed(group: SubscriptionGroup) {
-        commitLibraryState { SubscriptionManager.toggleSubscriptionCollapsed(it, group.id) }
+        viewModelScope.launch(errors) {
+            commitLibraryState { SubscriptionManager.toggleSubscriptionCollapsed(it, group.id) }
+        }
     }
 
     fun toggleSubscriptionFavorite(group: SubscriptionGroup) {
-        commitLibraryState { SubscriptionManager.toggleSubscriptionFavorite(it, group.id) }
+        viewModelScope.launch(errors) {
+            commitLibraryState { SubscriptionManager.toggleSubscriptionFavorite(it, group.id) }
+        }
     }
 
     fun renameSubscription(group: SubscriptionGroup, newName: String) {
-        commitLibraryState { SubscriptionManager.renameSubscription(it, group.id, newName) }
-        MirageLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName))
+        viewModelScope.launch(errors) {
+            val saved = commitLibraryState { SubscriptionManager.renameSubscription(it, group.id, newName) }
+            if (saved.getOrNull()?.changed == true) {
+                MirageLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName.trim()))
+            }
+        }
     }
 
     fun deleteSubscription(group: SubscriptionGroup) {
-        val activeProfileId = vpnState.profileId
-        val activeRemoved = (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) &&
-            activeProfileId != null &&
-            profiles.any { it.id == activeProfileId && it.subscriptionId == group.id }
-        commitLibraryState { SubscriptionManager.deleteSubscription(it, group.id) }
-        MirageLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
-        if (activeRemoved) {
-            VpnIpc.stopVpn(appCtx)
-            showMessage("Активная подписка удалена, VPN отключён")
+        viewModelScope.launch(errors) {
+            libraryEdits.delete({ SubscriptionManager.deleteSubscription(it, group.id) }) {
+                MirageLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
+                showMessage("Подписка удалена")
+            }
         }
     }
 
     fun setSubscriptionSort(group: SubscriptionGroup, mode: ServerSortMode) {
-        commitLibraryState { SubscriptionManager.setSubscriptionSortMode(it, group.id, mode) }
+        viewModelScope.launch(errors) {
+            commitLibraryState { SubscriptionManager.setSubscriptionSortMode(it, group.id, mode) }
+        }
     }
 
     fun importBatch(rawInput: String) {
@@ -478,8 +489,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var failedUrls = 0
 
                 for (url in parsedBatch.subscriptionUrls) {
-                    val fetchResult = withContext(Dispatchers.IO) {
-                        runCatching {
+                    val fetchResult = operationResult {
+                        withContext(Dispatchers.IO) {
                             SubscriptionFetcher.fetchAndParse(
                                 url = url,
                                 context = appCtx,
@@ -529,6 +540,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (summaryParts.isNotEmpty()) summaryParts.joinToString(" • ")
                     else "Изменений не внесено",
                 )
+            } catch (error: CancellationException) {
+                throw error
             } catch (t: Throwable) {
                 MirageLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
                 showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
@@ -556,6 +569,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 MirageLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
                 showMessage("Обновлено серверов: ${parsed.size}")
+            } catch (error: CancellationException) {
+                throw error
             } catch (err: Throwable) {
                 MirageLogger.e(appCtx, "Sub", "Ошибка обновления подписки", mapOf("subId" to group.id, "url" to group.url), err)
                 showMessage(err.message ?: "Ошибка обновления подписки")
@@ -591,15 +606,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProfileStarting = { ids ->
                         manualTestingProfileIds = manualTestingProfileIds + ids
                     },
-                    onBatchResult = { batch ->
-                        manualTestingProfileIds = manualTestingProfileIds - batch.keys
-                        val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
-                        profiles = updatedState.profiles
-                    },
                 )
                 editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
-            } catch (_: CancellationException) {
+            } catch (error: CancellationException) {
                 MirageLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
+                throw error
             } catch (t: Throwable) {
                 MirageLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
                 showMessage(t.message ?: "Ошибка URL-теста")
@@ -680,6 +691,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "ошибка"
                     },
                 )
+            } catch (error: CancellationException) {
+                throw error
             } catch (t: Throwable) {
                 MirageLogger.e(appCtx, "Ping", "Исключение при URL-тесте", throwable = t)
                 tunnelLatency = "ошибка"
@@ -748,13 +761,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         maxConcurrency = 5,
                         timeoutSec = 4,
                         onProfileStarting = { ids -> automaticConnection.updateTestingProfiles(generation, started = ids) },
-                        onBatchResult = { batch ->
-                            if (automaticConnection.isCurrent(generation)) {
-                                automaticConnection.updateTestingProfiles(generation, finished = batch.keys)
-                                val updatedState = SubscriptionManager.applyPingResults(currentLibraryState(), batch, testedProfiles)
-                                profiles = updatedState.profiles
-                            }
-                        },
                     )
                     cancelAutoSelectionIfStopped()
                     if (!automaticConnection.isCurrent(generation)) return@launch
@@ -767,8 +773,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!automaticConnection.isCurrent(generation)) return@launch
                 val chosen = best
                 if (chosen != null) {
-                    if (automaticConnection.publish(generation, chosen.id) { saveSelectedProfile(chosen) }) {
-                        showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                    automaticConnection.publish(generation, chosen.id) {
+                        saveSelectedProfile(chosen) {
+                            if (automaticConnection.isCurrent(generation)) {
+                                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} ms)")
+                            }
+                        }
                     }
                 } else {
                     showMessage("Не найдено доступных серверов")
@@ -836,25 +846,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             try {
                 writes.withLock {
-                    val revision = ++settingsRevision
                     val restored = try {
                         withContext(Dispatchers.IO) {
                             MirageStorage.editLibrary(appCtx, replacementSettings = payload.settings) {
                                 LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
                             }
-                        }
+                        }.after
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         MirageLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
-                        onLibraryBroadcastReceived()
                         showMessage("Не удалось завершить запись библиотеки")
                         return@withLock
                     }
                     subscriptions = restored.subscriptions
                     profiles = restored.profiles
-                    if (revision == settingsRevision) settings = payload.settings
-                    saveFailed = false
+                    settingsEdits.confirm(payload.settings.copy(selectedProfileId = restored.selectedProfileId))
+                    settingsEdits.acknowledgeFailure()
                     if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
                         configChanged = true
                     }
@@ -865,7 +873,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, payload.settings)
                             MirageStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
                         }
-                        if (revision == settingsRevision) settings = updated
+                        settingsEdits.confirm(updated)
                         null
                     } catch (e: CancellationException) {
                         throw e

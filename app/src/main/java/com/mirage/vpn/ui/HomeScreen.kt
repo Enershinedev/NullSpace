@@ -91,6 +91,7 @@ fun HomeScreen(
     var importInput by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var deleteProfileTarget by remember { mutableStateOf<VpnProfile?>(null) }
     var deleteGroupTarget by remember { mutableStateOf<SubscriptionGroup?>(null) }
     var qrShareTarget by remember { mutableStateOf<QrShareTarget?>(null) }
 
@@ -145,7 +146,7 @@ fun HomeScreen(
             onShareQr = {
                 qrShareTarget = QrShareTarget(profile.name, profile.rawUri.ifBlank { profile.configJson })
             },
-            onDelete = { onDeleteProfile(profile) },
+            onDelete = { deleteProfileTarget = profile },
         )
     }
 
@@ -404,31 +405,52 @@ fun HomeScreen(
         )
     }
 
-    deleteGroupTarget?.let { group ->
-        val count = byGroup[group.id]?.size ?: 0
-        AlertDialog(
-            onDismissRequest = { deleteGroupTarget = null },
-            title = { Text("Удалить подписку?") },
-            text = {
-                Text("«${group.name}» и все её серверы ($count) будут удалены.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onDeleteSubscription(group)
-                        deleteGroupTarget = null
-                    },
-                ) {
-                    Text("Удалить")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteGroupTarget = null }) {
-                    Text("Отмена")
-                }
+    val activeProfileId = vpnState.activeSession()?.profileId
+    deleteProfileTarget?.let { profile ->
+        DeleteLibraryDialog(
+            title = "Удалить сервер?",
+            message = "«${profile.name}» будет удалён.",
+            disconnectsVpn = activeProfileId == profile.id,
+            onDismiss = { deleteProfileTarget = null },
+            onConfirm = {
+                deleteProfileTarget = null
+                onDeleteProfile(profile)
             },
         )
     }
+
+    deleteGroupTarget?.let { group ->
+        val groupProfiles = byGroup[group.id].orEmpty()
+        DeleteLibraryDialog(
+            title = "Удалить подписку?",
+            message = "«${group.name}» и все её серверы (${groupProfiles.size}) будут удалены.",
+            disconnectsVpn = groupProfiles.any { it.id == activeProfileId },
+            onDismiss = { deleteGroupTarget = null },
+            onConfirm = {
+                deleteGroupTarget = null
+                onDeleteSubscription(group)
+            },
+        )
+    }
+}
+
+@Composable
+private fun DeleteLibraryDialog(
+    title: String,
+    message: String,
+    disconnectsVpn: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Text(message + if (disconnectsVpn) " После успешного удаления VPN отключится." else "")
+        },
+        confirmButton = { Button(onClick = onConfirm) { Text("Удалить") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    )
 }
 
 private class ActionMenu(val close: () -> Unit) {

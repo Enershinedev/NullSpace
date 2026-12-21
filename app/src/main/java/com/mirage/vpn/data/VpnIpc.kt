@@ -21,6 +21,7 @@ object VpnIpc {
     const val ACTION_STOP = "com.mirage.vpn.action.STOP"
     const val ACTION_REQUEST_STATE = "com.mirage.vpn.action.REQUEST_STATE"
     const val ACTION_CMD_STOP = "com.mirage.vpn.action.CMD_STOP"
+    internal const val ACTION_STOP_SESSION = "com.mirage.vpn.action.STOP_SESSION"
     const val ACTION_STATE_CHANGED = "com.mirage.vpn.action.STATE_CHANGED"
     const val ACTION_TRAFFIC_STATS = "com.mirage.vpn.action.TRAFFIC_STATS"
     const val ACTION_LOGS_UPDATED = "com.mirage.vpn.action.LOGS_UPDATED"
@@ -113,6 +114,15 @@ object VpnIpc {
             MirageLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
             context.sendBroadcast(Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id))
         }
+    }
+
+    internal fun stopVpnSession(context: Context, session: VpnSession) {
+        context.sendBroadcast(Intent(ACTION_STOP_SESSION).setPackage(context.packageName).apply {
+            putExtra(EXTRA_PROFILE_ID, session.profileId)
+            putExtra(EXTRA_SERVICE_PID, session.servicePid)
+            putExtra(EXTRA_OPERATION_ID, session.operationId)
+            putExtra(EXTRA_COMMAND_ID, session.commandId)
+        })
     }
 
     fun requestStateSync(context: Context, observeTraffic: Boolean? = null) {

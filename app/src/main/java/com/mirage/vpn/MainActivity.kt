@@ -26,9 +26,12 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -224,7 +227,6 @@ class MainActivity : ComponentActivity() {
         startPreparation = lifecycleScope.launch {
             try {
                 if (!viewModel.awaitSaved()) {
-                    if (canStartVpn(request)) viewModel.showMessage("Сначала сохраните настройки")
                     return@launch
                 }
                 val settings = viewModel.settings
@@ -419,6 +421,17 @@ class MainActivity : ComponentActivity() {
                 val currentTab = viewModel.currentTab
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
+
+                if (viewModel.settingsSaveFailed) {
+                    AlertDialog(
+                        onDismissRequest = viewModel::useSavedSettings,
+                        title = { Text("Не удалось сохранить настройки") },
+                        text = { Text("Продолжите с сохранёнными значениями. Изменения можно внести повторно.") },
+                        confirmButton = {
+                            TextButton(onClick = viewModel::useSavedSettings) { Text("Использовать сохранённые") }
+                        },
+                    )
+                }
 
                 viewModel.backupRestorePreview?.let { preview ->
                     BackupRestoreDialog(

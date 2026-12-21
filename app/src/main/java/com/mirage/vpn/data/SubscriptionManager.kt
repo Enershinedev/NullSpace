@@ -11,6 +11,10 @@ data class LibraryState(
     val selectedProfileId: String?,
 )
 
+internal data class LibraryEdit(val before: LibraryState, val after: LibraryState) {
+    val changed: Boolean get() = before != after
+}
+
 object SubscriptionManager {
 
     fun refreshExisting(
@@ -181,6 +185,7 @@ object SubscriptionManager {
     fun deleteSubscription(state: LibraryState, subscriptionId: String): LibraryState {
         val remainingSubs = state.subscriptions.filterNot { it.id == subscriptionId }
         val remainingProfiles = state.profiles.filterNot { it.subscriptionId == subscriptionId }
+        if (remainingSubs == state.subscriptions && remainingProfiles == state.profiles) return state
         val nextSelected = state.selectedProfileId?.takeIf { id -> remainingProfiles.any { it.id == id } }
             ?: remainingProfiles.firstOrNull()?.id
         return LibraryState(remainingSubs, remainingProfiles, nextSelected)
