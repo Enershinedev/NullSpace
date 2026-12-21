@@ -1121,6 +1121,7 @@ class CoreVpnService : VpnService() {
                 else if (wait > 0) withTimeoutOrNull(wait) { monitorWake.receive() }
                 ensureActive()
                 val ticket = synchronized(networkLock) {
+                    if (!commands.isCurrent(id)) return@launch
                     if (revision != recovery.revision) {
                         revision = recovery.revision
                         socksSuccessRecorded = false
@@ -1302,10 +1303,12 @@ class CoreVpnService : VpnService() {
                         if (fault != null) return@commit
                         when (result) {
                             ConnectionHealth.CHECKING -> {
-                                if (outage.failure == null && currentSnapshot.health != result) {
+                                if (regular && monitor.checkingHealth == ConnectionHealth.PROBE_ERROR) {
+                                    confirmLoss(ConnectionHealth.PROBE_ERROR, settings)
+                                } else if (outage.failure == null && currentSnapshot.health != result) {
                                     publishState(currentSnapshot.copy(health = result))
                                 }
-                                wait = 3_000L
+                                wait = recovery.scheduleConfirmation(ticket)
                             }
                             ConnectionHealth.HEALTHY -> {
                                 lastVerifiedProbeStart = started

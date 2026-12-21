@@ -64,6 +64,23 @@ class ConnectionMonitorTest {
         assertEquals(PATH_UNAVAILABLE, sample())
     }
 
+    @Test fun mixedFailuresWarnWithoutCombiningCausesForRepairOrFailover() {
+        assertEquals(CHECKING, sample())
+        assertEquals(CHECKING, monitor.checkingHealth)
+        repeat(4) {
+            assertEquals(CHECKING, monitor.sample(1, 1, true, ProbeVerdict.TARGET))
+            assertEquals(PROBE_ERROR, monitor.checkingHealth)
+            assertEquals(CHECKING, sample())
+            assertEquals(PROBE_ERROR, monitor.checkingHealth)
+        }
+        assertEquals(PATH_UNAVAILABLE, sample())
+        assertEquals(CHECKING, sample(revision = 2))
+        assertEquals(CHECKING, monitor.checkingHealth)
+        assertEquals(HEALTHY, sample(revision = 2, ok = true))
+        assertEquals(CHECKING, sample(revision = 2))
+        assertEquals(CHECKING, monitor.checkingHealth)
+    }
+
     @Test fun twoFailedEndpointsCountAsOneRoundAndTargetFailureBreaksTheSequence() = runBlocking {
         val timeout = ActiveProbe.failure(ProbeStage.CONNECT, SocketTimeoutException())
         val dns = ActiveProbe.failure(ProbeStage.CONNECT, UnknownHostException())

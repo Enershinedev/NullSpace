@@ -27,6 +27,7 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
     private var attached = false
     private var firstChange: Long? = null
     private var due = 0L
+    private var retryAt = 0L
     private var readySince = 0L
     private var merged = 0
     private var skipped = 0
@@ -45,6 +46,7 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
             return false
         }
         revision++
+        retryAt = 0L
         val time = now()
         if (firstChange == null) firstChange = time else merged++
         roaming = roaming || attached
@@ -76,7 +78,15 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
     fun delayMs(): Long = when {
         pendingLocal -> 0
         link.id == null && due == 0L -> Long.MAX_VALUE
-        else -> (due - now()).coerceAtLeast(0)
+        else -> (maxOf(due, retryAt) - now()).coerceAtLeast(0)
+    }
+
+    // A settings broadcast, Doze exit or passive stall can wake the consumer
+    // during the first failed round. It is not a second observation in time.
+    fun scheduleConfirmation(ticket: Ticket): Long {
+        if (!valid(ticket)) return 0L
+        retryAt = now() + 3_000L
+        return delayMs()
     }
 
     fun take(): Ticket {
@@ -85,8 +95,11 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
             firstChange = null
             merged = 0
         }
+        if (!pendingLocal) {
+            due = 0
+            retryAt = 0
+        }
         pendingLocal = false
-        due = 0
         return ticket
     }
 

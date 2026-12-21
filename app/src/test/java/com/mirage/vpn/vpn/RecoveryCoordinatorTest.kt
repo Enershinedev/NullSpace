@@ -46,6 +46,42 @@ class RecoveryCoordinatorTest {
         assertFalse(coordinator.take().roaming)
     }
 
+    @Test fun queuedWakeCannotCompressTwoFailuresAndHandoffHasItsOwnDeadline() {
+        attach()
+        val first = coordinator.take()
+        assertEquals(3_000L, coordinator.scheduleConfirmation(first))
+        // A stall or Doze exit was already queued when the round returned.
+        assertEquals(3_000L, coordinator.delayMs())
+        time += 200
+        assertEquals(2_800L, coordinator.delayMs())
+        assertTrue(coordinator.update(cell))
+        assertEquals(0L, coordinator.scheduleConfirmation(first))
+        assertEquals(350L, coordinator.delayMs())
+        time += 350
+        val next = coordinator.take()
+        assertTrue(next.roaming)
+        assertEquals(3_000L, coordinator.scheduleConfirmation(next))
+        time += 2_999
+        assertEquals(1L, coordinator.delayMs())
+        time++
+        assertEquals(0L, coordinator.delayMs())
+    }
+
+    @Test fun localSignalBypassesButDoesNotConsumeSettleOrConfirmationDelay() {
+        attach()
+        coordinator.update(cell)
+        coordinator.localSignal()
+        assertEquals(0L, coordinator.delayMs())
+        assertTrue(coordinator.take().local)
+        assertEquals(350L, coordinator.delayMs())
+        time += 350
+        coordinator.scheduleConfirmation(coordinator.take())
+        coordinator.localSignal()
+        assertEquals(0L, coordinator.delayMs())
+        assertTrue(coordinator.take().local)
+        assertEquals(3_000L, coordinator.delayMs())
+    }
+
     @Test fun capabilitiesAndInitialAddressesDoNotExtendDeadline() {
         attach()
         coordinator.update(cell.copy(signature = null))

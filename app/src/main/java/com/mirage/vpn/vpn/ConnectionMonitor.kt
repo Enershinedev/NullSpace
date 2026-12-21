@@ -8,10 +8,13 @@ import com.mirage.vpn.data.VpnProfile
 internal class ConnectionMonitor {
     private val failures = ProbeFailures()
     private var lastFailure: Pair<ProbeVerdict, ConnectionHealth>? = null
+    var checkingHealth = ConnectionHealth.CHECKING
+        private set
 
     fun reset() {
         failures.reset()
         lastFailure = null
+        checkingHealth = ConnectionHealth.CHECKING
     }
 
     fun sample(
@@ -35,10 +38,12 @@ internal class ConnectionMonitor {
             else -> ConnectionHealth.PATH_UNAVAILABLE
         }
         val failure = verdict to cause
-        if (lastFailure != failure) failures.reset()
-        lastFailure = failure
+        // Alternating causes cannot justify a repair, but access is still unverified.
         val count = failures.record(revision, currentRevision, success = false, eligible = true)
-        return if (count < 2) ConnectionHealth.CHECKING else cause
+        val confirmed = count >= 2 && lastFailure == failure
+        checkingHealth = if (count >= 2) ConnectionHealth.PROBE_ERROR else ConnectionHealth.CHECKING
+        lastFailure = failure
+        return if (confirmed) cause else ConnectionHealth.CHECKING
     }
 }
 
