@@ -368,10 +368,7 @@ class CoreVpnService : VpnService() {
                 if (currentState == VpnConnectionState.RUNNING && snapshot.socksPort > 0) {
                     val alive = runCatching {
                         withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
-                            nativeCall {
-                                tunInterface?.fileDescriptor?.valid() == true &&
-                                    HevTunnelBridge.isRunning() && activeEngine?.isRunning() == true
-                            }
+                            nativeCall { localFault(checkSocks = false) == null }
                         } == true
                     }.getOrDefault(false)
                     if (!alive) {
@@ -1064,12 +1061,16 @@ class CoreVpnService : VpnService() {
     private fun localFault(checkSocks: Boolean): Fault? {
         val engine = activeEngine
         val auth = activeSocksAuth
-        val tunOk = tunInterface?.fileDescriptor?.valid() == true
-        val engineOk = engine?.isRunning() == true
-        val hevOk = HevTunnelBridge.isRunning()
-        val socksOk = auth != null && auth.port == activeSocksPort &&
-            (!checkSocks || !engineOk || runCatching { Socks5Client.checkReady(auth) }.isSuccess)
-        return RecoveryCoordinator.diagnose(tunOk, engineOk, engine === hysteriaEngine, hevOk, socksOk)
+        return RecoveryCoordinator.inspectLocal(
+            tun = tunInterface?.fileDescriptor?.valid() == true,
+            nativeHy2 = engine === hysteriaEngine,
+            hev = HevTunnelBridge.isRunning(),
+            checkSocks = checkSocks,
+            running = { engine?.isRunning() == true },
+        ) { authenticate ->
+            auth != null && auth.port == activeSocksPort &&
+                (!authenticate || runCatching { Socks5Client.checkReady(auth) }.isSuccess)
+        }
     }
 
     private suspend fun probeTunnel(
@@ -1538,13 +1539,15 @@ class CoreVpnService : VpnService() {
             val started = SystemClock.elapsedRealtime()
             val previous = currentSnapshot
             val local = try {
-                withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
+                val diagnosis = withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
                     nativeCall { Result.success(localFault(checkSocks = true)) }
-                }?.getOrThrow()
+                } ?: return@withLock false
+                diagnosis.getOrThrow()
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                Fault.TUN
+            } catch (e: Exception) {
+                MirageLogger.w(applicationContext, TAG, "Не удалось проверить состояние туннеля", throwable = e)
+                return@withLock false
             }
             val cause = local ?: hint?.takeIf { it == Fault.STALL || it == Fault.ROAMING }
                 ?: return@withLock false
@@ -1618,7 +1621,7 @@ class CoreVpnService : VpnService() {
                     VpnTiming.mark(id, TimingStage.HEV_STARTING, ticket.revision)
                     startBridge()
                     VpnTiming.mark(id, TimingStage.HEV_RUNNING, ticket.revision)
-                    check(nativeCall { engine.isRunning() })
+                    check(nativeCall { localFault(checkSocks = false) == null })
                 }
                 commands.commit(id) {
                     publishState(previous.copy(health = ConnectionHealth.CHECKING))

@@ -191,6 +191,29 @@ class RecoveryCoordinatorTest {
         }
     }
 
+    @Test fun unreadableEngineStateIsNotABrokenTunOrAConfirmedShutdown() {
+        fun inspect(tun: Boolean = true, hev: Boolean = true, socks: Boolean = true, repair: Boolean = false) =
+            RecoveryCoordinator.inspectLocal(tun, false, hev, repair, running = { error("getXrayState") }) {
+                assertTrue("SOCKS must be authenticated when the engine query fails", it)
+                socks
+            }
+        assertNull(inspect())
+        assertNull(inspect(repair = true))
+        assertEquals(Fault.HEV, inspect(hev = false))
+        assertEquals(Fault.SOCKS, inspect(socks = false))
+        assertEquals(Fault.TUN, inspect(tun = false))
+        assertEquals(Fault.XRAY, RecoveryCoordinator.inspectLocal(true, false, true, true, { false }) {
+            error("engine already stopped")
+        })
+    }
+
+    @Test(expected = kotlinx.coroutines.CancellationException::class)
+    fun cancelledLocalInspectionCannotStartRepair() {
+        RecoveryCoordinator.inspectLocal(true, false, true, true, { throw kotlinx.coroutines.CancellationException() }) {
+            error("stale SOCKS check")
+        }
+    }
+
     @Test fun targetFailureNeverRepairsAndStallRequiresConfirmation() {
         attach()
         val regular = coordinator.take()

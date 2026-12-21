@@ -2,6 +2,7 @@ package com.mirage.vpn.vpn
 
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.PingNetworkType
+import kotlinx.coroutines.CancellationException
 import kotlin.random.Random
 
 internal data class PhysicalLink(
@@ -118,6 +119,24 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
     }
 
     companion object {
+        /** A failed getXrayState query says nothing about the TUN descriptor.
+         * Check the authenticated listener independently before admitting a repair. */
+        fun inspectLocal(
+            tun: Boolean, nativeHy2: Boolean, hev: Boolean, checkSocks: Boolean,
+            running: () -> Boolean, socksReady: (authenticate: Boolean) -> Boolean,
+        ): Fault? {
+            if (!tun) return Fault.TUN
+            val engine = try {
+                running()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            val socks = engine != false && socksReady(checkSocks || engine == null)
+            return diagnose(tun, engine != false, nativeHy2, hev, socks)
+        }
+
         fun diagnose(tun: Boolean, engine: Boolean, nativeHy2: Boolean, hev: Boolean, socks: Boolean): Fault? =
             when {
                 !tun -> Fault.TUN
