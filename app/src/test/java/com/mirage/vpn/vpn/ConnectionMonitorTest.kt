@@ -141,6 +141,22 @@ class ConnectionMonitorTest {
         assertTrue(outage.confirm(SERVER_DOWN))
     }
 
+    @Test fun unverifiedBackupCannotLoopOrOverrideManualChoice() {
+        val loss = Outage()
+        loss.confirm(PATH_UNAVAILABLE)
+        assertTrue(loss.canTryAlternative())
+        loss.switched(setOf("A"))
+        loss.confirm(PROBE_ERROR)
+        loss.confirm(PATH_UNAVAILABLE)
+        assertFalse(loss.canTryAlternative())
+        assertFalse(loss.canPromote("manual", "B"))
+        assertTrue(loss.canPromote("A", "B"))
+        assertEquals(RESTORED, loss.verifiedHealth())
+        assertTrue(loss.canTryAlternative())
+        assertFalse(loss.canPromote("A", "B"))
+        assertEquals(HEALTHY, loss.verifiedHealth())
+    }
+
     @Test fun backupVerificationPreservesManualSelectionMadeBeforeBackupStarted() {
         val outage = Outage()
         outage.switched(setOf("primary"))
