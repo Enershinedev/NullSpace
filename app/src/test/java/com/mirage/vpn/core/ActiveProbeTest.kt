@@ -65,6 +65,29 @@ class ActiveProbeTest {
         }
     }
 
+    @Test fun socketFailureAfterCancellationIsLoggedAsCancelled() = runBlocking {
+        val secondaryStarted = CompletableDeferred<Unit>()
+        val events = mutableListOf<ProbeAttemptEvent>()
+        val result = LatencyTester.probeEndpoints(secondaryDelayMs = 0, onAttempt = { target, event ->
+            if (target == ProbeDestination.SECONDARY) events.add(event)
+        }) { url ->
+            if (url == LatencyTester.TEST_URL) {
+                secondaryStarted.await()
+                ActiveProbe.success(50)
+            } else {
+                secondaryStarted.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (_: CancellationException) {
+                    // Closing the losing socket can return an I/O failure to the probe.
+                    ActiveProbe.failure(ProbeStage.TLS, java.net.SocketException("closed"))
+                }
+            }
+        }
+        assertEquals(ProbeVerdict.SUCCESS, result.verdict)
+        assertEquals(listOf(ProbeAttemptEvent.STARTED, ProbeAttemptEvent.CANCELLED), events)
+    }
+
     @Test fun authenticationFailureDoesNotProbeSecondTarget() = runBlocking {
         ServerSocket(0).use { server ->
             val t = thread(isDaemon = true) {

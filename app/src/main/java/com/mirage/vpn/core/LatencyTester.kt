@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
@@ -106,7 +107,10 @@ object LatencyTester {
         suspend fun attempt(destination: ProbeDestination, url: String): ActiveProbe {
             onAttempt?.invoke(destination, ProbeAttemptEvent.STARTED)
             val result = try {
-                probe(url).copy(destination = destination)
+                val response = probe(url)
+                // Closing a cancelled socket may surface as an ordinary I/O error.
+                currentCoroutineContext().ensureActive()
+                response.copy(destination = destination)
             } catch (e: CancellationException) {
                 onAttempt?.invoke(destination, ProbeAttemptEvent.CANCELLED)
                 throw e
