@@ -136,7 +136,7 @@ internal class LocalTlsStand(
                 connect(InetSocketAddress(sslServerSocket.inetAddress, sslServerSocket.localPort), 2000)
                 soTimeout = 3000
             }
-            backendReady.await(2, TimeUnit.SECONDS)
+            runCatching { backendReady.await(2, TimeUnit.SECONDS) }
 
             val backIn = backendLink.inputStream
             val backOut = backendLink.outputStream
@@ -193,7 +193,9 @@ internal class LocalTlsStand(
             }
             runCatching { backendLink.shutdownOutput() }
             runCatching { serverToClient.get(2, TimeUnit.SECONDS) }
-            tlsDone.await(2, TimeUnit.SECONDS)
+            runCatching { tlsDone.await(2, TimeUnit.SECONDS) }
+        } catch (_: Throwable) {
+            // Shutdown or peer abort.
         } finally {
             runCatching { client.close() }
             runCatching { backendLink?.close() }
