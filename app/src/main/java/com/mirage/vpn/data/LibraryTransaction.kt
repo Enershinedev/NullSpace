@@ -48,6 +48,7 @@ internal class LibraryCommitPendingException(
 internal enum class PendingEffectKind {
     BACKUP_RESTORE,
     DELETE_SESSION_STOP,
+    HISTORY_RESET,
 }
 
 /**
@@ -59,6 +60,7 @@ internal data class PendingLibraryEffect(
     val kind: PendingEffectKind,
     val historyResetGeneration: Long? = null,
     val syncSchedule: Boolean = false,
+    val scheduleFingerprint: String? = null,
     val notifyLibraryUpdated: Boolean = false,
     val notifyMonitorChanged: Boolean = false,
     val stopSession: VpnSession? = null,
@@ -85,6 +87,7 @@ internal object PendingLibraryEffectsCodec {
                 .put("notifyLibraryUpdated", effect.notifyLibraryUpdated)
                 .put("notifyMonitorChanged", effect.notifyMonitorChanged)
             effect.historyResetGeneration?.let { obj.put("historyResetGeneration", it) }
+            effect.scheduleFingerprint?.let { obj.put("scheduleFingerprint", it) }
             effect.stopSession?.let { session ->
                 obj.put(
                     "stopSession",
@@ -130,11 +133,17 @@ internal object PendingLibraryEffectsCodec {
                     )
                 }
             }
+            val scheduleFingerprint = if (obj.has("scheduleFingerprint") && !obj.isNull("scheduleFingerprint")) {
+                obj.optString("scheduleFingerprint", "").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
             val parsed = PendingLibraryEffect(
                 operationId = opId,
                 kind = kind,
                 historyResetGeneration = historyResetGen,
                 syncSchedule = obj.optBoolean("syncSchedule", false),
+                scheduleFingerprint = scheduleFingerprint,
                 notifyLibraryUpdated = obj.optBoolean("notifyLibraryUpdated", false),
                 notifyMonitorChanged = obj.optBoolean("notifyMonitorChanged", false),
                 stopSession = stopSession,
@@ -171,6 +180,11 @@ internal class LibraryFileStore(
         const val EFFECTS_FILE_NAME = ".library.effects.json"
         const val COMMIT_MARKER_NAME = ".library.commit"
         val COMMIT_FILES = LIBRARY_FILES + EFFECTS_FILE_NAME
+
+        internal fun scheduleFingerprint(settings: AppSettings): String =
+            "${settings.autoUpdateEnabled}:${settings.autoUpdateMode.name}:" +
+                "${settings.autoUpdateIntervalMinutes}:${settings.autoUpdateDailyHour}:" +
+                "${settings.autoUpdateDailyMinute}:${settings.adaptiveResetGeneration}"
 
         internal fun formatCommitMarker(operationId: String): String =
             JSONObject()
@@ -360,6 +374,7 @@ internal class LibraryFileStore(
                 kind = PendingEffectKind.BACKUP_RESTORE,
                 historyResetGeneration = finalSettings.adaptiveResetGeneration,
                 syncSchedule = true,
+                scheduleFingerprint = scheduleFingerprint(finalSettings),
                 notifyLibraryUpdated = true,
                 notifyMonitorChanged = true,
             )
@@ -533,7 +548,17 @@ internal class LibraryEffectsReconciler(
                 val ok = runNonCancelling { resetHistory(resetGen) }
                 if (ok) {
                     remaining = remaining.copy(historyResetGeneration = null)
-                    persistUpdate(effect.operationId) { it.copy(historyResetGeneration = null) }
+                    store.updatePendingEffects(filesDir, noBackupDir) { list ->
+                        list.map { item ->
+                            if (item.operationId == effect.operationId ||
+                                (item.historyResetGeneration != null && item.historyResetGeneration <= resetGen)
+                            ) {
+                                item.copy(historyResetGeneration = null)
+                            } else {
+                                item
+                            }
+                        }
+                    }
                 } else {
                     historyFailed = true
                 }
@@ -541,23 +566,41 @@ internal class LibraryEffectsReconciler(
 
             if (remaining.syncSchedule) {
                 val currentSettings = store.readLibrary(filesDir, noBackupDir).third
-                val ok = runNonCancelling { syncSchedule(currentSettings) }
-                if (ok) {
-                    remaining = remaining.copy(syncSchedule = false)
-                    persistUpdate(effect.operationId) { it.copy(syncSchedule = false) }
+                val expectedFp = remaining.scheduleFingerprint
+                val isStale = expectedFp != null &&
+                    LibraryFileStore.scheduleFingerprint(currentSettings) != expectedFp
+                if (isStale) {
+                    remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
+                    persistUpdate(effect.operationId) {
+                        it.copy(syncSchedule = false, scheduleFingerprint = null)
+                    }
                 } else {
-                    scheduleFailed = true
+                    val ok = runNonCancelling { syncSchedule(currentSettings) }
+                    if (ok) {
+                        remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
+                        persistUpdate(effect.operationId) {
+                            it.copy(syncSchedule = false, scheduleFingerprint = null)
+                        }
+                    } else {
+                        scheduleFailed = true
+                    }
                 }
             }
 
             val stopSession = remaining.stopSession
             if (stopSession != null) {
-                val ok = runNonCancelling { handleDeleteStop(stopSession) }
-                if (ok) {
+                if (effect.kind == PendingEffectKind.DELETE_SESSION_STOP) {
+                    val ok = runNonCancelling { handleDeleteStop(stopSession) }
+                    if (ok) {
+                        remaining = remaining.copy(stopSession = null)
+                        persistUpdate(effect.operationId) { it.copy(stopSession = null) }
+                    } else {
+                        notifyFailed = true
+                    }
+                } else {
+                    // Для восстановления или обычного импорта правило автостопа от удаления не применяется.
                     remaining = remaining.copy(stopSession = null)
                     persistUpdate(effect.operationId) { it.copy(stopSession = null) }
-                } else {
-                    notifyFailed = true
                 }
             }
 

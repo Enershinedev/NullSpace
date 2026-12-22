@@ -84,12 +84,13 @@ object NullSpaceStorage {
             transform = transform,
         )
         // Clear persistent strategy history outside the library lock (spec 9.1).
+        var historyCleared = true
         if (replacementSettings != null) {
             val resetGen = result.committedSettings?.adaptiveResetGeneration
             if (resetGen != null) {
-                val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+                historyCleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
                     .clearAndAdvanceReset(resetGen)
-                if (cleared) {
+                if (historyCleared) {
                     val opId = result.operationId
                     if (opId != null) {
                         runCatching {
@@ -109,22 +110,42 @@ object NullSpaceStorage {
                 }
             }
         }
-        return result
+        return result.copy(historyCleared = historyCleared)
     }
+
+    internal data class HistoryResetOutcome(
+        val settings: AppSettings,
+        val historyCleared: Boolean,
+    )
 
     /**
      * Increments `adaptiveResetGeneration` under the settings lock, then clears the
      * persistent strategy history under its own separate cross-process lock (spec 9.1).
      * Never nests library and history locks.
      */
-    internal fun resetAdaptiveHistory(context: Context): AppSettings {
+    internal fun resetAdaptiveHistoryChecked(context: Context): HistoryResetOutcome {
         val updated = updateSettings(context) { current ->
             current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration))
         }
-        com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+        val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
             .clearAndAdvanceReset(updated.adaptiveResetGeneration)
-        return updated
+        if (!cleared) {
+            runCatching {
+                val opId = java.util.UUID.randomUUID().toString()
+                updatePendingEffects(context) { list ->
+                    list + PendingLibraryEffect(
+                        operationId = opId,
+                        kind = PendingEffectKind.HISTORY_RESET,
+                        historyResetGeneration = updated.adaptiveResetGeneration,
+                    )
+                }
+            }
+        }
+        return HistoryResetOutcome(updated, cleared)
     }
+
+    internal fun resetAdaptiveHistory(context: Context): AppSettings =
+        resetAdaptiveHistoryChecked(context).settings
 
     private fun writeAtomic(target: File, content: String, staged: Boolean = false) {
         val dest = if (staged) File(target.parentFile, target.name + ".pending") else target

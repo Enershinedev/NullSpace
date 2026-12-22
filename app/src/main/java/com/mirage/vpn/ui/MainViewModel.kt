@@ -383,8 +383,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .clearAndAdvanceReset(gen)
                 },
                 syncSchedule = { latestSettings ->
+                    val expectedFp = LibraryFileStore.scheduleFingerprint(latestSettings)
                     val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, latestSettings)
-                    NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                    NullSpaceStorage.updateSettings(appCtx) { current ->
+                        if (LibraryFileStore.scheduleFingerprint(current) == expectedFp) {
+                            current.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs)
+                        } else {
+                            current
+                        }
+                    }
                     true
                 },
                 notifyLibraryUpdated = {
@@ -399,7 +406,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 handleDeleteStop = { session ->
                     val live = NullSpaceStorage.readVpnState(appCtx).activeSession()
-                    if (live != null && live == session) {
+                    val currentProfiles = NullSpaceStorage.readProfiles(appCtx)
+                    if (live != null && live == session && currentProfiles.none { it.id == session.profileId }) {
                         VpnIpc.stopVpnSession(appCtx, session)
                     }
                     true
@@ -488,14 +496,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             writes.withLock {
                 operationResult {
                     withContext(Dispatchers.IO) {
-                        NullSpaceStorage.resetAdaptiveHistory(appCtx)
+                        NullSpaceStorage.resetAdaptiveHistoryChecked(appCtx)
                     }
-                }.onSuccess { updated ->
-                    settingsEdits.confirm(updated)
+                }.onSuccess { outcome ->
+                    settingsEdits.confirm(outcome.settings)
                     appCtx.sendBroadcast(
                         android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),
                     )
-                    showMessage("История стратегий сброшена")
+                    if (outcome.historyCleared) {
+                        showMessage("История стратегий сброшена")
+                    } else {
+                        NullSpaceLogger.w(appCtx, "UI", "Поколение сброса обновлено, но файл истории не удалён")
+                        showMessage("Поколение сброса обновлено, но не удалось очистить файл истории. Повторите попытку.")
+                    }
                 }.onFailure {
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось сбросить историю стратегий")
                     showMessage("Не удалось сбросить историю")
@@ -1030,12 +1043,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             try {
                 writes.withLock {
-                    val restored = try {
+                    val edit = try {
                         withContext(Dispatchers.IO) {
                             NullSpaceStorage.editLibrary(appCtx, replacementSettings = payload.settings) {
                                 LibraryState(payload.subscriptions, payload.profiles, payload.settings.selectedProfileId)
                             }
-                        }.after
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: LibraryCommitPendingException) {
@@ -1047,27 +1060,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         showMessage("Не удалось завершить запись библиотеки")
                         return@withLock
                     }
+                    val restored = edit.after
+                    val committedSettings = edit.committedSettings ?: payload.settings.copy(
+                        selectedProfileId = restored.selectedProfileId,
+                        adaptiveRecovery = false,
+                        adaptiveOtherGroups = false,
+                        adaptiveCarrierHint = false,
+                        adaptiveExperiments = false,
+                    )
                     subscriptions = restored.subscriptions
                     profiles = restored.profiles
-                    settingsEdits.confirm(payload.settings.copy(selectedProfileId = restored.selectedProfileId))
+                    settingsEdits.confirm(committedSettings)
                     settingsEdits.acknowledgeFailure()
                     if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
                         configChanged = true
                     }
                     VpnIpc.notifyLibraryUpdated(appCtx)
+                    appCtx.sendBroadcast(
+                        android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),
+                    )
+                    edit.operationId?.let { opId ->
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                                    list.map { effect ->
+                                        if (effect.operationId == opId) {
+                                            effect.copy(
+                                                notifyLibraryUpdated = false,
+                                                notifyMonitorChanged = false,
+                                            )
+                                        } else {
+                                            effect
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     val summary = "Восстановлено групп: ${restored.subscriptions.size}, профилей: ${restored.profiles.size}"
-                    val scheduleIssue = try {
+                    val issues = mutableListOf<String>()
+                    if (!edit.historyCleared) {
+                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось очистить файл истории стратегий после восстановления")
+                        issues += "Не удалось очистить файл истории стратегий."
+                    }
+                    val expectedFp = LibraryFileStore.scheduleFingerprint(committedSettings)
+                    try {
                         val updated = withContext(Dispatchers.IO) {
-                            val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, payload.settings)
-                            NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                            val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, committedSettings)
+                            val saved = NullSpaceStorage.updateSettings(appCtx) { latest ->
+                                if (LibraryFileStore.scheduleFingerprint(latest) == expectedFp) {
+                                    latest.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs)
+                                } else {
+                                    latest
+                                }
+                            }
+                            edit.operationId?.let { opId ->
+                                runCatching {
+                                    NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                                        list.map { effect ->
+                                            if (effect.operationId == opId) {
+                                                effect.copy(syncSchedule = false, scheduleFingerprint = null)
+                                            } else {
+                                                effect
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            saved
                         }
                         settingsEdits.confirm(updated)
-                        null
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         NullSpaceLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", throwable = e)
-                        "Не удалось синхронизировать расписание автообновления."
+                        issues += "Не удалось синхронизировать расписание автообновления."
                     }
                     NullSpaceLogger.i(
                         appCtx,
@@ -1075,7 +1142,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "Резервная копия восстановлена",
                         mapOf("profiles" to restored.profiles.size, "groups" to restored.subscriptions.size),
                     )
-                    showMessage(if (scheduleIssue == null) summary else "$summary. $scheduleIssue")
+                    showMessage(if (issues.isEmpty()) summary else "$summary. ${issues.joinToString(" ")}")
                 }
             } finally {
                 backupInProgress = false

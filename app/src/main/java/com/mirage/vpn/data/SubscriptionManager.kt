@@ -16,6 +16,7 @@ internal data class LibraryEdit(
     val after: LibraryState,
     val committedSettings: AppSettings? = null,
     val operationId: String? = null,
+    val historyCleared: Boolean = true,
 ) {
     val changed: Boolean get() = before != after
 }

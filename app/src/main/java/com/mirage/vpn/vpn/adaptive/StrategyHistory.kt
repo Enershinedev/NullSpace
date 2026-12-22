@@ -464,7 +464,7 @@ internal class StrategyHistory(
 internal interface HistoryFileIO {
     fun readText(file: File): String?
     fun writeText(file: File, content: String)
-    fun delete(file: File)
+    fun delete(file: File): Boolean
 }
 
 internal object AndroidHistoryFileIO : HistoryFileIO {
@@ -487,9 +487,12 @@ internal object AndroidHistoryFileIO : HistoryFileIO {
         }
     }
 
-    override fun delete(file: File) {
+    override fun delete(file: File): Boolean {
         runCatching { AtomicFile(file).delete() }
-        runCatching { if (file.exists()) file.delete() }
+        if (file.exists()) {
+            runCatching { file.delete() }
+        }
+        return !file.exists()
     }
 }
 
@@ -509,10 +512,13 @@ internal object JvmHistoryFileIO : HistoryFileIO {
         )
     }
 
-    override fun delete(file: File) {
-        runCatching { if (file.exists()) file.delete() }
+    override fun delete(file: File): Boolean {
         runCatching { File(file.parentFile, "${file.name}.bak").delete() }
         runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+        if (file.exists()) {
+            runCatching { file.delete() }
+        }
+        return !file.exists()
     }
 }
 
@@ -576,10 +582,25 @@ internal class StrategyHistoryStore(
      */
     fun clearAndAdvanceReset(newResetGeneration: Long): Boolean = runCatching {
         withHistoryLock {
+            val requested = newResetGeneration.coerceAtLeast(0L)
             val currentMin = readMinResetUnlocked()
-            val targetMin = maxOf(currentMin, newResetGeneration.coerceAtLeast(0L))
+            val targetMin = maxOf(currentMin, requested)
             writeMinResetUnlocked(targetMin)
-            fileIo.delete(historyFile)
+            if (historyFile.exists()) {
+                val existingGen = runCatching {
+                    fileIo.readText(historyFile)?.let { JSONObject(it).optLong("reset", -1L) }
+                }.getOrNull()
+                val preserveNewerHistory =
+                    currentMin >= requested &&
+                        existingGen != null &&
+                        existingGen >= targetMin
+                if (!preserveNewerHistory) {
+                    val deleted = fileIo.delete(historyFile)
+                    if (!deleted || historyFile.exists()) {
+                        return@withHistoryLock false
+                    }
+                }
+            }
             lastWriteKey = null
             lastWriteElapsedMs = Long.MIN_VALUE
             true
@@ -663,7 +684,7 @@ internal class StrategyHistoryStore(
 
         return runCatching {
             withHistoryLock {
-                val minReset = readMinResetUnlocked()
+                val minReset = maxOf(readMinResetUnlocked(), readLatestResetGeneration().coerceAtLeast(0L))
                 if (expectedResetGeneration < minReset) return@withHistoryLock false
                 val nowMono = nowElapsedMs()
                 if (lastWriteKey == throttleKey &&
@@ -712,7 +733,7 @@ internal class StrategyHistoryStore(
         val policyKey = StrategyHistory.policyKey(keyProvider, settings, createIfMissing = false) ?: return false
         return runCatching {
             withHistoryLock {
-                val minReset = readMinResetUnlocked()
+                val minReset = maxOf(readMinResetUnlocked(), readLatestResetGeneration().coerceAtLeast(0L))
                 if (expectedResetGeneration < minReset) return@withHistoryLock false
                 val nowMs = nowWallMs()
                 val history = loadUnlocked(nowMs, minReset)
