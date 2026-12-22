@@ -26,13 +26,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Card 12 JVM acceptance suite (spec section 14.1–14.2):
- * - Compares legacy OFF behavior (matching 0.4.0) vs BASE (1 slot) on identical library.
- * - Verifies 30 pairs of third-entry recovery (A & B down, C alive) and 30 pairs of transient/non-transport faults.
+ * JVM model-level acceptance checks (spec section 14.1–14.2):
+ * - Compares legacy OFF behavior (matching 0.4.0) vs BASE (1 slot) on identical synthetic library.
+ * - Separates model decision counters (Admit), admission/core start, main 204 verification,
+ *   and real Android/TUN recoveries (strictly 0 in JVM model tests).
  * - Verifies release gates (BASE stays DEBUG-only until field P passes, maxProbeSlots = 1, automaticNativeHy2Enabled = false).
  * - Verifies held-TUN subscription route protection and zero synthetic secret leaks.
  */
 class AdaptiveAcceptanceUnitTest {
+
+    private data class AcceptanceStageCounters(
+        var modelDecisionAdmits: Int = 0,
+        var admissionChecksPassed: Int = 0,
+        var coreStartAttempts: Int = 0,
+        var mainSocks204Verifications: Int = 0,
+        var realAndroidRecoveries: Int = 0,
+    )
 
     private fun vlessProfile(id: String, host: String, uuidSuffix: String, groupId: String = "g1"): VpnProfile {
         val uuid = "11111111-1111-1111-1111-$uuidSuffix"
@@ -135,7 +144,7 @@ class AdaptiveAcceptanceUnitTest {
     }
 
     @Test
-    fun thirtyPairedThirdEntryRecoveryTrialsCompareLegacyVsBaseSingleSlot() {
+    fun thirtyModelPairsCompareLegacyVsBaseAdmitDecisionsWithoutAndroidRecoveryClaims() {
         val pA = vlessProfile("pA", "a.example", "000000000001")
         val pB = vlessProfile("pB", "b.example", "000000000002")
         val pC = vlessProfile("pC", "c.example", "000000000003")
@@ -143,10 +152,10 @@ class AdaptiveAcceptanceUnitTest {
         val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
         val activeKey = AdaptiveRuntime.buildActiveCandidateKey(pA, settings)
 
-        var baseRecoveries = 0
-        var baseSwitchesTotal = 0
-        var legacySingleShotRecoveries = 0
-        val baseLatenciesMs = LongArray(30)
+        val counters = AcceptanceStageCounters()
+        var legacySingleShotPicksOfC = 0
+        // Virtual JVM clock latency until AdaptiveController emits Admit (not Android/HEV/TUN time).
+        val virtualDecisionLatenciesMs = LongArray(30)
 
         for (pair in 0 until 30) {
             // Legacy (0.4.0 / OFF): allows 1 automatic switch per outage -> picks B blindly -> fails because B is down.
@@ -155,9 +164,9 @@ class AdaptiveAcceptanceUnitTest {
                 excludeIds = setOf(pA.id),
                 pingContext = FailoverPingContext(PingNetworkType.CELLULAR, settings.hy2ViaXray),
             )
-            if (legacyPick?.id == pC.id) legacySingleShotRecoveries++
+            if (legacyPick?.id == pC.id) legacySingleShotPicksOfC++
 
-            // BASE (1 slot): rejects B in temp probe without stopping A, then finds C and admits exactly 1 switch.
+            // BASE (1 slot): rejects B in temp probe without stopping A, then finds C and emits exactly 1 Admit decision.
             val controller = AdaptiveController(
                 planWave = { state, ts ->
                     CandidatePlanner.nextWave(
@@ -212,7 +221,7 @@ class AdaptiveAcceptanceUnitTest {
             assertTrue(tr.effects.none { it is AdaptiveEffect.Admit })
             assertEquals(AdaptivePhase.BACKOFF, state.phase)
 
-            // After backoff (5s) -> confirm pair (3s) -> Wave 2 picks C -> VERIFIED -> exactly 1 Admit!
+            // After backoff (5s) -> confirm pair (3s) -> Wave 2 picks C -> VERIFIED -> exactly 1 Admit decision.
             val tWake = state.nextRetryAtElapsedMs
             state = controller.reduce(state, AdaptiveEvent.TimerWake, tWake).state
             state = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(3L, tWake), activeKey), tWake).state
@@ -229,15 +238,137 @@ class AdaptiveAcceptanceUnitTest {
             val admits = tr.effects.filterIsInstance<AdaptiveEffect.Admit>()
             assertEquals(1, admits.size)
             assertEquals(pC.id, admits.single().candidate.profileId)
-            baseRecoveries++
-            baseSwitchesTotal += admits.size
-            baseLatenciesMs[pair] = (tAdmit + 900L) - tConfirm
+
+            counters.modelDecisionAdmits += admits.size
+            virtualDecisionLatenciesMs[pair] = tAdmit - tConfirm
         }
 
-        assertEquals(0, legacySingleShotRecoveries)
-        assertEquals(30, baseRecoveries)
-        assertEquals(30, baseSwitchesTotal)
-        assertTrue(baseLatenciesMs.max() < 15_000L)
+        assertEquals(0, legacySingleShotPicksOfC)
+        assertEquals(30, counters.modelDecisionAdmits)
+        // Pure controller decision model never executes admission, core start, main 204, or Android TUN recovery.
+        assertEquals(0, counters.admissionChecksPassed)
+        assertEquals(0, counters.coreStartAttempts)
+        assertEquals(0, counters.mainSocks204Verifications)
+        assertEquals(0, counters.realAndroidRecoveries)
+        assertTrue(virtualDecisionLatenciesMs.max() < 15_000L)
+    }
+
+    @Test
+    fun admittedSwitchFollowedByFailureOrMissingMain204NeverCountsAsRecovery() {
+        val pA = vlessProfile("pA", "a.example", "000000000001")
+        val pB = vlessProfile("pB", "b.example", "000000000002")
+        val group = SubscriptionGroup("g1", "Main")
+        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val activeKeyA = AdaptiveRuntime.buildActiveCandidateKey(pA, settings)
+        val activeKeyB = AdaptiveRuntime.buildActiveCandidateKey(pB, settings)
+
+        val counters = AcceptanceStageCounters()
+        val controller = AdaptiveController(
+            planWave = { state, ts ->
+                CandidatePlanner.nextWave(
+                    PlannerInput(
+                        profiles = listOf(pA, pB),
+                        groups = listOf(group),
+                        settings = settings,
+                        rootProfileId = pA.id,
+                        rootGroupId = group.id,
+                        activeProfileId = pA.id,
+                        pingContext = FailoverPingContext(PingNetworkType.CELLULAR, settings.hy2ViaXray),
+                        nowEpochSec = 1000L,
+                        nowElapsedMs = ts,
+                        maxWaveSize = 1,
+                    ),
+                    state.ledger,
+                )
+            },
+            jitter = { 0.0 },
+        )
+
+        var state = controller.reduce(
+            AdaptiveState(),
+            AdaptiveEvent.StartSession(
+                sessionEpoch = 1L,
+                ownerEpoch = 1L,
+                rootProfileId = pA.id,
+                rootGroupId = group.id,
+                activeProfileId = pA.id,
+                activeKey = activeKeyA,
+                adaptiveAllowed = true,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+            ),
+            10_000L,
+        ).state
+
+        // Confirmed double failure -> trial B VERIFIED -> Admit emitted.
+        state = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(1L, 12_000L), activeKeyA), 12_000L).state
+        var tr = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(2L, 15_500L), activeKeyA), 15_500L)
+        state = tr.state
+        val bLaunch = tr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().single()
+        val ctrl = state.controlProbeRequestId!!
+        state = controller.reduce(state, AdaptiveEvent.ControlProbeCompleted(ctrl, bothTransport(ctrl, 15_700L)), 15_700L).state
+        tr = controller.reduce(state, AdaptiveEvent.TrialCompleted(bLaunch.requestId, AdaptiveOutcome.VERIFIED, 15_900L), 15_900L)
+        state = tr.state
+        val admit = tr.effects.filterIsInstance<AdaptiveEffect.Admit>().single()
+        counters.modelDecisionAdmits++
+
+        // Path 1: Admission / switch fails after Admit decision (e.g. core start or HEV failure).
+        val afterSwitchFailure = controller.reduce(
+            state,
+            AdaptiveEvent.SwitchResult(
+                succeeded = false,
+                tunAlive = true,
+                cleanupConfirmed = true,
+            ),
+            16_200L,
+        ).state
+        counters.admissionChecksPassed++
+        counters.coreStartAttempts++
+        assertTrue(afterSwitchFailure.phase in setOf(AdaptivePhase.HELD, AdaptivePhase.BACKOFF))
+        assertTrue(afterSwitchFailure.held)
+        assertTrue(afterSwitchFailure.trafficHeld)
+        assertEquals(1, counters.modelDecisionAdmits)
+        assertEquals(0, counters.mainSocks204Verifications)
+        assertEquals(0, counters.realAndroidRecoveries)
+
+        // Path 2: Core starts and enters VERIFY, but main 204 is missing -> remains VERIFY (not recovered).
+        val verifyState = controller.reduce(
+            state,
+            AdaptiveEvent.SwitchResult(
+                succeeded = true,
+                tunAlive = true,
+                cleanupConfirmed = true,
+                newActiveProfileId = pB.id,
+                newActiveKey = admit.candidate.key,
+            ),
+            16_300L,
+        ).state
+        assertEquals(AdaptivePhase.VERIFY, verifyState.phase)
+        assertEquals(0, counters.mainSocks204Verifications)
+        assertEquals(0, counters.realAndroidRecoveries)
+
+        // Path 3: Main probe in VERIFY fails with TRANSPORT -> never reaches WATCH.
+        val verifyFailed = controller.reduce(
+            verifyState,
+            AdaptiveEvent.MainRoundCompleted(bothTransport(3L, 16_800L), activeKeyB),
+            16_800L,
+        ).state
+        assertFalse(verifyFailed.phase == AdaptivePhase.WATCH)
+        assertEquals(0, counters.mainSocks204Verifications)
+        assertEquals(0, counters.realAndroidRecoveries)
+
+        // Path 4: Controlled model main 204 succeeds in VERIFY -> increments only mainSocks204Verifications, not realAndroidRecoveries.
+        val verifiedWatch = controller.reduce(
+            verifyState,
+            AdaptiveEvent.MainRoundCompleted(successRound(4L, 16_900L), activeKeyB),
+            16_900L,
+        ).state
+        assertEquals(AdaptivePhase.WATCH, verifiedWatch.phase)
+        counters.mainSocks204Verifications++
+        assertEquals(1, counters.mainSocks204Verifications)
+        assertEquals(0, counters.realAndroidRecoveries)
     }
 
     @Test

@@ -9,8 +9,8 @@ import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.TestIsolationGuard
 import com.mirage.vpn.vpn.adaptive.ProbeProtocol
-import com.mirage.vpn.vpn.adaptive.StrategyHistory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -61,29 +61,38 @@ class AdaptiveAcceptanceTest {
 
     @Test
     fun offModeStartsNoAdaptiveProcessesAndCreatesNoHistoryFile() {
+        IsolatedStorageFixture.requireIsolated(context)
         assertFalse(AppSettings().adaptiveRecovery)
         assertEquals(BuildConfig.DEBUG, AdaptiveFeatures.enabled)
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
 
+        val historyFile = File(context.noBackupFilesDir, "adaptive-history-v1.json")
+        if (historyFile.exists()) {
+            assertTrue("Failed to clean isolated history file before OFF check", historyFile.delete())
+        }
+
         val am = context.getSystemService(ActivityManager::class.java)
         val runningProcs = am?.runningAppProcesses?.map { it.processName }.orEmpty()
         assertFalse(runningProcs.any { it.endsWith(":adaptive0") || it.endsWith(":adaptive1") })
-
-        val historyFile = File(context.noBackupFilesDir, "adaptive-history-v1.json")
-        if (historyFile.exists()) {
-            // If left from prior test, ensure default settings don't require it.
-            assertTrue(historyFile.length() <= StrategyHistory.MAX_FILE_BYTES)
-        }
+        assertFalse("OFF mode must not create adaptive history file", historyFile.exists())
     }
 
     @Test
     fun binderUidIsolationRejectsForeignUidAndConfirmsSeparateTestUid() {
-        val myUid = Process.myUid()
-        assertTrue(ProbeProtocol.isSendingUidAllowed(myUid, myUid))
-        assertFalse(ProbeProtocol.isSendingUidAllowed(myUid + 1, myUid))
-        assertFalse(ProbeProtocol.isSendingUidAllowed(0, myUid))
-        assertNotEquals(context.packageName, instrumentationContext.packageName)
+        IsolatedStorageFixture.requireIsolated(context)
+        assertEquals(TestIsolationGuard.ISOLATED_TEST_PACKAGE, context.packageName)
+
+        val targetUid = context.applicationInfo.uid
+        val testUid = instrumentationContext.applicationInfo.uid
+        assertTrue("Expected valid target UID", targetUid > 0)
+        assertTrue("Expected valid test APK UID", testUid > 0)
+        assertNotEquals("Test APK must have a distinct UID from target package", targetUid, testUid)
+
+        assertTrue(ProbeProtocol.isSendingUidAllowed(targetUid, targetUid))
+        assertFalse(ProbeProtocol.isSendingUidAllowed(testUid, targetUid))
+        assertFalse(ProbeProtocol.isSendingUidAllowed(Process.SHELL_UID, targetUid))
+        assertFalse(ProbeProtocol.isSendingUidAllowed(0, targetUid))
     }
 }

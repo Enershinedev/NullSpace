@@ -2,7 +2,12 @@ package com.mirage.vpn.adaptive
 
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAdmission
+import com.mirage.vpn.core.ProbeAttemptOutcome
+import com.mirage.vpn.core.ProbeDestination
+import com.mirage.vpn.core.ProbeStage
+import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AdaptiveLibrarySnapshot
 import com.mirage.vpn.data.AdaptiveOutcome
@@ -47,6 +52,7 @@ import com.mirage.vpn.vpn.adaptive.ProbeRunRequest
 import com.mirage.vpn.vpn.adaptive.ProbeSlotBackend
 import com.mirage.vpn.vpn.adaptive.RecoveryOwnerGate
 import com.mirage.vpn.vpn.adaptive.RecoveryOwnerKind
+import com.mirage.vpn.vpn.adaptive.RoundEvidence
 import com.mirage.vpn.vpn.adaptive.TrialExecutionResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -63,6 +69,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
 
+/**
+ * Model-level instrumented test for [HeldSearch] admission and VERIFY continuation.
+ * Uses a stub [Closeable] handle for [TunOwner] and a scripted [ProbeSlotBackend];
+ * does NOT prove real OS TUN fd continuity or real protected-UID traffic.
+ */
 class AdaptiveHeldTest {
 
     private fun vlessProfile(id: String, host: String): VpnProfile {
@@ -74,7 +85,7 @@ class AdaptiveHeldTest {
     }
 
     @Test
-    fun heldSearch_recoversOnUnvalidatedLink_clearsAuth_blocksDirectSub_andPreservesTunFd() = runBlocking {
+    fun heldSearch_modelAdoptOnUnvalidatedLink_clearsAuth_blocksDirectSub_andContinuesThroughVerify() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         IsolatedStorageFixture.requireIsolated(context)
         assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveFeatures.enabled)
@@ -309,10 +320,63 @@ class AdaptiveHeldTest {
                     ),
                 )
                 assertTrue(adoptRes is AdaptiveAdoptResult.Adopted)
-                // Same TUN fd preserved across held recovery.
-                val reusedTun = tunOwner.acquire(tunPolicy, { true }) { error("must reuse existing TUN fd") }
+                // Model-level check: TunOwner keeps the same stub Closeable handle (not a real OS TUN fd).
+                val reusedTun = tunOwner.acquire(tunPolicy, { true }) { error("must reuse existing TUN stub") }
                 assertSame(tunFd, reusedTun)
                 runtimeHolder[0]?.closeOwner()
+
+                // Transition to VERIFY and verify through real AdaptiveRuntime.onMainRoundCompleted.
+                val verifyNow = SystemClock.elapsedRealtime()
+                val verifyState = session.markSwitchSucceeded(session.sessionEpoch, "A", winner.key, verifyNow)
+                assertEquals(AdaptivePhase.VERIFY, verifyState?.phase)
+                val verifyOwner = session.transferOwnership()
+                val timingEvents = mutableListOf<String>()
+                val verifyRuntime = AdaptiveRuntime(
+                    session = session,
+                    sessionEpoch = session.sessionEpoch,
+                    ownerEpoch = verifyOwner,
+                    scope = this,
+                    onWake = {},
+                    readLibrary = { library },
+                    runControlProbe = { error("No control probe expected during VERIFY") },
+                    runTrial = { _, _, _, _ -> error("No trial expected during VERIFY") },
+                    onPublish = {},
+                    onTimingEvent = { ev, _ -> timingEvents.add(ev) },
+                    onAdmitSwitch = { _, _, _ -> },
+                    nowElapsedMs = { verifyNow },
+                    dryRunSwitch = false,
+                )
+                try {
+                    verifyRuntime.syncEnvironment(
+                        AdaptiveEnvironmentSnapshot(
+                            settings = settings,
+                            linkEligibility = linkElig,
+                            linkSnapshot = linkSnap,
+                            dozing = false,
+                            screenOffOrPowerSave = false,
+                            libraryStamp = "held-stamp-1",
+                        ),
+                        verifyNow,
+                    )
+                    assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                    assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
+                    val okRound = RoundEvidence(
+                        roundId = 1L,
+                        operationId = 2L,
+                        revision = ticket.revision,
+                        primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.SUCCESS, ProbeStage.HTTP, false, false, 30L),
+                        secondary = null,
+                        startedElapsedMs = verifyNow - 30L,
+                        finishedElapsedMs = verifyNow,
+                        probe = ActiveProbe.success(30L),
+                        cancelled = false,
+                    )
+                    verifyRuntime.onMainRoundCompleted(okRound, winner.key, verifyNow)
+                    assertEquals(AdaptivePhase.WATCH, session.state.phase)
+                    assertTrue(timingEvents.contains("ACTIVE_VERIFIED"))
+                } finally {
+                    verifyRuntime.closeOwner()
+                }
                 delay(10L)
             } finally {
                 pool.close()

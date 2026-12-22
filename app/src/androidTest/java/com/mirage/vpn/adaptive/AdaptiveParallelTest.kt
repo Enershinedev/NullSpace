@@ -46,7 +46,10 @@ class AdaptiveParallelTest {
     }
 
     @Test
-    fun dualSlotPoolExecutesConcurrentlyAcrossAdaptive0AndAdaptive1AndCleansUp() = runBlocking {
+    fun dualSlotPoolRoutesStaleRequestsAcrossAdaptive0AndAdaptive1AndCleansUp() = runBlocking {
+        IsolatedStorageFixture.requireIsolated(context)
+        // Verifies IPC routing to :adaptive0 and :adaptive1 and confirmed slot cleanup on STALE
+        // requests (missing profile IDs); does NOT prove live Xray tunnel traffic.
         val backend0 = MessengerProbeSlotBackend(context, AdaptiveProbeService0::class.java)
         val backend1 = MessengerProbeSlotBackend(context, AdaptiveProbeService1::class.java)
         val pool = CandidateProbePool(
@@ -76,9 +79,12 @@ class AdaptiveParallelTest {
             val r0 = async(Dispatchers.IO) { pool.runSingleXrayProbe(req0) }
             val r1 = async(Dispatchers.IO) { pool.runSingleXrayProbe(req1) }
 
-            assertEquals(AdaptiveOutcome.STALE, r0.await().outcome)
-            assertEquals(AdaptiveOutcome.STALE, r1.await().outcome)
+            val done0 = r0.await()
+            val done1 = r1.await()
+            assertEquals(AdaptiveOutcome.STALE, done0.outcome)
+            assertEquals(AdaptiveOutcome.STALE, done1.outcome)
             assertEquals(0, pool.activeSlotCount())
+            assertFalse(pool.hasUnconfirmedCleanup())
             assertTrue(pool.isAllSlotsClean())
         } finally {
             pool.close()

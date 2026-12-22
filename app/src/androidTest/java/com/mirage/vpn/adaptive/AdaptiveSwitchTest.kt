@@ -56,6 +56,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
 
+/**
+ * Model-level instrumented tests for adaptive switch admission and VERIFY handoff.
+ * Uses a stub [Closeable] handle for [TunOwner] and a scripted [ProbeSlotBackend];
+ * does NOT prove real Android TUN ParcelFileDescriptor continuity or real SOCKS/HEV traffic
+ * (see [RealTunStandTest] for the gated real-TUN stand scenario).
+ */
 class AdaptiveSwitchTest {
 
     private fun vlessProfile(id: String, host: String): VpnProfile {
@@ -67,8 +73,9 @@ class AdaptiveSwitchTest {
     }
 
     @Test
-    fun testSwitchSession_adoptsBWithSameTunFd_andVerifiesThroughMainSocks() = runBlocking {
+    fun modelSwitchSession_reusesCloseableTunStubAndEntersVerify() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        IsolatedStorageFixture.requireIsolated(context)
         assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
 
@@ -273,11 +280,84 @@ class AdaptiveSwitchTest {
                     commitInput = AdaptiveCommitCheckInput(true, "A", session, now),
                 )
                 assertTrue("Expected Adopted: $adopt", adopt is AdaptiveAdoptResult.Adopted)
-                assertSame(tunFd, tunOwner.acquire(tunPolicy, { true }) { error("TUN reopened") })
+                // Model-level check: TunOwner keeps the same stub Closeable handle (not a real OS TUN fd).
+                assertSame(tunFd, tunOwner.acquire(tunPolicy, { true }) { error("TUN stub reopened") })
 
+                // This step only enters VERIFY; main 204 confirmation is NOT achieved yet.
                 val verify = session.markSwitchSucceeded(session.sessionEpoch, "B", decision.candidate.key, now)
                 assertEquals(AdaptivePhase.VERIFY, verify?.phase)
                 runtime.closeOwner()
+
+                // Continue through real main-probe handling in a fresh runtime for the new operation.
+                val verifyOwnerEpoch = session.transferOwnership()
+                val timingEvents = mutableListOf<String>()
+                val verifyRuntime = AdaptiveRuntime(
+                    session = session,
+                    sessionEpoch = session.sessionEpoch,
+                    ownerEpoch = verifyOwnerEpoch,
+                    scope = this,
+                    onWake = {},
+                    readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+                    runControlProbe = { error("Control probe not expected during VERIFY") },
+                    runTrial = { _, _, _, _ -> error("Trial not expected before double VERIFY failure") },
+                    onPublish = {},
+                    onTimingEvent = { ev, _ -> timingEvents.add(ev) },
+                    onAdmitSwitch = { _, _, _ -> },
+                    nowElapsedMs = { now },
+                    dryRunSwitch = false,
+                )
+                try {
+                    verifyRuntime.syncEnvironment(
+                        AdaptiveEnvironmentSnapshot(
+                            settings = settings,
+                            linkEligibility = linkElig,
+                            linkSnapshot = linkSnap,
+                            dozing = false,
+                            screenOffOrPowerSave = false,
+                            libraryStamp = "s1",
+                        ),
+                        now,
+                    )
+                    // Missing main probe keeps VERIFY (never auto-promotes to WATCH).
+                    assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                    assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
+
+                    // First failed main probe in VERIFY does not claim recovery.
+                    now += 500L
+                    val failedVerifyRound = RoundEvidence(
+                        roundId = 10L,
+                        operationId = 2L,
+                        revision = ticket.revision,
+                        primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                        secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                        startedElapsedMs = now - 20L,
+                        finishedElapsedMs = now,
+                        probe = ActiveProbe.failure(ProbeStage.CONNECT, RuntimeException("verify-transport")),
+                        cancelled = false,
+                    )
+                    verifyRuntime.onMainRoundCompleted(failedVerifyRound, decision.candidate.key, now)
+                    assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                    assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
+
+                    // Real main-probe 204 transitions VERIFY -> WATCH with ACTIVE_VERIFIED timing event.
+                    now += 500L
+                    val okVerifyRound = RoundEvidence(
+                        roundId = 11L,
+                        operationId = 2L,
+                        revision = ticket.revision,
+                        primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.SUCCESS, ProbeStage.HTTP, false, false, 25L),
+                        secondary = null,
+                        startedElapsedMs = now - 25L,
+                        finishedElapsedMs = now,
+                        probe = ActiveProbe.success(25L),
+                        cancelled = false,
+                    )
+                    verifyRuntime.onMainRoundCompleted(okVerifyRound, decision.candidate.key, now)
+                    assertEquals(AdaptivePhase.WATCH, session.state.phase)
+                    assertTrue(timingEvents.contains("ACTIVE_VERIFIED"))
+                } finally {
+                    verifyRuntime.closeOwner()
+                }
                 tunOwner.close()
             } finally {
                 commands.close()
