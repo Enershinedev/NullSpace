@@ -59,6 +59,8 @@ import com.mirage.vpn.ui.MainViewModel
 import com.mirage.vpn.ui.NullSpaceTab
 import com.mirage.vpn.ui.NullSpaceTheme
 import com.mirage.vpn.ui.QrCodeHelper
+import com.mirage.vpn.ui.ReconnectPlan
+import com.mirage.vpn.ui.ReconnectTargetPolicy
 import com.mirage.vpn.ui.SettingsScreen
 import com.mirage.vpn.ui.VpnStartCoordinator
 import kotlinx.coroutines.Dispatchers
@@ -368,6 +370,7 @@ class MainActivity : ComponentActivity() {
                                 }
 
                                 VpnIpc.ACTION_LIBRARY_UPDATED -> {
+                                    clearStartPreparation()
                                     viewModel.onLibraryBroadcastReceived()
                                 }
                             }
@@ -409,9 +412,27 @@ class MainActivity : ComponentActivity() {
                         preview = preview,
                         currentProfiles = profiles.size,
                         currentGroups = subscriptions.size,
-                        onConfirm = { viewModel.finishBackupRestore(preview, confirmed = true) },
+                        onConfirm = {
+                            clearStartPreparation()
+                            viewModel.finishBackupRestore(preview, confirmed = true)
+                        },
                         onDismiss = { viewModel.finishBackupRestore(preview, confirmed = false) },
                     )
+                }
+
+                val reconnectNow: () -> Unit = {
+                    when (val plan = ReconnectTargetPolicy.resolve(vpnState, profiles, settings.selectedProfileId)) {
+                        is ReconnectPlan.StartExisting -> {
+                            if (plan.replacesMissingActiveProfile) {
+                                viewModel.selectProfile(plan.targetProfile)
+                            }
+                            startVpnFlow(plan.targetProfile.id)
+                        }
+
+                        ReconnectPlan.EmptyLibrary -> {
+                            viewModel.showMessage("Нет доступных серверов. Добавьте профиль или остановите VPN.")
+                        }
+                    }
                 }
 
                 var previous by rememberSaveable { mutableStateOf(NullSpaceTab.HOME) }
@@ -474,12 +495,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
-                                onReconnectNow = {
-                                    val targetId = vpnState.profileId ?: settings.selectedProfileId
-                                    if (targetId != null) {
-                                        startVpnFlow(targetId)
-                                    }
-                                },
+                                onReconnectNow = reconnectNow,
                                 onAutoSelectFastest = viewModel::autoSelectFastest,
                                 onScanQrCamera = { launchQrScanner() },
                                 onScanQrGallery = { qrGalleryLauncher.launch("image/*") },
@@ -532,12 +548,7 @@ class MainActivity : ComponentActivity() {
                                     vpnState.socksPort > 0 && vpnState.failoverActive,
                                 adaptiveActive = vpnState.state == VpnConnectionState.RUNNING && vpnState.adaptiveActive,
                                 needsReconnect = viewModel.needsVpnReconnect,
-                                onReconnectNow = {
-                                    val targetId = vpnState.profileId ?: settings.selectedProfileId
-                                    if (targetId != null) {
-                                        startVpnFlow(targetId)
-                                    }
-                                },
+                                onReconnectNow = reconnectNow,
                                 onUpdateSettings = viewModel::updateSettings,
                                 onResetAdaptiveHistory = viewModel::resetAdaptiveHistory,
                                 backupInProgress = viewModel.backupInProgress,

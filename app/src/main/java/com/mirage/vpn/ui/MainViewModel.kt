@@ -1072,7 +1072,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profiles = restored.profiles
                     settingsEdits.confirm(committedSettings)
                     settingsEdits.acknowledgeFailure()
-                    if (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING) {
+                    cancelAutoSelection()
+                    val reconnectReason = ReconnectTargetPolicy.evaluateRestoreWhileActive(vpnState, restored.profiles)
+                    if (reconnectReason != RestoreReconnectReason.NONE) {
                         configChanged = true
                     }
                     VpnIpc.notifyLibraryUpdated(appCtx)
@@ -1099,6 +1101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val summary = "Восстановлено групп: ${restored.subscriptions.size}, профилей: ${restored.profiles.size}"
                     val issues = mutableListOf<String>()
+                    ReconnectTargetPolicy.restoreReconnectHint(reconnectReason)?.let { issues += it }
                     if (!edit.historyCleared) {
                         NullSpaceLogger.w(appCtx, "Backup", "Не удалось очистить файл истории стратегий после восстановления")
                         issues += "Не удалось очистить файл истории стратегий."

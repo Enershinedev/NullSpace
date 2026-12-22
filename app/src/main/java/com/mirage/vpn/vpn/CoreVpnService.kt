@@ -390,24 +390,18 @@ class CoreVpnService : VpnService() {
                     // forward so it cannot be confused with a newly queued START.
                     val accepted = commandId.takeIf { it != 0L }
                         ?: runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
-                    if (expectedConfigDigest != null) {
-                        if (currentState == VpnConnectionState.STOPPED) {
-                            promoteToForeground("Подключение...")
-                        }
-                        verifyAndRequestAutomaticStart(
-                            profileId = profileId,
-                            expectedConfigDigest = expectedConfigDigest,
-                            startId = startId,
-                            acceptedCommandId = accepted,
-                            receivedNs = receivedNs,
-                            dispatchedCommandId = commandId,
-                        )
-                    } else {
-                        requestStart(
-                            profileId, startId = startId, commandId = accepted,
-                            receivedNs = receivedNs, dispatchedCommandId = commandId,
-                        )
+                    if (currentState == VpnConnectionState.STOPPED) {
+                        promoteToForeground("Подключение...")
                     }
+                    verifyAndRequestStart(
+                        profileId = profileId,
+                        expectedConfigDigest = expectedConfigDigest,
+                        startId = startId,
+                        acceptedCommandId = accepted,
+                        receivedNs = receivedNs,
+                        dispatchedCommandId = commandId,
+                        automatic = expectedConfigDigest != null,
+                    )
                 }
             }
         }
@@ -534,13 +528,14 @@ class CoreVpnService : VpnService() {
         adaptiveMonitorOperation = null
     }
 
-    private fun verifyAndRequestAutomaticStart(
+    private fun verifyAndRequestStart(
         profileId: String?,
-        expectedConfigDigest: String,
+        expectedConfigDigest: String?,
         startId: Int,
         acceptedCommandId: Long?,
         receivedNs: Long,
         dispatchedCommandId: Long,
+        automatic: Boolean,
     ) {
         serviceScope.launch {
             val verified = stateMutex.withLock {
@@ -557,33 +552,82 @@ class CoreVpnService : VpnService() {
                     }
                     return@withLock false
                 }
-                val verification = withContext(Dispatchers.IO) {
+                val hasActiveTunnel = currentState != VpnConnectionState.STOPPED || hasResources()
+                val checkResult = withContext(Dispatchers.IO) {
                     runCatching {
                         val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
-                        AutomaticStartVerification.verifyForServiceStart(
+                        ServiceStartTargetCheck.verifyTarget(
                             profiles = profiles,
                             settings = settings,
-                            profileId = profileId,
+                            requestedProfileId = profileId,
                             expectedConfigDigest = expectedConfigDigest,
                         )
-                    }.getOrElse {
-                        CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
                     }
                 }
-                if (verification is CandidateVerificationResult.Rejected) {
+                if (checkResult.isFailure) {
+                    val err = checkResult.exceptionOrNull()
                     NullSpaceLogger.w(
                         applicationContext,
                         TAG,
-                        "Автоматический запуск отклонён: профиль устарел",
-                        mapOf("reason" to verification.reason.name),
+                        "Запуск отклонён: ошибка чтения библиотеки",
+                        mapOf("code" to LogSanitizer.classifyFailureCode(err ?: Exception())),
                     )
-                    if (currentState == VpnConnectionState.STOPPED && !hasResources()) {
+                    if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                        MissingTargetAction.STOP_IDLE_SERVICE
+                    ) {
+                        publishState(
+                            VpnStatusSnapshot(
+                                state = VpnConnectionState.STOPPED,
+                                operationId = currentSnapshot.operationId,
+                                errorMessage = "Не удалось прочитать библиотеку серверов",
+                            ),
+                        )
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelfResult(startId)
                     }
                     return@withLock false
                 }
-                true
+                when (val outcome = checkResult.getOrThrow()) {
+                    is StartTargetCheckResult.Valid -> true
+                    is StartTargetCheckResult.RejectedAutomatic -> {
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            TAG,
+                            "Автоматический запуск отклонён: профиль устарел",
+                            mapOf("reason" to outcome.reason.name),
+                        )
+                        if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                            MissingTargetAction.STOP_IDLE_SERVICE
+                        ) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelfResult(startId)
+                        }
+                        false
+                    }
+
+                    is StartTargetCheckResult.MissingTarget -> {
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            TAG,
+                            "Запуск отклонён: целевой профиль отсутствует",
+                            mapOf("hasActiveTunnel" to hasActiveTunnel),
+                        )
+                        if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                            MissingTargetAction.STOP_IDLE_SERVICE
+                        ) {
+                            publishState(
+                                VpnStatusSnapshot(
+                                    state = VpnConnectionState.STOPPED,
+                                    operationId = currentSnapshot.operationId,
+                                    errorMessage = outcome.message,
+                                ),
+                            )
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelfResult(startId)
+                        }
+                        false
+                    }
+                }
             }
             if (verified) {
                 requestStart(
@@ -592,7 +636,7 @@ class CoreVpnService : VpnService() {
                     commandId = acceptedCommandId,
                     receivedNs = receivedNs,
                     dispatchedCommandId = dispatchedCommandId,
-                    automatic = true,
+                    automatic = automatic,
                     expectedConfigDigest = expectedConfigDigest,
                 )
             }
@@ -793,24 +837,40 @@ class CoreVpnService : VpnService() {
                     }
                     val profile = when {
                         failover != null -> Outage.next(profiles, failover.profileId, failover.tried, pingContext)
-                        target == null -> profiles.firstOrNull() ?: error("Нет профиля для подключения")
-                        else -> profiles.firstOrNull { it.id == target } ?: error("Выбранный профиль больше недоступен")
-                    }
-                    if (expectedConfigDigest != null) {
-                        val verified = AutomaticStartVerification.verifyForServiceStart(
-                            profiles = profiles,
-                            settings = settings,
-                            profileId = target,
-                            expectedConfigDigest = expectedConfigDigest,
-                        )
-                        if (verified is CandidateVerificationResult.Rejected) {
-                            NullSpaceLogger.w(
-                                applicationContext,
-                                TAG,
-                                "Автоматический запуск отклонён перед переключением",
-                                mapOf("reason" to verified.reason.name),
+                        else -> when (
+                            val checked = ServiceStartTargetCheck.verifyTarget(
+                                profiles = profiles,
+                                settings = settings,
+                                requestedProfileId = target,
+                                expectedConfigDigest = expectedConfigDigest,
                             )
-                            return@withLock
+                        ) {
+                            is StartTargetCheckResult.Valid -> checked.profile
+                            is StartTargetCheckResult.RejectedAutomatic -> {
+                                NullSpaceLogger.w(
+                                    applicationContext,
+                                    TAG,
+                                    "Автоматический запуск отклонён перед переключением",
+                                    mapOf("reason" to checked.reason.name),
+                                )
+                                return@withLock
+                            }
+
+                            is StartTargetCheckResult.MissingTarget -> {
+                                val hasActiveTunnel = currentState == VpnConnectionState.RUNNING && hasResources()
+                                if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                                    MissingTargetAction.KEEP_RUNNING_TUNNEL
+                                ) {
+                                    NullSpaceLogger.w(
+                                        applicationContext,
+                                        TAG,
+                                        "Целевой профиль исчез во время подготовки; сохраняем текущий туннель",
+                                        mapOf("opId" to opId),
+                                    )
+                                    return@withLock
+                                }
+                                error(checked.message)
+                            }
                         }
                     }
                     if (admitted) selected = profile
