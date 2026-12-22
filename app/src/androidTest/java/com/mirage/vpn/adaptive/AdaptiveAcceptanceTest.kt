@@ -47,9 +47,16 @@ class AdaptiveAcceptanceTest {
             "android.permission.POST_NOTIFICATIONS",
             "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
             "android.permission.RECEIVE_BOOT_COMPLETED",
+            // Merged from existing 0.4.0 dependencies (AndroidX / ZXing QR scanner).
+            "android.permission.WAKE_LOCK",
+            "com.mirage.vpn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            "android.permission.CAMERA",
         )
         val actual = pkgInfo.requestedPermissions?.toSet().orEmpty()
         assertEquals(expected, actual)
+        assertFalse("android.permission.READ_PHONE_STATE" in actual)
+        assertFalse("android.permission.ACCESS_WIFI_STATE" in actual)
+        assertFalse("android.permission.ACCESS_FINE_LOCATION" in actual)
     }
 
     @Test

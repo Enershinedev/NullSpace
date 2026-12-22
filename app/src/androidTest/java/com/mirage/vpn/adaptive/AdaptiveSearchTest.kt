@@ -66,7 +66,7 @@ class AdaptiveSearchTest {
             assertTrue(AdaptiveRuntimeFeatures.isDryRunSearchEnabled)
             assertTrue(AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled)
 
-            val admission = ProbeAdmission(context.noBackupFilesDir)
+            val admission = ProbeAdmission.forContext(context)
             val backend = object : ProbeSlotBackend {
                 override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = ProbeDoneResponse(
                     requestId = request.requestId,

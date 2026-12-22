@@ -104,7 +104,7 @@ class AdaptiveHeldTest {
             }.exceptionOrNull()
             assertTrue(subErr is IllegalStateException)
 
-            val admission = ProbeAdmission(context.noBackupFilesDir)
+            val admission = ProbeAdmission.forContext(context)
             val backend = object : ProbeSlotBackend {
                 override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = ProbeDoneResponse(
                     requestId = request.requestId,
