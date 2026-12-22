@@ -96,23 +96,31 @@ internal class AdaptiveRuntime(
     @Volatile
     private var lastLibraryStamp: String? = null
 
-    @Volatile
-    private var lastEnvLinkUsable: Boolean? = null
+    private val initialEnvState = session.state.takeIf { it.phase != AdaptivePhase.OFF }
 
     @Volatile
-    private var lastEnvLinkValidated: Boolean? = null
+    private var lastEnvLinkUsable: Boolean? = initialEnvState?.linkUsable
 
     @Volatile
-    private var lastEnvLinkReason: AdaptiveReason? = null
+    private var lastEnvLinkValidated: Boolean? = initialEnvState?.linkValidated
 
     @Volatile
-    private var lastEnvLinkEpoch: Long? = null
+    private var lastEnvLinkReason: AdaptiveReason? = initialEnvState?.let {
+        when {
+            !it.linkUsable -> it.reason
+            it.linkValidated -> AdaptiveReason.NONE
+            else -> AdaptiveReason.UNVALIDATED
+        }
+    }
 
     @Volatile
-    private var lastEnvDozing: Boolean? = null
+    private var lastEnvLinkEpoch: Long? = initialEnvState?.linkEpoch
 
     @Volatile
-    private var lastEnvPowerSave: Boolean? = null
+    private var lastEnvDozing: Boolean? = initialEnvState?.dozing
+
+    @Volatile
+    private var lastEnvPowerSave: Boolean? = initialEnvState?.screenOffOrPowerSave
 
     private val controller = AdaptiveController(
         planWave = ::planNextWave,

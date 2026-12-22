@@ -290,7 +290,14 @@ internal class AdaptiveController(
             is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
             is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event, nowElapsedMs)
             is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
-            else -> AdaptiveTransition(state, emptyList())
+            is AdaptiveEvent.StartSession,
+            AdaptiveEvent.StopOrManualStart,
+            is AdaptiveEvent.PolicyNarrowed,
+            is AdaptiveEvent.LocalFault,
+            is AdaptiveEvent.PowerStateChanged,
+            is AdaptiveEvent.DozeChanged,
+            is AdaptiveEvent.LinkChanged,
+            is AdaptiveEvent.LibraryChanged -> AdaptiveTransition(state, emptyList())
         }
     }
 
@@ -442,6 +449,16 @@ internal class AdaptiveController(
         }
 
         // Usable link returned or changed.
+        // Preserve VERIFY when the physical/excluded-UID link did not actually change (card 08c).
+        if (state.phase == AdaptivePhase.VERIFY &&
+            event.usable &&
+            state.linkUsable &&
+            event.linkEpoch == state.linkEpoch &&
+            event.validated == state.linkValidated &&
+            !state.dozing
+        ) {
+            return AdaptiveTransition(state, emptyList())
+        }
         val nextPhase = if (state.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
         val next = state.copy(
             phase = nextPhase,

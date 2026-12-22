@@ -263,7 +263,8 @@ class CoreVpnService : VpnService() {
                     if (intent.action == ConnectionAlerts.RECONNECT) {
                         commands.commit(id) {
                             if (currentSnapshot.acceptsAlertAction(ConnectionAlerts.RECONNECT, session, activeSessionId)) {
-                                requestStart(profile, expected = id, isInternalReconnect = true)
+                                // Spec 9.2: manual Reconnect from notification creates a regular manual START on BASE.
+                                requestStart(profile, expected = id, isInternalReconnect = false)
                             }
                         }
                     } else serviceScope.launch {
@@ -704,6 +705,7 @@ class CoreVpnService : VpnService() {
         val failedLink = recovery.link.takeIf { it.ready }?.id
         var replacing = false
         var adaptiveAdmission: AdaptiveAdmission<ParcelFileDescriptor>? = null
+        var adaptiveColdStartWithoutTun = false
         try {
             // The budget includes queueing and teardown of the previous profile.
             deadline(CONNECT_TIMEOUT_MS) {
@@ -928,7 +930,14 @@ class CoreVpnService : VpnService() {
                         VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPED)
                         replacing = false
                     }
-                    if (settings.autoFailoverEnabled && !isInternalReconnect) {
+                    val hasLiveTunBeforeConnect = tunInterface?.fileDescriptor?.valid() == true
+                    adaptiveColdStartWithoutTun = ColdStartFailurePolicy.isAdaptiveColdStartWithoutTun(
+                        adaptiveRuntimeEnabled = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled,
+                        adaptiveRecoverySetting = settings.adaptiveRecovery,
+                        hasLiveTun = hasLiveTunBeforeConnect,
+                        isAdaptiveSwitchDecision = false,
+                    )
+                    if (settings.autoFailoverEnabled && !isInternalReconnect && !adaptiveColdStartWithoutTun) {
                         next = Outage.next(profiles, profile.id, failoverTriedIds, pingContext)
                     }
                     connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, automatic)
@@ -984,15 +993,25 @@ class CoreVpnService : VpnService() {
             val backup = next
             val failed = selected
             val badProfile = err is ProfileConfigException || (err is Exception && isXrayConfigFailure(err))
-            if (badProfile && backup != null && failed != null) {
+            val hasLiveTunNow = tunInterface?.fileDescriptor?.valid() == true
+            val allowCascade = ColdStartFailurePolicy.shouldCascadeOutageNext(
+                badProfile = badProfile,
+                hasBackup = backup != null,
+                hasFailedProfile = failed != null,
+                adaptiveRuntimeEnabled = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled,
+                adaptiveRecoverySetting = adaptiveColdStartWithoutTun,
+                hasLiveTun = hasLiveTunNow,
+            )
+            if (allowCascade && backup != null && failed != null) {
                 requestStart(backup.id, expected = opId, failoverTriedIds = failoverTriedIds + failed.id, automatic = automatic)
             } else {
-                val temporary = (isInternalReconnect || (automatic && !recovery.link.ready)) &&
+                val temporary = !adaptiveColdStartWithoutTun &&
+                    (isInternalReconnect || (automatic && !recovery.link.ready)) &&
                     !retryFromHeldTun && !badProfile && failed != null &&
                     !replacing && err !is IllegalArgumentException
                 holdOrStop(
                     opId, msg, failed?.id ?: profileId,
-                    exhausted = badProfile && !isInternalReconnect && failed != null,
+                    exhausted = badProfile && !isInternalReconnect && !adaptiveColdStartWithoutTun && failed != null,
                     recovery = if (temporary) HeldTunRecovery(failedLink.takeIf { recovery.link.ready }) else null,
                 )
             }
