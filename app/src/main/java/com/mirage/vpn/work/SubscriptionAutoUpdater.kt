@@ -2,17 +2,25 @@ package com.mirage.vpn.work
 
 import android.content.Context
 import android.os.SystemClock
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
-import com.mirage.vpn.data.SubscriptionGroup
+import com.mirage.vpn.data.LibraryState
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.SubscriptionManager
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.FetchedSubscription
+import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.SubscriptionFetcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
@@ -34,79 +42,163 @@ object SubscriptionAutoUpdater {
         trigger: String,
         allowRetry: Boolean = false,
     ): AutoUpdateRunResult = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         val appCtx = context.applicationContext
         if (!runMutex.tryLock()) {
             NullSpaceLogger.d(appCtx, TAG, "Автообновление уже выполняется, пропуск", mapOf("trigger" to trigger))
             return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = true)
         }
         try {
-            runMutexLocked(appCtx, trigger, allowRetry)
+            runAutoUpdateWithDependencies(
+                trigger = trigger,
+                allowRetry = allowRetry,
+                readSettings = { NullSpaceStorage.readSettings(appCtx) },
+                readSubscriptions = { NullSpaceStorage.readSubscriptions(appCtx) },
+                fetchSubscription = { sub ->
+                    SubscriptionFetcher.fetchAndParseCancellable(url = sub.url, context = appCtx)
+                },
+                editLibrary = { transform ->
+                    NullSpaceStorage.editLibrary(appCtx, transform = transform)
+                },
+                updateSettings = { transform ->
+                    NullSpaceStorage.updateSettings(appCtx, transform)
+                },
+                syncDailySchedule = { saved, appendDaily ->
+                    SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, appendDaily = appendDaily)
+                },
+                notifyLibraryUpdated = { VpnIpc.notifyLibraryUpdated(appCtx) },
+                nowMs = { System.currentTimeMillis() },
+                elapsedMs = { SystemClock.elapsedRealtime() },
+                logInfo = { msg, params -> NullSpaceLogger.i(appCtx, TAG, msg, params) },
+                logWarn = { msg, params -> NullSpaceLogger.w(appCtx, TAG, msg, params) },
+            )
         } finally {
             runMutex.unlock()
         }
     }
 
-    private fun runMutexLocked(appCtx: Context, trigger: String, allowRetry: Boolean): AutoUpdateRunResult {
-        if (!NullSpaceStorage.readSettings(appCtx).autoUpdateEnabled) return AutoUpdateRunResult(0, 0, 0, skipped = true)
-        val startMs = SystemClock.elapsedRealtime()
-        val urlSubs = NullSpaceStorage.readSubscriptions(appCtx).filter { !it.isManual && it.url.isNotBlank() }
+    internal suspend fun runAutoUpdateWithDependencies(
+        trigger: String,
+        allowRetry: Boolean,
+        readSettings: () -> AppSettings,
+        readSubscriptions: () -> List<SubscriptionGroup>,
+        fetchSubscription: suspend (SubscriptionGroup) -> FetchedSubscriptionProfiles,
+        editLibrary: (transform: (LibraryState) -> LibraryState) -> Unit,
+        updateSettings: (transform: (AppSettings) -> AppSettings) -> Unit,
+        syncDailySchedule: (AppSettings, Boolean) -> AppSettings,
+        notifyLibraryUpdated: () -> Unit,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        elapsedMs: () -> Long = { 0L },
+        logInfo: (String, Map<String, Any?>) -> Unit = { _, _ -> },
+        logWarn: (String, Map<String, Any?>) -> Unit = { _, _ -> },
+    ): AutoUpdateRunResult {
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
 
-        NullSpaceLogger.i(
-            appCtx,
-            TAG,
-            "Старт автообновления подписок",
-            mapOf("trigger" to trigger, "count" to urlSubs.size),
-        )
+        val initialSettings = readSettings()
+        if (!initialSettings.autoUpdateEnabled) return AutoUpdateRunResult(0, 0, 0, skipped = true)
+        val expectedResetGeneration = initialSettings.adaptiveResetGeneration
+        val startMs = elapsedMs()
+        val urlSubs = readSubscriptions().filter { !it.isManual && it.url.isNotBlank() }
+
+        logInfo("Старт автообновления подписок", mapOf("trigger" to trigger, "count" to urlSubs.size))
 
         val fetchedResults = ArrayList<Triple<SubscriptionGroup, FetchedSubscription, List<VpnProfile>>>(urlSubs.size)
         var failedCount = 0
 
         for (sub in urlSubs) {
-            runCatching {
-                SubscriptionFetcher.fetchAndParse(url = sub.url, context = appCtx)
-            }.onSuccess { res ->
-                fetchedResults.add(Triple(sub, res.fetched.copy(body = ""), res.profiles))
-            }.onFailure { err ->
+            ctx.ensureActive()
+            try {
+                val res = fetchSubscription(sub)
+                ctx.ensureActive()
+                if (res.profiles.isNotEmpty()) {
+                    fetchedResults.add(Triple(sub, res.fetched.copy(body = ""), res.profiles))
+                } else {
+                    failedCount++
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                ctx.ensureActive()
                 failedCount++
-                NullSpaceLogger.w(
-                    appCtx,
-                    TAG,
+                logWarn(
                     "Ошибка автообновления подписки",
-                    mapOf("subId" to sub.id, "name" to sub.name, "url" to sub.url, "trigger" to trigger),
-                    err,
+                    mapOf("subId" to sub.id, "trigger" to trigger, "code" to LogSanitizer.classifyFailureCode(err)),
                 )
             }
         }
 
+        ctx.ensureActive()
+
         var updatedCount = 0
+        var abortedByStateChange = false
         if (fetchedResults.isNotEmpty()) {
-            NullSpaceStorage.editLibrary(appCtx) { current ->
-                if (!NullSpaceStorage.readSettings(appCtx).autoUpdateEnabled) return@editLibrary current
+            editLibrary { current ->
+                if (!ctx.isActive) {
+                    throw CancellationException("Автообновление отменено до записи")
+                }
+                val latestSettings = readSettings()
+                if (!latestSettings.autoUpdateEnabled ||
+                    latestSettings.adaptiveResetGeneration != expectedResetGeneration
+                ) {
+                    abortedByStateChange = true
+                    return@editLibrary current
+                }
+                updatedCount = 0
                 fetchedResults.fold(current) { state, (original, fetched, profiles) ->
-                    val next = SubscriptionManager.refreshExisting(state, original, fetched, profiles)
+                    val next = SubscriptionManager.refreshExisting(
+                        state = state,
+                        original = original,
+                        fetched = fetched,
+                        profiles = profiles,
+                        expectedResetGeneration = expectedResetGeneration,
+                        currentResetGeneration = latestSettings.adaptiveResetGeneration,
+                    )
                     if (next != null) updatedCount++
                     next ?: state
                 }
             }
-        }
-        val retry = allowRetry && failedCount > 0 && failedCount == urlSubs.size
-        if (retry) return AutoUpdateRunResult(urlSubs.size, updatedCount, failedCount, retry = true)
-        val nowMs = System.currentTimeMillis()
-        NullSpaceStorage.updateSettings(appCtx) { latest ->
-            val saved = if (updatedCount > 0) latest.copy(lastAutoUpdateMs = nowMs) else latest
-            if (saved.autoUpdateEnabled && saved.autoUpdateMode == AutoUpdateMode.DAILY_TIME) {
-                SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, appendDaily = trigger == "workmanager")
-            } else {
-                saved.copy(nextAutoUpdateMs = AutoUpdateScheduleCalc.computeNextRunMs(saved, nowMs))
+        } else {
+            val latestSettings = readSettings()
+            if (!latestSettings.autoUpdateEnabled ||
+                latestSettings.adaptiveResetGeneration != expectedResetGeneration
+            ) {
+                abortedByStateChange = true
             }
         }
 
-        VpnIpc.notifyLibraryUpdated(appCtx)
+        ctx.ensureActive()
+        if (abortedByStateChange) {
+            return AutoUpdateRunResult(urlSubs.size, 0, failedCount, skipped = true)
+        }
 
-        val durationMs = SystemClock.elapsedRealtime() - startMs
-        NullSpaceLogger.i(
-            appCtx,
-            TAG,
+        val retry = allowRetry && failedCount > 0 && failedCount == urlSubs.size
+        if (retry) return AutoUpdateRunResult(urlSubs.size, updatedCount, failedCount, retry = true)
+
+        val currentNowMs = nowMs()
+        var settingsUpdated = false
+        updateSettings { latest ->
+            if (!ctx.isActive) {
+                throw CancellationException("Автообновление отменено до обновления настроек")
+            }
+            if (!latest.autoUpdateEnabled || latest.adaptiveResetGeneration != expectedResetGeneration) {
+                return@updateSettings latest
+            }
+            settingsUpdated = true
+            val saved = if (updatedCount > 0) latest.copy(lastAutoUpdateMs = currentNowMs) else latest
+            if (saved.autoUpdateEnabled && saved.autoUpdateMode == AutoUpdateMode.DAILY_TIME) {
+                syncDailySchedule(saved, trigger == "workmanager")
+            } else {
+                saved.copy(nextAutoUpdateMs = AutoUpdateScheduleCalc.computeNextRunMs(saved, currentNowMs))
+            }
+        }
+
+        if (updatedCount > 0 && settingsUpdated) {
+            notifyLibraryUpdated()
+        }
+
+        val durationMs = elapsedMs() - startMs
+        logInfo(
             "Автообновление подписок завершено",
             mapOf(
                 "trigger" to trigger,

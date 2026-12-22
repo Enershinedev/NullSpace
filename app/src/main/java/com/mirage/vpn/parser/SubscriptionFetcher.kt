@@ -2,6 +2,7 @@ package com.mirage.vpn.parser
 
 import android.content.Context
 import com.mirage.vpn.core.Socks5Client
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.SocksCredentials
@@ -9,12 +10,25 @@ import com.mirage.vpn.data.SubscriptionInfo
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.VpnStateSync
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
+
+internal class SafeSubscriptionException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 data class FetchedSubscription(
     val body: String,
@@ -34,21 +48,44 @@ object SubscriptionFetcher {
     val FALLBACK_USER_AGENTS = listOf("v2rayN/6.60", "HiddifyNext/2.0.5")
     private const val TAG = "Sub"
 
+    internal fun safeUserMessage(err: Throwable, fallback: String = "Не удалось загрузить подписку"): String =
+        when (err) {
+            is SafeSubscriptionException -> err.message?.takeIf { it.isNotBlank() } ?: fallback
+            is SocketTimeoutException -> "Превышено время ожидания ответа сервера"
+            is UnknownHostException -> "Не удалось определить адрес сервера подписки"
+            is SSLException -> "Ошибка защищённого соединения (TLS)"
+            is java.io.IOException -> "Сетевая ошибка при загрузке подписки"
+            is IllegalStateException -> {
+                val msg = err.message.orEmpty()
+                when {
+                    msg.startsWith("Обновление подписки отложено") -> msg
+                    msg.startsWith("Подписка удалена") -> msg
+                    msg.startsWith("Размер ") -> msg
+                    msg.startsWith("HTTP ") -> msg
+                    msg.startsWith("В подписке не найдено") -> msg
+                    else -> fallback
+                }
+            }
+            else -> fallback
+        }
+
     internal fun readBoundedUtf8(
         input: InputStream,
         maxBytes: Int = MAX_SUBSCRIPTION_BYTES,
         label: String = "подписки",
         strictUtf8: Boolean = false,
+        checkCancelled: () -> Unit = {},
     ): String {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
         while (true) {
+            checkCancelled()
             val read = input.read(buf, 0, minOf(buf.size, maxBytes - total + 1))
             if (read == -1) break
             total += read
             if (total > maxBytes) {
-                throw IllegalStateException("Размер $label превышает лимит (${maxBytes / (1024 * 1024)} МБ)")
+                throw SafeSubscriptionException("Размер $label превышает лимит (${maxBytes / (1024 * 1024)} МБ)")
             }
             out.write(buf, 0, read)
         }
@@ -57,7 +94,13 @@ object SubscriptionFetcher {
         else String(bytes, StandardCharsets.UTF_8)
     }
 
-    private fun fetch(url: String, userAgent: String = DEFAULT_USER_AGENT): FetchedSubscription {
+    private fun fetch(
+        url: String,
+        userAgent: String = DEFAULT_USER_AGENT,
+        onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
+        checkCancelled: () -> Unit = {},
+    ): FetchedSubscription {
+        checkCancelled()
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -66,15 +109,19 @@ object SubscriptionFetcher {
             setRequestProperty("User-Agent", userAgent.ifBlank { DEFAULT_USER_AGENT })
             setRequestProperty("Accept", "*/*")
         }
+        onConnectionOpen?.invoke(conn)
         try {
+            checkCancelled()
             val code = conn.responseCode
+            checkCancelled()
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code при загрузке подписки")
+                throw SafeSubscriptionException("HTTP $code при загрузке подписки")
             }
             if (conn.contentLengthLong > MAX_SUBSCRIPTION_BYTES) {
-                throw IllegalStateException("Размер подписки превышает лимит (${MAX_SUBSCRIPTION_BYTES / (1024 * 1024)} МБ)")
+                throw SafeSubscriptionException("Размер подписки превышает лимит (${MAX_SUBSCRIPTION_BYTES / (1024 * 1024)} МБ)")
             }
-            val body = conn.inputStream.use { readBoundedUtf8(it, MAX_SUBSCRIPTION_BYTES) }
+            val body = conn.inputStream.use { readBoundedUtf8(it, MAX_SUBSCRIPTION_BYTES, checkCancelled = checkCancelled) }
+            checkCancelled()
             val info = parseHeaders(
                 url = url,
                 userInfoHeader = conn.getHeaderField("subscription-userinfo"),
@@ -91,7 +138,9 @@ object SubscriptionFetcher {
         url: String,
         creds: SocksCredentials,
         userAgent: String = DEFAULT_USER_AGENT,
+        checkCancelled: () -> Unit = {},
     ): FetchedSubscription {
+        checkCancelled()
         val resp = Socks5Client.httpGet(
             rawUrl = url,
             creds = creds,
@@ -102,8 +151,9 @@ object SubscriptionFetcher {
             timeoutMs = 15_000,
             maxBodyBytes = MAX_SUBSCRIPTION_BYTES,
         )
+        checkCancelled()
         if (resp.statusCode !in 200..299) {
-            throw IllegalStateException("HTTP ${resp.statusCode} при загрузке подписки через туннель")
+            throw SafeSubscriptionException("HTTP ${resp.statusCode} при загрузке подписки через туннель")
         }
         val body = String(resp.body, StandardCharsets.UTF_8)
         val info = parseHeaders(
@@ -119,7 +169,10 @@ object SubscriptionFetcher {
         url: String,
         userAgent: String,
         context: Context,
+        onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
+        checkCancelled: () -> Unit = {},
     ): FetchedSubscription {
+        checkCancelled()
         if (url.trim().startsWith("http://", ignoreCase = true)) {
             NullSpaceLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
         }
@@ -127,9 +180,43 @@ object SubscriptionFetcher {
         return fetch(
             snapshot, VpnStateSync.findVpnProcessPid(context), NullSpaceStorage.readActiveSocksAuth(context),
             startPending = VpnIpc.lastStartId(context)?.let { it != snapshot.commandId } == true,
-            direct = { SubscriptionFetcher.fetch(url, userAgent) },
-            viaTunnel = { fetchViaSocks(url, it, userAgent) },
+            direct = { SubscriptionFetcher.fetch(url, userAgent, onConnectionOpen, checkCancelled) },
+            viaTunnel = { fetchViaSocks(url, it, userAgent, checkCancelled) },
         )
+    }
+
+    suspend fun fetchAndParseCancellable(
+        url: String,
+        context: Context? = null,
+        primaryUserAgent: String = DEFAULT_USER_AGENT,
+        fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
+        fetcher: ((String, String) -> FetchedSubscription)? = null,
+    ): FetchedSubscriptionProfiles {
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val handle = ctx.job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { activeConn.getAndSet(null)?.disconnect() }
+            }
+        }
+        try {
+            return fetchAndParse(
+                url = url,
+                context = context,
+                primaryUserAgent = primaryUserAgent,
+                fallbackUserAgents = fallbackUserAgents,
+                fetcher = fetcher,
+                onConnectionOpen = { conn -> activeConn.set(conn) },
+                checkCancelled = { ctx.ensureActive() },
+            )
+        } catch (err: Throwable) {
+            ctx.ensureActive()
+            throw err
+        } finally {
+            activeConn.set(null)
+            handle.dispose()
+        }
     }
 
     fun fetchAndParse(
@@ -138,52 +225,67 @@ object SubscriptionFetcher {
         primaryUserAgent: String = DEFAULT_USER_AGENT,
         fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
         fetcher: ((String, String) -> FetchedSubscription)? = null,
+        onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
+        checkCancelled: () -> Unit = {},
     ): FetchedSubscriptionProfiles {
+        checkCancelled()
         val route = SubscriptionRoute()
-        val request = fetcher ?: { u: String, ua: String -> route.fetchSmart(u, ua, requireNotNull(context)) }
-        val primary = request(url, primaryUserAgent)
-        val primaryParsed = SubscriptionParser.parse(primary.body)
-        if (primaryParsed.isNotEmpty()) {
-            return FetchedSubscriptionProfiles(primary, primaryParsed, primaryUserAgent)
+        val request = fetcher ?: { u: String, ua: String ->
+            route.fetchSmart(u, ua, requireNotNull(context), onConnectionOpen, checkCancelled)
         }
+        val primary = request(url, primaryUserAgent)
+        checkCancelled()
+        val primaryReport = SubscriptionParser.parseDetailed(primary.body)
+        if (primaryReport.profiles.isNotEmpty()) {
+            return FetchedSubscriptionProfiles(primary, primaryReport.profiles, primaryUserAgent)
+        }
+        var bestReason = primaryReport.firstReason
 
         for (fallbackUa in fallbackUserAgents) {
+            checkCancelled()
             if (context != null) {
                 NullSpaceLogger.w(
                     context,
                     TAG,
                     "Ответ подписки не в формате подписки, повтор с fallback User-Agent",
-                    mapOf("url" to url, "primaryUa" to primaryUserAgent, "fallbackUa" to fallbackUa),
+                    mapOf("primaryUa" to primaryUserAgent, "fallbackUa" to fallbackUa),
                 )
             }
-            val retryResult = runCatching { request(url, fallbackUa) }
-            retryResult.onSuccess { retry ->
-                val retryParsed = SubscriptionParser.parse(retry.body)
-                if (retryParsed.isNotEmpty()) {
-                    if (context != null) {
-                        NullSpaceLogger.i(
-                            context,
-                            TAG,
-                            "Подписка загружена через fallback User-Agent",
-                            mapOf("url" to url, "userAgent" to fallbackUa, "count" to retryParsed.size),
-                        )
-                    }
-                    return FetchedSubscriptionProfiles(retry, retryParsed, fallbackUa)
-                }
-            }.onFailure { err ->
+            val retry = try {
+                request(url, fallbackUa)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                checkCancelled()
                 if (context != null) {
                     NullSpaceLogger.w(
                         context,
                         TAG,
                         "Fallback User-Agent не сработал",
-                        mapOf("url" to url, "fallbackUa" to fallbackUa),
-                        err,
+                        mapOf("fallbackUa" to fallbackUa, "code" to LogSanitizer.classifyFailureCode(err)),
                     )
                 }
+                null
+            } ?: continue
+            checkCancelled()
+            val retryReport = SubscriptionParser.parseDetailed(retry.body)
+            if (retryReport.profiles.isNotEmpty()) {
+                if (context != null) {
+                    NullSpaceLogger.i(
+                        context,
+                        TAG,
+                        "Подписка загружена через fallback User-Agent",
+                        mapOf("userAgent" to fallbackUa, "count" to retryReport.profiles.size),
+                    )
+                }
+                return FetchedSubscriptionProfiles(retry, retryReport.profiles, fallbackUa)
+            }
+            if (bestReason == null && retryReport.firstReason != null) {
+                bestReason = retryReport.firstReason
             }
         }
 
-        throw IllegalStateException("В подписке не найдено поддерживаемых профилей")
+        throw SafeSubscriptionException(bestReason ?: "В подписке не найдено поддерживаемых профилей")
     }
 
     fun parseHeaders(

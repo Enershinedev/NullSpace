@@ -287,4 +287,81 @@ class SubscriptionParserTest {
         val data = ByteArray(1024) { 'a'.code.toByte() }
         SubscriptionFetcher.readBoundedUtf8(ByteArrayInputStream(data), maxBytes = 512)
     }
+
+    @Test
+    fun shadowsocksWithPluginIsRejectedWhilePlainShadowsocksStillWorks() {
+        val ssCreds = Base64.getEncoder().withoutPadding()
+            .encodeToString("aes-256-gcm:synthetic-pass".toByteArray(StandardCharsets.UTF_8))
+        val plain = "ss://$ssCreds@198.51.100.5:8388#PlainSS"
+        val withPlugin = "ss://$ssCreds@198.51.100.5:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.test#PluginSS"
+
+        assertNotNull(ShareLinkParsers.parseUri(plain, 0))
+        var reason: String? = null
+        val rejected = ShareLinkParsers.parseUri(withPlugin, 0) { reason = it }
+        assertEquals(null, rejected)
+        assertTrue("Expected safe plugin rejection reason, got: $reason", reason.orEmpty().contains("plugin", ignoreCase = true))
+        assertFalse(reason.orEmpty().contains("198.51.100.5"))
+        assertFalse(reason.orEmpty().contains("synthetic-pass"))
+    }
+
+    @Test
+    fun fetchAndParse_doesNotSwallowCancellationExceptionOnFallback() {
+        var thrown: Throwable? = null
+        try {
+            SubscriptionFetcher.fetchAndParse(
+                url = "https://example.test/sub",
+                fetcher = { url, ua ->
+                    if (ua == SubscriptionFetcher.DEFAULT_USER_AGENT) {
+                        FetchedSubscription("<html>not a sub</html>", SubscriptionInfo(url = url))
+                    } else {
+                        throw kotlinx.coroutines.CancellationException("cancelled during fallback")
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertTrue(
+            "Expected CancellationException, got: ${thrown?.javaClass?.name}: ${thrown?.message}",
+            thrown is kotlinx.coroutines.CancellationException,
+        )
+    }
+
+    @Test
+    fun fetchAndParse_unusableSubscriptionGivesSafeReasonWithoutLeakingSecrets() {
+        val nativeHy2Json = """{"server":"198.51.100.77:443","auth":"secret-hy2-auth","tls":{"sni":"secret.test"}}"""
+        val hy2Err = runCatching {
+            SubscriptionFetcher.fetchAndParse(
+                url = "https://sub.example.test/hy2",
+                fallbackUserAgents = emptyList(),
+                fetcher = { url, _ -> FetchedSubscription(nativeHy2Json, SubscriptionInfo(url = url)) },
+            )
+        }.exceptionOrNull()
+        assertNotNull(hy2Err)
+        val hy2Msg = SubscriptionFetcher.safeUserMessage(hy2Err!!)
+        assertTrue("Expected native Hy2 reason, got: $hy2Msg", hy2Msg.contains("Hysteria 2"))
+        assertFalse(hy2Msg.contains("198.51.100.77"))
+        assertFalse(hy2Msg.contains("secret-hy2-auth"))
+
+        val ssCreds = Base64.getEncoder().withoutPadding()
+            .encodeToString("aes-256-gcm:ss-secret-pwd".toByteArray(StandardCharsets.UTF_8))
+        val pluginOnly = "ss://$ssCreds@198.51.100.88:8388?plugin=obfs-local%3Bobfs%3Dhttp#OnlyPlugin"
+        val pluginErr = runCatching {
+            SubscriptionFetcher.fetchAndParse(
+                url = "https://sub.example.test/ss",
+                fallbackUserAgents = emptyList(),
+                fetcher = { url, _ -> FetchedSubscription(pluginOnly, SubscriptionInfo(url = url)) },
+            )
+        }.exceptionOrNull()
+        assertNotNull(pluginErr)
+        val pluginMsg = SubscriptionFetcher.safeUserMessage(pluginErr!!)
+        assertTrue("Expected plugin reason, got: $pluginMsg", pluginMsg.contains("plugin", ignoreCase = true))
+        assertFalse(pluginMsg.contains("198.51.100.88"))
+        assertFalse(pluginMsg.contains("ss-secret-pwd"))
+
+        val hostErrMsg = SubscriptionFetcher.safeUserMessage(
+            java.net.UnknownHostException("Unable to resolve host \"private-sub.internal.example\": No address"),
+        )
+        assertFalse(hostErrMsg.contains("private-sub.internal.example"))
+    }
 }

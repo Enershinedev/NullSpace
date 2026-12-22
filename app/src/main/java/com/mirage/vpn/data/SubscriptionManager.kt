@@ -28,7 +28,13 @@ object SubscriptionManager {
         original: SubscriptionGroup,
         fetched: FetchedSubscription,
         profiles: List<VpnProfile>,
+        expectedResetGeneration: Long? = null,
+        currentResetGeneration: Long? = null,
     ): LibraryState? {
+        if (profiles.isEmpty()) return null
+        if (expectedResetGeneration != null && currentResetGeneration != null &&
+            expectedResetGeneration != currentResetGeneration
+        ) return null
         val existing = state.subscriptions.firstOrNull { it.id == original.id } ?: return null
         if (existing.isManual || existing.url != original.url || existing.lastUpdatedMs != original.lastUpdatedMs ||
             SubscriptionGroup.normalizeUrl(fetched.info.url) != SubscriptionGroup.normalizeUrl(existing.url)

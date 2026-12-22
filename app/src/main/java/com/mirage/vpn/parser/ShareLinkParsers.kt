@@ -30,6 +30,7 @@ object Base64Helper {
 object ShareLinkParsers {
 
     val SUPPORTED_SCHEMES = listOf("vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://")
+    internal const val UNSUPPORTED_SS_PLUGIN_REASON = "Плагины Shadowsocks (plugin) не поддерживаются"
 
     @JvmOverloads
     fun parseUri(rawLine: String, index: Int, onError: (String) -> Unit = {}): VpnProfile? {
@@ -39,7 +40,7 @@ object ShareLinkParsers {
             lower.startsWith("vless://") -> parseVless(line, index)
             lower.startsWith("vmess://") -> parseVmess(line, index)
             lower.startsWith("trojan://") -> parseTrojan(line, index)
-            lower.startsWith("ss://") -> parseShadowsocks(line, index)
+            lower.startsWith("ss://") -> parseShadowsocks(line, index, onError)
             lower.startsWith("hy2://") || lower.startsWith("hysteria2://") -> runCatching {
                 requireNotNull(parseHysteria2(line, index)) { "Неверная ссылка Hysteria 2" }
             }.getOrElse {
@@ -438,7 +439,7 @@ object ShareLinkParsers {
         )
     }
 
-    private fun parseShadowsocks(rawUri: String, index: Int): VpnProfile? {
+    private fun parseShadowsocks(rawUri: String, index: Int, onError: (String) -> Unit = {}): VpnProfile? {
         var body = rawUri.substringAfter("://")
         val fragmentIdx = body.indexOf('#')
         val nameRaw = if (fragmentIdx >= 0) {
@@ -450,6 +451,17 @@ object ShareLinkParsers {
         }
         val queryIdx = body.indexOf('?')
         if (queryIdx >= 0) {
+            val rawQuery = body.substring(queryIdx + 1)
+            if (invalidEscape.containsMatchIn(rawQuery)) {
+                onError("Некорректные параметры ссылки Shadowsocks")
+                return null
+            }
+            val query = parseQuery(rawQuery)
+            val plugin = query.entries.firstOrNull { it.key.equals("plugin", ignoreCase = true) }?.value?.trim().orEmpty()
+            if (plugin.isNotEmpty()) {
+                onError(UNSUPPORTED_SS_PLUGIN_REASON)
+                return null
+            }
             body = body.substring(0, queryIdx)
         }
 

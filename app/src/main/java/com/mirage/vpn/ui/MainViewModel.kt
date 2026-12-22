@@ -40,6 +40,7 @@ import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnSession
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.parser.BatchImportParser
+import com.mirage.vpn.parser.BatchImportSummary
 import com.mirage.vpn.parser.DeepLinkParser
 import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.SubscriptionFetcher
@@ -756,8 +757,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     BatchImportParser.parse(rawInput)
                 }
                 if (parsedBatch.subscriptionUrls.isEmpty() && parsedBatch.manualProfiles.isEmpty()) {
-                    NullSpaceLogger.w(appCtx, "Sub", "Импорт не распознан", mapOf("invalidLines" to parsedBatch.invalidLines))
-                    showMessage("Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку.")
+                    NullSpaceLogger.w(
+                        appCtx,
+                        "Sub",
+                        "Импорт не распознан",
+                        mapOf("invalidLines" to parsedBatch.invalidLines, "unsupportedLines" to parsedBatch.unsupportedLines),
+                    )
+                    val msg = if (parsedBatch.unsupportedLines > 0 || parsedBatch.invalidLines > 0 || parsedBatch.firstError != null) {
+                        BatchImportSummary.format(
+                            unsupportedCount = parsedBatch.unsupportedLines,
+                            invalidCount = parsedBatch.invalidLines,
+                            reason = parsedBatch.firstError
+                                ?: "Проверьте ссылку или ключ и вставьте по одной записи на строку",
+                        )
+                    } else {
+                        "Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку."
+                    }
+                    showMessage(msg)
                     return@launch
                 }
 
@@ -765,63 +781,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var addedSubs = 0
                 var updatedSubs = 0
                 var failedUrls = 0
+                var firstFailureReason: String? = parsedBatch.firstError
 
                 for (url in parsedBatch.subscriptionUrls) {
                     val fetchResult = operationResult {
                         withContext(Dispatchers.IO) {
-                            SubscriptionFetcher.fetchAndParse(
+                            SubscriptionFetcher.fetchAndParseCancellable(
                                 url = url,
                                 context = appCtx,
                             )
                         }
                     }
                     fetchResult.onSuccess { result ->
-                        downloads += result.copy(fetched = result.fetched.copy(body = ""))
+                        if (result.profiles.isNotEmpty()) {
+                            downloads += result.copy(fetched = result.fetched.copy(body = ""))
+                        } else {
+                            failedUrls++
+                            if (firstFailureReason == null) {
+                                firstFailureReason = "В подписке не найдено поддерживаемых профилей"
+                            }
+                        }
                     }.onFailure { err ->
                         failedUrls++
+                        if (firstFailureReason == null) {
+                            firstFailureReason = SubscriptionFetcher.safeUserMessage(err)
+                        }
                         NullSpaceLogger.e(
                             appCtx,
                             "Sub",
-                            "Ошибка загрузки подписки: ${err.message}",
-                            mapOf("url" to url),
-                            err,
+                            "Ошибка загрузки подписки",
+                            mapOf("code" to LogSanitizer.classifyFailureCode(err)),
                         )
                     }
                 }
 
                 var addedManual = 0
                 var skippedManual = 0
-                editLibrary { current ->
-                    var state = current
-                    for (result in downloads) {
-                        val (next, updated) = SubscriptionManager.upsertUrlSubscription(
-                            state, result.fetched, result.profiles,
-                        )
-                        state = next
-                        if (updated) updatedSubs++ else addedSubs++
+                if (downloads.isNotEmpty() || parsedBatch.manualProfiles.isNotEmpty()) {
+                    editLibrary { current ->
+                        var state = current
+                        for (result in downloads) {
+                            val (next, updated) = SubscriptionManager.upsertUrlSubscription(
+                                state, result.fetched, result.profiles,
+                            )
+                            state = next
+                            if (updated) updatedSubs++ else addedSubs++
+                        }
+                        val (next, added, skipped) = SubscriptionManager.addManualKeys(state, parsedBatch.manualProfiles)
+                        addedManual = added
+                        skippedManual = skipped
+                        next
                     }
-                    val (next, added, skipped) = SubscriptionManager.addManualKeys(state, parsedBatch.manualProfiles)
-                    addedManual = added
-                    skippedManual = skipped
-                    next
                 }
 
-                val summaryParts = buildList {
-                    if (addedSubs > 0) add("подписок +$addedSubs")
-                    if (updatedSubs > 0) add("обновлено $updatedSubs")
-                    if (addedManual > 0) add("ключей +$addedManual")
-                    if (skippedManual > 0) add("дублей пропущено: $skippedManual")
-                    if (parsedBatch.invalidLines > 0) add("неверных строк: " + parsedBatch.invalidLines)
-                    if (failedUrls > 0) add("не загружено: $failedUrls. Проверьте сеть и ссылки")
-                }
                 showMessage(
-                    if (summaryParts.isNotEmpty()) summaryParts.joinToString(" • ")
-                    else "Изменений не внесено",
+                    BatchImportSummary.format(
+                        addedSubs = addedSubs,
+                        updatedSubs = updatedSubs,
+                        addedManual = addedManual,
+                        skippedManual = skippedManual,
+                        unsupportedCount = parsedBatch.unsupportedLines,
+                        invalidCount = parsedBatch.invalidLines,
+                        failedUrls = failedUrls,
+                        reason = firstFailureReason,
+                    ),
                 )
             } catch (error: CancellationException) {
                 throw error
             } catch (t: Throwable) {
-                NullSpaceLogger.e(appCtx, "Sub", "Сбой пакетного импорта", throwable = t)
+                NullSpaceLogger.e(appCtx, "Sub", "Сбой пакетного импорта", mapOf("code" to LogSanitizer.classifyFailureCode(t)))
                 showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
             } finally {
                 isBusy = false
@@ -831,19 +859,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSingleSubscription(group: SubscriptionGroup) {
         if (group.url.isBlank()) return
+        val expectedResetGeneration = settings.adaptiveResetGeneration
         viewModelScope.launch(errors) {
             isBusy = true
             try {
                 val (fetched, parsed) = withContext(Dispatchers.IO) {
-                    val res = SubscriptionFetcher.fetchAndParse(
+                    val res = SubscriptionFetcher.fetchAndParseCancellable(
                         url = group.url,
                         context = appCtx,
                     )
                     res.fetched to res.profiles
                 }
                 editLibrary { current ->
-                    SubscriptionManager.refreshExisting(current, group, fetched, parsed)
-                        ?: error("Подписка удалена или уже обновлена")
+                    val currentResetGeneration = NullSpaceStorage.readSettings(appCtx).adaptiveResetGeneration
+                    SubscriptionManager.refreshExisting(
+                        state = current,
+                        original = group,
+                        fetched = fetched,
+                        profiles = parsed,
+                        expectedResetGeneration = expectedResetGeneration,
+                        currentResetGeneration = currentResetGeneration,
+                    ) ?: throw com.mirage.vpn.parser.SafeSubscriptionException("Подписка удалена или уже обновлена")
                 }
                 NullSpaceLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
                 showMessage("Обновлено серверов: ${parsed.size}")
@@ -856,7 +892,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "Ошибка обновления подписки",
                     mapOf("subId" to group.id, "code" to LogSanitizer.classifyFailureCode(err)),
                 )
-                showMessage(err.message ?: "Ошибка обновления подписки")
+                showMessage(SubscriptionFetcher.safeUserMessage(err, fallback = "Ошибка обновления подписки"))
             } finally {
                 isBusy = false
             }

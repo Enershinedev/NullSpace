@@ -112,10 +112,12 @@ class ProfileCapabilitiesTest {
         val badSsMethod = parse("ss://${Base64.getEncoder().encodeToString("rc4-md5:pw".toByteArray())}@ss.example.com:8388")
         assertFalse(ProfileCapabilities.inspect(badSsMethod, defaultSettings).eligible)
 
-        val pluginSs = parse(
-            "ss://${Base64.getEncoder().encodeToString("aes-256-gcm:pw".toByteArray())}@ss.example.com:8388?plugin=obfs-local#pl",
-        )
-        assertEquals("ss_plugin_disallowed", ProfileCapabilities.inspect(pluginSs, defaultSettings).rejectionReason)
+        val pluginSsUri = "ss://${Base64.getEncoder().encodeToString("aes-256-gcm:pw".toByteArray())}@ss.example.com:8388?plugin=obfs-local#pl"
+        assertEquals(null, ShareLinkParsers.parseUri(pluginSsUri, 0))
+        val legacyPluginSs = parse(
+            "ss://${Base64.getEncoder().encodeToString("aes-256-gcm:pw".toByteArray())}@ss.example.com:8388#pl",
+        ).copy(rawUri = pluginSsUri)
+        assertFalse(ProfileCapabilities.inspect(legacyPluginSs, defaultSettings).eligible)
 
         val xhttpWithExtra = parse(
             "vless://11111111-1111-1111-1111-111111111111@entry.example.com:443" +

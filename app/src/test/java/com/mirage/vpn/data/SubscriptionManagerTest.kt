@@ -419,4 +419,42 @@ class SubscriptionManagerTest {
             noBackup.deleteRecursively()
         }
     }
+
+    @Test
+    fun refreshExisting_rejectsEmptyProfilesAndChangedResetGeneration() {
+        val url = "https://example.test/sub"
+        val fetched1 = FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 100L))
+        val p1 = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Old", 0)
+        val state = SubscriptionManager.upsertUrlSubscription(LibraryState(emptyList(), emptyList(), null), fetched1, listOf(p1)).first
+        val group = state.subscriptions.single()
+
+        val fetched2 = FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 200L))
+        val p2 = makeProfile("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#New", 0)
+
+        // Пустой результат не заменяет рабочую группу
+        assertNull(SubscriptionManager.refreshExisting(state, group, fetched2, emptyList()))
+
+        // Новая библиотека с тем же ID/URL/lastUpdatedMs, но новым adaptiveResetGeneration
+        assertNull(
+            SubscriptionManager.refreshExisting(
+                state = state,
+                original = group,
+                fetched = fetched2,
+                profiles = listOf(p2),
+                expectedResetGeneration = 1L,
+                currentResetGeneration = 2L,
+            ),
+        )
+
+        // При совпадении поколения обновление применяется
+        val ok = SubscriptionManager.refreshExisting(
+            state = state,
+            original = group,
+            fetched = fetched2,
+            profiles = listOf(p2),
+            expectedResetGeneration = 2L,
+            currentResetGeneration = 2L,
+        )
+        assertEquals("New", ok?.profiles?.single()?.name)
+    }
 }
