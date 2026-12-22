@@ -377,6 +377,9 @@ internal object ProfileCapabilities {
             if (rawTlsEligible && AdaptiveRuntimeFeatures.isTcpWriteEnabled) {
                 add(StrategyId.TCP_WRITE_1)
             }
+            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTlsFpFirefoxEnabled && isEligibleForFirefoxFingerprint(root)) {
+                add(StrategyId.TLS_FP_FIREFOX)
+            }
         }
         return ProfileInspection(
             eligible = true,
@@ -386,6 +389,17 @@ internal object ProfileCapabilities {
             endpointKey = AdaptiveHmac.macHex("ep", profile.address.lowercase(), profile.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", profile.protocol.name.lowercase(), credSecret),
         )
+    }
+
+    internal fun isEligibleForFirefoxFingerprint(root: JSONObject): Boolean {
+        val tls = root.optJSONArray("outbounds")
+            ?.optJSONObject(0)
+            ?.optJSONObject("streamSettings")
+            ?.optJSONObject("tlsSettings")
+            ?: return false
+        if (tls.optString("fingerprint").trim().isNotEmpty()) return false
+        if (tls.has("fromMitm")) return false
+        return true
     }
 
     private fun extractXrayCredential(protocol: ProfileProtocol, ob: JSONObject): String? {

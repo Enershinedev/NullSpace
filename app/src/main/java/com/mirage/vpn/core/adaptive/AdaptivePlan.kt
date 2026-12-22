@@ -110,6 +110,13 @@ internal object AdaptivePlan {
         if (!TlsFragmentProjection.verifySanitizedMaskPreserved(sanitizedConfig, strategy)) {
             return false
         }
+        if (strategy == StrategyId.TLS_FP_FIREFOX) {
+            val fp = outbounds.optJSONObject(0)
+                ?.optJSONObject("streamSettings")
+                ?.optJSONObject("tlsSettings")
+                ?.optString("fingerprint")
+            if (fp != StrategyProjector.FIREFOX_FINGERPRINT) return false
+        }
 
         val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: return false
         if (rules.length() == 0) return false

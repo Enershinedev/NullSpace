@@ -3,6 +3,7 @@ package com.mirage.vpn.core.adaptive
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
+import org.json.JSONObject
 
 internal sealed class ProjectionResult {
     data class Accepted(
@@ -33,7 +34,45 @@ internal object StrategyProjector {
             StrategyId.BASE -> ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.BASE)
             StrategyId.TLS_RECORD_1 -> TlsFragmentProjection.applyTlsRecord(profile)
             StrategyId.TCP_WRITE_1 -> TlsFragmentProjection.applyTcpWrite(profile)
+            StrategyId.TLS_FP_FIREFOX -> applyFirefoxFingerprint(profile)
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
     }
+
+    private fun applyFirefoxFingerprint(profile: VpnProfile): ProjectionResult {
+        val originalRoot = runCatching { JSONObject(profile.configJson) }.getOrNull()
+            ?: return ProjectionResult.Rejected("invalid_json")
+        if (!TlsFragmentProjection.isRawTlsEligible(profile, originalRoot) ||
+            !ProfileCapabilities.isEligibleForFirefoxFingerprint(originalRoot)
+        ) {
+            return ProjectionResult.Rejected("profile_ineligible_for_tls_fp_firefox")
+        }
+
+        val updatedRoot = JSONObject(profile.configJson)
+        val tls = updatedRoot.getJSONArray("outbounds")
+            .getJSONObject(0)
+            .getJSONObject("streamSettings")
+            .getJSONObject("tlsSettings")
+        tls.put("fingerprint", FIREFOX_FINGERPRINT)
+
+        val stripped = JSONObject(updatedRoot.toString())
+        val strippedTls = stripped.optJSONArray("outbounds")
+            ?.optJSONObject(0)
+            ?.optJSONObject("streamSettings")
+            ?.optJSONObject("tlsSettings")
+            ?: return ProjectionResult.Rejected("structural_diff_mismatch")
+        if (strippedTls.optString("fingerprint") != FIREFOX_FINGERPRINT) {
+            return ProjectionResult.Rejected("structural_diff_mismatch")
+        }
+        strippedTls.remove("fingerprint")
+        if (!ProfileCapabilities.jsonStructurallyEquals(originalRoot, stripped)) {
+            return ProjectionResult.Rejected("structural_diff_mismatch")
+        }
+        return ProjectionResult.Accepted(
+            profile = profile.copy(configJson = updatedRoot.toString()),
+            strategyId = StrategyId.TLS_FP_FIREFOX,
+        )
+    }
+
+    internal const val FIREFOX_FINGERPRINT = "firefox"
 }

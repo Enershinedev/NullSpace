@@ -127,3 +127,4 @@
   - `E1` (`TLS_RECORD_1`): `core/adaptive/TlsFragmentProjection.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveTlsRecordTest` (`LocalTlsStand`).
   - `E1R` (REALITY + Vision): только лабораторный `AdaptiveRealityTest` (рабочая матрица сохраняет `BASE` до стендового подтверждения `E1` и собственного REALITY-стенда).
   - `E2` (`TCP_WRITE_1`): `TlsFragmentProjection.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveTcpWriteTest`.
+  - `E3` (`TLS_FP_FIREFOX`): `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveFingerprintTest`.

@@ -39,16 +39,23 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugTcpWriteEnabled: Boolean = false
 
+    @Volatile
+    private var debugTlsFpFirefoxEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
     val isTcpWriteEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTcpWriteEnabled
 
+    val isTlsFpFirefoxEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugTlsFpFirefoxEnabled
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
             if (isTcpWriteEnabled) add(StrategyId.TCP_WRITE_1)
+            if (isTlsFpFirefoxEnabled) add(StrategyId.TLS_FP_FIREFOX)
         }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
@@ -105,6 +112,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setTcpWriteForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugTcpWriteEnabled = enabled
+        }
+    }
+
+    fun setTlsFpFirefoxForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugTlsFpFirefoxEnabled = enabled
         }
     }
 }
