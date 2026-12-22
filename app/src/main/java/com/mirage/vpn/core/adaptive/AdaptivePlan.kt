@@ -1,0 +1,132 @@
+package com.mirage.vpn.core.adaptive
+
+import com.mirage.vpn.core.CoreValidationResult
+import com.mirage.vpn.core.ProfileConfigException
+import com.mirage.vpn.core.planEngine
+import com.mirage.vpn.data.AdaptiveHmac
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.CandidateKey
+import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.OuterTransport
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.SubscriptionGroup
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.parser.XrayConfigSanitizer
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal sealed class AdaptivePlanResult {
+    data class Ready(
+        val engineKind: EngineKind,
+        val config: String,
+        val primaryOutboundTag: String?,
+        val candidateKey: CandidateKey,
+        val outerTransport: OuterTransport,
+        val fallbackReason: String? = null,
+    ) : AdaptivePlanResult()
+
+    data class Rejected(val reason: String) : AdaptivePlanResult()
+}
+
+internal object AdaptivePlan {
+    private val expectedControlDomains = listOf("full:www.gstatic.com", "full:cp.cloudflare.com")
+
+    suspend fun build(
+        profile: VpnProfile,
+        settings: AppSettings,
+        auth: SocksCredentials?,
+        strategy: StrategyId = StrategyId.BASE,
+        group: SubscriptionGroup? = null,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        isolateControlTargets: Boolean = true,
+        validate: suspend (String) -> CoreValidationResult,
+    ): AdaptivePlanResult {
+        val inspection = ProfileCapabilities.inspect(profile, settings, group, nowEpochSec)
+        if (!inspection.eligible) {
+            return AdaptivePlanResult.Rejected(inspection.rejectionReason ?: "profile_ineligible")
+        }
+        if (strategy !in inspection.allowedStrategies) {
+            return AdaptivePlanResult.Rejected("strategy_disallowed:${strategy.name}")
+        }
+        val projection = when (val res = StrategyProjector.project(profile, strategy)) {
+            is ProjectionResult.Accepted -> res
+            is ProjectionResult.Rejected -> return AdaptivePlanResult.Rejected(res.reason)
+        }
+
+        val plan = try {
+            planEngine(
+                profile = projection.profile,
+                settings = settings,
+                auth = auth,
+                isolateControlTargets = isolateControlTargets,
+                validate = validate,
+            )
+        } catch (e: ProfileConfigException) {
+            return AdaptivePlanResult.Rejected("config_error")
+        }
+
+        val actualEngine = when {
+            plan.nativeHy2 -> EngineKind.NATIVE_HY2
+            profile.protocol == ProfileProtocol.HYSTERIA2 -> EngineKind.XRAY_HY2
+            else -> EngineKind.XRAY
+        }
+
+        var primaryTag: String? = null
+        if (!plan.nativeHy2) {
+            primaryTag = runCatching { XrayConfigSanitizer.findPrimaryOutboundTag(plan.config) }.getOrNull()
+                ?: return AdaptivePlanResult.Rejected("missing_primary_outbound")
+            if (!verifyXrayPostConditions(plan.config, primaryTag, isolateControlTargets)) {
+                return AdaptivePlanResult.Rejected("xray_post_condition_failed")
+            }
+        }
+
+        val key = CandidateKey(
+            fingerprint = AdaptiveHmac.profileFingerprint(profile),
+            strategyId = strategy,
+            engineKind = actualEngine,
+        )
+        return AdaptivePlanResult.Ready(
+            engineKind = actualEngine,
+            config = plan.config,
+            primaryOutboundTag = primaryTag,
+            candidateKey = key,
+            outerTransport = inspection.outerTransport,
+            fallbackReason = plan.fallbackReason,
+        )
+    }
+
+    private fun verifyXrayPostConditions(
+        sanitizedConfig: String,
+        primaryTag: String,
+        isolateControlTargets: Boolean,
+    ): Boolean {
+        val root = runCatching { JSONObject(sanitizedConfig) }.getOrNull() ?: return false
+        val outbounds = root.optJSONArray("outbounds") ?: return false
+        if (outbounds.length() == 0) return false
+        if (outbounds.optJSONObject(0)?.optString("tag") != primaryTag) return false
+
+        val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: return false
+        if (rules.length() == 0) return false
+
+        if (isolateControlTargets) {
+            val first = rules.optJSONObject(0) ?: return false
+            if (first.optString("type") != "field") return false
+            if (first.optString("network") != "tcp") return false
+            if (first.optString("port") != "443") return false
+            if (first.optString("outboundTag") != primaryTag) return false
+            if (first.optJSONArray("inboundTag")?.toStringList() != listOf("socks-in")) return false
+            if (first.optJSONArray("domain")?.toStringList() != expectedControlDomains) return false
+        }
+
+        val dnsRuleIndex = if (isolateControlTargets) 1 else 0
+        val dnsRule = rules.optJSONObject(dnsRuleIndex) ?: return false
+        return dnsRule.optString("outboundTag") == "dns-out" &&
+            dnsRule.optInt("port", -1) == 53 &&
+            dnsRule.optJSONArray("inboundTag")?.toStringList() == listOf("socks-in")
+    }
+
+    private fun JSONArray.toStringList(): List<String> =
+        (0 until length()).map { optString(it) }
+}

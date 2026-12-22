@@ -1,0 +1,34 @@
+package com.mirage.vpn.core.adaptive
+
+import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.VpnProfile
+
+internal sealed class ProjectionResult {
+    data class Accepted(
+        val profile: VpnProfile,
+        val strategyId: StrategyId,
+    ) : ProjectionResult()
+
+    data class Rejected(val reason: String) : ProjectionResult()
+}
+
+/**
+ * Produces an immutable in-memory projection for a single allowed strategy.
+ * Never mutates the source profile or library storage.
+ */
+internal object StrategyProjector {
+    fun project(
+        profile: VpnProfile,
+        strategy: StrategyId,
+        ephemeralAddress: String? = null,
+    ): ProjectionResult {
+        if (strategy != StrategyId.BASE) {
+            return ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
+        }
+        if (ephemeralAddress != null) {
+            return ProjectionResult.Rejected("ephemeral_address_not_enabled")
+        }
+        // For BASE, pass the original immutable VpnProfile instance unchanged.
+        return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.BASE)
+    }
+}

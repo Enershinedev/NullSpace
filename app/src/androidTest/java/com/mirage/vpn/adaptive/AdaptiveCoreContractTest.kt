@@ -153,6 +153,18 @@ class AdaptiveCoreContractTest {
 
         val geckoRes = xray.validateConfig(xhGeckoConfig(auth))
         assertTrue("XH Gecko rejected: ${geckoRes.message}", geckoRes.ok)
+
+        val isolatedBase = XrayConfigSanitizer.sanitize(
+            SubscriptionParser.parse(
+                "vless://11111111-1111-1111-1111-111111111111@entry.example:443?encryption=none&security=tls&sni=entry.example&type=tcp#iso",
+            ).single().configJson,
+            auth.port,
+            AppSettings(bypassLan = true),
+            auth,
+            isolateControlTargets = true,
+        )
+        val isolatedRes = xray.validateConfig(isolatedBase)
+        assertTrue("Isolated BASE rejected: ${isolatedRes.message}", isolatedRes.ok)
     }
 
     @Test

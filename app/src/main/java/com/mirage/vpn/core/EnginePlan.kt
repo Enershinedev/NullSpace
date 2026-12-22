@@ -30,6 +30,20 @@ internal suspend fun planEngine(
     settings: AppSettings,
     auth: SocksCredentials?,
     validate: suspend (String) -> CoreValidationResult,
+): EnginePlan = planEngine(
+    profile = profile,
+    settings = settings,
+    auth = auth,
+    isolateControlTargets = false,
+    validate = validate,
+)
+
+internal suspend fun planEngine(
+    profile: VpnProfile,
+    settings: AppSettings,
+    auth: SocksCredentials?,
+    isolateControlTargets: Boolean,
+    validate: suspend (String) -> CoreValidationResult,
 ): EnginePlan {
     val hy2 = profile.protocol == ProfileProtocol.HYSTERIA2
     val raw = profile.configJson
@@ -42,7 +56,7 @@ internal suspend fun planEngine(
         return EnginePlan(raw, true, it.message ?: "Ошибка конвертации Hy2")
     } else raw
     val config = try {
-        XrayConfigSanitizer.sanitize(source, auth?.port, settings, auth)
+        XrayConfigSanitizer.sanitize(source, auth?.port, settings, auth, isolateControlTargets)
     } catch (e: org.json.JSONException) {
         throw ProfileConfigException(e.message, e)
     } catch (e: IllegalArgumentException) {

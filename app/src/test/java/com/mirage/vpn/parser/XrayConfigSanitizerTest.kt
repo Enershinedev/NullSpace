@@ -264,4 +264,34 @@ class XrayConfigSanitizerTest {
                 .has("allowInsecure"),
         )
     }
+
+    @Test
+    fun sanitize_controlTargetIsolationIsOptInAndPrecedesLanDirectRule() {
+        val raw = """{"outbounds":[{"tag":"my-proxy","protocol":"vless","settings":{}}]}"""
+        val settings = AppSettings(bypassLan = true, ipv6Enabled = false)
+
+        val normal = JSONObject(XrayConfigSanitizer.sanitize(raw, socksPort = 10808, settings = settings))
+        val normalRules = normal.getJSONObject("routing").getJSONArray("rules")
+        assertEquals(3, normalRules.length())
+        assertEquals("dns-out", normalRules.getJSONObject(0).getString("outboundTag"))
+
+        val isolated = JSONObject(
+            XrayConfigSanitizer.sanitize(
+                rawXrayJson = raw,
+                socksPort = 10808,
+                settings = settings,
+                isolateControlTargets = true,
+            ),
+        )
+        val isolatedRules = isolated.getJSONObject("routing").getJSONArray("rules")
+        assertEquals(4, isolatedRules.length())
+        val first = isolatedRules.getJSONObject(0)
+        assertEquals("my-proxy", first.getString("outboundTag"))
+        assertEquals("tcp", first.getString("network"))
+        assertEquals("443", first.getString("port"))
+        assertEquals("full:www.gstatic.com", first.getJSONArray("domain").getString(0))
+        assertEquals("full:cp.cloudflare.com", first.getJSONArray("domain").getString(1))
+        assertEquals("dns-out", isolatedRules.getJSONObject(1).getString("outboundTag"))
+        assertEquals("direct", isolatedRules.getJSONObject(3).getString("outboundTag"))
+    }
 }

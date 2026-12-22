@@ -46,6 +46,7 @@ object XrayConfigSanitizer {
         socksPort: Int?,
         settings: AppSettings,
         socksAuth: SocksCredentials? = null,
+        isolateControlTargets: Boolean = false,
     ): String {
         require(rawXrayJson.isNotBlank()) { "Пустой конфиг Xray" }
         val initialRoot = JSONObject(rawXrayJson)
@@ -163,6 +164,22 @@ object XrayConfigSanitizer {
         )
 
         val rules = JSONArray()
+        if (isolateControlTargets) {
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", JSONArray().put("socks-in"))
+                    .put("network", "tcp")
+                    .put("port", "443")
+                    .put(
+                        "domain",
+                        JSONArray()
+                            .put("full:www.gstatic.com")
+                            .put("full:cp.cloudflare.com"),
+                    )
+                    .put("outboundTag", primary.getString("tag")),
+            )
+        }
         rules.put(
             JSONObject()
                 .put("type", "field")

@@ -158,4 +158,19 @@ class Hy2PlanTest {
         assertTrue(nativePlan.nativeHy2)
         assertNull(nativePlan.fallbackReason)
     }
+
+    @Test fun planEngineControlTargetIsolationIsDisabledByDefaultAndEnabledExplicitly() = runBlocking {
+        val p = profile("entry.example:443?sni=entry.example&obfs=salamander&obfs-password=secretpass")
+        val settings = AppSettings(hy2ViaXray = true, bypassLan = true)
+        val auth = SocksCredentials.generate(14322)
+
+        val defaultPlan = planEngine(p, settings, auth) { CoreValidationResult(true, "ok") }
+        val defaultRules = JSONObject(defaultPlan.config).getJSONObject("routing").getJSONArray("rules")
+        assertEquals("dns-out", defaultRules.getJSONObject(0).getString("outboundTag"))
+
+        val isolatedPlan = planEngine(p, settings, auth, isolateControlTargets = true) { CoreValidationResult(true, "ok") }
+        val isolatedRules = JSONObject(isolatedPlan.config).getJSONObject("routing").getJSONArray("rules")
+        assertEquals("proxy", isolatedRules.getJSONObject(0).getString("outboundTag"))
+        assertEquals("full:www.gstatic.com", isolatedRules.getJSONObject(0).getJSONArray("domain").getString(0))
+    }
 }

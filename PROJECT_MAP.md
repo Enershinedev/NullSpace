@@ -104,3 +104,10 @@
 - `LogsScreen.kt` — журнал работы, фильтры и подготовка TXT. Системный выбор файла и запись находятся в `MainActivity.kt`.
 - `MainViewModel.kt` — состояние экранов и обработка действий пользователя.
 - `NullSpaceTheme.kt` — оформление приложения.
+
+## Адаптивная диагностика и подготовка планов (закрыто флагом)
+
+Пользовательский режим адаптивного восстановления выключен (`data/AdaptiveModels.kt`: `AdaptiveFeatures.enabled = false`).
+
+- `core/ActiveProbe.kt`, `core/LatencyTester.kt` (`probeRound`, `probeEndpointsRound`) и `vpn/adaptive/RoundEvidence.kt` сохраняют отдельные типизированные исходы обеих HTTPS-целей (стадия, вердикт, признак тайм-аута и отмены, монотонная длительность) без изменения правил существующего монитора и `VpnTiming`.
+- `core/adaptive/ProfileCapabilities.kt`, `core/adaptive/StrategyProjector.kt` и `core/adaptive/AdaptivePlan.kt` выполняют отбор совместимых профилей по повторному разбору `rawUri` и статическим диапазонам IANA IPv4/IPv6, неизменяемую проекцию `BASE` и опциональную изоляцию контрольных доменов в `parser/XrayConfigSanitizer.kt` (`isolateControlTargets = false` по умолчанию).
