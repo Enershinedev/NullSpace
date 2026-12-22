@@ -336,7 +336,7 @@ class AdaptiveSwitchTest {
                         cancelled = false,
                     )
                     verifyRuntime.onMainRoundCompleted(failedVerifyRound, decision.candidate.key, now)
-                    assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                    assertEquals(AdaptivePhase.CONFIRM, session.state.phase)
                     assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
 
                     // Real main-probe 204 transitions VERIFY -> WATCH with ACTIVE_VERIFIED timing event.

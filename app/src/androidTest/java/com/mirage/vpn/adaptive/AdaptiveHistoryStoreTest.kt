@@ -127,7 +127,11 @@ class AdaptiveHistoryStoreTest {
             IsolatedStorageFixture.SyntheticLibrarySeed(
                 profiles = listOf(a, b, c),
                 selectedProfileId = a.id,
-                settings = AppSettings(selectedProfileId = a.id),
+                settings = AppSettings(
+                    selectedProfileId = a.id,
+                    adaptiveRecovery = true,
+                    autoFailoverEnabled = true,
+                ),
                 payload = Triple(a, b, c),
             )
         }

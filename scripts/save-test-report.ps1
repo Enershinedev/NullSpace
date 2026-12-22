@@ -40,19 +40,25 @@ if ($Executed -and $XmlDir -and (Test-Path $XmlDir)) {
     $xmlFiles = Get-ChildItem -Path $XmlDir -Filter "TEST-*.xml" -File -ErrorAction SilentlyContinue
     foreach ($file in $xmlFiles) {
         [xml]$doc = Get-Content -Path $file.FullName -Raw
-        $ts = $doc.testsuite
-        if ($null -eq $ts) { continue }
-        $suites++
-        $tests += [int]$ts.tests
-        $failures += [int]$ts.failures
-        $errors += [int]$ts.errors
-        $skipped += [int]$ts.skipped
-        foreach ($tc in $ts.testcase) {
-            if ($null -ne $tc.failure -or $null -ne $tc.error) {
-                $failedCases += "$($tc.classname)#$($tc.name)"
-            }
-            if ($null -ne $tc.skipped) {
-                $skippedCases += "$($tc.classname)#$($tc.name)"
+        $suiteNodes = @()
+        if ($null -ne $doc.testsuites -and $null -ne $doc.testsuites.testsuite) {
+            $suiteNodes = @($doc.testsuites.testsuite)
+        } elseif ($null -ne $doc.testsuite) {
+            $suiteNodes = @($doc.testsuite)
+        }
+        foreach ($ts in $suiteNodes) {
+            $suites++
+            $tests += [int]$ts.tests
+            $failures += [int]$ts.failures
+            $errors += [int]$ts.errors
+            $skipped += [int]$ts.skipped
+            foreach ($tc in $ts.testcase) {
+                if ($null -ne $tc.failure -or $null -ne $tc.error) {
+                    $failedCases += "$($tc.classname)#$($tc.name)"
+                }
+                if ($null -ne $tc.skipped) {
+                    $skippedCases += "$($tc.classname)#$($tc.name)"
+                }
             }
         }
     }
