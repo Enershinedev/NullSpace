@@ -189,7 +189,7 @@ internal object ProfileCapabilities {
         return when (profile.protocol) {
             ProfileProtocol.HYSTERIA2 -> inspectHysteria2(profile, settings)
             ProfileProtocol.SHADOWSOCKS -> inspectShadowsocks(profile)
-            ProfileProtocol.VLESS, ProfileProtocol.VMESS, ProfileProtocol.TROJAN -> inspectXrayProxy(profile)
+            ProfileProtocol.VLESS, ProfileProtocol.VMESS, ProfileProtocol.TROJAN -> inspectXrayProxy(profile, settings)
             ProfileProtocol.XRAY_JSON -> ProfileInspection.rejected("xray_json_disallowed")
         }
     }
@@ -258,11 +258,20 @@ internal object ProfileCapabilities {
             EngineKind.XRAY_HY2
         }
         val auth = copy.optString("auth")
+        val strategies = buildSet {
+            add(StrategyId.BASE)
+            if (AdaptiveRuntimeFeatures.allowEndpointDns &&
+                EndpointProjection.isNativeHy2EligibleForDns(profile, settings, copy)
+            ) {
+                add(StrategyId.DNS_V4)
+                if (settings.ipv6Enabled) add(StrategyId.DNS_V6)
+            }
+        }
         return ProfileInspection(
             eligible = true,
             outerTransport = OuterTransport.QUIC_UDP,
             preferredEngine = preferredEngine,
-            allowedStrategies = setOf(StrategyId.BASE),
+            allowedStrategies = strategies,
             endpointKey = AdaptiveHmac.macHex("ep", endpoint.host.lowercase(), endpoint.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", "hy2", auth),
         )
@@ -309,7 +318,7 @@ internal object ProfileCapabilities {
         )
     }
 
-    private fun inspectXrayProxy(profile: VpnProfile): ProfileInspection {
+    private fun inspectXrayProxy(profile: VpnProfile, settings: AppSettings): ProfileInspection {
         val root = runCatching { JSONObject(profile.configJson) }.getOrNull()
             ?: return ProfileInspection.rejected("invalid_json")
         if (hasForbiddenRootKeys(root)) return ProfileInspection.rejected("forbidden_root_fields")
@@ -379,6 +388,10 @@ internal object ProfileCapabilities {
             }
             if (rawTlsEligible && AdaptiveRuntimeFeatures.isTlsFpFirefoxEnabled && isEligibleForFirefoxFingerprint(root)) {
                 add(StrategyId.TLS_FP_FIREFOX)
+            }
+            if (AdaptiveRuntimeFeatures.allowEndpointDns && EndpointProjection.isRawTlsEligibleForDns(profile, root)) {
+                add(StrategyId.DNS_V4)
+                if (settings.ipv6Enabled) add(StrategyId.DNS_V6)
             }
         }
         return ProfileInspection(

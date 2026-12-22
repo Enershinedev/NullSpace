@@ -41,6 +41,7 @@ internal object AdaptivePlan {
         group: SubscriptionGroup? = null,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
         isolateControlTargets: Boolean = true,
+        ephemeralAddress: String? = null,
         validate: suspend (String) -> CoreValidationResult,
     ): AdaptivePlanResult {
         val inspection = ProfileCapabilities.inspect(profile, settings, group, nowEpochSec)
@@ -50,7 +51,7 @@ internal object AdaptivePlan {
         if (strategy !in inspection.allowedStrategies) {
             return AdaptivePlanResult.Rejected("strategy_disallowed:${strategy.name}")
         }
-        val projection = when (val res = StrategyProjector.project(profile, strategy)) {
+        val projection = when (val res = StrategyProjector.project(profile, strategy, ephemeralAddress, settings)) {
             is ProjectionResult.Accepted -> res
             is ProjectionResult.Rejected -> return AdaptivePlanResult.Rejected(res.reason)
         }
@@ -86,6 +87,7 @@ internal object AdaptivePlan {
             fingerprint = AdaptiveHmac.profileFingerprint(profile),
             strategyId = strategy,
             engineKind = actualEngine,
+            ephemeralAddressKey = ephemeralAddress?.let { AdaptiveHmac.macHex("eph", it) },
         )
         return AdaptivePlanResult.Ready(
             engineKind = actualEngine,

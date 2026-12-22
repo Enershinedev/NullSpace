@@ -42,6 +42,14 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugTlsFpFirefoxEnabled: Boolean = false
 
+    /**
+     * E4: explicit local DEBUG switch for resolving VPN entry domain via Android system DnsResolver.
+     * Disabled by default because querying the system resolver discloses the VPN entry hostname to
+     * the underlying network DNS resolver (spec 13, E4).
+     */
+    @Volatile
+    private var debugAllowEndpointDns: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -51,11 +59,18 @@ internal object AdaptiveRuntimeFeatures {
     val isTlsFpFirefoxEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsFpFirefoxEnabled
 
+    val allowEndpointDns: Boolean
+        get() = BuildConfig.DEBUG && debugAllowEndpointDns
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
             if (isTcpWriteEnabled) add(StrategyId.TCP_WRITE_1)
             if (isTlsFpFirefoxEnabled) add(StrategyId.TLS_FP_FIREFOX)
+            if (allowEndpointDns) {
+                add(StrategyId.DNS_V4)
+                add(StrategyId.DNS_V6)
+            }
         }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
@@ -118,6 +133,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setTlsFpFirefoxForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugTlsFpFirefoxEnabled = enabled
+        }
+    }
+
+    fun setAllowEndpointDnsForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugAllowEndpointDns = enabled
         }
     }
 }

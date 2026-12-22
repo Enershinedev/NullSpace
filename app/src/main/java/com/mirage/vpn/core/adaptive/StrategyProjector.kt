@@ -1,5 +1,6 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
@@ -23,11 +24,13 @@ internal object StrategyProjector {
         profile: VpnProfile,
         strategy: StrategyId,
         ephemeralAddress: String? = null,
+        settings: AppSettings = AppSettings(),
     ): ProjectionResult {
         if (!AdaptiveRuntimeFeatures.isStrategyEnabled(strategy)) {
             return ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
-        if (ephemeralAddress != null) {
+        val isEphemeralStrategy = strategy == StrategyId.DNS_V4 || strategy == StrategyId.DNS_V6
+        if (!isEphemeralStrategy && ephemeralAddress != null) {
             return ProjectionResult.Rejected("ephemeral_address_not_enabled")
         }
         return when (strategy) {
@@ -35,6 +38,13 @@ internal object StrategyProjector {
             StrategyId.TLS_RECORD_1 -> TlsFragmentProjection.applyTlsRecord(profile)
             StrategyId.TCP_WRITE_1 -> TlsFragmentProjection.applyTcpWrite(profile)
             StrategyId.TLS_FP_FIREFOX -> applyFirefoxFingerprint(profile)
+            StrategyId.DNS_V4, StrategyId.DNS_V6 -> {
+                if (ephemeralAddress.isNullOrBlank()) {
+                    ProjectionResult.Rejected("missing_ephemeral_address")
+                } else {
+                    EndpointProjection.applyEphemeralAddress(profile, strategy, ephemeralAddress, settings)
+                }
+            }
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
     }

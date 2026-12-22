@@ -128,3 +128,4 @@
   - `E1R` (REALITY + Vision): только лабораторный `AdaptiveRealityTest` (рабочая матрица сохраняет `BASE` до стендового подтверждения `E1` и собственного REALITY-стенда).
   - `E2` (`TCP_WRITE_1`): `TlsFragmentProjection.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveTcpWriteTest`.
   - `E3` (`TLS_FP_FIREFOX`): `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveFingerprintTest`.
+  - `E4` (`DNS_V4`/`DNS_V6`): `core/adaptive/EndpointProjection.kt`, `vpn/adaptive/EndpointResolver.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveAddressTest` (флаг `allowEndpointDns = false` по умолчанию).
