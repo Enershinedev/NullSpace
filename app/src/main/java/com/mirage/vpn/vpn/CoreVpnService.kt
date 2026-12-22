@@ -2484,7 +2484,12 @@ class CoreVpnService : VpnService() {
                     expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
                 )
                 val done = ensureAdaptiveProbePool().runSingleXrayProbe(request)
-                TrialExecutionResult(done.outcome, done.finishedElapsedMs)
+                TrialExecutionResult(
+                    outcome = done.outcome,
+                    finishedElapsedMs = done.finishedElapsedMs,
+                    slotAcquired = done.slotAcquired,
+                    startedElapsedMs = done.startedElapsedMs,
+                )
             }
         },
         onPublish = { status ->

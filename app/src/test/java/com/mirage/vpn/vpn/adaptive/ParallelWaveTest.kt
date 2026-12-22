@@ -351,7 +351,15 @@ class ParallelWaveTest {
         val transition = controller.reduce(initial, AdaptiveEvent.TimerWake, now)
         val launches = transition.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
         assertEquals(1, launches.size)
-        assertEquals(SearchLedger.MAX_PROBES_2M, transition.state.ledger.probeStarts.size)
+        assertEquals(0, transition.state.ledger.remainingProbeBudget(now, screenOffOrPowerSave = false))
+        assertEquals(SearchLedger.MAX_PROBES_2M - 1, transition.state.ledger.probeStarts.size)
+        val afterAcquire = controller.reduce(
+            transition.state,
+            AdaptiveEvent.TrialSlotAcquired(launches[0].requestId, now + 50L),
+            now + 50L,
+        )
+        assertEquals(SearchLedger.MAX_PROBES_2M, afterAcquire.state.ledger.probeStarts.size)
+        assertTrue(afterAcquire.state.ledger.reservedLaunches.isEmpty())
     }
 
     @Test

@@ -24,6 +24,7 @@ internal data class ActiveTrial(
     val requestId: Long,
     val candidate: PlannedCandidate,
     val cancelling: Boolean = false,
+    val launchCommitted: Boolean = false,
 )
 
 internal data class AdaptiveState(
@@ -117,10 +118,19 @@ internal sealed class AdaptiveEvent {
         val evidence: RoundEvidence,
     ) : AdaptiveEvent()
 
+    data class TrialSlotAcquired(
+        val requestId: Long,
+        val startedElapsedMs: Long,
+    ) : AdaptiveEvent()
+
     data class TrialCompleted(
         val requestId: Long,
         val outcome: AdaptiveOutcome,
         val finishedElapsedMs: Long,
+        val slotAcquired: Boolean = (outcome != AdaptiveOutcome.BUSY &&
+            outcome != AdaptiveOutcome.STALE &&
+            outcome != AdaptiveOutcome.CANCELLED),
+        val startedElapsedMs: Long? = null,
     ) : AdaptiveEvent()
 
     data class AllTrialsCleaned(val waveIndex: Int? = null) : AdaptiveEvent()
@@ -183,6 +193,19 @@ internal class AdaptiveController(
     private val dryRunSwitch: Boolean = false,
 ) {
     fun reduce(
+        state: AdaptiveState,
+        event: AdaptiveEvent,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val raw = reduceInternal(state, event, nowElapsedMs)
+        return if (raw.state.inFlight.isEmpty() && raw.state.ledger.reservedLaunches.isNotEmpty()) {
+            raw.copy(state = raw.state.copy(ledger = raw.state.ledger.clearProbeReservations()))
+        } else {
+            raw
+        }
+    }
+
+    private fun reduceInternal(
         state: AdaptiveState,
         event: AdaptiveEvent,
         nowElapsedMs: Long,
@@ -287,6 +310,7 @@ internal class AdaptiveController(
             is AdaptiveEvent.RepairFinished -> handleRepairFinished(state, event, nowElapsedMs)
             is AdaptiveEvent.MainRoundCompleted -> handleMainRound(state, event, nowElapsedMs)
             is AdaptiveEvent.ControlProbeCompleted -> handleControlProbe(state, event, nowElapsedMs)
+            is AdaptiveEvent.TrialSlotAcquired -> handleTrialSlotAcquired(state, event)
             is AdaptiveEvent.TrialCompleted -> handleTrialCompleted(state, event, nowElapsedMs)
             is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, event, nowElapsedMs)
             is AdaptiveEvent.CleanupFailed -> handleCleanupFailed(state, event)
@@ -703,6 +727,27 @@ internal class AdaptiveController(
         return checkWinnerOrWaveCompletion(updated, nowElapsedMs, emptyList())
     }
 
+    private fun handleTrialSlotAcquired(
+        state: AdaptiveState,
+        event: AdaptiveEvent.TrialSlotAcquired,
+    ): AdaptiveTransition {
+        val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
+        if (trial.launchCommitted) return AdaptiveTransition(state, emptyList())
+        val updatedLedger = state.ledger.commitProbeLaunch(
+            requestId = event.requestId,
+            key = trial.candidate.key,
+            startedElapsedMs = event.startedElapsedMs,
+        )
+        val updatedTrial = trial.copy(launchCommitted = true)
+        return AdaptiveTransition(
+            state.copy(
+                inFlight = state.inFlight + (event.requestId to updatedTrial),
+                ledger = updatedLedger,
+            ),
+            emptyList(),
+        )
+    }
+
     private fun handleTrialCompleted(
         state: AdaptiveState,
         event: AdaptiveEvent.TrialCompleted,
@@ -711,7 +756,18 @@ internal class AdaptiveController(
         val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
         val remainingInFlight = state.inFlight - event.requestId
         val cancelledByWinner = trial.cancelling && state.pendingWinner != null
-        val updatedLedger = state.ledger.recordOutcome(
+        val ledgerAfterLaunch = if (trial.launchCommitted) {
+            state.ledger
+        } else if (event.slotAcquired) {
+            state.ledger.commitProbeLaunch(
+                requestId = event.requestId,
+                key = trial.candidate.key,
+                startedElapsedMs = event.startedElapsedMs ?: nowElapsedMs,
+            )
+        } else {
+            state.ledger.releaseProbeReservation(event.requestId)
+        }
+        val updatedLedger = ledgerAfterLaunch.recordOutcome(
             key = trial.candidate.key,
             outcome = event.outcome,
             nowElapsedMs = nowElapsedMs,
@@ -1156,12 +1212,25 @@ internal class AdaptiveController(
         }
 
         val remainingBudget = workingLedger.remainingProbeBudget(nowElapsedMs, state.screenOffOrPowerSave)
-        val boundedCandidates = wave.candidates.take(remainingBudget.coerceAtLeast(1))
+        if (remainingBudget <= 0) {
+            val wakeAt = maxOf(probeDue, switchDue, workingLedger.nextWaveAtElapsedMs)
+            val next = state.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = AdaptiveReason.BUDGET,
+                nextRetryAtElapsedMs = wakeAt,
+                ledger = workingLedger,
+            )
+            return AdaptiveTransition(
+                next,
+                prefixEffects + listOf(AdaptiveEffect.WakeAt(wakeAt), publishEffect(next)),
+            )
+        }
+        val boundedCandidates = wave.candidates.take(remainingBudget)
         val inFlight = LinkedHashMap<Long, ActiveTrial>()
         var attempts = state.attemptCount
         boundedCandidates.forEachIndexed { idx, candidate ->
             val trialReqId = reqId++
-            workingLedger = workingLedger.recordProbeLaunch(candidate.key, nowElapsedMs)
+            workingLedger = workingLedger.reserveProbeLaunch(trialReqId, candidate.key)
             inFlight[trialReqId] = ActiveTrial(trialReqId, candidate)
             attempts++
             val staggerMs = if (idx == 0) 0L else SECOND_SLOT_STAGGER_MS

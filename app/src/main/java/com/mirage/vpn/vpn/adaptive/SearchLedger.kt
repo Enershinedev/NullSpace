@@ -21,6 +21,7 @@ internal data class SearchLedger(
     val attemptedThisPass: Set<CandidateKey> = emptySet(),
     val penalties: Map<CandidateKey, KeyPenalty> = emptyMap(),
     val probeStarts: List<Long> = emptyList(),
+    val reservedLaunches: Map<Long, CandidateKey> = emptyMap(),
     val switchTimes: List<Long> = emptyList(),
     val consecutiveEmptyWaves: Int = 0,
     val nextWaveAtElapsedMs: Long = 0L,
@@ -88,21 +89,39 @@ internal data class SearchLedger(
             val recent15m = pruned.count { nowElapsedMs - it < PROBE_WINDOW_SCREEN_OFF_MS }
             remaining = minOf(remaining, (MAX_PROBES_SCREEN_OFF_15M - recent15m).coerceAtLeast(0))
         }
-        return remaining
+        return (remaining - reservedLaunches.size).coerceAtLeast(0)
     }
 
     fun canLaunchProbe(nowElapsedMs: Long, screenOffOrPowerSave: Boolean): Boolean =
-        nextProbeAllowedAt(nowElapsedMs, screenOffOrPowerSave) <= nowElapsedMs &&
-            nextSwitchAllowedAt(nowElapsedMs) <= nowElapsedMs
+        remainingProbeBudget(nowElapsedMs, screenOffOrPowerSave) > 0
 
     fun canSwitch(nowElapsedMs: Long): Boolean =
         nextSwitchAllowedAt(nowElapsedMs) <= nowElapsedMs
+
+    fun reserveProbeLaunch(requestId: Long, key: CandidateKey): SearchLedger = copy(
+        reservedLaunches = reservedLaunches + (requestId to key),
+    )
+
+    fun commitProbeLaunch(requestId: Long, key: CandidateKey, startedElapsedMs: Long): SearchLedger {
+        val pruned = probeStarts.filter { startedElapsedMs - it < PROBE_WINDOW_LONG_MS }
+        return copy(
+            attemptedThisPass = attemptedThisPass + key,
+            probeStarts = (pruned + startedElapsedMs).sorted(),
+            reservedLaunches = reservedLaunches - requestId,
+        )
+    }
+
+    fun releaseProbeReservation(requestId: Long): SearchLedger =
+        if (requestId !in reservedLaunches) this else copy(reservedLaunches = reservedLaunches - requestId)
+
+    fun clearProbeReservations(): SearchLedger =
+        if (reservedLaunches.isEmpty()) this else copy(reservedLaunches = emptyMap())
 
     fun recordProbeLaunch(key: CandidateKey, nowElapsedMs: Long): SearchLedger {
         val pruned = probeStarts.filter { nowElapsedMs - it < PROBE_WINDOW_LONG_MS }
         return copy(
             attemptedThisPass = attemptedThisPass + key,
-            probeStarts = pruned + nowElapsedMs,
+            probeStarts = (pruned + nowElapsedMs).sorted(),
         )
     }
 

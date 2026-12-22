@@ -41,6 +41,10 @@ internal data class AdaptiveEnvironmentSnapshot(
 internal data class TrialExecutionResult(
     val outcome: AdaptiveOutcome,
     val finishedElapsedMs: Long,
+    val slotAcquired: Boolean = (outcome != AdaptiveOutcome.BUSY &&
+        outcome != AdaptiveOutcome.STALE &&
+        outcome != AdaptiveOutcome.CANCELLED),
+    val startedElapsedMs: Long? = null,
 )
 
 /**
@@ -71,7 +75,7 @@ internal class AdaptiveRuntime(
     private val probeCleanupState: () -> ProbeCleanupState = { ProbeCleanupState.CLEAN },
     private val nowElapsedMs: () -> Long,
     private val nowEpochSec: () -> Long = { System.currentTimeMillis() / 1000L },
-    private val jitter: () -> Double = { 0.0 },
+    private val jitter: () -> Double = { java.util.concurrent.ThreadLocalRandom.current().nextDouble() },
     private val dryRunSwitch: Boolean = true,
 ) {
     private data class QueuedAdaptiveEvent(
@@ -541,29 +545,35 @@ internal class AdaptiveRuntime(
                 null
             }
             val result = if (lib == null) {
-                TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
+                TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
             } else {
                 val policy = session.policy
                 val effectiveSettings = policy?.toEffectiveSettings(lib.settings) ?: lib.settings
                 val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
                 if (profile == null) {
-                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
-                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
-                    TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs())
+                    TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else {
+                    val trialDispatchMs = nowElapsedMs()
                     try {
                         val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                        if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
+                        val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
                             raw.copy(outcome = AdaptiveOutcome.REJECTED)
                         } else {
                             raw
                         }
+                        if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
+                            normalized.copy(startedElapsedMs = trialDispatchMs)
+                        } else {
+                            normalized
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Throwable) {
-                        TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
+                        TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = true, startedElapsedMs = trialDispatchMs)
                     }
                 }
             }
@@ -578,6 +588,8 @@ internal class AdaptiveRuntime(
                     requestId = requestId,
                     outcome = result.outcome,
                     finishedElapsedMs = result.finishedElapsedMs,
+                    slotAcquired = result.slotAcquired,
+                    startedElapsedMs = result.startedElapsedMs,
                 ),
             )
         }

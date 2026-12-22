@@ -245,6 +245,8 @@ internal data class ProbeDoneResponse(
     val actualEngine: EngineKind?,
     val elapsedBucket: Int,
     val finishedElapsedMs: Long,
+    val slotAcquired: Boolean = true,
+    val startedElapsedMs: Long? = null,
 ) {
     override fun toString(): String =
         "ProbeDoneResponse(v=$protocolVersion, req=$requestId, outcome=$outcome, " +

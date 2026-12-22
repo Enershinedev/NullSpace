@@ -574,11 +574,17 @@ internal class CandidateProbePool(
                 actualEngine = null,
                 elapsedBucket = 0,
                 finishedElapsedMs = nowElapsedMs(),
+                slotAcquired = false,
+                startedElapsedMs = null,
             )
         }
         val slot = acquired as SlotAcquireResult.Acquired
+        val startedAtMs = nowElapsedMs()
         return try {
-            xrayBackends[slot.slotIndex].executeXray(request)
+            xrayBackends[slot.slotIndex].executeXray(request).copy(
+                slotAcquired = true,
+                startedElapsedMs = startedAtMs,
+            )
         } finally {
             releaseXraySlot(slot.slotIndex, slot.token)
         }
@@ -601,6 +607,8 @@ internal class CandidateProbePool(
                 actualEngine = EngineKind.NATIVE_HY2,
                 elapsedBucket = 0,
                 finishedElapsedMs = nowElapsedMs(),
+                slotAcquired = false,
+                startedElapsedMs = null,
             )
         }
         val probe = nativeProbe ?: return ProbeDoneResponse(
@@ -609,6 +617,8 @@ internal class CandidateProbePool(
             actualEngine = EngineKind.NATIVE_HY2,
             elapsedBucket = 0,
             finishedElapsedMs = nowElapsedMs(),
+            slotAcquired = false,
+            startedElapsedMs = null,
         )
         val acquired = tryAcquireNativeSlot(requireLease)
         if (acquired is NativeAcquireResult.Failed) {
@@ -618,9 +628,12 @@ internal class CandidateProbePool(
                 actualEngine = EngineKind.NATIVE_HY2,
                 elapsedBucket = 0,
                 finishedElapsedMs = nowElapsedMs(),
+                slotAcquired = false,
+                startedElapsedMs = null,
             )
         }
         val token = (acquired as NativeAcquireResult.Acquired).token
+        val startedAtMs = nowElapsedMs()
         return try {
             val remainingMs = (expiresElapsedMs - nowElapsedMs())
                 .coerceAtMost(ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS)
@@ -644,6 +657,8 @@ internal class CandidateProbePool(
                 actualEngine = EngineKind.NATIVE_HY2,
                 elapsedBucket = ProbeProtocol.elapsedBucketOf(typed.elapsedMs),
                 finishedElapsedMs = typed.finishedElapsedMs,
+                slotAcquired = true,
+                startedElapsedMs = startedAtMs,
             )
         } finally {
             releaseNativeSlot(token)
