@@ -544,6 +544,13 @@ class MainActivity : ComponentActivity() {
                                     )
                                 },
                                 settings = settings,
+                                dnsDraft = viewModel.dnsDraft,
+                                onDnsDraftChange = viewModel::onDnsDraftChanged,
+                                onDnsPresetSelected = viewModel::onDnsPresetSelected,
+                                onDnsResetToDefault = viewModel::onDnsResetToDefault,
+                                onDnsDebounce = viewModel::onDnsDebounceElapsed,
+                                onDnsDone = viewModel::onDnsDone,
+                                onDnsLeaveScreen = viewModel::onDnsLeaveScreen,
                                 failoverChecking = vpnState.state == VpnConnectionState.RUNNING &&
                                     vpnState.socksPort > 0 && vpnState.failoverActive,
                                 adaptiveActive = vpnState.state == VpnConnectionState.RUNNING && vpnState.adaptiveActive,

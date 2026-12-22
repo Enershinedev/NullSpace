@@ -1,5 +1,6 @@
 package com.mirage.vpn.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -124,6 +125,13 @@ fun SettingsScreen(
     onAppearance: (Int, Boolean) -> Unit,
     onLogs: () -> Unit,
     settings: AppSettings,
+    dnsDraft: String = settings.dnsServer,
+    onDnsDraftChange: (String) -> Unit = {},
+    onDnsPresetSelected: (String) -> Unit = {},
+    onDnsResetToDefault: () -> Unit = {},
+    onDnsDebounce: () -> Unit = {},
+    onDnsDone: () -> Unit = {},
+    onDnsLeaveScreen: (Boolean) -> Unit = {},
     failoverChecking: Boolean = false,
     adaptiveActive: Boolean = false,
     needsReconnect: Boolean = false,
@@ -397,30 +405,19 @@ fun SettingsScreen(
 
         SettingsSection("Сеть и DNS", "DNS, локальная сеть, IPv6 и MTU", R.drawable.ic_servers) {
             val focusManager = LocalFocusManager.current
-            var dnsDraft by remember(settings.dnsServer) { mutableStateOf(settings.dnsServer) }
+            val activity = context as? Activity
             val dnsValid = NetworkValidators.isValidDnsList(dnsDraft)
-            val latestDraft by rememberUpdatedState(dnsDraft)
-            val latestSettings by rememberUpdatedState(settings)
-            val latestOnUpdate by rememberUpdatedState(onUpdateSettings)
-            fun commitDns(raw: String) {
-                if (raw != latestSettings.dnsServer) {
-                    latestOnUpdate(
-                        latestSettings.copy(
-                            dnsServer = raw,
-                            dnsCustomSet = raw.trim() != NetworkValidators.DEFAULT_DNS_STRING,
-                        ),
-                    )
-                }
-            }
+            val latestOnDebounce by rememberUpdatedState(onDnsDebounce)
+            val latestOnLeave by rememberUpdatedState(onDnsLeaveScreen)
             LaunchedEffect(dnsDraft) {
                 if (dnsDraft != settings.dnsServer) {
-                    delay(450L)
-                    commitDns(dnsDraft)
+                    delay(DnsDraftController.DEBOUNCE_MS)
+                    latestOnDebounce()
                 }
             }
             DisposableEffect(Unit) {
                 onDispose {
-                    commitDns(latestDraft)
+                    latestOnLeave(activity?.isChangingConfigurations == true)
                 }
             }
             ReconnectHint()
@@ -434,18 +431,10 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (dnsDraft != NetworkValidators.DEFAULT_DNS_STRING) {
-                    TextButton(
-                        onClick = {
-                            dnsDraft = NetworkValidators.DEFAULT_DNS_STRING
-                            onUpdateSettings(
-                                settings.copy(
-                                    dnsServer = NetworkValidators.DEFAULT_DNS_STRING,
-                                    dnsCustomSet = false,
-                                ),
-                            )
-                        },
-                    ) {
+                if (dnsDraft != NetworkValidators.DEFAULT_DNS_STRING ||
+                    settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING
+                ) {
+                    TextButton(onClick = onDnsResetToDefault) {
                         Text("Сбросить", maxLines = 1)
                     }
                 }
@@ -464,30 +453,20 @@ fun SettingsScreen(
                 dnsPresets.forEach { preset ->
                     FilterChip(
                         selected = dnsDraft.trim() == preset.value,
-                        onClick = {
-                            dnsDraft = preset.value
-                            onUpdateSettings(
-                                settings.copy(
-                                    dnsServer = preset.value,
-                                    dnsCustomSet = preset.value != NetworkValidators.DEFAULT_DNS_STRING,
-                                ),
-                            )
-                        },
+                        onClick = { onDnsPresetSelected(preset.value) },
                         label = { Text(preset.label, maxLines = 1) },
                     )
                 }
             }
             OutlinedTextField(
                 value = dnsDraft,
-                onValueChange = { raw ->
-                    dnsDraft = raw
-                },
+                onValueChange = onDnsDraftChange,
                 label = { Text("IPv4 через запятую") },
                 isError = !dnsValid,
                 supportingText = {
                     Text(
                         if (!dnsValid) {
-                            "Некорректный список IPv4 — будет использован ${NetworkValidators.DEFAULT_DNS_STRING}"
+                            "Некорректный IPv4 — изменения не сохранены (активный: ${settings.dnsServer}). Исправьте ввод или нажмите «Сбросить»."
                         } else {
                             "По умолчанию: ${NetworkValidators.DEFAULT_DNS_STRING} (с fallback 1.0.0.1, 8.8.4.4)"
                         },
@@ -497,7 +476,7 @@ fun SettingsScreen(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(
                     onDone = {
-                        commitDns(dnsDraft)
+                        onDnsDone()
                         focusManager.clearFocus()
                     },
                 ),

@@ -361,6 +361,7 @@ internal object LibraryJsonCodec {
         .put("attemptCount", snapshot.attemptCount.coerceAtLeast(0))
         .put("nextRetryAtElapsedMs", snapshot.nextRetryAtElapsedMs.coerceAtLeast(0L))
         .put("trafficHeld", snapshot.trafficHeld)
+        .put("appliedConfigDigest", snapshot.appliedConfigDigest ?: "")
 
     fun parseVpnState(json: JSONObject): VpnStatusSnapshot {
         val state = VpnConnectionState.valueOf(json.getString("state"))
@@ -411,6 +412,7 @@ internal object LibraryJsonCodec {
             attemptCount = effectiveAttemptCount,
             nextRetryAtElapsedMs = effectiveNextRetry,
             trafficHeld = effectiveTrafficHeld,
+            appliedConfigDigest = json.optString("appliedConfigDigest", "").ifBlank { null },
         )
     }
 

@@ -74,7 +74,7 @@ internal class LibraryEdits(
 internal class SettingsEdits {
     var value by mutableStateOf(AppSettings())
         private set
-    var confirmed = value
+    var confirmed by mutableStateOf(AppSettings())
         private set
     var saveFailed by mutableStateOf(false)
         private set

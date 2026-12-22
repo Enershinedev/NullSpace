@@ -171,6 +171,7 @@ object VpnIpc {
     private const val EXTRA_ADAPTIVE_ATTEMPTS = "extra_adaptive_attempts"
     private const val EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS = "extra_adaptive_next_retry_elapsed_ms"
     private const val EXTRA_TRAFFIC_HELD = "extra_traffic_held"
+    private const val EXTRA_APPLIED_CONFIG_DIGEST = "extra_applied_config_digest"
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
@@ -312,6 +313,7 @@ object VpnIpc {
         val attemptCount: Int = 0,
         val nextRetryAtElapsedMs: Long = 0L,
         val trafficHeld: Boolean = false,
+        val appliedConfigDigest: String? = null,
     )
 
     internal fun parseSnapshotFields(raw: RawVpnSnapshotFields): ParsedVpnSnapshot? {
@@ -377,6 +379,7 @@ object VpnIpc {
             attemptCount = effectiveAttempts,
             nextRetryAtElapsedMs = effectiveNextRetry,
             trafficHeld = effectiveTrafficHeld,
+            appliedConfigDigest = raw.appliedConfigDigest?.ifBlank { null },
         )
         return ParsedVpnSnapshot(snapshot, requiresRefresh)
     }
@@ -407,6 +410,7 @@ object VpnIpc {
             putExtra(EXTRA_ADAPTIVE_ATTEMPTS, snapshot.attemptCount.coerceAtLeast(0))
             putExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, snapshot.nextRetryAtElapsedMs.coerceAtLeast(0L))
             putExtra(EXTRA_TRAFFIC_HELD, snapshot.trafficHeld)
+            putExtra(EXTRA_APPLIED_CONFIG_DIGEST, snapshot.appliedConfigDigest)
         }
 
     fun notifyStateChanged(context: Context, snapshot: VpnStatusSnapshot) {
@@ -441,6 +445,7 @@ object VpnIpc {
                 attemptCount = intent.getIntExtra(EXTRA_ADAPTIVE_ATTEMPTS, 0),
                 nextRetryAtElapsedMs = intent.getLongExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, 0L),
                 trafficHeld = intent.getBooleanExtra(EXTRA_TRAFFIC_HELD, false),
+                appliedConfigDigest = intent.getStringExtra(EXTRA_APPLIED_CONFIG_DIGEST),
             ),
         )
     }

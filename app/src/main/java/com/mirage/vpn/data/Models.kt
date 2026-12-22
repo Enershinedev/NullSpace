@@ -199,7 +199,31 @@ data class AppSettings(
     val nextAutoUpdateMs: Long = 0L,
     val accent: Int = 0,
     val amoled: Boolean = false,
-)
+) {
+    /**
+     * Compact, privacy-safe digest of the tunnel/engine settings that require VPN reconnect.
+     * Excludes unrelated UI/monitor/auto-update settings and never exposes app lists or raw DNS.
+     */
+    internal fun appliedTunnelConfigDigest(): String {
+        val effectiveMtu = mtu.coerceIn(if (ipv6Enabled) 1280 else 1200, 1500)
+        val canonicalDns = NetworkValidators.sanitizeDnsList(dnsServer, appendSecondaryFallback = true)
+            .joinToString(",")
+        val excluded = excludedApps.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().joinToString(",")
+        val allowed = allowedApps.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().joinToString(",")
+        val payload = buildString {
+            append("tc1|mtu=").append(effectiveMtu)
+            append("|dns=").append(canonicalDns)
+            append("|ipv6=").append(ipv6Enabled)
+            append("|lan=").append(bypassLan)
+            append("|mode=").append(splitTunnelMode.name)
+            append("|ex=").append(excluded)
+            append("|al=").append(allowed)
+            append("|hy2x=").append(hy2ViaXray)
+        }
+        val bytes = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        return "tc1:" + bytes.take(16).joinToString("") { "%02x".format(it) }
+    }
+}
 
 data class SocksCredentials(
     val port: Int,
@@ -270,6 +294,7 @@ data class VpnStatusSnapshot(
     val attemptCount: Int = 0,
     val nextRetryAtElapsedMs: Long = 0L,
     val trafficHeld: Boolean = false,
+    val appliedConfigDigest: String? = null,
 ) {
     internal fun activeSession(): VpnSession? {
         if (state != VpnConnectionState.RUNNING && state != VpnConnectionState.STARTING) return null

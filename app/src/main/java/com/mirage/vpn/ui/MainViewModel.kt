@@ -92,6 +92,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsEdits = SettingsEdits()
     val settings: AppSettings get() = settingsEdits.value
     internal val settingsSaveFailed: Boolean get() = settingsEdits.saveFailed
+    internal val dnsDraftController = DnsDraftController()
+    val dnsDraft: String get() = dnsDraftController.draft
     var subscriptions by mutableStateOf<List<SubscriptionGroup>>(emptyList())
         private set
     var profiles by mutableStateOf<List<VpnProfile>>(emptyList())
@@ -110,13 +112,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeAutoPingSession: PingBatchWriter.Session? = null
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
-    private var configChanged by mutableStateOf(false)
+    private var legacyConfigChanged by mutableStateOf(false)
+    private var restoreConfigChanged by mutableStateOf(false)
     val needsVpnReconnect: Boolean
-        get() = configChanged ||
-            VpnStateSync.needsFailoverReconnect(vpnState, settings.autoFailoverEnabled) ||
-            VpnStateSync.needsAdaptiveReconnect(vpnState, settings)
+        get() = restoreConfigChanged ||
+            VpnStateSync.needsVpnReconnect(
+                snapshot = vpnState,
+                confirmedSettings = settingsEdits.confirmed,
+                fallbackConfigChanged = legacyConfigChanged,
+            )
     val needsBaseReturn: Boolean
-        get() = VpnStateSync.needsBaseReturnAction(vpnState, settings)
+        get() = VpnStateSync.needsBaseReturnAction(vpnState, settingsEdits.confirmed)
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
         private set
     var uiNotice by mutableStateOf<String?>(null)
@@ -229,7 +235,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun awaitSaved(): Boolean = writes.withLock { !settingsSaveFailed }
 
     internal fun useSavedSettings() {
-        viewModelScope.launch { writes.withLock { settingsEdits.acknowledgeFailure() } }
+        viewModelScope.launch {
+            writes.withLock {
+                settingsEdits.acknowledgeFailure()
+                dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = true)
+            }
+        }
+    }
+
+    private fun confirmSettings(saved: AppSettings, forceDnsSync: Boolean = false) {
+        settingsEdits.confirm(saved)
+        dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = forceDnsSync)
+    }
+
+    private fun commitDnsPayload(payload: DnsCommitPayload?) {
+        if (payload == null) return
+        val current = settings
+        if (current.dnsServer == payload.dnsServer && current.dnsCustomSet == payload.dnsCustomSet) return
+        updateSettings(
+            current.copy(
+                dnsServer = payload.dnsServer,
+                dnsCustomSet = payload.dnsCustomSet,
+            ),
+        )
+    }
+
+    fun onDnsDraftChanged(raw: String) {
+        dnsDraftController.onInputChanged(raw)
+    }
+
+    fun onDnsPresetSelected(presetDns: String) {
+        commitDnsPayload(dnsDraftController.selectPreset(presetDns))
+    }
+
+    fun onDnsResetToDefault() {
+        commitDnsPayload(dnsDraftController.resetToDefault())
+    }
+
+    fun onDnsDebounceElapsed() {
+        commitDnsPayload(dnsDraftController.onDebounceElapsed())
+    }
+
+    fun onDnsDone() {
+        commitDnsPayload(dnsDraftController.onDone())
+    }
+
+    fun onDnsLeaveScreen(isConfigurationChange: Boolean) {
+        commitDnsPayload(dnsDraftController.onLeaveScreen(isConfigurationChange))
     }
 
     private fun saveChange(
@@ -244,8 +296,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val result = settingsEdits.save(revision) { withContext(Dispatchers.IO) { action() } }
                 result.onFailure {
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", throwable = it)
+                    dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = true)
                 }
-                result.onSuccess { onSaved(previous, it) }
+                result.onSuccess {
+                    dnsDraftController.syncFromConfirmed(it.dnsServer)
+                    onSaved(previous, it)
+                }
             }
         }
     }
@@ -292,6 +348,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: NullSpaceTab) {
+        if (currentTab == NullSpaceTab.SETTINGS && tab != NullSpaceTab.SETTINGS) {
+            onDnsLeaveScreen(isConfigurationChange = false)
+        }
         currentTab = tab
         if (tab == NullSpaceTab.LOGS && (logsDirty || logs.isEmpty())) {
             scheduleLogReload(immediate = true)
@@ -398,7 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val (subs, profs, freshSettings) = loaded
                 subscriptions = subs
                 profiles = profs
-                settingsEdits.confirm(freshSettings)
+                confirmSettings(freshSettings)
                 reconcilePendingLibraryEffectsLocked()
             }
         }
@@ -452,7 +511,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { NullSpaceStorage.readSettings(appCtx) }.getOrNull()
             }
             if (freshSettings != null) {
-                settingsEdits.confirm(freshSettings)
+                confirmSettings(freshSettings)
             }
         }
     }
@@ -470,9 +529,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (observingTraffic && hasTunnel &&
             (newSession || previous.state != VpnConnectionState.RUNNING || previous.socksPort == 0)
         ) requestLiveState()
-        if (snapshot.state == VpnConnectionState.STOPPED ||
-            (snapshot.state == VpnConnectionState.STARTING && snapshot.connectedSinceMs == 0L)) {
-            configChanged = false
+        if (snapshot.state == VpnConnectionState.STOPPED) {
+            legacyConfigChanged = false
+            restoreConfigChanged = false
+        } else if (snapshot.state == VpnConnectionState.RUNNING && newSession) {
+            legacyConfigChanged = false
+            restoreConfigChanged = false
+        } else if (!snapshot.appliedConfigDigest.isNullOrBlank()) {
+            legacyConfigChanged = false
         }
     }
 
@@ -581,9 +645,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.hy2ViaXray != prev.hy2ViaXray
 
         if (tunnelConfigChanged &&
+            vpnState.appliedConfigDigest.isNullOrBlank() &&
             (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING)
         ) {
-            configChanged = true
+            legacyConfigChanged = true
         }
 
         if (monitorChanged) {
@@ -1170,12 +1235,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     subscriptions = restored.subscriptions
                     profiles = restored.profiles
-                    settingsEdits.confirm(committedSettings)
+                    confirmSettings(committedSettings, forceDnsSync = true)
                     settingsEdits.acknowledgeFailure()
                     cancelAutoSelection()
                     val reconnectReason = ReconnectTargetPolicy.evaluateRestoreWhileActive(vpnState, restored.profiles)
                     if (reconnectReason != RestoreReconnectReason.NONE) {
-                        configChanged = true
+                        restoreConfigChanged = true
                     }
                     VpnIpc.notifyLibraryUpdated(appCtx)
                     appCtx.sendBroadcast(

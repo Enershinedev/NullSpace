@@ -1116,6 +1116,11 @@ class CoreVpnService : VpnService() {
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = if (adaptiveAdmission != null) 0L else adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = false,
+                    appliedConfigDigest = if (tunInterface?.fileDescriptor?.valid() == true) {
+                        currentSnapshot.appliedConfigDigest
+                    } else {
+                        null
+                    },
                     mtu = effectiveMtu,
                     operationId = opId,
                 ),
@@ -1277,6 +1282,7 @@ class CoreVpnService : VpnService() {
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = adaptiveState.trafficHeld,
+                    appliedConfigDigest = settings.appliedTunnelConfigDigest(),
                     mtu = effectiveMtu,
                     socksPort = socksPort,
                     connectedSinceMs = System.currentTimeMillis(),

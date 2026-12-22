@@ -186,6 +186,33 @@ object VpnStateSync {
     internal fun needsFailoverReconnect(snapshot: VpnStatusSnapshot, enabled: Boolean) =
         snapshot.state == VpnConnectionState.RUNNING && snapshot.failoverActive != enabled
 
+    internal fun needsTunnelConfigReconnect(
+        snapshot: VpnStatusSnapshot,
+        confirmedSettings: AppSettings,
+        fallbackConfigChanged: Boolean = false,
+    ): Boolean {
+        if (snapshot.state != VpnConnectionState.RUNNING) return false
+        val applied = snapshot.appliedConfigDigest
+        if (!applied.isNullOrBlank()) {
+            return applied != confirmedSettings.appliedTunnelConfigDigest()
+        }
+        val effectiveMtu = confirmedSettings.mtu.coerceIn(
+            if (confirmedSettings.ipv6Enabled) 1280 else 1200,
+            1500,
+        )
+        return fallbackConfigChanged || snapshot.mtu != effectiveMtu
+    }
+
+    internal fun needsVpnReconnect(
+        snapshot: VpnStatusSnapshot,
+        confirmedSettings: AppSettings,
+        fallbackConfigChanged: Boolean = false,
+        featureEnabled: Boolean = AdaptiveFeatures.enabled,
+    ): Boolean =
+        needsTunnelConfigReconnect(snapshot, confirmedSettings, fallbackConfigChanged) ||
+            needsFailoverReconnect(snapshot, confirmedSettings.autoFailoverEnabled) ||
+            needsAdaptiveReconnect(snapshot, confirmedSettings, featureEnabled)
+
     /**
      * Separate reconnect check for adaptive recovery policy changes (spec 5.2, 9.2).
      * Enabling adaptive mode or returning to BASE after an applied strategy takes effect
