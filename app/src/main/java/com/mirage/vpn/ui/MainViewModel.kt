@@ -103,10 +103,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var isBusy by mutableStateOf(false)
         private set
     private val automaticConnection = AutomaticConnection()
-    private var isManualPinging by mutableStateOf(false)
-    private var manualTestingProfileIds by mutableStateOf<Set<String>>(emptySet())
-    val isPinging: Boolean get() = isManualPinging || automaticConnection.isPinging
-    val testingProfileIds: Set<String> get() = manualTestingProfileIds + automaticConnection.testingProfileIds
+    private val manualPingTracker = ManualPingTracker()
+    val isPinging: Boolean get() = manualPingTracker.isPinging || automaticConnection.isPinging
+    val testingProfileIds: Set<String> get() = manualPingTracker.testingProfileIds + automaticConnection.testingProfileIds
+    private var activeManualPingSession: PingBatchWriter.Session? = null
+    private var activeAutoPingSession: PingBatchWriter.Session? = null
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
     private var configChanged by mutableStateOf(false)
@@ -170,6 +171,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+        },
+    )
+
+    private val pingBatchWriter = PingBatchWriter(
+        scope = viewModelScope,
+        persistBatch = { batch, testedProfiles ->
+            operationResult {
+                editLibrary {
+                    SubscriptionManager.applyPingResults(
+                        state = it,
+                        results = batch,
+                        testedProfiles = testedProfiles,
+                        expectedHy2ViaXray = settings.hy2ViaXray,
+                    )
+                }.after.profiles
+            }
+        },
+        onPersistError = { err ->
+            NullSpaceLogger.w(appCtx, "Ping", "Не удалось сохранить пакет результатов пинга", throwable = err)
+            if (err is LibraryCommitPendingException) {
+                showMessage("Результаты проверки записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
+            } else {
+                showMessage("Не удалось сохранить часть результатов проверки")
+            }
+            onLibraryBroadcastReceived()
         },
     )
 
@@ -775,11 +801,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelAutoSelection()
         if (pingJob?.isActive == true) {
             NullSpaceLogger.i(appCtx, "Ping", "Перезапуск URL-теста: отмена предыдущего")
+            activeManualPingSession?.stopAcceptingAndFlushAsync()
+            activeManualPingSession = null
             pingJob?.cancel()
         }
-        isManualPinging = true
-        manualTestingProfileIds = emptySet()
+        val runId = manualPingTracker.begin()
         val testedProfiles = targets.associateBy { it.id }
+        val batchSession = pingBatchWriter.openSession(testedProfiles)
+        activeManualPingSession = batchSession
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
                 NullSpaceLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("count" to targets.size))
@@ -791,21 +820,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     maxConcurrency = 5,
                     timeoutSec = 4,
                     onProfileStarting = { ids ->
-                        manualTestingProfileIds = manualTestingProfileIds + ids
+                        manualPingTracker.updateTestingProfiles(runId, started = ids)
+                    },
+                    onBatchResult = { batch ->
+                        if (manualPingTracker.isCurrent(runId)) {
+                            manualPingTracker.updateTestingProfiles(runId, finished = batch.keys)
+                            batchSession.accept(batch)
+                        }
                     },
                 )
-                editLibrary {
-                    SubscriptionManager.applyPingResults(
-                        state = it,
-                        results = results,
-                        testedProfiles = testedProfiles,
-                        expectedHy2ViaXray = settings.hy2ViaXray,
-                    )
-                }
+                batchSession.finishAndFlush(results)
             } catch (error: CancellationException) {
+                batchSession.stopAcceptingAndFlushAsync()
                 NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("count" to targets.size))
                 throw error
             } catch (t: Throwable) {
+                batchSession.stopAcceptingAndFlushAsync()
                 NullSpaceLogger.e(
                     appCtx,
                     "Ping",
@@ -814,9 +844,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 showMessage(t.message ?: "Ошибка URL-теста")
             } finally {
+                if (activeManualPingSession === batchSession) {
+                    activeManualPingSession = null
+                }
+                manualPingTracker.finish(runId)
                 if (pingJob === coroutineContext[Job]) {
-                    manualTestingProfileIds = emptySet()
-                    isManualPinging = false
                     pingJob = null
                 }
             }
@@ -831,8 +863,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (current.pingStatus != PingStatus.INCONCLUSIVE) return
         val probeSettings = settings
         if (current.protocol == ProfileProtocol.HYSTERIA2 && !probeSettings.hy2ViaXray) return
-        isManualPinging = true
-        manualTestingProfileIds = setOf(current.id)
+        val runId = manualPingTracker.begin(setOf(current.id))
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
                 val result = LatencyTester.testProfileDeep(appCtx, xrayEngine, current, probeSettings)
@@ -851,9 +882,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: Exception) {
                 showMessage(error.message ?: "Не удалось выполнить глубокую проверку")
             } finally {
+                manualPingTracker.finish(runId)
                 if (pingJob === coroutineContext[Job]) {
-                    manualTestingProfileIds = emptySet()
-                    isManualPinging = false
                     pingJob = null
                 }
             }
@@ -864,12 +894,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelUrlTest() {
         val cancelledAutoSelection = cancelAutoSelection()
-        if (pingJob?.isActive == true) {
+        val hadManual = pingJob?.isActive == true || manualPingTracker.isPinging
+        if (hadManual) {
+            activeManualPingSession?.stopAcceptingAndFlushAsync()
+            activeManualPingSession = null
             val job = pingJob
             pingJob = null
+            manualPingTracker.cancel()
             job?.cancel()
-            manualTestingProfileIds = emptySet()
-            isManualPinging = false
             showMessage("Проверка остановлена")
         } else if (cancelledAutoSelection) {
             showMessage("Проверка остановлена")
@@ -915,6 +947,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cancelAutoSelectionJob() {
+        activeAutoPingSession?.stopAcceptingAndFlushAsync()
+        activeAutoPingSession = null
         val job = autoSelectJob
         autoSelectJob = null
         job?.cancel()
@@ -953,6 +987,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelAutoSelection()
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
+            var batchSession: PingBatchWriter.Session? = null
             try {
                 com.mirage.vpn.core.PingNetworkTracker(appCtx).use { routeTracker ->
                     val currentBoundary: () -> NetworkMeasurementBoundary = {
@@ -966,6 +1001,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         profiles = currentProfiles,
                         boundary = currentBoundary,
                         test = { candidates ->
+                            val session = pingBatchWriter.openSession(candidates.associateBy { it.id })
+                            batchSession = session
+                            activeAutoPingSession = session
                             LatencyTester.testProfilesInternal(
                                 context = appCtx,
                                 xrayEngine = xrayEngine,
@@ -976,20 +1014,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 onProfileStarting = { ids ->
                                     automaticConnection.updateTestingProfiles(generation, started = ids)
                                 },
+                                onBatchResult = { batch ->
+                                    if (automaticConnection.isCurrent(generation)) {
+                                        automaticConnection.updateTestingProfiles(generation, finished = batch.keys)
+                                        session.accept(batch)
+                                    }
+                                },
                                 routeObserver = routeTracker,
                             )
                         },
                         apply = { results, tested ->
                             cancelAutoSelectionIfStopped()
                             coroutineContext.ensureActive()
-                            editLibrary {
-                                SubscriptionManager.applyPingResults(
-                                    state = it,
-                                    results = results,
-                                    testedProfiles = tested,
-                                    expectedHy2ViaXray = settings.hy2ViaXray,
-                                )
-                            }.after.profiles
+                            val session = batchSession
+                            if (session != null) {
+                                session.finishAndFlush(results) ?: profiles
+                            } else {
+                                editLibrary {
+                                    SubscriptionManager.applyPingResults(
+                                        state = it,
+                                        results = results,
+                                        testedProfiles = tested,
+                                        expectedHy2ViaXray = settings.hy2ViaXray,
+                                    )
+                                }.after.profiles
+                            }
                         },
                     )
                     coroutineContext.ensureActive()
@@ -1020,7 +1069,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         AutomaticFindResult.Cancelled -> Unit
                     }
                 }
+            } catch (error: CancellationException) {
+                batchSession?.stopAcceptingAndFlushAsync()
+                throw error
             } finally {
+                if (activeAutoPingSession === batchSession) {
+                    activeAutoPingSession = null
+                }
                 automaticConnection.finishSelection(generation)
                 if (autoSelectJob === coroutineContext[Job]) {
                     autoSelectJob = null

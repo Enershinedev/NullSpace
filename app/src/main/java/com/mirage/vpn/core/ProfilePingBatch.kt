@@ -31,6 +31,7 @@ internal suspend fun runProfilePingBatch(
     failure: (VpnProfile, Exception) -> PingProbeResult,
     onProfileStarting: (Set<String>) -> Unit,
     onBatchResult: (Map<String, PingProbeResult>) -> Unit,
+    coalesceWindowMs: Long = 120L,
 ): Map<String, PingProbeResult> = coroutineScope {
     val xrayQueue = Channel<PreparedXrayPing>(XRAY_PING_BATCH_SIZE)
     // This lane only retains references to input profiles, so native probes cannot
@@ -49,15 +50,22 @@ internal suspend fun runProfilePingBatch(
         }
         while (true) {
             collect(progress.receiveCatching().getOrNull() ?: break)
-            val deadlineNs = System.nanoTime() + 120_000_000L
-            for (i in 1 until 64) {
-                val remainingNs = deadlineNs - System.nanoTime()
-                if (remainingNs <= 0L) break
-                val event = select<PingProgress?> {
-                    progress.onReceiveCatching { it.getOrNull() }
-                    onTimeout((remainingNs + 999_999L) / 1_000_000L) { null }
-                } ?: break
-                collect(event)
+            if (coalesceWindowMs <= 0L) {
+                for (i in 1 until 64) {
+                    val event = progress.tryReceive().getOrNull() ?: break
+                    collect(event)
+                }
+            } else {
+                val deadlineNs = System.nanoTime() + coalesceWindowMs * 1_000_000L
+                for (i in 1 until 64) {
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) break
+                    val event = select<PingProgress?> {
+                        progress.onReceiveCatching { it.getOrNull() }
+                        onTimeout((remainingNs + 999_999L) / 1_000_000L) { null }
+                    } ?: break
+                    collect(event)
+                }
             }
             ensureActive()
             started.removeAll(finished.keys)

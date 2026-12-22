@@ -175,4 +175,63 @@ class ProfilePingBatchTest {
         assertEquals(listOf(targets, listOf(targets[0]), listOf(targets[1])), calls)
         assertEquals(listOf(PingProbeResult(12), PingProbeResult(null, "unavailable")), results)
     }
+
+    @Test fun threeBatchesFirstFinishedSecondInFlightThirdNotStartedCancelIgnoresLateSecond() = runBlocking {
+        withTimeout(3_000) {
+            val inputs = (0 until 15).map { profile(it) }
+            val batch1Published = CompletableDeferred<Unit>()
+            val batch2Started = CompletableDeferred<Unit>()
+            val allowLateBatch2Return = CompletableDeferred<Unit>()
+            val published = mutableListOf<Map<String, PingProbeResult>>()
+            var batch3Started = false
+
+            val task = async {
+                runProfilePingBatch(
+                    profiles = inputs,
+                    nativeWorkerCount = 1,
+                    isDirectNative = { false },
+                    prepare = { EnginePlan(it.id, nativeHy2 = false) },
+                    probeNative = { error("Unexpected native probe") },
+                    probeXray = { batch ->
+                        val firstId = batch.first().profile.id.toInt()
+                        when {
+                            firstId == 0 -> batch.map { PingProbeResult(20L + it.profile.id.toLong()) }
+                            firstId == 5 -> {
+                                batch2Started.complete(Unit)
+                                try {
+                                    allowLateBatch2Return.await()
+                                } finally {
+                                    // late native return after cancel must not publish
+                                }
+                                batch.map { PingProbeResult(99L) }
+                            }
+                            else -> {
+                                batch3Started = true
+                                batch.map { PingProbeResult(150L) }
+                            }
+                        }
+                    },
+                    failure = { _, error -> throw error },
+                    onProfileStarting = {},
+                    onBatchResult = { results ->
+                        published.add(results)
+                        if (results.keys.containsAll((0 until 5).map { it.toString() })) {
+                            batch1Published.complete(Unit)
+                        }
+                    },
+                    coalesceWindowMs = 0L,
+                )
+            }
+
+            batch1Published.await()
+            batch2Started.await()
+            task.cancel()
+            allowLateBatch2Return.complete(Unit)
+            task.join()
+
+            assertFalse(batch3Started)
+            val allPublishedIds = published.flatMap { it.keys }.toSet()
+            assertEquals((0 until 5).map { it.toString() }.toSet(), allPublishedIds)
+        }
+    }
 }
