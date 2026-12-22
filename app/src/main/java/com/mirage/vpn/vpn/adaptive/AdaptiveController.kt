@@ -1,0 +1,1010 @@
+package com.mirage.vpn.vpn.adaptive
+
+import com.mirage.vpn.core.ProbeVerdict
+import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.CandidateKey
+import com.mirage.vpn.data.StrategyId
+
+internal data class PendingWinner(
+    val candidate: PlannedCandidate,
+    val requestId: Long,
+    val finishedElapsedMs: Long,
+)
+
+internal data class FirstFailureRecord(
+    val linkEpoch: Long,
+    val activeKey: CandidateKey,
+    val finishedElapsedMs: Long,
+    val confirmAtElapsedMs: Long,
+)
+
+internal data class ActiveTrial(
+    val requestId: Long,
+    val candidate: PlannedCandidate,
+    val cancelling: Boolean = false,
+)
+
+internal data class AdaptiveState(
+    val phase: AdaptivePhase = AdaptivePhase.OFF,
+    val reason: AdaptiveReason = AdaptiveReason.NONE,
+    val strategy: StrategyId = StrategyId.BASE,
+    val sessionEpoch: Long = 0L,
+    val ownerEpoch: Long = 0L,
+    val rootProfileId: String = "",
+    val rootGroupId: String = "",
+    val activeProfileId: String = "",
+    val activeKey: CandidateKey? = null,
+    val adaptiveAllowed: Boolean = false,
+    val linkUsable: Boolean = false,
+    val linkValidated: Boolean = false,
+    val linkEpoch: Long = 0L,
+    val linkStableAtElapsedMs: Long = 0L,
+    val dozing: Boolean = false,
+    val screenOffOrPowerSave: Boolean = false,
+    val held: Boolean = false,
+    val trafficHeld: Boolean = false,
+    val firstFailure: FirstFailureRecord? = null,
+    val controlProbeRequestId: Long? = null,
+    val controlConfirmedFailure: Boolean = false,
+    val inFlight: Map<Long, ActiveTrial> = emptyMap(),
+    val pendingWinner: PendingWinner? = null,
+    val awaitingCleanupForAdmit: Boolean = false,
+    val waveIndex: Int = 0,
+    val attemptCount: Int = 0,
+    val nextRetryAtElapsedMs: Long = 0L,
+    val nextRequestId: Long = 1L,
+    val ledger: SearchLedger = SearchLedger(),
+) {
+    val active: Boolean
+        get() = phase != AdaptivePhase.OFF
+}
+
+internal sealed class AdaptiveEvent {
+    data class StartSession(
+        val sessionEpoch: Long,
+        val ownerEpoch: Long,
+        val rootProfileId: String,
+        val rootGroupId: String,
+        val activeProfileId: String,
+        val activeKey: CandidateKey,
+        val adaptiveAllowed: Boolean,
+        val linkUsable: Boolean,
+        val linkValidated: Boolean,
+        val linkEpoch: Long,
+        val linkStableAtElapsedMs: Long,
+        val screenOffOrPowerSave: Boolean = false,
+    ) : AdaptiveEvent()
+
+    data object StopOrManualStart : AdaptiveEvent()
+
+    data class PolicyNarrowed(
+        val adaptiveAllowed: Boolean,
+    ) : AdaptiveEvent()
+
+    data class LinkChanged(
+        val usable: Boolean,
+        val validated: Boolean,
+        val reason: AdaptiveReason,
+        val linkEpoch: Long,
+        val stableAtElapsedMs: Long,
+    ) : AdaptiveEvent()
+
+    data class DozeChanged(val dozing: Boolean) : AdaptiveEvent()
+
+    data class PowerStateChanged(val screenOffOrPowerSave: Boolean) : AdaptiveEvent()
+
+    data class LocalFault(
+        val cleanupConfirmed: Boolean = true,
+    ) : AdaptiveEvent()
+
+    data class RepairFinished(
+        val repaired: Boolean,
+        val heldWithCleanStop: Boolean = false,
+        val blockedLocal: Boolean = false,
+    ) : AdaptiveEvent()
+
+    data class MainRoundCompleted(
+        val evidence: RoundEvidence,
+        val activeKey: CandidateKey,
+    ) : AdaptiveEvent()
+
+    data class ControlProbeCompleted(
+        val requestId: Long,
+        val evidence: RoundEvidence,
+    ) : AdaptiveEvent()
+
+    data class TrialCompleted(
+        val requestId: Long,
+        val outcome: AdaptiveOutcome,
+        val finishedElapsedMs: Long,
+    ) : AdaptiveEvent()
+
+    data object AllTrialsCleaned : AdaptiveEvent()
+
+    data class SwitchResult(
+        val succeeded: Boolean,
+        val tunAlive: Boolean,
+        val cleanupConfirmed: Boolean,
+        val newActiveProfileId: String? = null,
+        val newActiveKey: CandidateKey? = null,
+    ) : AdaptiveEvent()
+
+    data class LibraryChanged(
+        val changedFingerprints: Set<String> = emptySet(),
+    ) : AdaptiveEvent()
+
+    data object TimerWake : AdaptiveEvent()
+}
+
+internal sealed class AdaptiveEffect {
+    data class ProbeCurrent(val requestId: Long, val isControlProbe: Boolean) : AdaptiveEffect()
+    data class LaunchTrial(val candidate: PlannedCandidate, val requestId: Long, val delayMs: Long) : AdaptiveEffect()
+    data class CancelTrial(val requestId: Long, val reason: String) : AdaptiveEffect()
+    data class Admit(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
+    data class Hold(val reason: AdaptiveReason) : AdaptiveEffect()
+    data class WakeAt(val atElapsedMs: Long) : AdaptiveEffect()
+    data class Publish(
+        val phase: AdaptivePhase,
+        val reason: AdaptiveReason,
+        val strategy: StrategyId,
+        val attemptCount: Int,
+        val nextRetryAtElapsedMs: Long,
+        val trafficHeld: Boolean,
+    ) : AdaptiveEffect()
+}
+
+internal data class AdaptiveTransition(
+    val state: AdaptiveState,
+    val effects: List<AdaptiveEffect>,
+)
+
+/**
+ * Pure Kotlin state machine for adaptive recovery (sections 7.1–7.3).
+ * No Android framework classes, no coroutines, no I/O, no Service references.
+ */
+internal class AdaptiveController(
+    private val planWave: (AdaptiveState, Long) -> PlannedWave,
+    private val jitter: () -> Double = { 0.0 },
+) {
+    fun reduce(
+        state: AdaptiveState,
+        event: AdaptiveEvent,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        // 1. Highest priority: STOP / revoke / destroy / new manual START.
+        if (event is AdaptiveEvent.StopOrManualStart) {
+            return terminateToOff(state, AdaptiveReason.NONE)
+        }
+
+        if (event is AdaptiveEvent.StartSession) {
+            val initialPhase = when {
+                !event.adaptiveAllowed -> AdaptivePhase.OFF
+                !event.linkUsable -> AdaptivePhase.WAIT_LINK
+                else -> AdaptivePhase.WATCH
+            }
+            val initialReason = if (initialPhase == AdaptivePhase.WAIT_LINK) AdaptiveReason.NO_LINK else AdaptiveReason.NONE
+            val next = AdaptiveState(
+                phase = initialPhase,
+                reason = initialReason,
+                strategy = StrategyId.BASE,
+                sessionEpoch = event.sessionEpoch,
+                ownerEpoch = event.ownerEpoch,
+                rootProfileId = event.rootProfileId,
+                rootGroupId = event.rootGroupId,
+                activeProfileId = event.activeProfileId,
+                activeKey = event.activeKey,
+                adaptiveAllowed = event.adaptiveAllowed,
+                linkUsable = event.linkUsable,
+                linkValidated = event.linkValidated,
+                linkEpoch = event.linkEpoch,
+                linkStableAtElapsedMs = event.linkStableAtElapsedMs,
+                screenOffOrPowerSave = event.screenOffOrPowerSave,
+            )
+            return AdaptiveTransition(next, listOf(publishEffect(next)))
+        }
+
+        if (state.phase == AdaptivePhase.OFF) {
+            return AdaptiveTransition(state, emptyList())
+        }
+
+        // 2. Policy narrowed -> cancel search and disable adaptive path immediately.
+        if (event is AdaptiveEvent.PolicyNarrowed && !event.adaptiveAllowed) {
+            return terminateToOff(state, AdaptiveReason.POLICY_CHANGED)
+        }
+
+        // 3. Local fault from any live state -> REPAIR or BLOCKED_LOCAL.
+        if (event is AdaptiveEvent.LocalFault) {
+            val cancels = cancelAllTrials(state, "local_fault")
+            val nextPhase = if (event.cleanupConfirmed) AdaptivePhase.REPAIR else AdaptivePhase.BLOCKED_LOCAL
+            val next = state.copy(
+                phase = nextPhase,
+                reason = AdaptiveReason.LOCAL,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+
+        // 4. Power state update (screen off / battery saver).
+        if (event is AdaptiveEvent.PowerStateChanged) {
+            return AdaptiveTransition(
+                state.copy(screenOffOrPowerSave = event.screenOffOrPowerSave),
+                emptyList(),
+            )
+        }
+
+        // 5. Doze transition.
+        if (event is AdaptiveEvent.DozeChanged) {
+            return handleDozeChanged(state, event.dozing, nowElapsedMs)
+        }
+
+        // 6. Link change.
+        if (event is AdaptiveEvent.LinkChanged) {
+            return handleLinkChanged(state, event, nowElapsedMs)
+        }
+
+        // 7. Library mutation.
+        if (event is AdaptiveEvent.LibraryChanged) {
+            val nextLedger = state.ledger.onLibraryChanged(event.changedFingerprints)
+            val next = state.copy(ledger = nextLedger)
+            return if (next.phase == AdaptivePhase.BACKOFF || next.phase == AdaptivePhase.HELD) {
+                tryStartWaveOrWait(next, nowElapsedMs, emptyList())
+            } else {
+                AdaptiveTransition(next, emptyList())
+            }
+        }
+
+        // 8. Blocked local stays blocked until manual STOP/START.
+        if (state.phase == AdaptivePhase.BLOCKED_LOCAL) {
+            return AdaptiveTransition(state, emptyList())
+        }
+
+        return when (event) {
+            is AdaptiveEvent.RepairFinished -> handleRepairFinished(state, event, nowElapsedMs)
+            is AdaptiveEvent.MainRoundCompleted -> handleMainRound(state, event, nowElapsedMs)
+            is AdaptiveEvent.ControlProbeCompleted -> handleControlProbe(state, event, nowElapsedMs)
+            is AdaptiveEvent.TrialCompleted -> handleTrialCompleted(state, event, nowElapsedMs)
+            is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, nowElapsedMs)
+            is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
+            is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
+            else -> AdaptiveTransition(state, emptyList())
+        }
+    }
+
+    private fun terminateToOff(state: AdaptiveState, reason: AdaptiveReason): AdaptiveTransition {
+        val cancels = cancelAllTrials(state, "stop")
+        val next = state.copy(
+            phase = AdaptivePhase.OFF,
+            reason = reason,
+            firstFailure = null,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = 0L,
+            trafficHeld = false,
+            held = false,
+        )
+        return AdaptiveTransition(next, cancels + publishEffect(next))
+    }
+
+    private fun handleDozeChanged(
+        state: AdaptiveState,
+        dozing: Boolean,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (state.dozing == dozing) return AdaptiveTransition(state, emptyList())
+        if (dozing) {
+            val cancels = cancelAllTrials(state, "doze")
+            val nextPhase = when (state.phase) {
+                AdaptivePhase.SEARCH, AdaptivePhase.BACKOFF, AdaptivePhase.HELD -> AdaptivePhase.WAIT_LINK
+                else -> state.phase
+            }
+            val next = state.copy(
+                phase = nextPhase,
+                reason = if (nextPhase == AdaptivePhase.WAIT_LINK) AdaptiveReason.IDLE else state.reason,
+                dozing = true,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+        // Exiting Doze: keep confirmation lower bound, resume from WAIT_LINK if link is usable.
+        val resumed = state.copy(dozing = false)
+        if (resumed.phase == AdaptivePhase.WAIT_LINK && resumed.linkUsable) {
+            val nextPhase = if (resumed.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+            val next = resumed.copy(
+                phase = nextPhase,
+                reason = if (resumed.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+            )
+            return if (next.held) {
+                tryStartWaveOrWait(next, nowElapsedMs, listOf(publishEffect(next)))
+            } else {
+                AdaptiveTransition(next, listOf(publishEffect(next)))
+            }
+        }
+        return AdaptiveTransition(resumed, emptyList())
+    }
+
+    private fun handleLinkChanged(
+        state: AdaptiveState,
+        event: AdaptiveEvent.LinkChanged,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val cancels = cancelAllTrials(state, "link_changed")
+        val updatedLedger = if (event.linkEpoch != state.linkEpoch) {
+            state.ledger.onNetworkChanged()
+        } else {
+            state.ledger
+        }
+
+        if (!event.usable || state.dozing) {
+            val next = state.copy(
+                phase = AdaptivePhase.WAIT_LINK,
+                reason = if (state.dozing) AdaptiveReason.IDLE else event.reason,
+                linkUsable = event.usable,
+                linkValidated = event.validated,
+                linkEpoch = event.linkEpoch,
+                linkStableAtElapsedMs = event.stableAtElapsedMs,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+
+        // Usable link returned or changed.
+        val nextPhase = if (state.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+        val next = state.copy(
+            phase = nextPhase,
+            reason = if (event.validated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+            linkUsable = true,
+            linkValidated = event.validated,
+            linkEpoch = event.linkEpoch,
+            linkStableAtElapsedMs = event.stableAtElapsedMs,
+            firstFailure = null,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = 0L,
+            ledger = updatedLedger,
+        )
+        return if (next.held) {
+            tryStartWaveOrWait(next, nowElapsedMs, cancels + publishEffect(next))
+        } else {
+            AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+    }
+
+    private fun handleRepairFinished(
+        state: AdaptiveState,
+        event: AdaptiveEvent.RepairFinished,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (event.blockedLocal) {
+            val next = state.copy(
+                phase = AdaptivePhase.BLOCKED_LOCAL,
+                reason = AdaptiveReason.LOCAL,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, listOf(publishEffect(next)))
+        }
+        if (event.repaired) {
+            val next = state.copy(
+                phase = AdaptivePhase.VERIFY,
+                reason = AdaptiveReason.NONE,
+                held = false,
+                trafficHeld = false,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(
+                next,
+                listOf(AdaptiveEffect.WakeAt(nowElapsedMs + VERIFY_INITIAL_DELAY_MS), publishEffect(next)),
+            )
+        }
+        if (event.heldWithCleanStop) {
+            val nextPhase = if (state.linkUsable && !state.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+            val next = state.copy(
+                phase = nextPhase,
+                reason = if (nextPhase == AdaptivePhase.HELD) AdaptiveReason.LOCAL else AdaptiveReason.NO_LINK,
+                held = true,
+                trafficHeld = true,
+                nextRetryAtElapsedMs = 0L,
+            )
+            val baseEffects = listOf(AdaptiveEffect.Hold(AdaptiveReason.LOCAL), publishEffect(next))
+            return if (nextPhase == AdaptivePhase.HELD) {
+                tryStartWaveOrWait(next, nowElapsedMs, baseEffects)
+            } else {
+                AdaptiveTransition(next, baseEffects)
+            }
+        }
+        val next = state.copy(phase = AdaptivePhase.WATCH, reason = AdaptiveReason.NONE)
+        return AdaptiveTransition(next, listOf(publishEffect(next)))
+    }
+
+    private fun handleMainRound(
+        state: AdaptiveState,
+        event: AdaptiveEvent.MainRoundCompleted,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val evidence = event.evidence
+        if (evidence.cancelled) return AdaptiveTransition(state, emptyList())
+
+        val verdict = evidence.verdict ?: return AdaptiveTransition(state, emptyList())
+
+        if (verdict == ProbeVerdict.LOCAL) {
+            return reduce(state, AdaptiveEvent.LocalFault(cleanupConfirmed = true), nowElapsedMs)
+        }
+
+        if (verdict == ProbeVerdict.SUCCESS) {
+            val cancels = cancelAllTrials(state, "active_recovered")
+            // Cancel without penalizing in-flight candidates (section 7.3.6).
+            var updatedLedger = state.ledger
+            for (trial in state.inFlight.values) {
+                updatedLedger = updatedLedger.recordOutcome(
+                    key = trial.candidate.key,
+                    outcome = AdaptiveOutcome.CANCELLED,
+                    nowElapsedMs = nowElapsedMs,
+                    cancelledByWinner = true,
+                )
+            }
+            val next = state.copy(
+                phase = AdaptivePhase.WATCH,
+                reason = if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger.copy(consecutiveEmptyWaves = 0, nextWaveAtElapsedMs = 0L),
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+
+        // Mixed TARGET/TRANSPORT or incomplete round -> clear pair, drop winner, no switch.
+        if (!state.linkUsable || !evidence.bothTransportFailures) {
+            val nextPhase = if (state.phase == AdaptivePhase.VERIFY) AdaptivePhase.BACKOFF else AdaptivePhase.WATCH
+            val reason = if (verdict == ProbeVerdict.TARGET) AdaptiveReason.TARGET else AdaptiveReason.NONE
+            val next = state.copy(
+                phase = nextPhase,
+                reason = reason,
+                firstFailure = null,
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+            )
+            return AdaptiveTransition(next, listOf(publishEffect(next)))
+        }
+
+        // Both targets failed with TRANSPORT on an eligible link.
+        val first = state.firstFailure
+        val matchesFirst = first != null &&
+            first.linkEpoch == state.linkEpoch &&
+            first.activeKey == event.activeKey
+
+        if (!matchesFirst) {
+            val confirmAt = nowElapsedMs + CONFIRM_MIN_DELAY_MS
+            val next = state.copy(
+                phase = AdaptivePhase.CONFIRM,
+                reason = AdaptiveReason.PATH_FAILURE,
+                firstFailure = FirstFailureRecord(
+                    linkEpoch = state.linkEpoch,
+                    activeKey = event.activeKey,
+                    finishedElapsedMs = nowElapsedMs,
+                    confirmAtElapsedMs = confirmAt,
+                ),
+                nextRetryAtElapsedMs = confirmAt,
+            )
+            return AdaptiveTransition(next, listOf(AdaptiveEffect.WakeAt(confirmAt), publishEffect(next)))
+        }
+
+        // Confirming probe must START no earlier than confirmAtElapsedMs (3000 ms after first failure).
+        if (evidence.startedElapsedMs < first.confirmAtElapsedMs || nowElapsedMs < first.confirmAtElapsedMs) {
+            return AdaptiveTransition(state, listOf(AdaptiveEffect.WakeAt(first.confirmAtElapsedMs)))
+        }
+
+        // If more than 30 s elapsed since first failure, restart pair from this round.
+        if (nowElapsedMs - first.finishedElapsedMs > CONFIRM_MAX_WINDOW_MS) {
+            val confirmAt = nowElapsedMs + CONFIRM_MIN_DELAY_MS
+            val next = state.copy(
+                phase = AdaptivePhase.CONFIRM,
+                reason = AdaptiveReason.PATH_FAILURE,
+                firstFailure = FirstFailureRecord(
+                    linkEpoch = state.linkEpoch,
+                    activeKey = event.activeKey,
+                    finishedElapsedMs = nowElapsedMs,
+                    confirmAtElapsedMs = confirmAt,
+                ),
+                nextRetryAtElapsedMs = confirmAt,
+            )
+            return AdaptiveTransition(next, listOf(AdaptiveEffect.WakeAt(confirmAt), publishEffect(next)))
+        }
+
+        // Confirmed double transport failure! Enter SEARCH or wait for budget/backoff.
+        val confirmedState = state.copy(
+            firstFailure = null,
+            reason = AdaptiveReason.PATH_FAILURE,
+        )
+        return tryStartWaveOrWait(confirmedState, nowElapsedMs, emptyList())
+    }
+
+    private fun handleControlProbe(
+        state: AdaptiveState,
+        event: AdaptiveEvent.ControlProbeCompleted,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (state.phase != AdaptivePhase.SEARCH || state.controlProbeRequestId != event.requestId) {
+            return AdaptiveTransition(state, emptyList())
+        }
+        val evidence = event.evidence
+        if (evidence.cancelled) {
+            return AdaptiveTransition(state.copy(controlProbeRequestId = null), emptyList())
+        }
+        val verdict = evidence.verdict
+        if (verdict == ProbeVerdict.LOCAL) {
+            return reduce(state, AdaptiveEvent.LocalFault(cleanupConfirmed = true), nowElapsedMs)
+        }
+        if (verdict == ProbeVerdict.SUCCESS) {
+            val cancels = cancelAllTrials(state, "control_probe_success")
+            var updatedLedger = state.ledger
+            for (trial in state.inFlight.values) {
+                updatedLedger = updatedLedger.recordOutcome(
+                    key = trial.candidate.key,
+                    outcome = AdaptiveOutcome.CANCELLED,
+                    nowElapsedMs = nowElapsedMs,
+                    cancelledByWinner = true,
+                )
+            }
+            val next = state.copy(
+                phase = AdaptivePhase.WATCH,
+                reason = if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger.copy(consecutiveEmptyWaves = 0, nextWaveAtElapsedMs = 0L),
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+        if (!evidence.bothTransportFailures) {
+            // TARGET or incomplete control probe: drop pending winner, cancel trials, return to WATCH.
+            val cancels = cancelAllTrials(state, "control_probe_non_transport")
+            val next = state.copy(
+                phase = AdaptivePhase.WATCH,
+                reason = if (verdict == ProbeVerdict.TARGET) AdaptiveReason.TARGET else AdaptiveReason.NONE,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
+        }
+
+        // Control probe confirmed BOTH_TRANSPORT!
+        val updated = state.copy(
+            controlProbeRequestId = null,
+            controlConfirmedFailure = true,
+        )
+        return checkWinnerOrWaveCompletion(updated, nowElapsedMs, emptyList())
+    }
+
+    private fun handleTrialCompleted(
+        state: AdaptiveState,
+        event: AdaptiveEvent.TrialCompleted,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
+        val remainingInFlight = state.inFlight - event.requestId
+        val cancelledByWinner = trial.cancelling && state.pendingWinner != null
+        val updatedLedger = state.ledger.recordOutcome(
+            key = trial.candidate.key,
+            outcome = event.outcome,
+            nowElapsedMs = nowElapsedMs,
+            cancelledByWinner = cancelledByWinner,
+        )
+
+        var winner = state.pendingWinner
+        if (event.outcome == AdaptiveOutcome.VERIFIED && state.phase == AdaptivePhase.SEARCH) {
+            val fresh = nowElapsedMs - event.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
+                (trial.candidate.expiresElapsedMs == null || nowElapsedMs < trial.candidate.expiresElapsedMs)
+            if (fresh) {
+                val candidateWinner = PendingWinner(trial.candidate, event.requestId, event.finishedElapsedMs)
+                winner = when {
+                    winner == null -> candidateWinner
+                    candidateWinner.candidate.ordinal < winner.candidate.ordinal -> candidateWinner
+                    else -> winner
+                }
+            }
+        }
+
+        val next = state.copy(
+            inFlight = remainingInFlight,
+            pendingWinner = winner,
+            ledger = updatedLedger,
+        )
+
+        if (event.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+            val cancels = cancelAllTrials(next, "cleanup_failed")
+            val blocked = next.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = AdaptiveReason.CLEANUP,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+            )
+            return AdaptiveTransition(blocked, cancels + publishEffect(blocked))
+        }
+
+        return checkWinnerOrWaveCompletion(next, nowElapsedMs, emptyList())
+    }
+
+    private fun handleAllTrialsCleaned(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (!state.awaitingCleanupForAdmit || state.phase != AdaptivePhase.SEARCH) {
+            return AdaptiveTransition(state, emptyList())
+        }
+        val cleaned = state.copy(inFlight = emptyMap(), awaitingCleanupForAdmit = false)
+        return tryAdmitPendingWinner(cleaned, nowElapsedMs, emptyList())
+    }
+
+    private fun handleSwitchResult(
+        state: AdaptiveState,
+        event: AdaptiveEvent.SwitchResult,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (state.phase != AdaptivePhase.SWITCH) return AdaptiveTransition(state, emptyList())
+        if (event.succeeded) {
+            val oldKey = state.activeKey
+            var updatedLedger = state.ledger
+            if (oldKey != null && oldKey != event.newActiveKey) {
+                updatedLedger = updatedLedger.recordAbandonedOrUnconfirmedKey(oldKey, nowElapsedMs)
+            }
+            val next = state.copy(
+                phase = AdaptivePhase.VERIFY,
+                reason = AdaptiveReason.NONE,
+                activeProfileId = event.newActiveProfileId ?: state.activeProfileId,
+                activeKey = event.newActiveKey ?: state.activeKey,
+                strategy = event.newActiveKey?.strategyId ?: StrategyId.BASE,
+                held = false,
+                trafficHeld = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
+            )
+            return AdaptiveTransition(
+                next,
+                listOf(AdaptiveEffect.WakeAt(nowElapsedMs + VERIFY_INITIAL_DELAY_MS), publishEffect(next)),
+            )
+        }
+
+        if (!event.cleanupConfirmed) {
+            val next = state.copy(
+                phase = AdaptivePhase.BLOCKED_LOCAL,
+                reason = AdaptiveReason.CLEANUP,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, listOf(publishEffect(next)))
+        }
+
+        // Failed switch with live TUN & confirmed cleanup -> HELD.
+        var updatedLedger = state.ledger
+        event.newActiveKey?.let { failedKey ->
+            updatedLedger = updatedLedger.recordAbandonedOrUnconfirmedKey(failedKey, nowElapsedMs)
+        }
+        val nextPhase = if (event.tunAlive) {
+            if (state.linkUsable && !state.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+        } else {
+            AdaptivePhase.OFF
+        }
+        val next = state.copy(
+            phase = nextPhase,
+            reason = AdaptiveReason.CLEANUP,
+            held = event.tunAlive,
+            trafficHeld = event.tunAlive,
+            nextRetryAtElapsedMs = 0L,
+            ledger = updatedLedger,
+        )
+        val baseEffects = buildList {
+            if (event.tunAlive) add(AdaptiveEffect.Hold(AdaptiveReason.CLEANUP))
+            add(publishEffect(next))
+        }
+        return if (nextPhase == AdaptivePhase.HELD) {
+            tryStartWaveOrWait(next, nowElapsedMs, baseEffects)
+        } else {
+            AdaptiveTransition(next, baseEffects)
+        }
+    }
+
+    private fun handleTimerWake(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (!state.linkUsable || state.dozing) return AdaptiveTransition(state, emptyList())
+        return when (state.phase) {
+            AdaptivePhase.HELD -> tryStartWaveOrWait(state, nowElapsedMs, emptyList())
+            AdaptivePhase.BACKOFF -> {
+                if (state.held) {
+                    tryStartWaveOrWait(state, nowElapsedMs, emptyList())
+                } else if (nowElapsedMs >= state.nextRetryAtElapsedMs) {
+                    // On live path, after backoff must re-confirm failure via normal monitor.
+                    val next = state.copy(
+                        phase = AdaptivePhase.WATCH,
+                        reason = if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+                        nextRetryAtElapsedMs = 0L,
+                    )
+                    AdaptiveTransition(next, listOf(publishEffect(next)))
+                } else {
+                    AdaptiveTransition(state, listOf(AdaptiveEffect.WakeAt(state.nextRetryAtElapsedMs)))
+                }
+            }
+            AdaptivePhase.SEARCH -> checkWinnerOrWaveCompletion(state, nowElapsedMs, emptyList())
+            else -> AdaptiveTransition(state, emptyList())
+        }
+    }
+
+    private fun checkWinnerOrWaveCompletion(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+        prefixEffects: List<AdaptiveEffect>,
+    ): AdaptiveTransition {
+        // Drop expired winner.
+        val validWinner = state.pendingWinner?.takeIf { w ->
+            nowElapsedMs - w.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
+                (w.candidate.expiresElapsedMs == null || nowElapsedMs < w.candidate.expiresElapsedMs)
+        }
+        val current = if (validWinner !== state.pendingWinner) state.copy(pendingWinner = validWinner) else state
+
+        val canUseWinner = validWinner != null && (current.held || current.controlConfirmedFailure)
+        if (canUseWinner) {
+            if (current.inFlight.isNotEmpty()) {
+                val cancels = cancelAllTrials(current, "winner_ready")
+                val marked = current.inFlight.mapValues { (_, v) -> v.copy(cancelling = true) }
+                val waiting = current.copy(
+                    inFlight = marked,
+                    awaitingCleanupForAdmit = true,
+                )
+                return AdaptiveTransition(waiting, prefixEffects + cancels)
+            }
+            return tryAdmitPendingWinner(current, nowElapsedMs, prefixEffects)
+        }
+
+        // Still waiting on trials or control probe.
+        if (current.inFlight.isNotEmpty() || current.controlProbeRequestId != null) {
+            return AdaptiveTransition(current, prefixEffects)
+        }
+
+        // Wave finished with no usable winner -> BACKOFF.
+        val nextLedger = current.ledger.recordEmptyWave(
+            nowElapsedMs = nowElapsedMs,
+            screenOffOrPowerSave = current.screenOffOrPowerSave,
+            jitterFraction = jitter(),
+        )
+        val eligibleAt = maxOf(
+            nextLedger.nextWaveAtElapsedMs,
+            nextLedger.nextProbeAllowedAt(nowElapsedMs, current.screenOffOrPowerSave),
+            nextLedger.nextSwitchAllowedAt(nowElapsedMs),
+        )
+        val reason = if (!nextLedger.canSwitch(nowElapsedMs) ||
+            !nextLedger.canLaunchProbe(nowElapsedMs, current.screenOffOrPowerSave)
+        ) {
+            AdaptiveReason.BUDGET
+        } else {
+            AdaptiveReason.PATH_FAILURE
+        }
+        val next = current.copy(
+            phase = AdaptivePhase.BACKOFF,
+            reason = reason,
+            controlConfirmedFailure = false,
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = eligibleAt,
+            ledger = nextLedger,
+        )
+        return AdaptiveTransition(
+            next,
+            prefixEffects + listOf(AdaptiveEffect.WakeAt(eligibleAt), publishEffect(next)),
+        )
+    }
+
+    private fun tryAdmitPendingWinner(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+        prefixEffects: List<AdaptiveEffect>,
+    ): AdaptiveTransition {
+        val winner = state.pendingWinner
+        if (winner == null ||
+            nowElapsedMs - winner.finishedElapsedMs > WINNER_FRESHNESS_MS ||
+            (winner.candidate.expiresElapsedMs != null && nowElapsedMs >= winner.candidate.expiresElapsedMs)
+        ) {
+            val dropped = state.copy(pendingWinner = null, awaitingCleanupForAdmit = false)
+            return checkWinnerOrWaveCompletion(dropped, nowElapsedMs, prefixEffects)
+        }
+
+        val switchDue = state.ledger.nextSwitchAllowedAt(nowElapsedMs)
+        if (switchDue > nowElapsedMs) {
+            val next = state.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = AdaptiveReason.BUDGET,
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = switchDue,
+            )
+            return AdaptiveTransition(
+                next,
+                prefixEffects + listOf(AdaptiveEffect.WakeAt(switchDue), publishEffect(next)),
+            )
+        }
+
+        val updatedLedger = state.ledger.recordSwitchAdmitted(nowElapsedMs)
+        val next = state.copy(
+            phase = AdaptivePhase.SWITCH,
+            reason = AdaptiveReason.NONE,
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            nextRetryAtElapsedMs = 0L,
+            ledger = updatedLedger,
+        )
+        return AdaptiveTransition(
+            next,
+            prefixEffects + listOf(
+                AdaptiveEffect.Admit(winner.candidate, winner.requestId),
+                publishEffect(next),
+            ),
+        )
+    }
+
+    private fun tryStartWaveOrWait(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+        prefixEffects: List<AdaptiveEffect>,
+    ): AdaptiveTransition {
+        if (!state.linkUsable || state.dozing) {
+            val next = state.copy(
+                phase = AdaptivePhase.WAIT_LINK,
+                reason = if (state.dozing) AdaptiveReason.IDLE else AdaptiveReason.NO_LINK,
+                nextRetryAtElapsedMs = 0L,
+            )
+            return AdaptiveTransition(next, prefixEffects + publishEffect(next))
+        }
+
+        val probeDue = state.ledger.nextProbeAllowedAt(nowElapsedMs, state.screenOffOrPowerSave)
+        val switchDue = state.ledger.nextSwitchAllowedAt(nowElapsedMs)
+        val eligibleAt = maxOf(
+            state.ledger.nextWaveAtElapsedMs,
+            probeDue,
+            switchDue,
+            state.linkStableAtElapsedMs,
+        )
+        if (nowElapsedMs < eligibleAt) {
+            val reason = if (switchDue > nowElapsedMs || probeDue > nowElapsedMs) {
+                AdaptiveReason.BUDGET
+            } else {
+                state.reason
+            }
+            val next = state.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = reason,
+                nextRetryAtElapsedMs = eligibleAt,
+            )
+            return AdaptiveTransition(
+                next,
+                prefixEffects + listOf(AdaptiveEffect.WakeAt(eligibleAt), publishEffect(next)),
+            )
+        }
+
+        var workingLedger = state.ledger
+        var wave = planWave(state, nowElapsedMs)
+        if (wave.passExhausted) {
+            // Clear only pass set, keep penalties, budgets and group pointer, then re-plan.
+            workingLedger = workingLedger.clearPassOnly(wave.nextGroupIndex)
+            wave = planWave(state.copy(ledger = workingLedger), nowElapsedMs)
+        } else {
+            workingLedger = workingLedger.copy(nextGroupIndex = wave.nextGroupIndex)
+        }
+
+        if (wave.candidates.isEmpty()) {
+            val wakeAt = if (!wave.anyEligibleInScope) {
+                nowElapsedMs + SearchLedger.EMPTY_LIBRARY_RECHECK_MS
+            } else {
+                val baseWait = wave.earliestUnblockAtMs ?: (nowElapsedMs + SearchLedger.EMPTY_LIBRARY_RECHECK_MS)
+                maxOf(baseWait, workingLedger.nextWaveAtElapsedMs, probeDue, switchDue)
+            }
+            val reason = if (!wave.anyEligibleInScope) AdaptiveReason.NO_CANDIDATES else AdaptiveReason.BUDGET
+            val next = state.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = reason,
+                nextRetryAtElapsedMs = wakeAt,
+                ledger = workingLedger,
+            )
+            return AdaptiveTransition(
+                next,
+                prefixEffects + listOf(AdaptiveEffect.WakeAt(wakeAt), publishEffect(next)),
+            )
+        }
+
+        var reqId = state.nextRequestId
+        val effects = mutableListOf<AdaptiveEffect>()
+        effects.addAll(prefixEffects)
+
+        var controlReqId: Long? = null
+        if (!state.held) {
+            controlReqId = reqId++
+            effects.add(AdaptiveEffect.ProbeCurrent(controlReqId, isControlProbe = true))
+        }
+
+        val inFlight = LinkedHashMap<Long, ActiveTrial>()
+        var attempts = state.attemptCount
+        wave.candidates.forEachIndexed { idx, candidate ->
+            val trialReqId = reqId++
+            workingLedger = workingLedger.recordProbeLaunch(candidate.key, nowElapsedMs)
+            inFlight[trialReqId] = ActiveTrial(trialReqId, candidate)
+            attempts++
+            val staggerMs = if (idx == 0) 0L else SECOND_SLOT_STAGGER_MS
+            effects.add(AdaptiveEffect.LaunchTrial(candidate, trialReqId, staggerMs))
+        }
+
+        val next = state.copy(
+            phase = AdaptivePhase.SEARCH,
+            reason = if (state.held) AdaptiveReason.PATH_FAILURE else state.reason,
+            controlProbeRequestId = controlReqId,
+            controlConfirmedFailure = false,
+            inFlight = inFlight,
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            waveIndex = state.waveIndex + 1,
+            attemptCount = attempts,
+            nextRetryAtElapsedMs = 0L,
+            nextRequestId = reqId,
+            ledger = workingLedger,
+        )
+        effects.add(publishEffect(next))
+        return AdaptiveTransition(next, effects)
+    }
+
+    private fun cancelAllTrials(state: AdaptiveState, reason: String): List<AdaptiveEffect> =
+        state.inFlight.keys.map { reqId -> AdaptiveEffect.CancelTrial(reqId, reason) }
+
+    private fun publishEffect(state: AdaptiveState) = AdaptiveEffect.Publish(
+        phase = state.phase,
+        reason = state.reason,
+        strategy = state.strategy,
+        attemptCount = state.attemptCount,
+        nextRetryAtElapsedMs = state.nextRetryAtElapsedMs,
+        trafficHeld = state.trafficHeld,
+    )
+
+    companion object {
+        const val CONFIRM_MIN_DELAY_MS = 3_000L
+        const val CONFIRM_MAX_WINDOW_MS = 30_000L
+        const val VERIFY_INITIAL_DELAY_MS = 1_500L
+        const val WINNER_FRESHNESS_MS = 8_000L
+        const val SECOND_SLOT_STAGGER_MS = 400L
+    }
+}

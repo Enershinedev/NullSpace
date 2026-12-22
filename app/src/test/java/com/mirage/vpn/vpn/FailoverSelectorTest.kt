@@ -142,4 +142,18 @@ class FailoverSelectorTest {
         assertEquals("other", next(manual.copy(pingMeasurement = manual.pingMeasurement!!.copy(measuredAtMs = 200_000))))
         assertNull(next(manual, setOf("manual", "other")))
     }
+
+    @Test fun orderedForFailoverPreservesOriginalComparatorAndLibraryTieBreaker() {
+        val list = listOf(
+            profile("b_untested", PingStatus.UNTESTED),
+            profile("a_untested", PingStatus.UNTESTED),
+            profile("fav_second", PingStatus.UNTESTED, favorite = true),
+            profile("fav_first", PingStatus.UNTESTED, favorite = true),
+            profile("dead", PingStatus.CONFIG_ERROR),
+            profile("fast", PingStatus.REACHABLE, 50L),
+        )
+        val ordered = FailoverSelector.orderedForFailover(list)
+        assertEquals(listOf("fast", "fav_second", "fav_first", "b_untested", "a_untested"), ordered.map { it.id })
+        assertEquals(ordered.first(), FailoverSelector.pickNextFailoverCandidate(list, emptySet()))
+    }
 }

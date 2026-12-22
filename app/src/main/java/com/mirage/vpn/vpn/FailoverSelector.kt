@@ -31,20 +31,33 @@ object FailoverSelector {
         }
         .minByOrNull { it.latencyMs!! }
 
+    internal fun orderedForFailover(
+        profiles: List<VpnProfile>,
+        excludeIds: Set<String> = emptySet(),
+        pingContext: FailoverPingContext = FailoverPingContext(),
+    ): List<VpnProfile> = profiles
+        .withIndex()
+        .filter { it.value.id !in excludeIds }
+        .mapNotNull { indexed -> rank(indexed.value, pingContext)?.let { indexed to it } }
+        .sortedWith(
+            compareBy<Pair<IndexedValue<VpnProfile>, Rank>> { it.second }
+                .thenBy {
+                    if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
+                        if (it.first.value.isFavorite) 0L else 1L
+                    } else {
+                        it.first.value.latencyMs ?: Long.MAX_VALUE
+                    }
+                }
+                .thenBy { it.first.index }
+                .thenBy { it.first.value.id },
+        )
+        .map { it.first.value }
+
     internal fun pickNextFailoverCandidate(
         profiles: List<VpnProfile>,
         excludeIds: Set<String>,
         pingContext: FailoverPingContext = FailoverPingContext(),
-    ): VpnProfile? = profiles.asSequence()
-        .filter { it.id !in excludeIds }
-        .mapNotNull { profile -> rank(profile, pingContext)?.let { profile to it } }
-        .minWithOrNull(compareBy<Pair<VpnProfile, Rank>> { it.second }.thenBy {
-            if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
-                if (it.first.isFavorite) 0L else 1L
-            } else {
-                it.first.latencyMs ?: Long.MAX_VALUE
-            }
-        })?.first
+    ): VpnProfile? = orderedForFailover(profiles, excludeIds, pingContext).firstOrNull()
 
     private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED, INCONCLUSIVE }
 
