@@ -35,6 +35,7 @@ internal data class PlannedWave(
     val passExhausted: Boolean,
     val earliestUnblockAtMs: Long?,
     val anyEligibleInScope: Boolean,
+    val failureReason: com.mirage.vpn.data.AdaptiveReason? = null,
 )
 
 internal data class PlannerInput(

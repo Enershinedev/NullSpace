@@ -145,16 +145,23 @@ internal class AdaptiveRuntime(
     fun syncEnvironment(env: AdaptiveEnvironmentSnapshot, nowMs: Long = nowElapsedMs()) {
         if (!isOwnerActive()) return
 
-        // 1. Policy narrowing (spec 5.2).
+        // 1. Policy narrowing (spec 5.2): revoke authority synchronously through a single state event,
+        // then cancel stale control/trial tasks and wake the monitor.
         val narrowed = session.narrowPolicy(env.settings)
-        if (narrowed != null && narrowed.disabledNow) {
-            dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
-            return
-        }
         if (narrowed != null && narrowed.narrowed) {
-            // Narrowed scope (e.g. autoFailover or otherGroups turned off): cancel in-flight trials.
-            cancelAllActiveJobs()
-            dispatch(AdaptiveEvent.LibraryChanged(emptySet()), nowMs)
+            if (narrowed.disabledNow) {
+                dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
+                onWake()
+                return
+            }
+            dispatch(
+                AdaptiveEvent.PolicyNarrowed(
+                    adaptiveAllowed = true,
+                    resetHistory = narrowed.resetChanged,
+                ),
+                nowMs,
+            )
+            onWake()
         }
 
         // 2. Power save / screen off.
@@ -329,9 +336,18 @@ internal class AdaptiveRuntime(
         val transition = controller.reduce(prev, event, nowMs)
         if (!session.updateState(sessionEpoch, ownerEpoch, transition.state)) return
 
+        // Revoke any superseded control probe job after state authority has been updated
+        // and before executing new effects.
+        if (prev.controlProbeRequestId != null &&
+            prev.controlProbeRequestId != transition.state.controlProbeRequestId
+        ) {
+            cancelControlProbeJob()
+        }
+
         if (transition.state.phase == AdaptivePhase.OFF ||
             transition.state.phase == AdaptivePhase.WAIT_LINK ||
-            transition.state.phase == AdaptivePhase.BLOCKED_LOCAL
+            transition.state.phase == AdaptivePhase.BLOCKED_LOCAL ||
+            (transition.state.phase == AdaptivePhase.WATCH && transition.state.nextRetryAtElapsedMs == 0L)
         ) {
             nextWakeAtElapsedMs = Long.MAX_VALUE
         }
@@ -471,28 +487,38 @@ internal class AdaptiveRuntime(
                 }
             }
             onTimingEvent("TRIAL_STARTED", requestId)
-            val lib = readLibrary()
-            val policy = session.policy
-            val effectiveSettings = policy?.toEffectiveSettings(lib.settings) ?: lib.settings
-            val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
-            val result = if (profile == null) {
-                TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
-            } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
-                TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
-            } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
-                TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs())
+            val lib = try {
+                readLibrary()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            val result = if (lib == null) {
+                TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
             } else {
-                try {
-                    val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                    if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
-                        raw.copy(outcome = AdaptiveOutcome.REJECTED)
-                    } else {
-                        raw
+                val policy = session.policy
+                val effectiveSettings = policy?.toEffectiveSettings(lib.settings) ?: lib.settings
+                val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
+                if (profile == null) {
+                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+                } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
+                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+                } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
+                    TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs())
+                } else {
+                    try {
+                        val raw = runTrial(candidate, profile, effectiveSettings, requestId)
+                        if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
+                            raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                        } else {
+                            raw
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
                 }
             }
             // Spec 7.3(4): on fast failure of slot 0, wake staggered slot 1 immediately.
@@ -521,12 +547,11 @@ internal class AdaptiveRuntime(
     }
 
     private fun cancelTrialJob(requestId: Long) {
-        val job = trialJobs.remove(requestId)
+        val job = trialJobs[requestId]
         if (job != null) {
             onTimingEvent("CANCELLED", requestId)
             job.cancel()
-        }
-        if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
+        } else if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
             val capturedOwner = ownerEpoch
             scope.launch {
                 enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned)
@@ -534,12 +559,17 @@ internal class AdaptiveRuntime(
         }
     }
 
-    private fun cancelAllActiveJobs() {
-        controlProbeJob?.cancel()
+    private fun cancelControlProbeJob() {
+        val job = controlProbeJob
         controlProbeJob = null
+        job?.cancel()
+    }
+
+    private fun cancelAllActiveJobs() {
+        cancelControlProbeJob()
         val keys = trialJobs.keys.toList()
         for (reqId in keys) {
-            trialJobs.remove(reqId)?.cancel()
+            trialJobs[reqId]?.cancel()
         }
     }
 
@@ -564,7 +594,20 @@ internal class AdaptiveRuntime(
                 anyEligibleInScope = true,
             )
         }
-        val lib = readLibrary()
+        val lib = try {
+            readLibrary()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = nowMs + LIBRARY_READ_ERROR_RETRY_MS,
+                anyEligibleInScope = true,
+                failureReason = AdaptiveReason.LOCAL,
+            )
+        }
         lastLibraryStamp = lib.stamp
         val policy = session.policy ?: return PlannedWave(
             candidates = emptyList(),
@@ -615,6 +658,7 @@ internal class AdaptiveRuntime(
     companion object {
         const val EVENT_QUEUE_CAPACITY = 8
         const val CRITICAL_MEMORY_RETRY_MS = 60_000L
+        const val LIBRARY_READ_ERROR_RETRY_MS = 5_000L
 
         fun buildActiveCandidateKey(profile: VpnProfile, settings: AppSettings): CandidateKey {
             val inspection = ProfileCapabilities.inspect(profile, settings, group = null, nowEpochSec = 0L)

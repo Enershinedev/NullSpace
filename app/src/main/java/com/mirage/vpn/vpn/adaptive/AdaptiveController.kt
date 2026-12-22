@@ -82,6 +82,7 @@ internal sealed class AdaptiveEvent {
 
     data class PolicyNarrowed(
         val adaptiveAllowed: Boolean,
+        val resetHistory: Boolean = false,
     ) : AdaptiveEvent()
 
     data class LinkChanged(
@@ -220,9 +221,12 @@ internal class AdaptiveController(
             return AdaptiveTransition(state, emptyList())
         }
 
-        // 2. Policy narrowed -> cancel search and disable adaptive path immediately.
-        if (event is AdaptiveEvent.PolicyNarrowed && !event.adaptiveAllowed) {
-            return terminateToOff(state, AdaptiveReason.POLICY_CHANGED)
+        // 2. Policy narrowed -> revoke active search authority synchronously and transition safely.
+        if (event is AdaptiveEvent.PolicyNarrowed) {
+            if (!event.adaptiveAllowed) {
+                return terminateToOff(state, AdaptiveReason.POLICY_CHANGED)
+            }
+            return handlePolicyNarrowed(state, nowElapsedMs)
         }
 
         // 3. Local fault from any live state -> REPAIR or BLOCKED_LOCAL.
@@ -306,6 +310,61 @@ internal class AdaptiveController(
             held = false,
         )
         return AdaptiveTransition(next, cancels + publishEffect(next))
+    }
+
+    private fun handlePolicyNarrowed(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val cancels = cancelAllTrials(state, "policy_narrowed")
+        val nextLedger = state.ledger.onLibraryChanged(emptySet())
+        val revoked = state.copy(
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            ledger = nextLedger,
+        )
+        return when (state.phase) {
+            AdaptivePhase.BLOCKED_LOCAL,
+            AdaptivePhase.REPAIR,
+            AdaptivePhase.VERIFY,
+            AdaptivePhase.SWITCH -> {
+                AdaptiveTransition(revoked, cancels)
+            }
+            AdaptivePhase.WAIT_LINK -> {
+                val next = revoked.copy(firstFailure = null, nextRetryAtElapsedMs = 0L)
+                AdaptiveTransition(next, cancels)
+            }
+            else -> {
+                if (!state.linkUsable || state.dozing) {
+                    val next = revoked.copy(
+                        phase = AdaptivePhase.WAIT_LINK,
+                        reason = if (state.dozing) AdaptiveReason.IDLE else AdaptiveReason.NO_LINK,
+                        firstFailure = null,
+                        nextRetryAtElapsedMs = 0L,
+                    )
+                    AdaptiveTransition(next, cancels + publishEffect(next))
+                } else if (state.held) {
+                    val next = revoked.copy(
+                        phase = AdaptivePhase.HELD,
+                        reason = AdaptiveReason.POLICY_CHANGED,
+                        firstFailure = null,
+                        nextRetryAtElapsedMs = 0L,
+                    )
+                    tryStartWaveOrWait(next, nowElapsedMs, cancels + publishEffect(next))
+                } else {
+                    val next = revoked.copy(
+                        phase = AdaptivePhase.WATCH,
+                        reason = AdaptiveReason.POLICY_CHANGED,
+                        firstFailure = null,
+                        nextRetryAtElapsedMs = 0L,
+                    )
+                    AdaptiveTransition(next, cancels + publishEffect(next))
+                }
+            }
+        }
     }
 
     private fun handleDozeChanged(
@@ -1024,7 +1083,8 @@ internal class AdaptiveController(
                 val baseWait = wave.earliestUnblockAtMs ?: (nowElapsedMs + SearchLedger.EMPTY_LIBRARY_RECHECK_MS)
                 maxOf(baseWait, workingLedger.nextWaveAtElapsedMs, probeDue, switchDue)
             }
-            val reason = if (!wave.anyEligibleInScope) AdaptiveReason.NO_CANDIDATES else AdaptiveReason.BUDGET
+            val reason = wave.failureReason
+                ?: if (!wave.anyEligibleInScope) AdaptiveReason.NO_CANDIDATES else AdaptiveReason.BUDGET
             val next = state.copy(
                 phase = AdaptivePhase.BACKOFF,
                 reason = reason,

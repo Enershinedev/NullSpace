@@ -71,6 +71,8 @@ internal data class PolicyNarrowOutcome(
     val policy: AdaptivePolicySnapshot,
     val narrowed: Boolean,
     val disabledNow: Boolean,
+    val scopeNarrowed: Boolean = false,
+    val resetChanged: Boolean = false,
 )
 
 internal data class WouldSwitchRecord(
@@ -213,16 +215,22 @@ internal class AdaptiveSession {
     fun narrowPolicy(currentSettings: AppSettings): PolicyNarrowOutcome? = synchronized(lock) {
         val prev = policySnapshot ?: return null
         val next = prev.narrowWith(currentSettings)
-        val narrowed = next.adaptiveRecovery != prev.adaptiveRecovery ||
-            next.autoFailoverEnabled != prev.autoFailoverEnabled ||
-            next.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
-            next.adaptiveExperiments != prev.adaptiveExperiments ||
-            next.resetGeneration != prev.resetGeneration
         val disabledNow = prev.adaptiveRecovery && !next.adaptiveRecovery
+        val scopeNarrowed = next.autoFailoverEnabled != prev.autoFailoverEnabled ||
+            next.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
+            next.adaptiveExperiments != prev.adaptiveExperiments
+        val resetChanged = next.resetGeneration != prev.resetGeneration
+        val narrowed = disabledNow || scopeNarrowed || resetChanged
         if (narrowed) {
             policySnapshot = next
         }
-        PolicyNarrowOutcome(policy = next, narrowed = narrowed, disabledNow = disabledNow)
+        PolicyNarrowOutcome(
+            policy = next,
+            narrowed = narrowed,
+            disabledNow = disabledNow,
+            scopeNarrowed = scopeNarrowed,
+            resetChanged = resetChanged,
+        )
     }
 
     fun recordWouldSwitch(record: WouldSwitchRecord): Boolean = synchronized(lock) {
