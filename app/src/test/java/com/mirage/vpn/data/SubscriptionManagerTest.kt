@@ -237,4 +237,186 @@ class SubscriptionManagerTest {
         assertNull(changed.profiles.single().latencyMs)
         assertEquals(PingStatus.UNTESTED, changed.profiles.single().pingStatus)
     }
+
+    @Test
+    fun renamedProfileSurvivesManualAndBackgroundRefreshAndReload() {
+        val url = "https://sub.example/list"
+        val p1 = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Provider-1", 0)
+        val p2 = makeProfile("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#Provider-2", 1)
+
+        var state = SubscriptionManager.upsertUrlSubscription(
+            LibraryState(emptyList(), emptyList(), null),
+            FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 100L)),
+            listOf(p1, p2),
+        ).first
+
+        val p1Id = state.profiles.first { it.name == "Provider-1" }.id
+        val p2Id = state.profiles.first { it.name == "Provider-2" }.id
+        state = SubscriptionManager.renameProfile(state, p1Id, "My Custom Node")
+        state = SubscriptionManager.toggleProfileFavorite(state, p1Id)
+        val digestBefore = state.profiles.first { it.id == p1Id }.connectionConfigDigest(hy2ViaXray = true)
+
+        // Повторное открытие через сериализацию
+        val reloadedProfiles = LibraryJsonCodec.parseProfiles(LibraryJsonCodec.serializeProfiles(state.profiles))
+        state = state.copy(profiles = reloadedProfiles)
+
+        // Обновление поставщиком (ручное) с новыми названиями обоих профилей и перестановкой
+        val p1FromProvider = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Provider-1-v2", 1)
+        val p2FromProvider = makeProfile("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#Provider-2-v2", 0)
+        val (afterManual, updated) = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 200L)),
+            listOf(p2FromProvider, p1FromProvider),
+        )
+        assertTrue(updated)
+        val p1AfterManual = afterManual.profiles.first { it.id == p1Id }
+        val p2AfterManual = afterManual.profiles.first { it.id == p2Id }
+        assertEquals("My Custom Node", p1AfterManual.name)
+        assertEquals("Provider-2-v2", p2AfterManual.name)
+        assertTrue(p1AfterManual.isFavorite)
+        assertEquals(1, p1AfterManual.originalOrder)
+        assertEquals(0, p2AfterManual.originalOrder)
+        assertEquals(digestBefore, p1AfterManual.connectionConfigDigest(hy2ViaXray = true))
+
+        // Фоновое обновление (refreshExisting) и повторное чтение
+        val p1FromProvider3 = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Provider-1-v3", 0)
+        val p2FromProvider3 = makeProfile("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#Provider-2-v3", 1)
+        val afterBackground = SubscriptionManager.refreshExisting(
+            afterManual,
+            afterManual.subscriptions.single(),
+            FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 300L)),
+            listOf(p1FromProvider3, p2FromProvider3),
+        )!!
+        val persisted = LibraryJsonCodec.parseProfiles(LibraryJsonCodec.serializeProfiles(afterBackground.profiles))
+        assertEquals("My Custom Node", persisted.first { it.id == p1Id }.name)
+        assertTrue(persisted.first { it.id == p1Id }.customName)
+        assertEquals("Provider-2-v3", persisted.first { it.id == p2Id }.name)
+        assertFalse(persisted.first { it.id == p2Id }.customName)
+    }
+
+    @Test
+    fun customProfileName_isScopedToGroupAndDuplicateOccurrence_andResetsPingOnConfigChange() {
+        val urlA = "https://group-a.example/sub"
+        val urlB = "https://group-b.example/sub"
+        val uri1 = "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls#Node"
+        val uri2 = "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:443?security=tls#Other"
+
+        var state = LibraryState(emptyList(), emptyList(), null)
+        // Группа A содержит два дубля uri1 (occ=0 и occ=1) + uri2
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = urlA, title = "Group A", lastUpdatedMs = 10L)),
+            listOf(makeProfile(uri1, 0), makeProfile(uri1, 1), makeProfile(uri2, 2)),
+        ).first
+        // Группа B содержит такой же uri1
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = urlB, title = "Group B", lastUpdatedMs = 10L)),
+            listOf(makeProfile(uri1, 0)),
+        ).first
+
+        val subAId = state.subscriptions.first { it.url == urlA }.id
+        val subBId = state.subscriptions.first { it.url == urlB }.id
+        val subAProfiles = state.profiles.filter { it.subscriptionId == subAId }
+        val subADup0 = subAProfiles[0]
+        val subADup1 = subAProfiles[1]
+        val subBNode = state.profiles.first { it.subscriptionId == subBId }
+
+        // Переименовываем только второй дубль в группе A и выбираем его
+        state = SubscriptionManager.renameProfile(state, subADup1.id, "Custom Dup #2")
+        state = state.copy(selectedProfileId = subADup1.id)
+
+        // Обновляем обе группы новыми именами от поставщика и перестановкой
+        val uri1New = "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls#ProviderNew"
+        val uri2New = "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:443?security=tls#OtherNew"
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = urlA, title = "Group A v2", lastUpdatedMs = 20L)),
+            listOf(makeProfile(uri2New, 0), makeProfile(uri1New, 1), makeProfile(uri1New, 2)),
+        ).first
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = urlB, title = "Group B v2", lastUpdatedMs = 20L)),
+            listOf(makeProfile(uri1New, 0)),
+        ).first
+
+        val afterA0 = state.profiles.first { it.id == subADup0.id }
+        val afterA1 = state.profiles.first { it.id == subADup1.id }
+        val afterB = state.profiles.first { it.id == subBNode.id }
+        assertEquals("ProviderNew", afterA0.name)
+        assertFalse(afterA0.customName)
+        assertEquals("Custom Dup #2", afterA1.name)
+        assertTrue(afterA1.customName)
+        assertEquals("ProviderNew", afterB.name)
+        assertFalse(afterB.customName)
+        assertEquals(subADup1.id, state.selectedProfileId)
+        assertEquals("Group A v2", state.subscriptions.first { it.id == subAId }.name)
+
+        // Изменение конфигурации сбрасывает несовместимый пинг, но сохраняет пользовательское имя
+        val measured = PingMeasurement(5_000L, PingNetworkType.WIFI)
+        state = state.copy(
+            profiles = state.profiles.map {
+                if (it.id == subADup1.id) it.copy(latencyMs = 35L, pingStatus = PingStatus.REACHABLE, pingMeasurement = measured)
+                else it
+            },
+        )
+        val changedConfig = makeProfile(uri1New, 1).copy(configJson = "{}")
+        state = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = urlA, title = "Group A v3", lastUpdatedMs = 30L)),
+            listOf(makeProfile(uri1New, 0), changedConfig),
+        ).first
+        val afterConfigChange = state.profiles.first { it.id == subADup1.id }
+        assertEquals("Custom Dup #2", afterConfigChange.name)
+        assertTrue(afterConfigChange.customName)
+        assertNull(afterConfigChange.latencyMs)
+        assertNull(afterConfigChange.pingMeasurement)
+        assertEquals(PingStatus.UNTESTED, afterConfigChange.pingStatus)
+    }
+
+    @Test
+    fun renameWriteFailureLeavesPersistedLibraryUnchanged() {
+        val dir = java.nio.file.Files.createTempDirectory("ns-rename-fail").toFile()
+        val noBackup = java.nio.file.Files.createTempDirectory("ns-rename-nb").toFile()
+        try {
+            val url = "https://write-fail.example/sub"
+            val p = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.30:443?security=tls#Original", 0)
+            var failWrites = false
+            val ops = object : LibraryFileOps {
+                override fun writeText(file: java.io.File, content: String) {
+                    if (failWrites) throw java.io.IOException("disk full")
+                    RealLibraryFileOps.writeText(file, content)
+                }
+                override fun moveAtomic(from: java.io.File, to: java.io.File) = RealLibraryFileOps.moveAtomic(from, to)
+                override fun delete(file: java.io.File): Boolean = RealLibraryFileOps.delete(file)
+            }
+            val store = LibraryFileStore(ops)
+            val initial = store.editLibrary(dir, noBackup) { state ->
+                SubscriptionManager.upsertUrlSubscription(
+                    state,
+                    FetchedSubscription("", SubscriptionInfo(url = url, title = "Sub", lastUpdatedMs = 10L)),
+                    listOf(p),
+                ).first
+            }
+            val targetId = initial.after.profiles.single().id
+
+            failWrites = true
+            var failed = false
+            try {
+                store.editLibrary(dir, noBackup) { state ->
+                    SubscriptionManager.renameProfile(state, targetId, "Should Not Save")
+                }
+            } catch (_: java.io.IOException) {
+                failed = true
+            }
+            assertTrue(failed)
+            failWrites = false
+            val (_, reloadedProfiles, _) = store.readLibrary(dir, noBackup)
+            assertEquals("Original", reloadedProfiles.single().name)
+            assertFalse(reloadedProfiles.single().customName)
+        } finally {
+            dir.deleteRecursively()
+            noBackup.deleteRecursively()
+        }
+    }
 }

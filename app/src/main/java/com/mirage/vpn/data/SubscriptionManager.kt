@@ -61,8 +61,11 @@ object SubscriptionManager {
             val newId = ShareLinkParsers.scopedProfileId(subId, key, occ)
             val prev = prevById[newId] ?: prevByDedup[key]?.getOrNull(occ)
             val previousPing = prev?.takeIf(raw::hasSameConnectionConfig)
+            val keepCustomName = prev != null && prev.customName && prev.name.isNotBlank()
             raw.copy(
                 id = newId,
+                name = if (keepCustomName) prev.name else raw.name,
+                customName = keepCustomName,
                 subscriptionId = subId,
                 originalOrder = idx,
                 dedupKey = key,
@@ -183,7 +186,7 @@ object SubscriptionManager {
         if (clean.isEmpty()) return state
         return state.copy(
             profiles = state.profiles.map { p ->
-                if (p.id == profileId) p.copy(name = clean) else p
+                if (p.id == profileId) p.copy(name = clean, customName = true) else p
             },
         )
     }

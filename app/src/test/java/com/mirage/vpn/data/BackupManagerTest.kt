@@ -763,4 +763,68 @@ class BackupManagerTest {
         assertEquals(0, historyMutations)
         assertEquals(1, workManagerSyncs)
     }
+
+    @Test
+    fun r12_backupRoundTripAndLegacyLibraryPreserveCustomNameFlagAccurately() {
+        val subUrl = "https://backup-names.example/sub"
+        val uri1 = "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=tls#Orig-1"
+        val uri2 = "vless://22222222-3333-4444-5555-666666666666@198.51.100.11:443?security=tls#Orig-2"
+        val p1 = ShareLinkParsers.parseUri(uri1, 0)!!
+        val p2 = ShareLinkParsers.parseUri(uri2, 1)!!
+
+        var state = SubscriptionManager.upsertUrlSubscription(
+            LibraryState(emptyList(), emptyList(), null),
+            com.mirage.vpn.parser.FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Sub", lastUpdatedMs = 100L)),
+            listOf(p1, p2),
+        ).first
+        val p1Id = state.profiles.first { it.name == "Orig-1" }.id
+        val p2Id = state.profiles.first { it.name == "Orig-2" }.id
+        state = SubscriptionManager.renameProfile(state, p1Id, "Pinned Name")
+
+        // Полный цикл резервной копии v1
+        val exported = BackupManager.exportToJson(
+            settings = AppSettings(selectedProfileId = p1Id),
+            subscriptions = state.subscriptions,
+            profiles = state.profiles,
+            nowMs = 1_000L,
+        )
+        val restored = BackupManager.parseBackupJson(exported).getOrThrow()
+        assertEquals(1, JSONObject(exported).getInt("backupVersion"))
+        assertEquals("Pinned Name", restored.profiles.first { it.id == p1Id }.name)
+        assertTrue(restored.profiles.first { it.id == p1Id }.customName)
+        assertEquals("Orig-2", restored.profiles.first { it.id == p2Id }.name)
+        assertFalse(restored.profiles.first { it.id == p2Id }.customName)
+
+        // Последующее обновление подписки после восстановления сохраняет имя только у p1
+        val p1New = ShareLinkParsers.parseUri(uri1.replace("#Orig-1", "#Provider-1-v2"), 0)!!
+        val p2New = ShareLinkParsers.parseUri(uri2.replace("#Orig-2", "#Provider-2-v2"), 1)!!
+        val refreshed = SubscriptionManager.upsertUrlSubscription(
+            LibraryState(restored.subscriptions, restored.profiles, restored.settings.selectedProfileId),
+            com.mirage.vpn.parser.FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Sub", lastUpdatedMs = 200L)),
+            listOf(p1New, p2New),
+        ).first
+        assertEquals("Pinned Name", refreshed.profiles.first { it.id == p1Id }.name)
+        assertTrue(refreshed.profiles.first { it.id == p1Id }.customName)
+        assertEquals("Provider-2-v2", refreshed.profiles.first { it.id == p2Id }.name)
+        assertFalse(refreshed.profiles.first { it.id == p2Id }.customName)
+
+        // Старая библиотека / копия без поля customName сохраняет видимое имя без выдумывания признака
+        val legacyRoot = JSONObject(exported)
+        val legacyArr = legacyRoot.getJSONArray("profiles")
+        for (i in 0 until legacyArr.length()) {
+            legacyArr.getJSONObject(i).remove("customName")
+        }
+        val fromLegacyBackup = BackupManager.parseBackupJson(legacyRoot.toString()).getOrThrow()
+        assertEquals("Pinned Name", fromLegacyBackup.profiles.first { it.id == p1Id }.name)
+        assertFalse(fromLegacyBackup.profiles.first { it.id == p1Id }.customName)
+        val fromLegacyLocal = LibraryJsonCodec.parseProfiles(legacyArr, fromBackup = false)
+        assertEquals("Pinned Name", fromLegacyLocal.first { it.id == p1Id }.name)
+        assertFalse(fromLegacyLocal.first { it.id == p1Id }.customName)
+
+        // Повреждённый тип customName отклоняется в копии
+        val damaged = JSONObject(exported)
+        damaged.getJSONArray("profiles").getJSONObject(0).put("customName", "yes")
+        val failure = BackupManager.parseBackupJson(damaged.toString()).exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("Профиль №1"))
+    }
 }

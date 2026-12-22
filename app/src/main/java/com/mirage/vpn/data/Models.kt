@@ -59,6 +59,7 @@ data class VpnProfile(
     val originalOrder: Int = 0,
     val dedupKey: String = "",
     val pingMeasurement: PingMeasurement? = null,
+    val customName: Boolean = false,
 ) {
     internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =
         protocol == other.protocol && address == other.address && port == other.port && configJson == other.configJson

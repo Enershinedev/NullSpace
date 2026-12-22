@@ -208,6 +208,7 @@ internal object LibraryJsonCodec {
                 .put("lastPingError", p.lastPingError ?: "")
                 .put("originalOrder", p.originalOrder)
                 .put("dedupKey", p.dedupKey)
+                .put("customName", p.customName)
             if (p.latencyMs != null) {
                 obj.put("latencyMs", p.latencyMs)
             } else {
@@ -255,6 +256,11 @@ internal object LibraryJsonCodec {
                 val dedupKey = obj.optString("dedupKey", "").ifBlank {
                     ShareLinkParsers.canonicalDedupKey(rawUri, configJson)
                 }
+                val customName = if (fromBackup && obj.has("customName")) {
+                    requireNotNull(obj.opt("customName") as? Boolean) { "$label: повреждено поле customName" }
+                } else {
+                    obj.optBoolean("customName", false)
+                }
                 add(
                     VpnProfile(
                         id = id,
@@ -273,6 +279,7 @@ internal object LibraryJsonCodec {
                         originalOrder = obj.optInt("originalOrder", i),
                         dedupKey = dedupKey,
                         pingMeasurement = obj.optJSONObject("pingMeasurement")?.let(::parsePingMeasurement),
+                        customName = customName,
                     ),
                 )
             }
