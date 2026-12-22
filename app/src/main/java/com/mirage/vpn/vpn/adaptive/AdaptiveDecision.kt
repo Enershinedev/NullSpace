@@ -52,6 +52,7 @@ internal data class AdaptivePreAdoptInput(
     val resolvedTunPolicy: TunPolicy?,
     val tunMatchesCurrent: Boolean,
     val runtimeRunningWithSocks: Boolean,
+    val runtimeHeldWithValidTun: Boolean = false,
     val liveLinkEligibility: AdaptiveLinkEligibility,
     val nowElapsedMs: Long,
     val nowEpochSec: Long,
@@ -108,6 +109,7 @@ internal data class AdaptiveDecision(
     val ticket: RecoveryCoordinator.Ticket,
     val acceptedCommandId: Long,
     val wasValidated: Boolean,
+    val fromHeld: Boolean = false,
 ) {
     /**
      * Step 1 (under `stateMutex`, outside `networkLock` and `TunnelCommands`):
@@ -130,7 +132,8 @@ internal data class AdaptiveDecision(
         if (!AdaptiveLibraryStamp.matches(library.stamp, input.recheckedLibraryStamp)) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.LIBRARY_STAMP_CHANGED)
         }
-        if (!input.runtimeRunningWithSocks) {
+        val runtimeMatches = if (fromHeld) input.runtimeHeldWithValidTun else input.runtimeRunningWithSocks
+        if (!runtimeMatches) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
         }
         val ageMs = input.nowElapsedMs - trialFinishedElapsedMs
@@ -263,7 +266,7 @@ internal data class AdaptiveDecision(
 
         var result: AdaptiveAdoptResult = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
         val committed = commands.commit(expected) {
-            if (!commitInput.currentStateRunning || commitInput.runningProfileId != activeProfileId) {
+            if (!commitInput.currentStateRunning || (!fromHeld && commitInput.runningProfileId != activeProfileId)) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
                 return@commit
             }
@@ -278,8 +281,13 @@ internal data class AdaptiveDecision(
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.OWNER_CHANGED)
                 return@commit
             }
-            // Same profile must differ by CandidateKey (e.g., different projection/strategy).
-            if (candidate.profileId == activeProfileId && state.activeKey == candidate.key) {
+            if (fromHeld && (!state.held || !state.trafficHeld)) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
+                return@commit
+            }
+            // On a live path, switching to the exact same profile & CandidateKey is a no-op.
+            // From HELD (`socksPort == 0`), restarting the original BASE key is valid and preferred first (spec 7.2, 7.3).
+            if (!fromHeld && candidate.profileId == activeProfileId && state.activeKey == candidate.key) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
                 return@commit
             }

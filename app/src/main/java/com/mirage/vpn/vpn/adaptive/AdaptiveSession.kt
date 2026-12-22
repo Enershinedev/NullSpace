@@ -298,7 +298,8 @@ internal class AdaptiveSession {
     }
 
     /**
-     * Transitions the session out of SWITCH when the post-adopt start fails (spec 8.2, 08b).
+     * Transitions the session out of SWITCH when the post-adopt start fails (spec 8.2, 08b, 08c).
+     * Does not run candidate planning here; [HeldSearch] owns wave execution once started.
      */
     fun markSwitchFailed(
         expectedSessionEpoch: Long,
@@ -308,21 +309,142 @@ internal class AdaptiveSession {
         nowElapsedMs: Long,
     ): AdaptiveState? = synchronized(lock) {
         if (currentSessionEpoch != expectedSessionEpoch) return null
-        val controller = AdaptiveController(planWave = { _, _ ->
-            PlannedWave(emptyList(), 0, false, null, false)
-        })
-        val transition = controller.reduce(
-            state = currentState,
-            event = AdaptiveEvent.SwitchResult(
-                succeeded = false,
-                tunAlive = tunAlive,
-                cleanupConfirmed = cleanupConfirmed,
-                newActiveKey = failedKey,
-            ),
-            nowElapsedMs = nowElapsedMs,
-        )
-        currentState = transition.state
-        transition.state
+        val prev = currentState
+        val updatedLedger = if (failedKey != null) {
+            prev.ledger.recordAbandonedOrUnconfirmedKey(failedKey, nowElapsedMs)
+        } else {
+            prev.ledger
+        }
+        val next = when {
+            !cleanupConfirmed -> prev.copy(
+                phase = AdaptivePhase.BLOCKED_LOCAL,
+                reason = AdaptiveReason.CLEANUP,
+                held = false,
+                trafficHeld = false,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
+                preSwitchLedger = null,
+            )
+            !tunAlive -> prev.copy(
+                phase = AdaptivePhase.OFF,
+                reason = AdaptiveReason.CLEANUP,
+                held = false,
+                trafficHeld = false,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
+                preSwitchLedger = null,
+            )
+            else -> {
+                val nextPhase = if (prev.linkUsable && !prev.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+                prev.copy(
+                    phase = nextPhase,
+                    reason = AdaptiveReason.CLEANUP,
+                    held = true,
+                    trafficHeld = true,
+                    firstFailure = null,
+                    controlProbeRequestId = null,
+                    controlConfirmedFailure = false,
+                    inFlight = emptyMap(),
+                    pendingWinner = null,
+                    awaitingCleanupForAdmit = false,
+                    nextRetryAtElapsedMs = 0L,
+                    ledger = updatedLedger,
+                    preSwitchLedger = null,
+                )
+            }
+        }
+        currentState = next
+        next
+    }
+
+    /**
+     * Transitions the session into held-TUN recovery or `BLOCKED_LOCAL` after `repair` calls `holdOrStop`
+     * (spec 7.2, 8.2, 08c). Distinguishes clean `REPAIR_WAIT` (eligible for [HeldSearch]) from
+     * `REPAIR_HOLD` (local budget exhausted) and unconfirmed cleanup (`BLOCKED_LOCAL`).
+     */
+    fun markRepairHeld(
+        expectedSessionEpoch: Long,
+        reason: HeldReason,
+        tunAlive: Boolean,
+        cleanupConfirmed: Boolean,
+    ): AdaptiveState? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch) return null
+        val prev = currentState
+        val next = when {
+            !tunAlive -> prev.copy(
+                phase = AdaptivePhase.OFF,
+                reason = reason.adaptiveReason,
+                held = false,
+                trafficHeld = false,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                preSwitchLedger = null,
+            )
+            !cleanupConfirmed || reason == HeldReason.CLEANUP_UNCONFIRMED -> prev.copy(
+                phase = AdaptivePhase.BLOCKED_LOCAL,
+                reason = AdaptiveReason.CLEANUP,
+                held = false,
+                trafficHeld = false,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                preSwitchLedger = null,
+            )
+            !reason.allowsHeldSearch -> prev.copy(
+                phase = AdaptivePhase.BLOCKED_LOCAL,
+                reason = reason.adaptiveReason,
+                held = true,
+                trafficHeld = true,
+                firstFailure = null,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                preSwitchLedger = null,
+            )
+            else -> {
+                val nextPhase = if (prev.linkUsable && !prev.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+                prev.copy(
+                    phase = nextPhase,
+                    reason = if (nextPhase == AdaptivePhase.HELD) AdaptiveReason.LOCAL else reason.adaptiveReason,
+                    held = true,
+                    trafficHeld = true,
+                    firstFailure = null,
+                    controlProbeRequestId = null,
+                    controlConfirmedFailure = false,
+                    inFlight = emptyMap(),
+                    pendingWinner = null,
+                    awaitingCleanupForAdmit = false,
+                    nextRetryAtElapsedMs = 0L,
+                    preSwitchLedger = null,
+                )
+            }
+        }
+        currentState = next
+        next
     }
 
     fun terminate() = synchronized(lock) {

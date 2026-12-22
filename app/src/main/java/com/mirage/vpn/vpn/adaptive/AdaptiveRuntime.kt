@@ -231,6 +231,12 @@ internal class AdaptiveRuntime(
         dispatch(AdaptiveEvent.MainRoundCompleted(evidence, activeKey), nowMs)
     }
 
+    fun triggerTimerWake(nowMs: Long = nowElapsedMs()) {
+        if (!isOwnerActive()) return
+        nextWakeAtElapsedMs = Long.MAX_VALUE
+        dispatch(AdaptiveEvent.TimerWake, nowMs)
+    }
+
     fun onLocalFault(cleanupConfirmed: Boolean = true, nowMs: Long = nowElapsedMs()) {
         if (!isOwnerActive()) return
         dispatch(AdaptiveEvent.LocalFault(cleanupConfirmed), nowMs)
@@ -316,7 +322,10 @@ internal class AdaptiveRuntime(
         val transition = controller.reduce(prev, event, nowMs)
         if (!session.updateState(sessionEpoch, ownerEpoch, transition.state)) return
 
-        if (transition.state.phase == AdaptivePhase.OFF || transition.state.phase == AdaptivePhase.WAIT_LINK) {
+        if (transition.state.phase == AdaptivePhase.OFF ||
+            transition.state.phase == AdaptivePhase.WAIT_LINK ||
+            transition.state.phase == AdaptivePhase.BLOCKED_LOCAL
+        ) {
             nextWakeAtElapsedMs = Long.MAX_VALUE
         }
         if (prev.phase != AdaptivePhase.SEARCH && transition.state.phase == AdaptivePhase.SEARCH) {

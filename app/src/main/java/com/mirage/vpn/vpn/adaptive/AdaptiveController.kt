@@ -284,7 +284,7 @@ internal class AdaptiveController(
             is AdaptiveEvent.TrialCompleted -> handleTrialCompleted(state, event, nowElapsedMs)
             is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, nowElapsedMs)
             is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
-            is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event)
+            is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event, nowElapsedMs)
             is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
             else -> AdaptiveTransition(state, emptyList())
         }
@@ -758,23 +758,33 @@ internal class AdaptiveController(
     private fun handleAdmitRejected(
         state: AdaptiveState,
         event: AdaptiveEvent.AdmitRejected,
+        nowElapsedMs: Long,
     ): AdaptiveTransition {
         if (state.phase != AdaptivePhase.SWITCH) return AdaptiveTransition(state, emptyList())
         val restoredLedger = state.preSwitchLedger ?: state.ledger
-        val nextPhase = if (state.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+        val nextPhase = if (state.held) {
+            if (state.linkUsable && !state.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+        } else {
+            AdaptivePhase.WATCH
+        }
         val nextReason = when {
             event.reason != AdaptiveReason.NONE -> event.reason
             state.linkValidated -> AdaptiveReason.NONE
             else -> AdaptiveReason.UNVALIDATED
         }
+        val retryAt = if (nextPhase == AdaptivePhase.HELD) nowElapsedMs + HELD_ADMIT_REJECT_RETRY_MS else 0L
         val next = state.copy(
             phase = nextPhase,
             reason = nextReason,
-            nextRetryAtElapsedMs = 0L,
+            nextRetryAtElapsedMs = retryAt,
             ledger = restoredLedger,
             preSwitchLedger = null,
         )
-        return AdaptiveTransition(next, listOf(publishEffect(next)))
+        val effects = buildList {
+            if (retryAt > 0L) add(AdaptiveEffect.WakeAt(retryAt))
+            add(publishEffect(next))
+        }
+        return AdaptiveTransition(next, effects)
     }
 
     private fun handleTimerWake(
@@ -1075,5 +1085,6 @@ internal class AdaptiveController(
         const val VERIFY_INITIAL_DELAY_MS = 1_500L
         const val WINNER_FRESHNESS_MS = 8_000L
         const val SECOND_SLOT_STAGGER_MS = 400L
+        const val HELD_ADMIT_REJECT_RETRY_MS = 1_000L
     }
 }

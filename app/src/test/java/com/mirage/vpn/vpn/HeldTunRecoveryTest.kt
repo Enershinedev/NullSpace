@@ -31,4 +31,12 @@ class HeldTunRecoveryTest {
         assertTrue(gate.claim("wifi", true))
         assertFalse(commands.submit(expected = 1) { fail("stale recovery") })
     }
+
+    @Test fun unvalidatedReturnNeverClaimsLegacyHeldTunRecovery() {
+        val gate = HeldTunRecovery("wifi")
+        assertFalse(gate.claim("mobile", false))
+        assertFalse(gate.claim("wifi", false))
+        assertTrue(gate.claim("mobile", true))
+        assertFalse(gate.claim("mobile", true))
+    }
 }

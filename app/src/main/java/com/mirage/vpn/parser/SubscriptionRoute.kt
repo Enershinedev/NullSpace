@@ -16,11 +16,11 @@ internal class SubscriptionRoute {
         direct: () -> T,
         viaTunnel: (SocksCredentials) -> T,
     ): T {
-        if (snapshot.state != VpnConnectionState.STOPPED || startPending || auth != null) {
+        if (snapshot.state != VpnConnectionState.STOPPED || snapshot.trafficHeld || startPending || auth != null) {
             requiresTunnel = true
         }
         if (!requiresTunnel) return direct()
-        check(!startPending && snapshot.state == VpnConnectionState.RUNNING &&
+        check(!startPending && !snapshot.trafficHeld && snapshot.state == VpnConnectionState.RUNNING &&
             snapshot.servicePid > 0 && livePid == snapshot.servicePid &&
             snapshot.socksPort in 1..65535 && auth != null && auth.port == snapshot.socksPort &&
             auth.username.isNotBlank() && auth.password.isNotBlank()

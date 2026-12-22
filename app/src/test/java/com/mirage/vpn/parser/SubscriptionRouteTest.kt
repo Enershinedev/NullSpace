@@ -24,6 +24,8 @@ class SubscriptionRouteTest {
     @Test fun blockedDeadOrMismatchedSessionDefersWithoutNetwork() {
         for ((snapshot, pid, creds) in listOf(
             Triple(active.copy(socksPort = 0), 7, auth),
+            Triple(active.copy(socksPort = 0, trafficHeld = true), 7, null),
+            Triple(VpnStatusSnapshot(state = STOPPED, trafficHeld = true), null, null),
             Triple(active, null, auth), Triple(active, 8, auth),
             Triple(active, 7, null), Triple(active, 7, auth.copy(port = 9876)),
             Triple(active, 7, auth.copy(password = "")),
