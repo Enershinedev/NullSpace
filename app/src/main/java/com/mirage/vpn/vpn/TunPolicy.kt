@@ -57,6 +57,11 @@ internal class TunOwner<T : java.io.Closeable> {
         private set
     private var policy: TunPolicy? = null
 
+    fun matchesCurrent(request: TunPolicy, valid: (T) -> Boolean): Boolean {
+        val old = current ?: return false
+        return policy == request && valid(old)
+    }
+
     fun acquire(request: TunPolicy, valid: (T) -> Boolean, establish: (TunPolicy) -> T): T {
         val old = current
         if (policy == request && old != null && valid(old)) return old

@@ -1,0 +1,322 @@
+package com.mirage.vpn.vpn.adaptive
+
+import com.mirage.vpn.core.adaptive.ProfileCapabilities
+import com.mirage.vpn.data.AdaptiveHmac
+import com.mirage.vpn.data.AdaptiveLibrarySnapshot
+import com.mirage.vpn.data.AdaptiveLibraryStamp
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.vpn.RecoveryCoordinator
+import com.mirage.vpn.vpn.TunPolicy
+import com.mirage.vpn.vpn.TunnelCommands
+import kotlinx.coroutines.Job
+
+internal enum class AdaptiveSwitchRejection(val reason: AdaptiveReason) {
+    PROBE_SLOTS_UNCLEAN(AdaptiveReason.CLEANUP),
+    MANUAL_COMMAND_PENDING(AdaptiveReason.NONE),
+    LIBRARY_READ_FAILED(AdaptiveReason.CLEANUP),
+    LIBRARY_STAMP_CHANGED(AdaptiveReason.POLICY_CHANGED),
+    PROFILE_MISSING(AdaptiveReason.NO_CANDIDATES),
+    FINGERPRINT_CHANGED(AdaptiveReason.NO_CANDIDATES),
+    GROUP_MISSING_OR_EXPIRED(AdaptiveReason.NO_CANDIDATES),
+    PROFILE_INELIGIBLE(AdaptiveReason.NO_CANDIDATES),
+    STRATEGY_DISALLOWED(AdaptiveReason.POLICY_CHANGED),
+    NATIVE_HY2_DISABLED(AdaptiveReason.POLICY_CHANGED),
+    SCOPE_VIOLATION(AdaptiveReason.POLICY_CHANGED),
+    USER_SELECTION_CHANGED(AdaptiveReason.POLICY_CHANGED),
+    POLICY_CHANGED(AdaptiveReason.POLICY_CHANGED),
+    TUN_POLICY_CHANGED(AdaptiveReason.POLICY_CHANGED),
+    TUN_INVALID(AdaptiveReason.LOCAL),
+    RUNTIME_STATE_CHANGED(AdaptiveReason.LOCAL),
+    TRIAL_STALE(AdaptiveReason.PATH_FAILURE),
+    LINK_INELIGIBLE(AdaptiveReason.NO_LINK),
+    LINK_CHANGED(AdaptiveReason.ROUTE_UNKNOWN),
+    COORDINATOR_CHANGED(AdaptiveReason.ROUTE_UNKNOWN),
+    TICKET_INVALID(AdaptiveReason.ROUTE_UNKNOWN),
+    BRIDGE_CHANGED(AdaptiveReason.LOCAL),
+    OWNER_CHANGED(AdaptiveReason.NONE),
+    COMMAND_SUPERSEDED(AdaptiveReason.NONE),
+    BUDGET_EXHAUSTED(AdaptiveReason.BUDGET),
+    ADOPT_FAILED(AdaptiveReason.NONE),
+}
+
+internal data class AdaptivePreAdoptInput(
+    val allProbeSlotsClean: Boolean,
+    val pendingStopId: Long?,
+    val lastStartId: Long?,
+    val library: AdaptiveLibrarySnapshot?,
+    val recheckedLibraryStamp: String?,
+    val resolvedTunPolicy: TunPolicy?,
+    val tunMatchesCurrent: Boolean,
+    val runtimeRunningWithSocks: Boolean,
+    val liveLinkEligibility: AdaptiveLinkEligibility,
+    val nowElapsedMs: Long,
+    val nowEpochSec: Long,
+    val nativeHy2Allowed: Boolean,
+)
+
+internal sealed class AdaptivePreAdoptResult {
+    data class Valid(
+        val targetProfile: VpnProfile,
+        val effectiveSettings: AppSettings,
+        val effectivePolicy: AdaptivePolicySnapshot,
+        val resolvedTunPolicy: TunPolicy,
+    ) : AdaptivePreAdoptResult()
+
+    data class Rejected(val rejection: AdaptiveSwitchRejection) : AdaptivePreAdoptResult()
+}
+
+internal data class AdaptiveNetworkCheckInput(
+    val trackerSnapshot: AdaptiveLinkSnapshot,
+    val livePhysicalHandle: Long?,
+    val recovery: RecoveryCoordinator,
+    val bridgeGeneration: Long,
+)
+
+internal data class AdaptiveCommitCheckInput(
+    val currentStateRunning: Boolean,
+    val runningProfileId: String?,
+    val session: AdaptiveSession,
+    val nowElapsedMs: Long,
+)
+
+internal sealed class AdaptiveAdoptResult {
+    data class Adopted(val newOpId: Long) : AdaptiveAdoptResult()
+    data class Rejected(val rejection: AdaptiveSwitchRejection) : AdaptiveAdoptResult()
+}
+
+/**
+ * Immutable decision to switch the active VPN session to a verified adaptive candidate (spec 8.2).
+ *
+ * Distinct from [com.mirage.vpn.vpn.FailoverDecision]. Re-validates all pre-conditions under
+ * `stateMutex` (disk/policy/TUN/cleanliness outside `networkLock`), then atomically checks
+ * network/coordinator/command ownership under `networkLock` -> `commands.commit` -> `commands.adopt`.
+ */
+internal data class AdaptiveDecision(
+    val token: AttemptToken,
+    val candidate: PlannedCandidate,
+    val trialFinishedElapsedMs: Long,
+    val rootProfileId: String,
+    val rootGroupId: String,
+    val activeProfileId: String,
+    val expectedPolicy: AdaptivePolicySnapshot,
+    val expectedNetworkHandle: Long,
+    val coordinator: RecoveryCoordinator,
+    val ticket: RecoveryCoordinator.Ticket,
+    val acceptedCommandId: Long,
+    val wasValidated: Boolean,
+) {
+    /**
+     * Step 1 (under `stateMutex`, outside `networkLock` and `TunnelCommands`):
+     * re-checks probe cleanliness, manual commands, strict library & stamp, profile fingerprint,
+     * group validity, scope, user selection, narrowed policy, `TunPolicy` / live TUN, runtime state,
+     * trial freshness, and live excluded-UID link eligibility.
+     */
+    fun validateBeforeNetworkLock(input: AdaptivePreAdoptInput): AdaptivePreAdoptResult {
+        if (!input.allProbeSlotsClean) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROBE_SLOTS_UNCLEAN)
+        }
+        if (input.pendingStopId != null) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
+        }
+        if (input.lastStartId != null && input.lastStartId > acceptedCommandId) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
+        }
+        val library = input.library
+            ?: return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.LIBRARY_READ_FAILED)
+        if (!AdaptiveLibraryStamp.matches(library.stamp, input.recheckedLibraryStamp)) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.LIBRARY_STAMP_CHANGED)
+        }
+        if (!input.runtimeRunningWithSocks) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
+        }
+        val ageMs = input.nowElapsedMs - trialFinishedElapsedMs
+        if (ageMs < 0L || ageMs > AdaptiveController.WINNER_FRESHNESS_MS) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.TRIAL_STALE)
+        }
+        val expiresAt = candidate.expiresElapsedMs
+        if (expiresAt != null && input.nowElapsedMs >= expiresAt) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.TRIAL_STALE)
+        }
+        if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !input.nativeHy2Allowed) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
+        }
+
+        // User selection check.
+        if (library.settings.selectedProfileId != token.selectedAtPlan) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.USER_SELECTION_CHANGED)
+        }
+
+        // Policy narrowing & settings digest check (covers DNS, MTU, IPv6, bypassLan, split apps, hy2ViaXray, resetGen).
+        val narrowed = expectedPolicy.narrowWith(library.settings)
+        if (!narrowed.adaptiveRecovery || narrowed.resetGeneration != expectedPolicy.resetGeneration) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
+        }
+        val effectiveSettings = narrowed.toEffectiveSettings(library.settings)
+        if (AttemptToken.settingsDigest(effectiveSettings) != token.settingsDigest) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
+        }
+
+        // TUN policy & live descriptor check (must reuse the exact same valid TUN without changing split rules).
+        val resolvedTunPolicy = input.resolvedTunPolicy
+            ?: return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.TUN_POLICY_CHANGED)
+        if (!input.tunMatchesCurrent) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.TUN_POLICY_CHANGED)
+        }
+
+        // Live excluded-UID link check (unvalidated link allowed if eligible).
+        val liveLink = input.liveLinkEligibility
+        if (liveLink !is AdaptiveLinkEligibility.Eligible || liveLink.networkHandle != expectedNetworkHandle) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.LINK_INELIGIBLE)
+        }
+
+        // Target profile, fingerprint, group, scope, and capability re-check.
+        val targetProfile = library.profiles.firstOrNull { it.id == candidate.profileId }
+            ?: return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROFILE_MISSING)
+        if (AdaptiveHmac.profileFingerprint(targetProfile) != candidate.key.fingerprint) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.FINGERPRINT_CHANGED)
+        }
+
+        val group = if (targetProfile.subscriptionId.isNotEmpty()) {
+            library.subscriptions.firstOrNull { it.id == targetProfile.subscriptionId }
+                ?: return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.GROUP_MISSING_OR_EXPIRED)
+        } else {
+            null
+        }
+        if (group != null && group.expireEpochSec > 0L && input.nowEpochSec >= group.expireEpochSec) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.GROUP_MISSING_OR_EXPIRED)
+        }
+
+        // Scope check: switching to another profile requires autoFailoverEnabled; another group requires adaptiveOtherGroups.
+        val isDifferentProfile = targetProfile.id != activeProfileId
+        if (isDifferentProfile) {
+            if (!narrowed.autoFailoverEnabled) {
+                return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
+            }
+            if (targetProfile.subscriptionId != rootGroupId && !narrowed.adaptiveOtherGroups) {
+                return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
+            }
+        } else {
+            // Same profile is only a valid switch if its candidate key differs (different strategy/projection).
+            val activeMatchesTargetKey = token.sourceFingerprint == candidate.key.fingerprint &&
+                candidate.key == token.candidateKey
+            if (!activeMatchesTargetKey) {
+                // Verify target key actually differs from current active key is enforced below under session check.
+            }
+        }
+
+        val inspection = ProfileCapabilities.inspect(targetProfile, effectiveSettings, group, input.nowEpochSec)
+        if (!inspection.eligible) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROFILE_INELIGIBLE)
+        }
+        if (candidate.key.strategyId !in inspection.allowedStrategies) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
+        }
+
+        return AdaptivePreAdoptResult.Valid(
+            targetProfile = targetProfile,
+            effectiveSettings = effectiveSettings,
+            effectivePolicy = narrowed,
+            resolvedTunPolicy = resolvedTunPolicy,
+        )
+    }
+
+    /**
+     * Step 2 (must be invoked while holding `networkLock`, never doing disk/network/IPC I/O):
+     * verifies tracker epochs, coordinator identity, ticket, physical link, bridge generation,
+     * then enters short `commands.commit(expected)` -> `commands.adopt(expected, operation, onAccepted)`.
+     */
+    fun commitIfCurrentLocked(
+        commands: TunnelCommands,
+        expected: Long,
+        operation: Job,
+        onAccepted: () -> Unit,
+        networkInput: AdaptiveNetworkCheckInput,
+        commitInput: AdaptiveCommitCheckInput,
+    ): AdaptiveAdoptResult {
+        if (expected != token.opId) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
+        }
+        if (!token.coordinatorIdentity.matches(networkInput.recovery) || coordinator !== networkInput.recovery) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COORDINATOR_CHANGED)
+        }
+        if (!networkInput.recovery.valid(ticket) || networkInput.recovery.revision != token.ticketRevision) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.TICKET_INVALID)
+        }
+        val snap = networkInput.trackerSnapshot
+        if (snap.registrationEpoch != token.registrationEpoch ||
+            snap.linkEpoch != token.linkEpoch ||
+            snap.networkHandle != expectedNetworkHandle ||
+            snap.uidBlocked
+        ) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.LINK_CHANGED)
+        }
+        if (networkInput.livePhysicalHandle == null || networkInput.livePhysicalHandle != expectedNetworkHandle) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.LINK_CHANGED)
+        }
+        if (networkInput.bridgeGeneration != token.bridgeGeneration) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.BRIDGE_CHANGED)
+        }
+
+        var result: AdaptiveAdoptResult = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
+        val committed = commands.commit(expected) {
+            if (!commitInput.currentStateRunning || commitInput.runningProfileId != activeProfileId) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
+                return@commit
+            }
+            val session = commitInput.session
+            if (!session.isOwnerCurrent(token.sessionEpoch, token.ownerEpoch)) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.OWNER_CHANGED)
+                return@commit
+            }
+            val state = session.state
+            if (state.phase != AdaptivePhase.SWITCH) {
+                // Active path recovered, local alarm fired, or policy narrowed before adopt.
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.OWNER_CHANGED)
+                return@commit
+            }
+            // Same profile must differ by CandidateKey (e.g., different projection/strategy).
+            if (candidate.profileId == activeProfileId && state.activeKey == candidate.key) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
+                return@commit
+            }
+            val budgetLedger = state.preSwitchLedger ?: state.ledger
+            if (!budgetLedger.canSwitch(commitInput.nowElapsedMs)) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.BUDGET_EXHAUSTED)
+                return@commit
+            }
+            val newOpId = commands.adopt(expected, operation, onAccepted)
+            if (newOpId == null) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.ADOPT_FAILED)
+                return@commit
+            }
+            // Debit budget (already reflected in SWITCH state) and transfer ownership so late callbacks are dropped.
+            session.markSwitchAdopted(token.sessionEpoch, token.ownerEpoch, commitInput.nowElapsedMs)
+            result = AdaptiveAdoptResult.Adopted(newOpId)
+        }
+        if (!committed) {
+            return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
+        }
+        return result
+    }
+
+    override fun toString(): String =
+        "AdaptiveDecision(token=$token, candidate=$candidate, validated=$wasValidated)"
+}
+
+/**
+ * Context carried into `connectLocked` after [AdaptiveDecision.commitIfCurrentLocked] succeeds.
+ * Used by `ensureAdaptiveReady` to verify that the command, excluded-UID link, same valid TUN,
+ * and adaptive policy remain intact throughout engine start and HEV bridge startup.
+ */
+internal data class AdaptiveAdmission<T>(
+    val decision: AdaptiveDecision,
+    val opId: Long,
+    val expectedTun: T,
+    val expectedTunPolicy: TunPolicy,
+    val effectivePolicy: AdaptivePolicySnapshot,
+    val effectiveSettings: AppSettings,
+)

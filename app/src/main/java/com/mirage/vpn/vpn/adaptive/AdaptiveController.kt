@@ -56,6 +56,7 @@ internal data class AdaptiveState(
     val nextRetryAtElapsedMs: Long = 0L,
     val nextRequestId: Long = 1L,
     val ledger: SearchLedger = SearchLedger(),
+    val preSwitchLedger: SearchLedger? = null,
 ) {
     val active: Boolean
         get() = phase != AdaptivePhase.OFF
@@ -131,6 +132,10 @@ internal sealed class AdaptiveEvent {
         val newActiveKey: CandidateKey? = null,
     ) : AdaptiveEvent()
 
+    data class AdmitRejected(
+        val reason: AdaptiveReason = AdaptiveReason.NONE,
+    ) : AdaptiveEvent()
+
     data class LibraryChanged(
         val changedFingerprints: Set<String> = emptySet(),
     ) : AdaptiveEvent()
@@ -142,7 +147,11 @@ internal sealed class AdaptiveEffect {
     data class ProbeCurrent(val requestId: Long, val isControlProbe: Boolean) : AdaptiveEffect()
     data class LaunchTrial(val candidate: PlannedCandidate, val requestId: Long, val delayMs: Long) : AdaptiveEffect()
     data class CancelTrial(val requestId: Long, val reason: String) : AdaptiveEffect()
-    data class Admit(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
+    data class Admit(
+        val candidate: PlannedCandidate,
+        val requestId: Long,
+        val trialFinishedElapsedMs: Long = 0L,
+    ) : AdaptiveEffect()
     data class WouldSwitch(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
     data class Hold(val reason: AdaptiveReason) : AdaptiveEffect()
     data class WakeAt(val atElapsedMs: Long) : AdaptiveEffect()
@@ -275,6 +284,7 @@ internal class AdaptiveController(
             is AdaptiveEvent.TrialCompleted -> handleTrialCompleted(state, event, nowElapsedMs)
             is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, nowElapsedMs)
             is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
+            is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event)
             is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
             else -> AdaptiveTransition(state, emptyList())
         }
@@ -697,6 +707,7 @@ internal class AdaptiveController(
                 trafficHeld = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger,
+                preSwitchLedger = null,
             )
             return AdaptiveTransition(
                 next,
@@ -709,6 +720,7 @@ internal class AdaptiveController(
                 phase = AdaptivePhase.BLOCKED_LOCAL,
                 reason = AdaptiveReason.CLEANUP,
                 nextRetryAtElapsedMs = 0L,
+                preSwitchLedger = null,
             )
             return AdaptiveTransition(next, listOf(publishEffect(next)))
         }
@@ -730,6 +742,7 @@ internal class AdaptiveController(
             trafficHeld = event.tunAlive,
             nextRetryAtElapsedMs = 0L,
             ledger = updatedLedger,
+            preSwitchLedger = null,
         )
         val baseEffects = buildList {
             if (event.tunAlive) add(AdaptiveEffect.Hold(AdaptiveReason.CLEANUP))
@@ -740,6 +753,28 @@ internal class AdaptiveController(
         } else {
             AdaptiveTransition(next, baseEffects)
         }
+    }
+
+    private fun handleAdmitRejected(
+        state: AdaptiveState,
+        event: AdaptiveEvent.AdmitRejected,
+    ): AdaptiveTransition {
+        if (state.phase != AdaptivePhase.SWITCH) return AdaptiveTransition(state, emptyList())
+        val restoredLedger = state.preSwitchLedger ?: state.ledger
+        val nextPhase = if (state.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+        val nextReason = when {
+            event.reason != AdaptiveReason.NONE -> event.reason
+            state.linkValidated -> AdaptiveReason.NONE
+            else -> AdaptiveReason.UNVALIDATED
+        }
+        val next = state.copy(
+            phase = nextPhase,
+            reason = nextReason,
+            nextRetryAtElapsedMs = 0L,
+            ledger = restoredLedger,
+            preSwitchLedger = null,
+        )
+        return AdaptiveTransition(next, listOf(publishEffect(next)))
     }
 
     private fun handleTimerWake(
@@ -903,11 +938,12 @@ internal class AdaptiveController(
             controlConfirmedFailure = false,
             nextRetryAtElapsedMs = 0L,
             ledger = updatedLedger,
+            preSwitchLedger = state.ledger,
         )
         return AdaptiveTransition(
             next,
             prefixEffects + listOf(
-                AdaptiveEffect.Admit(winner.candidate, winner.requestId),
+                AdaptiveEffect.Admit(winner.candidate, winner.requestId, winner.finishedElapsedMs),
                 publishEffect(next),
             ),
         )

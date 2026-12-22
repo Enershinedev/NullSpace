@@ -59,6 +59,7 @@ internal class AdaptiveRuntime(
     private val runTrial: suspend (candidate: PlannedCandidate, profile: VpnProfile, settings: AppSettings, requestId: Long) -> TrialExecutionResult,
     private val onPublish: (AdaptivePublishedStatus) -> Unit,
     private val onWouldSwitch: (WouldSwitchRecord) -> Unit = {},
+    private val onAdmitSwitch: (candidate: PlannedCandidate, requestId: Long, trialFinishedElapsedMs: Long) -> Unit = { _, _, _ -> },
     private val onTimingEvent: (event: String, requestId: Long) -> Unit = { _, _ -> },
     private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
     private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
@@ -253,6 +254,18 @@ internal class AdaptiveRuntime(
     }
 
     /**
+     * Enqueues a pre-adopt rejection back into the single serialized consumer loop (spec 5.1, 8.2).
+     * Never mutates controller state from outside the consumer.
+     */
+    fun notifyAdmitRejected(reason: AdaptiveReason = AdaptiveReason.NONE) {
+        if (!isOwnerActive()) return
+        val capturedOwner = ownerEpoch
+        scope.launch {
+            enqueueTerminal(capturedOwner, AdaptiveEvent.AdmitRejected(reason))
+        }
+    }
+
+    /**
      * Computes the next consumer wait deadline as the minimum of regular monitor wait
      * and pending adaptive wake deadline. Repeated wakes never reset `nextWakeAtElapsedMs` (spec 5.1).
      */
@@ -309,6 +322,9 @@ internal class AdaptiveRuntime(
         if (prev.phase != AdaptivePhase.SEARCH && transition.state.phase == AdaptivePhase.SEARCH) {
             onTimingEvent("SEARCH_STARTED", transition.state.waveIndex.toLong())
         }
+        if (prev.phase == AdaptivePhase.VERIFY && transition.state.phase == AdaptivePhase.WATCH) {
+            onTimingEvent("ACTIVE_VERIFIED", transition.state.attemptCount.toLong())
+        }
 
         executeEffects(transition.effects, transition.state, nowMs)
     }
@@ -339,18 +355,21 @@ internal class AdaptiveRuntime(
                     }
                 }
                 is AdaptiveEffect.Admit -> {
-                    // Card 08a never performs an automatic switch; real switch adoption is added in 08b.
-                    val record = WouldSwitchRecord(
-                        sessionEpoch = sessionEpoch,
-                        ownerEpoch = ownerEpoch,
-                        activeProfileId = state.activeProfileId,
-                        candidate = effect.candidate,
-                        requestId = effect.requestId,
-                        decidedAtElapsedMs = nowMs,
-                    )
-                    if (session.recordWouldSwitch(record)) {
-                        onTimingEvent("WOULD_SWITCH", effect.requestId)
-                        onWouldSwitch(record)
+                    if (dryRunSwitch) {
+                        val record = WouldSwitchRecord(
+                            sessionEpoch = sessionEpoch,
+                            ownerEpoch = ownerEpoch,
+                            activeProfileId = state.activeProfileId,
+                            candidate = effect.candidate,
+                            requestId = effect.requestId,
+                            decidedAtElapsedMs = nowMs,
+                        )
+                        if (session.recordWouldSwitch(record)) {
+                            onTimingEvent("WOULD_SWITCH", effect.requestId)
+                            onWouldSwitch(record)
+                        }
+                    } else {
+                        onAdmitSwitch(effect.candidate, effect.requestId, effect.trialFinishedElapsedMs)
                     }
                 }
                 is AdaptiveEffect.Hold -> Unit

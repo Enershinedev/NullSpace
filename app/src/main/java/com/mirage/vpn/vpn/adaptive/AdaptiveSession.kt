@@ -233,6 +233,98 @@ internal class AdaptiveSession {
         true
     }
 
+    /**
+     * Atomically debits the switch budget and transfers ownership when `commands.adopt` succeeds,
+     * invalidating all previous consumer requests and late callbacks (spec 5.1, 8.2).
+     */
+    fun markSwitchAdopted(
+        expectedSessionEpoch: Long,
+        expectedOwnerEpoch: Long,
+        nowElapsedMs: Long,
+    ): Long? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch || currentOwnerEpoch != expectedOwnerEpoch) {
+            return null
+        }
+        currentOwnerEpoch++
+        val baseLedger = currentState.preSwitchLedger ?: currentState.ledger
+        val debitedLedger = if (currentState.preSwitchLedger != null) {
+            baseLedger.recordSwitchAdmitted(nowElapsedMs)
+        } else {
+            currentState.ledger
+        }
+        currentState = currentState.copy(
+            phase = AdaptivePhase.SWITCH,
+            reason = AdaptiveReason.NONE,
+            ownerEpoch = currentOwnerEpoch,
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            nextRetryAtElapsedMs = 0L,
+            ledger = debitedLedger,
+            preSwitchLedger = null,
+        )
+        currentOwnerEpoch
+    }
+
+    /**
+     * Transitions the session from SWITCH to VERIFY after the new core and HEV bridge start
+     * while preserving the existing TUN fd (spec 7.2, 8.2).
+     */
+    fun markSwitchSucceeded(
+        expectedSessionEpoch: Long,
+        newActiveProfileId: String,
+        newActiveKey: CandidateKey,
+        nowElapsedMs: Long,
+    ): AdaptiveState? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch) return null
+        val controller = AdaptiveController(planWave = { _, _ ->
+            PlannedWave(emptyList(), 0, false, null, false)
+        })
+        val transition = controller.reduce(
+            state = currentState,
+            event = AdaptiveEvent.SwitchResult(
+                succeeded = true,
+                tunAlive = true,
+                cleanupConfirmed = true,
+                newActiveProfileId = newActiveProfileId,
+                newActiveKey = newActiveKey,
+            ),
+            nowElapsedMs = nowElapsedMs,
+        )
+        currentState = transition.state
+        transition.state
+    }
+
+    /**
+     * Transitions the session out of SWITCH when the post-adopt start fails (spec 8.2, 08b).
+     */
+    fun markSwitchFailed(
+        expectedSessionEpoch: Long,
+        tunAlive: Boolean,
+        cleanupConfirmed: Boolean,
+        failedKey: CandidateKey?,
+        nowElapsedMs: Long,
+    ): AdaptiveState? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch) return null
+        val controller = AdaptiveController(planWave = { _, _ ->
+            PlannedWave(emptyList(), 0, false, null, false)
+        })
+        val transition = controller.reduce(
+            state = currentState,
+            event = AdaptiveEvent.SwitchResult(
+                succeeded = false,
+                tunAlive = tunAlive,
+                cleanupConfirmed = cleanupConfirmed,
+                newActiveKey = failedKey,
+            ),
+            nowElapsedMs = nowElapsedMs,
+        )
+        currentState = transition.state
+        transition.state
+    }
+
     fun terminate() = synchronized(lock) {
         currentOwnerEpoch++
         startedAsAdaptive = false

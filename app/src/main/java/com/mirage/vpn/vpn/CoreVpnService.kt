@@ -48,18 +48,34 @@ import com.mirage.vpn.core.LatencyTester
 import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.XrayCoreEngine
+import com.mirage.vpn.core.adaptive.ProjectionResult
+import com.mirage.vpn.core.adaptive.StrategyProjector
 import com.mirage.vpn.core.stopChecked
+import com.mirage.vpn.data.AdaptiveHmac
 import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.CandidateKey
+import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.vpn.adaptive.AdaptiveAdmission
+import com.mirage.vpn.vpn.adaptive.AdaptiveAdoptResult
+import com.mirage.vpn.vpn.adaptive.AdaptiveCommitCheckInput
+import com.mirage.vpn.vpn.adaptive.AdaptiveDecision
 import com.mirage.vpn.vpn.adaptive.AdaptiveEnvironmentSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
+import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
+import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
+import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptResult
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import com.mirage.vpn.vpn.adaptive.AdaptiveSession
+import com.mirage.vpn.vpn.adaptive.AttemptToken
 import com.mirage.vpn.vpn.adaptive.CandidateProbePool
+import com.mirage.vpn.vpn.adaptive.CoordinatorIdentity
 import com.mirage.vpn.vpn.adaptive.MemoryPressure
 import com.mirage.vpn.vpn.adaptive.MessengerProbeSlotBackend
 import com.mirage.vpn.vpn.adaptive.ProbeDigest
@@ -507,18 +523,21 @@ class CoreVpnService : VpnService() {
         retryFromHeldTun: Boolean = false,
         automatic: Boolean = false,
         failover: FailoverDecision? = null,
+        adaptiveDecision: AdaptiveDecision? = null,
         previousOp: Long? = null,
         queuedNs: Long,
     ): Boolean {
+        require(failover == null || adaptiveDecision == null) { "failover and adaptiveDecision are mutually exclusive" }
         val operation = checkNotNull(coroutineContext[Job])
         var opId = expected
-        var admitted = failover == null
+        var admitted = failover == null && adaptiveDecision == null
         var exhausted = false
         var failoverTriedIds = triedIds
         var selected: VpnProfile? = null
         var next: VpnProfile? = null
         val failedLink = recovery.link.takeIf { it.ready }?.id
         var replacing = false
+        var adaptiveAdmission: AdaptiveAdmission<ParcelFileDescriptor>? = null
         try {
             // The budget includes queueing and teardown of the previous profile.
             deadline(CONNECT_TIMEOUT_MS) {
@@ -526,6 +545,122 @@ class CoreVpnService : VpnService() {
                     if (!commands.isCurrent(opId)) return@withLock
                     val started = SystemClock.elapsedRealtime()
                     val lockedNs = VpnTiming.now()
+                    if (adaptiveDecision != null) {
+                        val preAdoptInput = buildAdaptivePreAdoptInput(adaptiveDecision, started)
+                        val preAdopt = adaptiveDecision.validateBeforeNetworkLock(preAdoptInput)
+                        if (preAdopt is AdaptivePreAdoptResult.Rejected) {
+                            NullSpaceLogger.d(
+                                applicationContext,
+                                TAG,
+                                "Адаптивная смена отклонена до принятия",
+                                mapOf("op" to expected, "reason" to preAdopt.rejection.name),
+                            )
+                            return@withLock
+                        }
+                        val validPreAdopt = preAdopt as AdaptivePreAdoptResult.Valid
+                        val tracker = adaptiveLinkTracker
+                        val adoptResult = synchronized(networkLock) {
+                            val networkInput = AdaptiveNetworkCheckInput(
+                                trackerSnapshot = tracker?.snapshot() ?: AdaptiveLinkSnapshot(),
+                                livePhysicalHandle = observedPhysicalNetwork?.networkHandle,
+                                recovery = recovery,
+                                bridgeGeneration = bridgeGeneration,
+                            )
+                            val commitInput = AdaptiveCommitCheckInput(
+                                currentStateRunning = currentState == VpnConnectionState.RUNNING,
+                                runningProfileId = currentSnapshot.profileId,
+                                session = adaptiveSession,
+                                nowElapsedMs = SystemClock.elapsedRealtime(),
+                            )
+                            adaptiveDecision.commitIfCurrentLocked(
+                                commands = commands,
+                                expected = expected,
+                                operation = operation,
+                                onAccepted = ::cancelReloads,
+                                networkInput = networkInput,
+                                commitInput = commitInput,
+                            )
+                        }
+                        if (adoptResult is AdaptiveAdoptResult.Rejected) {
+                            NullSpaceLogger.d(
+                                applicationContext,
+                                TAG,
+                                "Адаптивная смена отклонена при принятии",
+                                mapOf("op" to expected, "reason" to adoptResult.rejection.name),
+                            )
+                            return@withLock
+                        }
+                        opId = (adoptResult as AdaptiveAdoptResult.Adopted).newOpId
+                        admitted = true
+                        VpnTiming.mark(opId, TimingStage.ADAPTIVE_ADOPT, recovery.revision, roundId = adaptiveDecision.token.requestId)
+                        VpnTiming.mark(opId, TimingStage.START_QUEUED, atNs = queuedNs, previousOp = expected)
+                        VpnTiming.mark(opId, TimingStage.TUNNEL_LOCKED, atNs = lockedNs)
+                        VpnTiming.mark(opId, TimingStage.POLICY_READY)
+
+                        val expectedTun = checkNotNull(tunInterface) { "Отсутствует TUN" }
+                        val admission = AdaptiveAdmission(
+                            decision = adaptiveDecision,
+                            opId = opId,
+                            expectedTun = expectedTun,
+                            expectedTunPolicy = validPreAdopt.resolvedTunPolicy,
+                            effectivePolicy = validPreAdopt.effectivePolicy,
+                            effectiveSettings = validPreAdopt.effectiveSettings,
+                        )
+                        adaptiveAdmission = admission
+                        val profile = validPreAdopt.targetProfile
+                        val settings = validPreAdopt.effectiveSettings
+                        val policy = validPreAdopt.resolvedTunPolicy
+                        selected = profile
+
+                        replacing = true
+                        val switching = commands.commit(opId) {
+                            val outageCause = if (adaptiveDecision.wasValidated) {
+                                ConnectionHealth.PATH_UNAVAILABLE
+                            } else {
+                                ConnectionHealth.PROBE_ERROR
+                            }
+                            outage.confirm(outageCause)
+                            alerts.show(ConnectionHealth.SWITCHING, activeSessionId, settings)
+                            transitionState(VpnConnectionState.STARTING, "adaptive_switch", opId)
+                            val adaptiveState = adaptiveSession.state
+                            publishState(
+                                VpnStatusSnapshot(
+                                    state = VpnConnectionState.STARTING,
+                                    profileId = profile.id,
+                                    operationId = opId,
+                                    profileName = profile.name,
+                                    failoverActive = settings.autoFailoverEnabled,
+                                    adaptiveActive = true,
+                                    adaptivePhase = AdaptivePhase.SWITCH,
+                                    adaptiveReason = adaptiveState.reason,
+                                    strategy = adaptiveDecision.candidate.key.strategyId,
+                                    attemptCount = adaptiveState.attemptCount,
+                                    nextRetryAtElapsedMs = 0L,
+                                    trafficHeld = false,
+                                    health = ConnectionHealth.SWITCHING,
+                                ),
+                            )
+                        }
+                        if (!switching) return@withLock
+                        VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPING)
+                        stopInternalLocked(keepTun = true, observeNetwork = true)
+                        VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPED)
+                        replacing = false
+
+                        connectLocked(
+                            profile = profile,
+                            settings = settings,
+                            policy = policy,
+                            opId = opId,
+                            connectStartMs = started,
+                            failoverTriedIds = emptySet(),
+                            isInternalReconnect = false,
+                            automatic = true,
+                            adaptiveAdmission = admission,
+                        )
+                        return@withLock
+                    }
+
                     val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
                     val target = profileId ?: settings.selectedProfileId
                     val observedNetwork = recovery.link.pingNetworkType
@@ -609,6 +744,19 @@ class CoreVpnService : VpnService() {
             NullSpaceLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
             if (!admitted) return false
             VpnTiming.mark(opId, TimingStage.START_FAILED)
+            if (adaptiveDecision != null) {
+                // Card 08b / spec 8.2: never call legacy Outage.next or HeldTunRecovery.claim on adaptive path.
+                // Hold the existing TUN safely without triggering another switch (multi-retry held search is 08c).
+                holdOrStop(
+                    id = opId,
+                    message = "Не удалось переключить подключение",
+                    profileId = selected?.id ?: adaptiveDecision.candidate.profileId,
+                    exhausted = false,
+                    recovery = null,
+                    adaptiveFailedKey = adaptiveDecision.candidate.key,
+                )
+                return true
+            }
             val backup = next
             val failed = selected
             val badProfile = err is ProfileConfigException || (err is Exception && isXrayConfigFailure(err))
@@ -628,6 +776,47 @@ class CoreVpnService : VpnService() {
         return admitted || exhausted
     }
 
+    private fun buildAdaptivePreAdoptInput(
+        decision: AdaptiveDecision,
+        nowElapsedMs: Long,
+    ): AdaptivePreAdoptInput {
+        val allClean = adaptiveProbePool?.isAllSlotsClean() ?: true
+        val pendingStopId = runCatching { VpnIpc.pendingStop(applicationContext) }.getOrElse { -1L }
+        val lastStartId = try {
+            VpnIpc.lastStartId(applicationContext)
+        } catch (_: IOException) {
+            Long.MAX_VALUE
+        }
+        val library = runCatching { NullSpaceStorage.readLibraryWithStamp(applicationContext) }.getOrNull()
+        val resolvedTunPolicy = library?.let {
+            runCatching { TunPolicy.resolve(applicationContext, it.settings) }.getOrNull()
+        }
+        val tunMatches = resolvedTunPolicy != null && tun.matchesCurrent(resolvedTunPolicy) {
+            it.fileDescriptor.valid()
+        }
+        val recheckedStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
+        val liveLinkEligibility = adaptiveLinkTracker?.evaluateLiveEligibility(observedPhysicalNetwork, decision.ticket)
+            ?: AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
+        val runtimeRunningWithSocks = currentState == VpnConnectionState.RUNNING &&
+            currentSnapshot.socksPort > 0 &&
+            activeEngine != null &&
+            hevSession != null
+        return AdaptivePreAdoptInput(
+            allProbeSlotsClean = allClean,
+            pendingStopId = pendingStopId,
+            lastStartId = lastStartId,
+            library = library,
+            recheckedLibraryStamp = recheckedStamp,
+            resolvedTunPolicy = resolvedTunPolicy,
+            tunMatchesCurrent = tunMatches,
+            runtimeRunningWithSocks = runtimeRunningWithSocks,
+            liveLinkEligibility = liveLinkEligibility,
+            nowElapsedMs = nowElapsedMs,
+            nowEpochSec = System.currentTimeMillis() / 1000L,
+            nativeHy2Allowed = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+        )
+    }
+
     private suspend fun connectLocked(
         profile: VpnProfile,
         settings: AppSettings,
@@ -637,15 +826,27 @@ class CoreVpnService : VpnService() {
         failoverTriedIds: Set<String>,
         isInternalReconnect: Boolean,
         automatic: Boolean,
+        adaptiveAdmission: AdaptiveAdmission<ParcelFileDescriptor>? = null,
     ) {
         val sid = generateSessionId()
         val effectiveMtu = policy.mtu
         val isHy2 = profile.protocol == ProfileProtocol.HYSTERIA2
         val initialEngineName = if (isHy2 && !settings.hy2ViaXray) hysteriaEngine.name else xrayEngine.name
+        val projectedProfile = if (adaptiveAdmission != null) {
+            when (val proj = StrategyProjector.project(profile, adaptiveAdmission.decision.candidate.key.strategyId)) {
+                is ProjectionResult.Accepted -> proj.profile
+                is ProjectionResult.Rejected -> throw ProfileConfigException("Адаптивная проекция отклонена: ${proj.reason}")
+            }
+        } else {
+            profile
+        }
+        val isolateControlTargets = adaptiveAdmission != null
 
         val accepted = commands.commit(opId) {
             activeSessionId = sid
-            outage.switched(failoverTriedIds)
+            if (adaptiveAdmission == null) {
+                outage.switched(failoverTriedIds)
+            }
             if (isInternalReconnect && outage.failure != null) {
                 alerts.show(ConnectionHealth.RECONNECTING, sid, settings)
             }
@@ -655,9 +856,15 @@ class CoreVpnService : VpnService() {
             }
             transitionState(
                 VpnConnectionState.STARTING,
-                initiator = if (isInternalReconnect) "auto_reconnect" else "startTunnel",
+                initiator = when {
+                    adaptiveAdmission != null -> "adaptive_switch"
+                    isInternalReconnect -> "auto_reconnect"
+                    else -> "startTunnel"
+                },
                 opId = opId,
             )
+            val adaptiveActive = adaptiveAdmission != null || adaptiveSession.isSessionAdaptive
+            val adaptiveState = adaptiveSession.state
             publishState(
                 VpnStatusSnapshot(
                     state = VpnConnectionState.STARTING,
@@ -665,10 +872,19 @@ class CoreVpnService : VpnService() {
                     profileName = profile.name,
                     engineName = initialEngineName,
                     health = when {
+                        adaptiveAdmission != null -> ConnectionHealth.SWITCHING
                         isInternalReconnect -> ConnectionHealth.RECONNECTING
                         failoverTriedIds.isNotEmpty() -> ConnectionHealth.SWITCHING
                         else -> ConnectionHealth.CHECKING
                     },
+                    failoverActive = settings.autoFailoverEnabled,
+                    adaptiveActive = adaptiveActive,
+                    adaptivePhase = if (adaptiveAdmission != null) AdaptivePhase.SWITCH else adaptiveState.phase,
+                    adaptiveReason = adaptiveState.reason,
+                    strategy = adaptiveAdmission?.decision?.candidate?.key?.strategyId ?: adaptiveState.strategy,
+                    attemptCount = adaptiveState.attemptCount,
+                    nextRetryAtElapsedMs = if (adaptiveAdmission != null) 0L else adaptiveState.nextRetryAtElapsedMs,
+                    trafficHeld = false,
                     mtu = effectiveMtu,
                     operationId = opId,
                 ),
@@ -681,24 +897,38 @@ class CoreVpnService : VpnService() {
         val (plan, socksAuth) = withSocksPort(rollback = {
             stopInternalLocked(keepTun = true, observeNetwork = automatic)
         }) { auth ->
-            if (automatic) ensureReady(opId)
+            if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
+            else if (automatic) ensureReady(opId)
             VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
-            var prepared = prepareEngineAndConfig(profile, auth, settings)
+            var prepared = prepareEngineAndConfig(projectedProfile, auth, settings, isolateControlTargets)
+            if (adaptiveAdmission != null && prepared.nativeHy2 && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) {
+                throw ProfileConfigException("Автоматический native Hysteria 2 отключён")
+            }
+            if (adaptiveAdmission != null && prepared.nativeHy2 &&
+                adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE
+            ) {
+                throw ProfileConfigException("Недопустимый переход на native для стратегии")
+            }
             VpnTiming.mark(opId, TimingStage.CONFIG_READY)
             try {
-                if (automatic) ensureReady(opId)
+                if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
+                else if (automatic) ensureReady(opId)
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
+                if (adaptiveAdmission != null && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) throw e
+                if (adaptiveAdmission != null && adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE) throw e
                 stopInternalLocked(keepTun = true, observeNetwork = automatic)
                 VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
-                prepared = prepareEngineAndConfig(profile, auth, settings.copy(hy2ViaXray = false))
+                prepared = prepareEngineAndConfig(projectedProfile, auth, settings.copy(hy2ViaXray = false), isolateControlTargets)
                     .copy(fallbackReason = e.message)
                 VpnTiming.mark(opId, TimingStage.CONFIG_READY)
-                if (automatic) ensureReady(opId)
+                if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
+                else if (automatic) ensureReady(opId)
                 startEngine(hysteriaEngine, prepared.config, auth.port, opId)
             }
             waitForSocksPort(auth, checkNotNull(activeEngine), timeoutMs = 4_000)
+            if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
             VpnTiming.mark(opId, TimingStage.SOCKS_AUTHENTICATED)
             prepared to auth
         }
@@ -717,6 +947,9 @@ class CoreVpnService : VpnService() {
         val previousTun = tunInterface
         VpnTiming.mark(opId, TimingStage.TUN_ACQUIRING)
         val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, ::establishTunInterface)
+        if (adaptiveAdmission != null) {
+            check(pfd === adaptiveAdmission.expectedTun) { "При переключении изменился TUN-интерфейс" }
+        }
         VpnTiming.mark(opId, if (pfd === previousTun) TimingStage.TUN_REUSED else TimingStage.TUN_ESTABLISHED)
         val tunEstablishMs = SystemClock.elapsedRealtime() - tTun
         NullSpaceLogger.i(
@@ -741,13 +974,33 @@ class CoreVpnService : VpnService() {
         )
         hevSession = HevSession(File(cacheDir, "hev_tunnel.yml"), yaml)
 
+        if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
         val tHev = SystemClock.elapsedRealtime()
         VpnTiming.mark(opId, TimingStage.HEV_STARTING)
         startBridge()
         VpnTiming.mark(opId, TimingStage.HEV_RUNNING)
         val hevStartMs = SystemClock.elapsedRealtime() - tHev
         check(nativeCall { engine.isRunning() }) { "Ядро остановилось при запуске HEV" }
-        if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
+        if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
+
+        if (adaptiveAdmission != null) {
+            val actualEngineKind = when {
+                plan.nativeHy2 -> EngineKind.NATIVE_HY2
+                isHy2 -> EngineKind.XRAY_HY2
+                else -> EngineKind.XRAY
+            }
+            val actualKey = CandidateKey(
+                fingerprint = AdaptiveHmac.profileFingerprint(profile),
+                strategyId = adaptiveAdmission.decision.candidate.key.strategyId,
+                engineKind = actualEngineKind,
+            )
+            adaptiveSession.markSwitchSucceeded(
+                expectedSessionEpoch = adaptiveAdmission.decision.token.sessionEpoch,
+                newActiveProfileId = profile.id,
+                newActiveKey = actualKey,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+            )
+        } else if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
             !isInternalReconnect && !adaptiveSession.isSessionAdaptive
         ) {
             adaptiveSession.startManualSession(
@@ -763,7 +1016,7 @@ class CoreVpnService : VpnService() {
                 nowElapsedMs = SystemClock.elapsedRealtime(),
             )
         }
-        registerUnderlyingNetworkCallback()
+        registerUnderlyingNetworkCallback(keepAdaptiveTracker = adaptiveAdmission != null || adaptiveSession.isSessionAdaptive)
 
         val totalMs = SystemClock.elapsedRealtime() - connectStartMs
         commands.commit(opId) {
@@ -855,9 +1108,12 @@ class CoreVpnService : VpnService() {
     }
 
     private suspend fun prepareEngineAndConfig(
-        profile: VpnProfile, auth: SocksCredentials, settings: AppSettings,
+        profile: VpnProfile,
+        auth: SocksCredentials,
+        settings: AppSettings,
+        isolateControlTargets: Boolean = false,
     ): EnginePlan {
-        val plan = planEngine(profile, settings, auth) { config ->
+        val plan = planEngine(profile, settings, auth, isolateControlTargets = isolateControlTargets) { config ->
             xrayConfigured = true
             nativeCall {
                 xrayEngine.registerDialerController({ fd -> protect(fd) }, settings.dnsServer)
@@ -1102,11 +1358,21 @@ class CoreVpnService : VpnService() {
         profileId: String? = currentSnapshot.profileId,
         exhausted: Boolean = false,
         recovery: HeldTunRecovery? = HeldTunRecovery(this.recovery.link.takeIf { it.ready }?.id),
+        adaptiveFailedKey: CandidateKey? = null,
     ) {
         commands.submit(expected = id, onAccepted = ::cancelReloads) { op ->
             stateMutex.withLock {
                 if (!commands.isCurrent(op)) return@withLock
                 if (tunInterface?.fileDescriptor?.valid() != true) {
+                    if (adaptiveFailedKey != null) {
+                        adaptiveSession.markSwitchFailed(
+                            expectedSessionEpoch = adaptiveSession.sessionEpoch,
+                            tunAlive = false,
+                            cleanupConfirmed = true,
+                            failedKey = adaptiveFailedKey,
+                            nowElapsedMs = SystemClock.elapsedRealtime(),
+                        )
+                    }
                     requestStop("connect_error", message, expected = op)
                     return@withLock
                 }
@@ -1115,19 +1381,38 @@ class CoreVpnService : VpnService() {
                 }.isSuccess
                 coroutineContext.ensureActive()
                 val settings = NullSpaceStorage.readSettings(applicationContext)
+                if (adaptiveFailedKey != null) {
+                    adaptiveSession.markSwitchFailed(
+                        expectedSessionEpoch = adaptiveSession.sessionEpoch,
+                        tunAlive = true,
+                        cleanupConfirmed = stopped,
+                        failedKey = adaptiveFailedKey,
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                    )
+                    VpnTiming.mark(op, TimingStage.ADAPTIVE_HELD, this.recovery.revision)
+                }
                 commands.commit(op) {
                     transitionState(VpnConnectionState.RUNNING, "blocked", op)
                     val health = if (settings.autoFailoverEnabled && exhausted) ConnectionHealth.EXHAUSTED else ConnectionHealth.LOCAL_ERROR
+                    val adaptiveActive = adaptiveSession.isSessionAdaptive
+                    val adaptiveState = adaptiveSession.state
                     publishState(currentSnapshot.copy(
                         state = VpnConnectionState.RUNNING, health = health, operationId = op,
                         failoverActive = settings.autoFailoverEnabled,
+                        adaptiveActive = adaptiveActive,
+                        adaptivePhase = if (adaptiveActive) adaptiveState.phase else AdaptivePhase.OFF,
+                        adaptiveReason = if (adaptiveActive) adaptiveState.reason else AdaptiveReason.NONE,
+                        strategy = if (adaptiveActive) adaptiveState.strategy else StrategyId.BASE,
+                        attemptCount = if (adaptiveActive) adaptiveState.attemptCount else 0,
+                        nextRetryAtElapsedMs = if (adaptiveActive) adaptiveState.nextRetryAtElapsedMs else 0L,
+                        trafficHeld = if (adaptiveFailedKey != null) stopped else currentSnapshot.trafficHeld,
                         profileId = profileId, socksPort = 0, errorMessage = "Трафик заблокирован. $message",
                     ))
                     outage.confirm(health)
                     alerts.show(health, activeSessionId, settings)
                     promoteToForeground("Трафик заблокирован • Переподключите VPN")
                 }
-                if (stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
+                if (adaptiveFailedKey == null && stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
                     // Only observe the physical link. There is no live bridge to hot-reload.
                     runCatching {
                         registerUnderlyingNetworkCallback { network, validated ->
@@ -1236,13 +1521,22 @@ class CoreVpnService : VpnService() {
             } else {
                 null
             }
+            var latestAdaptiveTicket: RecoveryCoordinator.Ticket? = null
+            var latestAdaptiveLinkSnapshot: AdaptiveLinkSnapshot = AdaptiveLinkSnapshot()
+            var latestAdaptiveLinkEligibility: AdaptiveLinkEligibility =
+                AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
             val adaptiveRuntime = if (adaptiveSessionActive) {
                 val ownerEpoch = adaptiveSession.transferOwnership()
                 createAdaptiveRuntime(
                     id = id,
+                    profile = profile,
+                    selectedAtPlan = initial.selectedProfileId,
                     sessionEpoch = adaptiveSession.sessionEpoch,
                     ownerEpoch = ownerEpoch,
                     scope = this,
+                    currentTicket = { latestAdaptiveTicket },
+                    currentLinkSnapshot = { latestAdaptiveLinkSnapshot },
+                    currentLinkEligibility = { latestAdaptiveLinkEligibility },
                 ).also { activeAdaptiveRuntime = it }
             } else {
                 null
@@ -1273,6 +1567,9 @@ class CoreVpnService : VpnService() {
                     val linkSnapshot = tracker?.snapshot() ?: AdaptiveLinkSnapshot()
                     val linkEligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
                         ?: AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
+                    latestAdaptiveTicket = ticket
+                    latestAdaptiveLinkSnapshot = linkSnapshot
+                    latestAdaptiveLinkEligibility = linkEligibility
                     val powerSave = powerManager?.isPowerSaveMode == true || powerManager?.isInteractive == false
                     val libStamp = NullSpaceStorage.readLibraryStamp(applicationContext)
                     adaptiveRuntime.syncEnvironment(
@@ -1593,9 +1890,14 @@ class CoreVpnService : VpnService() {
 
     private fun createAdaptiveRuntime(
         id: Long,
+        profile: VpnProfile,
+        selectedAtPlan: String?,
         sessionEpoch: Long,
         ownerEpoch: Long,
         scope: CoroutineScope,
+        currentTicket: () -> RecoveryCoordinator.Ticket?,
+        currentLinkSnapshot: () -> AdaptiveLinkSnapshot,
+        currentLinkEligibility: () -> AdaptiveLinkEligibility,
     ): AdaptiveRuntime = AdaptiveRuntime(
         session = adaptiveSession,
         sessionEpoch = sessionEpoch,
@@ -1669,12 +1971,71 @@ class CoreVpnService : VpnService() {
                 mapOf("op" to id, "req" to record.requestId, "strategy" to record.candidate.key.strategyId.name),
             )
         },
+        onAdmitSwitch = { candidate, requestId, trialFinishedElapsedMs ->
+            val policySnapshot = adaptiveSession.policy
+            val state = adaptiveSession.state
+            val ticket = currentTicket()
+            val linkSnap = currentLinkSnapshot()
+            val linkElig = currentLinkEligibility()
+            val currentCoord = recovery
+            if (policySnapshot == null || ticket == null || linkElig !is AdaptiveLinkEligibility.Eligible) {
+                activeAdaptiveRuntime?.notifyAdmitRejected(AdaptiveReason.ROUTE_UNKNOWN)
+            } else {
+                val token = AttemptToken(
+                    sessionEpoch = sessionEpoch,
+                    ownerEpoch = ownerEpoch,
+                    opId = id,
+                    registrationEpoch = linkSnap.registrationEpoch,
+                    linkEpoch = linkSnap.linkEpoch,
+                    coordinatorIdentity = CoordinatorIdentity(currentCoord),
+                    ticketRevision = ticket.revision,
+                    bridgeGeneration = bridgeGeneration,
+                    settingsDigest = policySnapshot.effectiveSettingsDigest,
+                    sourceFingerprint = AdaptiveHmac.profileFingerprint(profile),
+                    selectedAtPlan = selectedAtPlan,
+                    candidateKey = candidate.key,
+                    requestId = requestId,
+                )
+                val decision = AdaptiveDecision(
+                    token = token,
+                    candidate = candidate,
+                    trialFinishedElapsedMs = trialFinishedElapsedMs,
+                    rootProfileId = state.rootProfileId,
+                    rootGroupId = state.rootGroupId,
+                    activeProfileId = profile.id,
+                    expectedPolicy = policySnapshot,
+                    expectedNetworkHandle = linkElig.networkHandle,
+                    coordinator = currentCoord,
+                    ticket = ticket,
+                    acceptedCommandId = acceptedCommandId,
+                    wasValidated = linkElig.validated,
+                )
+                // Launch in serviceScope so the switching job survives monitorJob cancellation upon adopt (spec 8.2).
+                val queuedNs = VpnTiming.now()
+                serviceScope.launch {
+                    val adopted = startRequestedProfile(
+                        expected = id,
+                        profileId = candidate.profileId,
+                        triedIds = emptySet(),
+                        automatic = true,
+                        adaptiveDecision = decision,
+                        queuedNs = queuedNs,
+                    )
+                    if (!adopted) {
+                        activeAdaptiveRuntime?.notifyAdmitRejected(AdaptiveReason.NONE)
+                    }
+                }
+            }
+        },
         onTimingEvent = { event, reqId ->
             val stage = when (event) {
                 "SEARCH_STARTED" -> TimingStage.ADAPTIVE_SEARCH_STARTED
                 "TRIAL_STARTED" -> TimingStage.ADAPTIVE_TRIAL_STARTED
                 "TRIAL_FINISHED" -> TimingStage.ADAPTIVE_TRIAL_FINISHED
                 "WOULD_SWITCH" -> TimingStage.ADAPTIVE_WOULD_SWITCH
+                "ADOPT" -> TimingStage.ADAPTIVE_ADOPT
+                "HELD" -> TimingStage.ADAPTIVE_HELD
+                "ACTIVE_VERIFIED" -> TimingStage.ADAPTIVE_ACTIVE_VERIFIED
                 "CANCELLED" -> TimingStage.ADAPTIVE_CANCELLED
                 else -> null
             }
@@ -1682,7 +2043,7 @@ class CoreVpnService : VpnService() {
         },
         memoryPressure = ::queryMemoryPressure,
         nowElapsedMs = SystemClock::elapsedRealtime,
-        dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSearchEnabled || !AdaptiveRuntimeFeatures.enabled,
+        dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSwitch,
     )
 
     private fun ensureAdaptiveProbePool(): CandidateProbePool {
@@ -1743,9 +2104,12 @@ class CoreVpnService : VpnService() {
         var signature: String? = null,
     )
 
-    private fun registerUnderlyingNetworkCallback(onHeldNetwork: ((Network?, Boolean) -> Unit)? = null) {
+    private fun registerUnderlyingNetworkCallback(
+        keepAdaptiveTracker: Boolean = false,
+        onHeldNetwork: ((Network?, Boolean) -> Unit)? = null,
+    ) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        unregisterUnderlyingNetworkCallback()
+        unregisterUnderlyingNetworkCallback(keepAdaptiveTracker = keepAdaptiveTracker)
         // Track the best physical network without requesting it or binding traffic.
         // Request NOT_VPN on all API levels so the VPN interface never masks the physical link.
         val singleMatch = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -1987,8 +2351,55 @@ class CoreVpnService : VpnService() {
         check(recovery.link.ready) { "Ожидание сети" }
     }
 
-    private fun unregisterUnderlyingNetworkCallback() {
-        unregisterAdaptiveLinkTracker()
+    /**
+     * Readiness guard for adaptive internal switches (spec 8.2):
+     * requires current command, unchanged eligible excluded-UID link (without mandatory VALIDATED),
+     * unchanged valid TUN descriptor & policy, and intact adaptive permissions.
+     */
+    private fun ensureAdaptiveReady(id: Long, admission: AdaptiveAdmission<ParcelFileDescriptor>) {
+        if (!commands.isCurrent(id)) throw CancellationException()
+        check(adaptiveSession.sessionEpoch == admission.decision.token.sessionEpoch && adaptiveSession.isSessionAdaptive) {
+            "Адаптивная сессия завершена"
+        }
+        check(adaptiveSession.policy?.adaptiveRecovery == true) {
+            "Адаптивное восстановление отключено"
+        }
+        check(
+            tunInterface === admission.expectedTun &&
+                tun.matchesCurrent(admission.expectedTunPolicy) { it.fileDescriptor.valid() },
+        ) {
+            "Изменился TUN-интерфейс или политика"
+        }
+        val tracker = checkNotNull(adaptiveLinkTracker) { "Отсутствует трекер сети UID" }
+        val snap = tracker.snapshot()
+        val decision = admission.decision
+        check(
+            snap.registrationEpoch == decision.token.registrationEpoch &&
+                snap.linkEpoch == decision.token.linkEpoch &&
+                snap.networkHandle == decision.expectedNetworkHandle &&
+                !snap.uidBlocked,
+        ) {
+            "Изменилась сеть исключённого UID"
+        }
+        val physicalMatches = synchronized(networkLock) {
+            recovery === decision.coordinator &&
+                recovery.valid(decision.ticket) &&
+                observedPhysicalNetwork?.networkHandle == decision.expectedNetworkHandle
+        }
+        check(physicalMatches) { "Изменилась физическая сеть" }
+        val liveEligibility = tracker.evaluateLiveEligibility(observedPhysicalNetwork, decision.ticket)
+        check(
+            liveEligibility is AdaptiveLinkEligibility.Eligible &&
+                liveEligibility.networkHandle == decision.expectedNetworkHandle,
+        ) {
+            "Сеть недоступна для адаптивного переключения"
+        }
+    }
+
+    private fun unregisterUnderlyingNetworkCallback(keepAdaptiveTracker: Boolean = false) {
+        if (!keepAdaptiveTracker) {
+            unregisterAdaptiveLinkTracker()
+        }
         val cb = synchronized(networkLock) {
             val old = networkCallback ?: return
             networkCallback = null

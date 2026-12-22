@@ -84,4 +84,32 @@ class TunnelLifecycleTest {
         }
         assertEquals(1L, alarm.count)
     }
+
+    @Test
+    fun adoptTransfersOwnershipAndRejectsLateCallbacksFromPreviousOperation() = runBlocking {
+        val commands = TunnelCommands(this)
+        val firstEntered = CompletableDeferred<Long>()
+        val firstCancelled = CompletableDeferred<Boolean>()
+        commands.submit(startId = 21) { id ->
+            firstEntered.complete(id)
+            try {
+                awaitCancellation()
+            } finally {
+                firstCancelled.complete(commands.commit(id) { fail("Late callback after adopt") })
+            }
+        }
+        val oldId = firstEntered.await()
+        val adoptedJob = launch { awaitCancellation() }
+        var accepted = false
+        val newId = commands.adopt(oldId, adoptedJob) { accepted = true }
+        assertNotNull(newId)
+        assertTrue(accepted)
+        assertFalse(firstCancelled.await())
+        assertFalse(commands.isCurrent(oldId))
+        assertTrue(commands.isCurrent(newId!!))
+        assertTrue(commands.commit(newId) { assertEquals(21, it) })
+        assertNull(commands.adopt(oldId, launch {}) { fail("Stale adopt must be rejected") })
+        commands.close()
+        assertTrue(adoptedJob.isCancelled)
+    }
 }

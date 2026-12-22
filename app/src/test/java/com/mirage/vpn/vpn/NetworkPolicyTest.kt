@@ -97,6 +97,27 @@ class NetworkPolicyTest {
         assertEquals(3, closed)
     }
 
+    @Test fun tunOwnerMatchesCurrentDetectsUidAndDnsChangesWithoutReopening() {
+        val owner = TunOwner<Closeable>()
+        val baseSettings = AppSettings(
+            dnsServer = "1.1.1.1",
+            splitTunnelMode = SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("valid"),
+        )
+        val initialPolicy = TunPolicy.resolve(baseSettings, 42) { if (it == "valid") 123 else null }
+        val fd = owner.acquire(initialPolicy, { true }) { Closeable {} }
+        assertTrue(owner.matchesCurrent(initialPolicy) { true })
+        assertFalse(owner.matchesCurrent(initialPolicy) { false })
+
+        val changedUid = TunPolicy.resolve(baseSettings, 42) { if (it == "valid") 456 else null }
+        assertFalse(owner.matchesCurrent(changedUid) { true })
+
+        val changedDns = TunPolicy.resolve(baseSettings.copy(dnsServer = "9.9.9.9"), 42) { if (it == "valid") 123 else null }
+        assertFalse(owner.matchesCurrent(changedDns) { true })
+        assertSame(fd, owner.current)
+        owner.close()
+    }
+
     @Test fun failoverRequiresTwoFailedRoundsOnOneValidatedNetwork() {
         val f = ProbeFailures()
         assertEquals(1, f.record(1, 1, false, true))
