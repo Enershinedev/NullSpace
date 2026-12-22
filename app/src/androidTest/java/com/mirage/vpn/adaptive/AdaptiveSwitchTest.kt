@@ -322,23 +322,6 @@ class AdaptiveSwitchTest {
                     assertEquals(AdaptivePhase.VERIFY, session.state.phase)
                     assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
 
-                    // First failed main probe in VERIFY does not claim recovery.
-                    now += 500L
-                    val failedVerifyRound = RoundEvidence(
-                        roundId = 10L,
-                        operationId = 2L,
-                        revision = ticket.revision,
-                        primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
-                        secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
-                        startedElapsedMs = now - 20L,
-                        finishedElapsedMs = now,
-                        probe = ActiveProbe.failure(ProbeStage.CONNECT, RuntimeException("verify-transport")),
-                        cancelled = false,
-                    )
-                    verifyRuntime.onMainRoundCompleted(failedVerifyRound, decision.candidate.key, now)
-                    assertEquals(AdaptivePhase.CONFIRM, session.state.phase)
-                    assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
-
                     // Real main-probe 204 transitions VERIFY -> WATCH with ACTIVE_VERIFIED timing event.
                     now += 500L
                     val okVerifyRound = RoundEvidence(

@@ -136,6 +136,12 @@ class AdaptiveHistoryStoreTest {
             )
         }
 
+        // Enable adaptive policy via normal settings update (seedSyntheticLibrary uses replacementSettings
+        // which intentionally resets adaptiveRecovery like backup restore).
+        NullSpaceStorage.updateSettings(context) {
+            it.copy(adaptiveRecovery = true, autoFailoverEnabled = true)
+        }
+
         // User manually selects C while B is confirming.
         NullSpaceStorage.selectProfile(context, pC.id)
 
