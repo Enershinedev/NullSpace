@@ -11,7 +11,12 @@ data class LibraryState(
     val selectedProfileId: String?,
 )
 
-internal data class LibraryEdit(val before: LibraryState, val after: LibraryState) {
+internal data class LibraryEdit(
+    val before: LibraryState,
+    val after: LibraryState,
+    val committedSettings: AppSettings? = null,
+    val operationId: String? = null,
+) {
     val changed: Boolean get() = before != after
 }
 

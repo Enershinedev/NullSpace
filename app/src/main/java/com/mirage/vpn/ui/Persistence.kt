@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.LibraryCommitPendingException
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.VpnSession
@@ -34,13 +35,20 @@ internal class LibraryEdits(
     private val activeSession: () -> VpnSession?,
     private val stopSession: (VpnSession) -> Unit,
     private val onFailure: (Throwable) -> Unit,
+    private val onCommitPending: (LibraryCommitPendingException) -> Unit = onFailure,
+    private val writeForDelete: (suspend (VpnSession?, (LibraryState) -> LibraryState) -> LibraryEdit)? = null,
+    private val onDeleteEffectHandled: suspend (String?) -> Unit = {},
 ) {
     suspend fun commit(transform: (LibraryState) -> LibraryState): Result<LibraryEdit> =
-        operationResult { write(transform) }.onFailure(onFailure)
+        operationResult { write(transform) }.onFailure(::reportFailure)
 
     suspend fun delete(transform: (LibraryState) -> LibraryState, onDeleted: () -> Unit) {
         val session = activeSession()
-        commit(transform).onSuccess { saved ->
+        val result = operationResult {
+            val deleter = writeForDelete
+            if (deleter != null) deleter(session, transform) else write(transform)
+        }.onFailure(::reportFailure)
+        result.onSuccess { saved ->
             if (!saved.changed) return@onSuccess
             if (session != null && session == activeSession() &&
                 saved.before.profiles.any { it.id == session.profileId } &&
@@ -48,7 +56,16 @@ internal class LibraryEdits(
             ) {
                 stopSession(session)
             }
+            onDeleteEffectHandled(saved.operationId)
             onDeleted()
+        }
+    }
+
+    private fun reportFailure(error: Throwable) {
+        if (error is LibraryCommitPendingException) {
+            onCommitPending(error)
+        } else {
+            onFailure(error)
         }
     }
 }

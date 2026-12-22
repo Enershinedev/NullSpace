@@ -5,14 +5,13 @@ import com.mirage.vpn.parser.NetworkValidators
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 object NullSpaceStorage {
 
     private const val TAG = "Storage"
-    private val lock = Any()
+    internal val libraryStore = LibraryFileStore()
 
     private fun settingsFile(context: Context) = File(context.filesDir, "settings.json")
     private fun profilesFile(context: Context) = File(context.filesDir, "profiles.json")
@@ -21,40 +20,28 @@ object NullSpaceStorage {
     private fun vpnStateFile(context: Context) = File(context.filesDir, "vpn_state.json")
     private fun socksAuthFile(context: Context) = File(context.filesDir, "active_socks_auth.json")
 
-    // All library readers (including :vpn) finish interrupted commits first.
-    private val libraryFiles = listOf("subscriptions.json", "profiles.json", "settings.json")
-    private var libraryLocked = false
-
-    private fun <T> withFileLock(context: Context, name: String, block: () -> T): T = synchronized(lock) {
-        val library = "$name.json" in libraryFiles || name == "library"
-        if (library && libraryLocked) return@synchronized block()
-        val key = if (library) "library" else name
-        RandomAccessFile(File(context.filesDir, ".$key.lock"), "rw").use { raf ->
-            raf.channel.lock().use {
-                if (!library) return@synchronized block()
-                libraryLocked = true
-                try {
-                    completeCommit(context.filesDir, context.noBackupFilesDir)
-                    block()
-                } finally {
-                    libraryLocked = false
-                }
-            }
-        }
-    }
+    private fun <T> withFileLock(context: Context, name: String, block: () -> T): T =
+        libraryStore.withFileLock(context.filesDir, context.noBackupFilesDir, name, block)
 
     internal fun completeCommit(directory: File, stampDirectory: File? = null) {
-        val marker = File(directory, ".library.commit")
-        if (!marker.exists()) return
-        if (stampDirectory != null) {
-            AdaptiveLibraryStamp.rotate(stampDirectory)
-        }
-        for (name in libraryFiles) {
-            val staged = File(directory, "$name.pending")
-            if (staged.exists()) replaceFile(staged, File(directory, name))
-        }
-        check(marker.delete()) { "Не удалось завершить сохранение библиотеки" }
+        libraryStore.completeCommit(directory, stampDirectory)
     }
+
+    internal fun readPendingEffects(context: Context): List<PendingLibraryEffect> =
+        libraryStore.readPendingEffects(context.filesDir, context.noBackupFilesDir) { msg, err ->
+            NullSpaceLogger.w(context, TAG, msg, throwable = err)
+        }
+
+    internal fun updatePendingEffects(
+        context: Context,
+        transform: (List<PendingLibraryEffect>) -> List<PendingLibraryEffect>,
+    ): List<PendingLibraryEffect> =
+        libraryStore.updatePendingEffects(
+            context.filesDir,
+            context.noBackupFilesDir,
+            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+            transform = transform,
+        )
 
     fun readLibrary(context: Context) = withFileLock(context, "library") {
         Triple(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true),
@@ -76,54 +63,51 @@ object NullSpaceStorage {
     internal fun editLibrary(
         context: Context,
         replacementSettings: AppSettings? = null,
+        pendingStopSession: VpnSession? = null,
         transform: (LibraryState) -> LibraryState,
     ): LibraryEdit {
-        var restoredResetGen: Long? = null
-        val result = withFileLock(context, "library") {
-            val settings = if (replacementSettings != null) {
-                val previousGen = runCatching { readSettingsUnlocked(context, strict = false).adaptiveResetGeneration }
-                    .getOrDefault(0L)
-                val nextGen = nextAdaptiveResetGeneration(previousGen)
-                restoredResetGen = nextGen
-                replacementSettings.copy(
-                    adaptiveRecovery = false,
-                    adaptiveOtherGroups = false,
-                    adaptiveCarrierHint = false,
-                    adaptiveExperiments = false,
-                    adaptiveResetGeneration = nextGen,
+        val result = libraryStore.editLibrary(
+            filesDir = context.filesDir,
+            noBackupDir = context.noBackupFilesDir,
+            replacementSettings = replacementSettings,
+            pendingStopSession = pendingStopSession,
+            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+            onDnsMigrated = { from, to ->
+                NullSpaceLogger.i(
+                    context,
+                    TAG,
+                    "Мягкая миграция DNS по умолчанию",
+                    mapOf("from" to from, "to" to to),
                 )
-            } else {
-                readSettingsUnlocked(context, strict = true)
-            }
-            val current = if (replacementSettings == null) {
-                LibraryState(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true), settings.selectedProfileId)
-            } else LibraryState(emptyList(), emptyList(), null)
-            val next = transform(current)
-            val edit = LibraryEdit(current, next)
-            if (replacementSettings == null && !edit.changed) return@withFileLock edit
-            AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
-            if (replacementSettings != null) {
-                AdaptiveLibraryStamp.clearHistoryBestEffort(context.noBackupFilesDir)
-            }
-            // No marker means an earlier staging attempt failed before commit.
-            for (name in libraryFiles) {
-                val file = File(context.filesDir, "$name.pending")
-                if (file.exists()) check(file.delete())
-            }
-            if (replacementSettings != null || current.subscriptions != next.subscriptions)
-                saveSubscriptionsUnlocked(context, next.subscriptions, staged = true)
-            if (replacementSettings != null || current.profiles != next.profiles)
-                saveProfilesUnlocked(context, next.profiles, staged = true)
-            if (replacementSettings != null || current.selectedProfileId != next.selectedProfileId)
-                saveSettingsUnlocked(context, settings.copy(selectedProfileId = next.selectedProfileId), staged = true)
-            writeAtomic(File(context.filesDir, ".library.commit"), "ready")
-            completeCommit(context.filesDir, context.noBackupFilesDir)
-            edit
-        }
+            },
+            migrateLegacySubscriptions = { migrateLegacyStorageUnlocked(context) },
+            transform = transform,
+        )
         // Clear persistent strategy history outside the library lock (spec 9.1).
-        restoredResetGen?.let { gen ->
-            com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
-                .clearAndAdvanceReset(gen)
+        if (replacementSettings != null) {
+            val resetGen = result.committedSettings?.adaptiveResetGeneration
+            if (resetGen != null) {
+                val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+                    .clearAndAdvanceReset(resetGen)
+                if (cleared) {
+                    val opId = result.operationId
+                    if (opId != null) {
+                        runCatching {
+                            updatePendingEffects(context) { list ->
+                                list.map { effect ->
+                                    if (effect.operationId == opId ||
+                                        (effect.historyResetGeneration != null && effect.historyResetGeneration <= resetGen)
+                                    ) {
+                                        effect.copy(historyResetGeneration = null)
+                                    } else {
+                                        effect
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return result
     }

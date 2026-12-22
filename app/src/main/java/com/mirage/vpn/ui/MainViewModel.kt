@@ -18,7 +18,10 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.BackupRestorePreview
+import com.mirage.vpn.data.LibraryCommitPendingException
 import com.mirage.vpn.data.LibraryEdit
+import com.mirage.vpn.data.LibraryEffectsReconciler
+import com.mirage.vpn.data.LibraryFileStore
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
 import com.mirage.vpn.data.LogSanitizer
@@ -34,6 +37,7 @@ import com.mirage.vpn.data.TrafficStatsUpdate
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnSession
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.parser.BatchImportParser
 import com.mirage.vpn.parser.DeepLinkParser
@@ -138,12 +142,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { showMessage(error.message ?: "Не удалось выполнить операцию") }
     }
     private val libraryEdits = LibraryEdits(
-        write = ::editLibrary,
+        write = { transform -> editLibrary(pendingStopSession = null, transform = transform) },
         activeSession = { vpnState.activeSession() },
         stopSession = { VpnIpc.stopVpnSession(appCtx, it) },
         onFailure = {
             NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
             showMessage("Не удалось сохранить изменения в списке серверов и подписок. Повторите попытку.")
+        },
+        onCommitPending = {
+            NullSpaceLogger.w(appCtx, "UI", "Применение изменений библиотеки не завершено", throwable = it)
+            showMessage("Изменения библиотеки записаны, но применение не завершено. Повторите действие или перезапустите приложение.")
+        },
+        writeForDelete = { session, transform -> editLibrary(pendingStopSession = session, transform = transform) },
+        onDeleteEffectHandled = { opId ->
+            if (opId != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                            list.map { effect ->
+                                if (effect.operationId == opId) {
+                                    effect.copy(stopSession = null, notifyLibraryUpdated = false)
+                                } else {
+                                    effect
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         },
     )
 
@@ -198,8 +224,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun editLibrary(transform: (LibraryState) -> LibraryState): LibraryEdit = writes.withLock {
-        val saved = withContext(Dispatchers.IO) { NullSpaceStorage.editLibrary(appCtx, transform = transform) }
+    private suspend fun editLibrary(
+        pendingStopSession: VpnSession? = null,
+        transform: (LibraryState) -> LibraryState,
+    ): LibraryEdit = writes.withLock {
+        val saved = withContext(Dispatchers.IO) {
+            NullSpaceStorage.editLibrary(
+                context = appCtx,
+                pendingStopSession = pendingStopSession,
+                transform = transform,
+            )
+        }
         subscriptions = saved.after.subscriptions
         profiles = saved.after.profiles
         settingsEdits.confirm(settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId))
@@ -317,11 +352,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onLibraryBroadcastReceived() {
         viewModelScope.launch(errors) {
             writes.withLock {
-                val (subs, profs, freshSettings) = withContext(Dispatchers.IO) {
-                    NullSpaceStorage.readLibrary(appCtx)
+                val loaded = try {
+                    withContext(Dispatchers.IO) {
+                        NullSpaceStorage.readLibrary(appCtx)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: LibraryCommitPendingException) {
+                    NullSpaceLogger.w(appCtx, "UI", "Не удалось завершить чтение незавершённой библиотеки", throwable = e)
+                    showMessage("Применение изменений библиотеки не завершено. Повторите попытку.")
+                    return@withLock
                 }
+                val (subs, profs, freshSettings) = loaded
                 subscriptions = subs
                 profiles = profs
+                settingsEdits.confirm(freshSettings)
+                reconcilePendingLibraryEffectsLocked()
+            }
+        }
+    }
+
+    private suspend fun reconcilePendingLibraryEffectsLocked() {
+        val report = withContext(Dispatchers.IO) {
+            val reconciler = LibraryEffectsReconciler(
+                store = NullSpaceStorage.libraryStore,
+                filesDir = appCtx.filesDir,
+                noBackupDir = appCtx.noBackupFilesDir,
+                resetHistory = { gen ->
+                    com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(appCtx.noBackupFilesDir)
+                        .clearAndAdvanceReset(gen)
+                },
+                syncSchedule = { latestSettings ->
+                    val synced = SubscriptionAutoUpdateScheduler.syncRestoredSchedule(appCtx, latestSettings)
+                    NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = synced.nextAutoUpdateMs) }
+                    true
+                },
+                notifyLibraryUpdated = {
+                    VpnIpc.notifyLibraryUpdated(appCtx)
+                    true
+                },
+                notifyMonitorChanged = {
+                    appCtx.sendBroadcast(
+                        android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),
+                    )
+                    true
+                },
+                handleDeleteStop = { session ->
+                    val live = NullSpaceStorage.readVpnState(appCtx).activeSession()
+                    if (live != null && live == session) {
+                        VpnIpc.stopVpnSession(appCtx, session)
+                    }
+                    true
+                },
+            )
+            reconciler.reconcile()
+        }
+        if (report.processedOperations > 0) {
+            val freshSettings = withContext(Dispatchers.IO) {
+                runCatching { NullSpaceStorage.readSettings(appCtx) }.getOrNull()
+            }
+            if (freshSettings != null) {
                 settingsEdits.confirm(freshSettings)
             }
         }
@@ -948,6 +1038,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }.after
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (e: LibraryCommitPendingException) {
+                        NullSpaceLogger.w(appCtx, "Backup", "Применение восстановленной библиотеки не завершено", throwable = e)
+                        showMessage("Резервная копия записана, но применение не завершено. Повторите попытку или перезапустите приложение.")
+                        return@withLock
                     } catch (e: Exception) {
                         NullSpaceLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
                         showMessage("Не удалось завершить запись библиотеки")

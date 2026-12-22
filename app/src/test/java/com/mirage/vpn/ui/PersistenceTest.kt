@@ -1,6 +1,7 @@
 package com.mirage.vpn.ui
 
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.LibraryCommitPendingException
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.ProfileProtocol
@@ -121,6 +122,25 @@ class PersistenceTest {
     @Test(expected = CancellationException::class)
     fun cancellationFromWriterIsPropagated() = runBlocking {
         FakeLibrary { throw CancellationException() }.deleteProfile(active)
+    }
+
+    @Test fun commitPendingAfterMarkerIsReportedSeparatelyFromPreMarkerFailure() = runBlocking {
+        val events = mutableListOf<String>()
+        val stopRequests = mutableListOf<VpnSession>()
+        val edits = LibraryEdits(
+            write = { throw LibraryCommitPendingException("pending", operationId = "op-1") },
+            activeSession = { session },
+            stopSession = { stopRequests += it },
+            onFailure = { events += "pre-marker-error" },
+            onCommitPending = { events += "commit-pending:${it.operationId}" },
+        )
+
+        edits.delete({ SubscriptionManager.deleteProfile(it, active.id) }) {
+            events += "deleted"
+        }
+
+        assertEquals(listOf("commit-pending:op-1"), events)
+        assertTrue(stopRequests.isEmpty())
     }
 
     @Test fun failedSettingsSaveRestoresConfirmedValuesAndCanBeRetried() = runBlocking {
