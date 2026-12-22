@@ -50,6 +50,12 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugAllowEndpointDns: Boolean = false
 
+    /**
+     * E4b: isolated DEBUG lab switch for Xray built-in Happy Eyeballs (not added to general strategy list).
+     */
+    @Volatile
+    private var debugHappyEyeballsLabEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -61,6 +67,9 @@ internal object AdaptiveRuntimeFeatures {
 
     val allowEndpointDns: Boolean
         get() = BuildConfig.DEBUG && debugAllowEndpointDns
+
+    val isHappyEyeballsLabEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugHappyEyeballsLabEnabled
 
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
@@ -139,6 +148,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setAllowEndpointDnsForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugAllowEndpointDns = enabled
+        }
+    }
+
+    fun setHappyEyeballsLabForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugHappyEyeballsLabEnabled = enabled
         }
     }
 }
