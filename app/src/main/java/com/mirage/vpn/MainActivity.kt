@@ -114,8 +114,14 @@ class MainActivity : ComponentActivity() {
                 }
             },
             canShowPermissionPrompt = { lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
-            dispatchStart = { profileId, stamp, canCommit ->
-                VpnIpc.startVpnIfCurrent(applicationContext, profileId, stamp, canCommit)
+            dispatchStart = { profileId, stamp, expectedConfigDigest, canCommit ->
+                VpnIpc.startVpnIfCurrent(
+                    context = applicationContext,
+                    profileId = profileId,
+                    stamp = stamp,
+                    canCommit = canCommit,
+                    expectedConfigDigest = expectedConfigDigest,
+                )
             },
             onMessage = { msg -> pendingUiNotice.value = msg },
             onDispatchFailure = { profileId, err ->

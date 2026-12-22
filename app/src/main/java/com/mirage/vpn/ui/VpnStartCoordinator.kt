@@ -33,6 +33,7 @@ internal class VpnStartCoordinator(
     private val dispatchStart: suspend (
         profileId: String,
         stamp: VpnStartStamp,
+        expectedConfigDigest: String?,
         canCommit: () -> Boolean,
     ) -> VpnStartDispatchResult,
     private val onMessage: (String) -> Unit = {},
@@ -250,7 +251,11 @@ internal class VpnStartCoordinator(
         }
         preparationJob = scope.launch {
             val result = withContext(ioDispatcher) {
-                dispatchStart(intent.profileId, intent.stopStamp) {
+                dispatchStart(
+                    intent.profileId,
+                    intent.stopStamp,
+                    intent.automatic?.expectedConfigDigest,
+                ) {
                     isCurrentForCommit(intent)
                 }
             }

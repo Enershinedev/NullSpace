@@ -83,7 +83,7 @@ class VpnStartCoordinatorTest {
             launchNotificationPermission = { notificationPromptCount++ },
             launchVpnPermission = { vpnPromptCount++ },
             canShowPermissionPrompt = { canShowPermissionPrompt },
-            dispatchStart = { profileId, stamp, canCommit ->
+            dispatchStart = { profileId, stamp, _, canCommit ->
                 beforeDispatchHook?.invoke()
                 gate.dispatchStart(
                     stamp = stamp,

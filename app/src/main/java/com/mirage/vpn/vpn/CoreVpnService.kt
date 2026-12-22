@@ -380,6 +380,7 @@ class CoreVpnService : VpnService() {
             VpnIpc.ACTION_STOP -> requestStop("ACTION_STOP", startId = startId, commandId = commandId.takeIf { it != 0L })
             VpnIpc.ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
                 val profileId = intent?.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
+                val expectedConfigDigest = intent?.getStringExtra(VpnIpc.EXTRA_EXPECTED_CONFIG_DIGEST)?.ifBlank { null }
                 val pendingStop = if (commandId != 0L) VpnIpc.pendingStop(applicationContext) else null
                 if (pendingStop != null) {
                     promoteToForeground("Отключение...")
@@ -389,10 +390,24 @@ class CoreVpnService : VpnService() {
                     // forward so it cannot be confused with a newly queued START.
                     val accepted = commandId.takeIf { it != 0L }
                         ?: runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
-                    requestStart(
-                        profileId, startId = startId, commandId = accepted,
-                        receivedNs = receivedNs, dispatchedCommandId = commandId,
-                    )
+                    if (expectedConfigDigest != null) {
+                        if (currentState == VpnConnectionState.STOPPED) {
+                            promoteToForeground("Подключение...")
+                        }
+                        verifyAndRequestAutomaticStart(
+                            profileId = profileId,
+                            expectedConfigDigest = expectedConfigDigest,
+                            startId = startId,
+                            acceptedCommandId = accepted,
+                            receivedNs = receivedNs,
+                            dispatchedCommandId = commandId,
+                        )
+                    } else {
+                        requestStart(
+                            profileId, startId = startId, commandId = accepted,
+                            receivedNs = receivedNs, dispatchedCommandId = commandId,
+                        )
+                    }
                 }
             }
         }
@@ -519,6 +534,71 @@ class CoreVpnService : VpnService() {
         adaptiveMonitorOperation = null
     }
 
+    private fun verifyAndRequestAutomaticStart(
+        profileId: String?,
+        expectedConfigDigest: String,
+        startId: Int,
+        acceptedCommandId: Long?,
+        receivedNs: Long,
+        dispatchedCommandId: Long,
+    ) {
+        serviceScope.launch {
+            val verified = stateMutex.withLock {
+                val pendingStop = if (dispatchedCommandId != 0L) VpnIpc.pendingStop(applicationContext) else null
+                if (pendingStop != null) {
+                    requestStop("STOP_BEFORE_START", startId = startId, commandId = pendingStop)
+                    return@withLock false
+                }
+                val lastStart = runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
+                if (dispatchedCommandId != 0L && lastStart != null && lastStart > dispatchedCommandId) {
+                    if (currentState == VpnConnectionState.STOPPED && !hasResources()) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelfResult(startId)
+                    }
+                    return@withLock false
+                }
+                val verification = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
+                        AutomaticStartVerification.verifyForServiceStart(
+                            profiles = profiles,
+                            settings = settings,
+                            profileId = profileId,
+                            expectedConfigDigest = expectedConfigDigest,
+                        )
+                    }.getOrElse {
+                        CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
+                    }
+                }
+                if (verification is CandidateVerificationResult.Rejected) {
+                    NullSpaceLogger.w(
+                        applicationContext,
+                        TAG,
+                        "Автоматический запуск отклонён: профиль устарел",
+                        mapOf("reason" to verification.reason.name),
+                    )
+                    if (currentState == VpnConnectionState.STOPPED && !hasResources()) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelfResult(startId)
+                    }
+                    return@withLock false
+                }
+                true
+            }
+            if (verified) {
+                requestStart(
+                    profileId = profileId,
+                    startId = startId,
+                    commandId = acceptedCommandId,
+                    receivedNs = receivedNs,
+                    dispatchedCommandId = dispatchedCommandId,
+                    automatic = true,
+                    expectedConfigDigest = expectedConfigDigest,
+                )
+            }
+        }
+    }
+
     private fun requestStart(
         profileId: String?,
         startId: Int? = null,
@@ -531,6 +611,7 @@ class CoreVpnService : VpnService() {
         receivedNs: Long = 0L,
         dispatchedCommandId: Long = 0L,
         queuedNs: Long = VpnTiming.now(),
+        expectedConfigDigest: String? = null,
     ): Boolean = commands.submit(startId, expected, onAccepted = {
         commandId?.let { acceptedCommandId = it }
         cancelReloads()
@@ -551,7 +632,7 @@ class CoreVpnService : VpnService() {
         }
         startRequestedProfile(
             opId, profileId, failoverTriedIds, isInternalReconnect, retryFromHeldTun, automatic,
-            previousOp = expected, queuedNs = queuedNs,
+            previousOp = expected, queuedNs = queuedNs, expectedConfigDigest = expectedConfigDigest,
         )
     }
 
@@ -566,6 +647,7 @@ class CoreVpnService : VpnService() {
         adaptiveDecision: AdaptiveDecision? = null,
         previousOp: Long? = null,
         queuedNs: Long,
+        expectedConfigDigest: String? = null,
     ): Boolean {
         require(failover == null || adaptiveDecision == null) { "failover and adaptiveDecision are mutually exclusive" }
         val operation = checkNotNull(coroutineContext[Job])
@@ -713,6 +795,23 @@ class CoreVpnService : VpnService() {
                         failover != null -> Outage.next(profiles, failover.profileId, failover.tried, pingContext)
                         target == null -> profiles.firstOrNull() ?: error("Нет профиля для подключения")
                         else -> profiles.firstOrNull { it.id == target } ?: error("Выбранный профиль больше недоступен")
+                    }
+                    if (expectedConfigDigest != null) {
+                        val verified = AutomaticStartVerification.verifyForServiceStart(
+                            profiles = profiles,
+                            settings = settings,
+                            profileId = target,
+                            expectedConfigDigest = expectedConfigDigest,
+                        )
+                        if (verified is CandidateVerificationResult.Rejected) {
+                            NullSpaceLogger.w(
+                                applicationContext,
+                                TAG,
+                                "Автоматический запуск отклонён перед переключением",
+                                mapOf("reason" to verified.reason.name),
+                            )
+                            return@withLock
+                        }
                     }
                     if (admitted) selected = profile
                     val policy = profile?.let { TunPolicy.resolve(applicationContext, settings) }

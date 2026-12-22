@@ -62,6 +62,25 @@ data class VpnProfile(
 ) {
     internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =
         protocol == other.protocol && address == other.address && port == other.port && configJson == other.configJson
+
+    internal fun connectionConfigDigest(hy2ViaXray: Boolean): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(value: String) {
+            val bytes = value.toByteArray(StandardCharsets.UTF_8)
+            md.update(bytes.size.toString().toByteArray(StandardCharsets.UTF_8))
+            md.update(':'.code.toByte())
+            md.update(bytes)
+            md.update('\n'.code.toByte())
+        }
+        feed("v1")
+        feed(id)
+        feed(protocol.name)
+        feed(address)
+        feed(port.toString())
+        feed(configJson)
+        feed(if (hy2ViaXray) "1" else "0")
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 }
 
 data class SubscriptionGroup(

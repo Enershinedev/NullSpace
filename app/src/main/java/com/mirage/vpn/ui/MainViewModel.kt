@@ -39,7 +39,9 @@ import com.mirage.vpn.parser.BatchImportParser
 import com.mirage.vpn.parser.DeepLinkParser
 import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.SubscriptionFetcher
+import com.mirage.vpn.vpn.AutomaticSelectOutcome
 import com.mirage.vpn.vpn.FailoverPingContext
+import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.vpn.VpnStateSync
 import com.mirage.vpn.work.SubscriptionAutoUpdateScheduler
@@ -142,6 +144,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onFailure = {
             NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
             showMessage("Не удалось сохранить изменения в списке серверов и подписок. Повторите попытку.")
+        },
+    )
+
+    private val automaticSelectionPersister = AutomaticSelectionPersister(
+        writes = writes,
+        settingsEdits = settingsEdits,
+        automaticConnection = automaticConnection,
+        ioDispatcher = Dispatchers.IO,
+        isStillCurrentOnMain = { generation ->
+            cancelAutoSelectionIfStopped()
+            automaticConnection.isCurrent(generation)
+        },
+        isStillCurrentOnIo = { generation ->
+            automaticConnection.isCurrentThreadSafe(generation, VpnIpc.latestStopRequest.value)
+        },
+        readCurrentBoundaryOnMain = {
+            NetworkMeasurementBoundary(
+                pingContext = FailoverPingContext(currentPingNetworkType(appCtx), settings.hy2ViaXray),
+            )
+        },
+        persistOnIo = { candidate, currentBoundary, canCommit ->
+            NullSpaceStorage.selectAutomaticProfile(appCtx, candidate, currentBoundary, canCommit)
+        },
+        onMessage = ::showMessage,
+        onFailure = { err ->
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", throwable = err)
+            showMessage("Не удалось сохранить выбранный сервер")
         },
     )
 
@@ -810,9 +839,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                val chosen = automaticConnection.findFastest(
-                    generation, currentProfiles,
-                    context = { FailoverPingContext(currentPingNetworkType(appCtx), settings.hy2ViaXray) },
+                val chosen = automaticConnection.findFastestCandidate(
+                    id = generation,
+                    profiles = currentProfiles,
+                    boundary = {
+                        NetworkMeasurementBoundary(
+                            pingContext = FailoverPingContext(currentPingNetworkType(appCtx), settings.hy2ViaXray),
+                        )
+                    },
                     test = { candidates ->
                         LatencyTester.testProfiles(
                             context = appCtx,
@@ -836,12 +870,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cancelAutoSelectionIfStopped()
                 if (!automaticConnection.isCurrent(generation)) return@launch
                 if (chosen != null) {
-                    automaticConnection.publish(generation, chosen.id) {
-                        saveSelectedProfile(chosen) {
-                            if (automaticConnection.isCurrent(generation)) {
-                                showMessage("Выбран быстрейший: ${chosen.name} (${chosen.latencyMs} мс)")
-                            }
-                        }
+                    val outcome = automaticSelectionPersister.commitAndPublish(generation, chosen)
+                    if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
+                        showMessage("Выбранный сервер изменился, повторите автовыбор")
                     }
                 } else {
                     showMessage("Доступность серверов не подтверждена")

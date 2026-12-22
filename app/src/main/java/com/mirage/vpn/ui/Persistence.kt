@@ -7,9 +7,16 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.VpnSession
+import com.mirage.vpn.vpn.AutomaticCandidate
+import com.mirage.vpn.vpn.AutomaticSelectOutcome
+import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal suspend fun <T> operationResult(action: suspend () -> T): Result<T> = try {
     currentCoroutineContext().ensureActive()
@@ -70,8 +77,14 @@ internal class SettingsEdits {
     }
 
     suspend fun save(revision: Long, write: suspend () -> AppSettings): Result<AppSettings> {
-        val result = operationResult(write)
-        completed = revision
+        val result = try {
+            operationResult(write)
+        } catch (cancelled: CancellationException) {
+            if (revision > completed) completed = revision
+            if (completed == requested) value = confirmed
+            throw cancelled
+        }
+        if (revision > completed) completed = revision
         if (result.isSuccess) {
             confirm(result.getOrThrow())
         } else {
@@ -83,5 +96,71 @@ internal class SettingsEdits {
 
     fun acknowledgeFailure() {
         saveFailed = false
+    }
+}
+
+/**
+ * Привязывает сохранение автоматического выбора к поколению операции, очереди [writes]
+ * и проверке актуальности кандидата до точки фиксации на диске.
+ */
+internal class AutomaticSelectionPersister(
+    private val writes: Mutex,
+    private val settingsEdits: SettingsEdits,
+    private val automaticConnection: AutomaticConnection,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val isStillCurrentOnMain: (Long) -> Boolean,
+    private val isStillCurrentOnIo: (Long) -> Boolean,
+    private val readCurrentBoundaryOnMain: () -> NetworkMeasurementBoundary,
+    private val persistOnIo: suspend (
+        candidate: AutomaticCandidate,
+        currentBoundary: NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+    ) -> AutomaticSelectOutcome,
+    private val onMessage: (String) -> Unit,
+    private val onFailure: (Throwable) -> Unit,
+) {
+    suspend fun commitAndPublish(
+        generation: Long,
+        candidate: AutomaticCandidate,
+    ): AutomaticSelectOutcome {
+        if (!isStillCurrentOnMain(generation)) return AutomaticSelectOutcome.Cancelled
+        return writes.withLock {
+            if (!isStillCurrentOnMain(generation)) return@withLock AutomaticSelectOutcome.Cancelled
+            val currentBoundary = readCurrentBoundaryOnMain()
+            val outcome = try {
+                withContext(ioDispatcher) {
+                    persistOnIo(candidate, currentBoundary) { isStillCurrentOnIo(generation) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AutomaticSelectOutcome.Failed(error)
+            }
+            when (outcome) {
+                is AutomaticSelectOutcome.Committed -> {
+                    // Never roll back over a newer manual selection staged while IO was in flight.
+                    settingsEdits.confirm(outcome.settings)
+                    if (!isStillCurrentOnMain(generation)) return@withLock outcome
+                    val published = automaticConnection.publish(
+                        id = generation,
+                        profileId = outcome.profile.id,
+                        expectedConfigDigest = outcome.configDigest,
+                    )
+                    if (published) {
+                        onMessage("Выбран быстрейший: ${outcome.profile.name} (${candidate.profile.latencyMs} мс)")
+                    }
+                    outcome
+                }
+
+                is AutomaticSelectOutcome.Failed -> {
+                    onFailure(outcome.error)
+                    outcome
+                }
+
+                AutomaticSelectOutcome.Cancelled,
+                is AutomaticSelectOutcome.Rejected,
+                -> outcome
+            }
+        }
     }
 }

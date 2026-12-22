@@ -160,6 +160,7 @@ object VpnIpc {
     const val EXTRA_OPERATION_ID = "extra_operation_id"
 
     const val EXTRA_COMMAND_ID = "extra_command_id"
+    internal const val EXTRA_EXPECTED_CONFIG_DIGEST = "extra_expected_config_digest"
     private const val EXTRA_ALWAYS_ON = "extra_always_on"
     private const val EXTRA_LOCKDOWN = "extra_lockdown"
     private const val EXTRA_FAILOVER = "extra_failover"
@@ -215,6 +216,7 @@ object VpnIpc {
         context: Context,
         profileId: String,
         stamp: VpnStartStamp?,
+        expectedConfigDigest: String? = null,
         canCommit: () -> Boolean = { true },
     ): VpnStartDispatchResult = commandGate.dispatchStart(
         stamp = stamp,
@@ -227,6 +229,9 @@ object VpnIpc {
                 action = ACTION_START
                 putExtra(EXTRA_PROFILE_ID, profileId)
                 putExtra(EXTRA_COMMAND_ID, id)
+                if (!expectedConfigDigest.isNullOrBlank()) {
+                    putExtra(EXTRA_EXPECTED_CONFIG_DIGEST, expectedConfigDigest)
+                }
             }
             checkNotNull(ContextCompat.startForegroundService(context, intent))
         },

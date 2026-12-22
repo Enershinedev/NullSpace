@@ -208,6 +208,32 @@ object NullSpaceStorage {
             current.copy(selectedProfileId = profileId)
         }
 
+    internal fun selectAutomaticProfile(
+        context: Context,
+        candidate: com.mirage.vpn.vpn.AutomaticCandidate,
+        currentBoundary: com.mirage.vpn.vpn.NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+    ): com.mirage.vpn.vpn.AutomaticSelectOutcome = withFileLock(context, "settings") {
+        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+        val currentSettings = readSettingsUnlocked(context, strict = true)
+        val profiles = readProfilesUnlocked(context, strict = true)
+        val verified = com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
+            profiles = profiles,
+            settings = currentSettings,
+            candidate = candidate,
+            currentBoundary = currentBoundary,
+        )
+        val valid = when (verified) {
+            is com.mirage.vpn.vpn.CandidateVerificationResult.Valid -> verified
+            is com.mirage.vpn.vpn.CandidateVerificationResult.Rejected ->
+                return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Rejected(verified.reason)
+        }
+        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+        val updated = currentSettings.copy(selectedProfileId = valid.profile.id)
+        saveSettingsUnlocked(context, updated)
+        com.mirage.vpn.vpn.AutomaticSelectOutcome.Committed(updated, valid.profile, valid.configDigest)
+    }
+
     private fun saveSettingsUnlocked(context: Context, settings: AppSettings, staged: Boolean = false) {
         if (!staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
         val json = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = true)
