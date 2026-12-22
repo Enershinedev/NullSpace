@@ -16,9 +16,9 @@ class NullSpaceApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        installCrashHandler()
         val proc = currentProcessName()
-        if (isAdaptiveWorkerProcess(proc)) return
+        if (!shouldInstallAppCrashHandler(proc)) return
+        installCrashHandler()
         NullSpaceLogger.i(
             this,
             "SYS",
@@ -54,16 +54,19 @@ class NullSpaceApplication : Application() {
     private fun installCrashHandler() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            if (crashHandling.compareAndSet(false, true)) {
-                NullSpaceLogger.eSync(
-                    applicationContext,
-                    "Crash",
-                    "Необработанное исключение",
-                    mapOf("thread" to thread.name, "proc" to currentProcessName()),
-                    throwable,
-                )
+            try {
+                if (crashHandling.compareAndSet(false, true)) {
+                    NullSpaceLogger.eSync(
+                        applicationContext,
+                        "Crash",
+                        "Необработанное исключение",
+                        mapOf("thread" to thread.name, "proc" to currentProcessName()),
+                        throwable,
+                    )
+                }
+            } finally {
+                previous?.uncaughtException(thread, throwable)
             }
-            previous?.uncaughtException(thread, throwable)
         }
     }
 
@@ -124,5 +127,8 @@ class NullSpaceApplication : Application() {
     companion object {
         internal fun isAdaptiveWorkerProcess(processName: String): Boolean =
             processName.endsWith(":adaptive0") || processName.endsWith(":adaptive1")
+
+        internal fun shouldInstallAppCrashHandler(processName: String): Boolean =
+            !isAdaptiveWorkerProcess(processName)
     }
 }

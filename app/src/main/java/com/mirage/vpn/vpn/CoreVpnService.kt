@@ -99,6 +99,7 @@ import com.mirage.vpn.vpn.adaptive.TrialExecutionResult
 import com.mirage.vpn.data.ConnectionHealth
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingEngine
@@ -780,7 +781,31 @@ class CoreVpnService : VpnService() {
             throw cancelled
         } catch (err: Throwable) {
             val msg = err.message ?: err.javaClass.simpleName
-            NullSpaceLogger.e(applicationContext, TAG, "Сбой запуска туннеля: $msg", mapOf("opId" to opId), err)
+            val failureCode = LogSanitizer.classifyFailureCode(err)
+            if (adaptiveDecision != null) {
+                val elapsedBucket = ProbeProtocol.elapsedBucketOf(
+                    (SystemClock.elapsedRealtime() - adaptiveDecision.trialFinishedElapsedMs).coerceAtLeast(0L),
+                )
+                NullSpaceLogger.e(
+                    applicationContext,
+                    TAG,
+                    "Сбой адаптивного запуска туннеля",
+                    mapOf(
+                        "opId" to opId,
+                        "code" to failureCode,
+                        "strategy" to adaptiveDecision.candidate.key.strategyId.name,
+                        "engine" to adaptiveDecision.candidate.key.engineKind.name,
+                        "elapsedMs" to elapsedBucket,
+                    ),
+                )
+            } else {
+                NullSpaceLogger.e(
+                    applicationContext,
+                    TAG,
+                    "Сбой запуска туннеля",
+                    mapOf("opId" to opId, "code" to failureCode),
+                )
+            }
             if (!admitted) return false
             VpnTiming.mark(opId, TimingStage.START_FAILED)
             if (adaptiveDecision != null) {
@@ -1145,7 +1170,12 @@ class CoreVpnService : VpnService() {
             throw cancelled
         } catch (err: Throwable) {
             failure = "Не подтверждена остановка VPN: ${err.message}"
-            NullSpaceLogger.e(applicationContext, TAG, failure, throwable = err)
+            NullSpaceLogger.e(
+                applicationContext,
+                TAG,
+                "Не подтверждена остановка VPN",
+                mapOf("opId" to opId, "code" to LogSanitizer.classifyFailureCode(err)),
+            )
         }
         commands.commit(opId) { latestStartId ->
             transitionState(VpnConnectionState.STOPPED, initiator, opId)
@@ -1177,7 +1207,12 @@ class CoreVpnService : VpnService() {
                 xrayConfigured = false
             }
             hysteriaEngine.socksAuth = auth
-            NullSpaceLogger.w(applicationContext, TAG, plan.notice(), mapOf("reason" to plan.fallbackReason))
+            NullSpaceLogger.w(
+                applicationContext,
+                TAG,
+                plan.notice(),
+                mapOf("reason" to LogSanitizer.classifyFallbackReason(plan.fallbackReason)),
+            )
         }
         return plan
     }

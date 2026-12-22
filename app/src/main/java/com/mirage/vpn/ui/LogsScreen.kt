@@ -30,17 +30,38 @@ private enum class LogFilter(val label: String) {
 }
 
 private val header = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
+private val tagPrefixRegex = Regex("""^\[[^]]+] """)
 
 private val address = Regex("""(?i)\b(?:[a-z][\w+.-]*://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\b""")
 private val ipv6 = Regex("""(?i)(?<!\w)(?:[a-f0-9]{0,4}:){2,}[a-f0-9:]*""")
-private val bearer = Regex("""(?i)\bBearer\s+\S+""")
+private val unclosedJsonSecretRegex = Regex(
+    """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"[^"]*$""",
+)
+private val residualAuthRegex = Regex("""(?i)\b(?:proxy-)?authorization\s*[=:]\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""")
+private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2)://(?!<redacted>)""")
 
-internal fun logExportText(lines: List<String>): String = lines.joinToString("\n") { line ->
-    val stamp = header.find(line)?.value.orEmpty()
-    val message = line.drop(stamp.length).substringBefore(" | ")
-    stamp + LogSanitizer.redact(message.replace(bearer, "***"))
-        .replace(address, "<адрес>").replace(ipv6, "<адрес>")
-}
+private const val REDACTED_FALLBACK_LINE = "[строка скрыта: чувствительные данные]"
+
+internal fun logExportText(lines: List<String>): String = lines
+    .flatMap { it.lines() }
+    .joinToString("\n") { line ->
+        val stamp = header.find(line)?.value.orEmpty()
+        val body = line.drop(stamp.length).substringBefore(" | ")
+        val tagPrefix = tagPrefixRegex.find(body)?.value.orEmpty()
+        val cleaned = LogSanitizer.redact(body)
+            .replace(address, "<адрес>")
+            .replace(ipv6, "<адрес>")
+        val safeBody = if (
+            unclosedJsonSecretRegex.containsMatchIn(cleaned) ||
+            residualAuthRegex.containsMatchIn(cleaned) ||
+            residualShareUriRegex.containsMatchIn(cleaned)
+        ) {
+            "$tagPrefix$REDACTED_FALLBACK_LINE"
+        } else {
+            cleaned
+        }
+        stamp + safeBody
+    }
 
 @Composable
 fun LogsScreen(

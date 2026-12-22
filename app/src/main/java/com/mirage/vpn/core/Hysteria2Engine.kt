@@ -1,6 +1,7 @@
 package com.mirage.vpn.core
 
 import android.content.Context
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.SocksCredentials
 import kotlinx.coroutines.CoroutineScope
@@ -91,8 +92,13 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                 .start()
             readHy2Version(startedProc)
         }.getOrElse { err ->
-            NullSpaceLogger.w(appContext, "Hy2", "Ошибка получения версии Hysteria 2", throwable = err)
-            "error: ${err.message}"
+            NullSpaceLogger.w(
+                appContext,
+                "Hy2",
+                "Ошибка получения версии Hysteria 2",
+                mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+            )
+            "error: ${LogSanitizer.classifyFailureCode(err)}"
         }
     }
 
@@ -154,7 +160,12 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                     val reportExit = onUnexpectedExit
                     exitWatchJob = ioScope.launch {
                         val code = runCatching { proc.waitFor() }.getOrElse { err ->
-                            NullSpaceLogger.w(appContext, "Hy2", "Ошибка ожидания процесса Hysteria 2", throwable = err)
+                            NullSpaceLogger.w(
+                                appContext,
+                                "Hy2",
+                                "Ошибка ожидания процесса Hysteria 2",
+                                mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+                            )
                             -1
                         }
                         mutex.withLock watch@{
@@ -166,7 +177,12 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                         }
                     }
                 }.onFailure { err ->
-                    NullSpaceLogger.e(appContext, "Hy2", "Ошибка запуска Hysteria 2", throwable = err)
+                    NullSpaceLogger.e(
+                        appContext,
+                        "Hy2",
+                        "Ошибка запуска Hysteria 2",
+                        mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+                    )
                     stopInternal()
                 }
             }

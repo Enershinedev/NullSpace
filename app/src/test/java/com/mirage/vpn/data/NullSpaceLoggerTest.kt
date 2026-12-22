@@ -105,7 +105,102 @@ class NullSpaceLoggerTest {
             "server=SYN_SRV_04 address=SYN_ADDR_05 host=SYN_HOST_06 networkKey=$hash"
         val clean = LogSanitizer.redact(raw)
         for (secret in listOf("SYN_SNI_01", "SYN_USER_02", "SYN_PROF_03", "SYN_SRV_04", "SYN_ADDR_05", "SYN_HOST_06", hash)) {
-            assertFalse("Secret leaked into logger: $secret", clean.contains(secret))
+            assertFalse("Secret leaked into logger", clean.contains(secret))
         }
+    }
+
+    @Test
+    fun sanitizerRedactsAuthorizationVariantsWithoutBacktrackingAndPreservesSafeFields() {
+        val m1 = "SYN_AUTH_BEARER_11"
+        val m2 = "SYN_AUTH_BASIC_22"
+        val m3 = "SYN_AUTH_EQ_33"
+        val m4 = "SYN_AUTH_TAB_44"
+        val m5 = "SYN_AUTH_REPEAT_55"
+        val m6 = "SYN_AUTH_OLD_66"
+
+        val input = "stage=TRIAL_START attempt=2 Authorization: Bearer   $m1; " +
+            "authorization: Basic\t$m2, " +
+            "AUTHORIZATION=Bearer $m3; " +
+            "Proxy-Authorization:\tBearer   $m4, " +
+            "Authorization: Bearer $m5; " +
+            "Authorization: *** $m6 | count=3"
+        val clean = LogSanitizer.redact(input)
+
+        for (secret in listOf(m1, m2, m3, m4, m5, m6)) {
+            assertFalse("Authorization marker leaked", clean.contains(secret))
+        }
+        assertTrue(clean.contains("stage=TRIAL_START"))
+        assertTrue(clean.contains("attempt=2"))
+        assertTrue(clean.contains("count=3"))
+
+        // Idempotent on repeated redaction
+        assertEquals(clean, LogSanitizer.redact(clean))
+
+        // Long string performance / no catastrophic backtracking
+        val longTail = "a".repeat(20_000) + " " + "b".repeat(20_000)
+        val longInput = "Authorization: Bearer   $longTail"
+        val longClean = LogSanitizer.redact(longInput)
+        assertFalse("Long authorization payload leaked", longClean.contains("aaaa"))
+        assertFalse("Long authorization tail leaked", longClean.contains("bbbb"))
+    }
+
+    @Test
+    fun formatEntry_redactsMessageParamsCauseSuppressedAndNewlinesWhilePreservingStages() {
+        val msgSecret = "SYN_MSG_TOK_71"
+        val paramSecret = "SYN_PARAM_TOK_72"
+        val causeSecret = "SYN_CAUSE_TOK_73"
+        val suppSecret = "SYN_SUPP_TOK_74"
+        val newlineSecret = "SYN_NL_TOK_75"
+
+        val cause = IllegalStateException("proxy-authorization=Basic $causeSecret")
+        val suppressed = IllegalArgumentException("Authorization: Bearer   $suppSecret")
+        val root = RuntimeException("outer\nAuthorization: Bearer $newlineSecret", cause).apply {
+            addSuppressed(suppressed)
+        }
+
+        val entry = NullSpaceLogger.formatEntry(
+            level = LogLevel.ERROR,
+            tag = "VPN",
+            message = "Stage failed\nAuthorization: Bearer  $msgSecret",
+            params = mapOf(
+                "stage" to "ADAPTIVE_SEARCH",
+                "attempt" to 3,
+                "hdr" to "Authorization: Bearer\n$paramSecret",
+            ),
+            throwable = root,
+            nowMs = 1_700_000_000_123L,
+            threadName = "vpn-worker",
+        )
+
+        for (secret in listOf(msgSecret, paramSecret, causeSecret, suppSecret, newlineSecret)) {
+            assertFalse("Formatted entry leaked secret", entry.contains(secret))
+        }
+        assertTrue(entry.contains("stage=ADAPTIVE_SEARCH"))
+        assertTrue(entry.contains("attempt=3"))
+        assertTrue(entry.contains("[ERROR]"))
+        assertTrue(entry.contains("[VPN]"))
+        // First line must not be broken by newlines inside message or params
+        val firstLine = entry.lineSequence().first()
+        assertTrue(firstLine.contains("stage=ADAPTIVE_SEARCH"))
+        assertTrue(firstLine.contains("attempt=3"))
+    }
+
+    @Test
+    fun failureAndFallbackClassifiersNeverEchoRawDetailsAndAdaptiveWorkersSkipCrashHandler() {
+        val rawSecret = "SYN_RAW_CFG_88"
+        val failureCode = LogSanitizer.classifyFailureCode(
+            IllegalStateException("failed config with $rawSecret"),
+        )
+        assertFalse("Classifier echoed raw detail", failureCode.contains(rawSecret))
+        assertEquals("ILLEGAL_STATE", failureCode)
+
+        val fallbackCode = LogSanitizer.classifyFallbackReason("gecko obfs unsupported for $rawSecret")
+        assertFalse("Fallback classifier echoed raw detail", fallbackCode.contains(rawSecret))
+        assertEquals("UNSUPPORTED_OBFS", fallbackCode)
+
+        assertFalse(com.mirage.vpn.NullSpaceApplication.shouldInstallAppCrashHandler("com.mirage.vpn:adaptive0"))
+        assertFalse(com.mirage.vpn.NullSpaceApplication.shouldInstallAppCrashHandler("com.mirage.vpn:adaptive1"))
+        assertTrue(com.mirage.vpn.NullSpaceApplication.shouldInstallAppCrashHandler("com.mirage.vpn"))
+        assertTrue(com.mirage.vpn.NullSpaceApplication.shouldInstallAppCrashHandler("com.mirage.vpn:vpn"))
     }
 }

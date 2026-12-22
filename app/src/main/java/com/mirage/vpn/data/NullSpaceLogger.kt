@@ -39,10 +39,17 @@ object LogSanitizer {
         """("(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|id|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*")([^"]*)(")""",
         RegexOption.IGNORE_CASE,
     )
+    private val authHeaderRegex = Regex(
+        """(?i)\b((?:proxy-)?authorization\s*[=:]\s*)([^\r\n,;"'}\]&|]+)""",
+    )
+    private val authSchemeRegex = Regex(
+        """(?i)\b(Bearer|Basic)\s+[^\s,;"'}\]&|]+""",
+    )
     private val kvSecretRegex = Regex(
-        """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)\s*[=:]\s*)([^\s,;'"&]+)""",
+        """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)\s*[=:]\s*)([^\s,;'"&|]+)""",
         RegexOption.IGNORE_CASE,
     )
+    private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""")
     private val hex64Regex = Regex("""\b[0-9a-fA-F]{64}\b""")
 
     fun redact(input: String): String {
@@ -57,9 +64,46 @@ object LogSanitizer {
         }
         out = uuidRegex.replace(out, "<uuid>")
         out = jsonSecretRegex.replace(out) { m -> "${m.groupValues[1]}***${m.groupValues[3]}" }
+        out = authHeaderRegex.replace(out) { m ->
+            val rawValue = m.groupValues[2]
+            val trimmed = rawValue.trimEnd(' ', '\t')
+            val trailingWs = rawValue.substring(trimmed.length)
+            "${m.groupValues[1]}***$trailingWs"
+        }
+        out = authSchemeRegex.replace(out) { m -> "${m.groupValues[1]} ***" }
         out = kvSecretRegex.replace(out) { m -> "${m.groupValues[1]}***" }
+        out = jwtRegex.replace(out, "<jwt>")
         out = hex64Regex.replace(out, "<hash>")
         return out
+    }
+
+    fun classifyFailureCode(throwable: Throwable?): String {
+        if (throwable == null) return "UNKNOWN"
+        val className = throwable.javaClass.simpleName
+        val msg = throwable.message.orEmpty().lowercase(Locale.US)
+        return when {
+            className == "ProfileConfigException" || "json" in className.lowercase(Locale.US) -> "CONFIG_INVALID"
+            "eaddrinuse" in msg || "address already in use" in msg || "bind" in msg -> "BIND_CONFLICT"
+            "timeout" in className.lowercase(Locale.US) || "timed out" in msg -> "TIMEOUT"
+            throwable is IllegalArgumentException -> "INVALID_ARGUMENT"
+            throwable is SecurityException -> "SECURITY_DENIED"
+            throwable is java.io.IOException -> "IO_ERROR"
+            throwable is IllegalStateException -> "ILLEGAL_STATE"
+            else -> "INTERNAL_ERROR"
+        }
+    }
+
+    fun classifyFallbackReason(reason: String?): String {
+        if (reason.isNullOrBlank()) return "NATIVE_PREFERRED"
+        val lower = reason.lowercase(Locale.US)
+        return when {
+            "gecko" in lower -> "UNSUPPORTED_OBFS"
+            "ech" in lower -> "UNSUPPORTED_TLS"
+            "mport" in lower || "hop" in lower -> "UNSUPPORTED_PORT_HOP"
+            "конверт" in lower || "convert" in lower -> "CONVERSION_FAILED"
+            "xray" in lower || "config" in lower || "valid" in lower -> "XRAY_VALIDATION_FAILED"
+            else -> "FALLBACK_NATIVE"
+        }
     }
 }
 
@@ -220,7 +264,7 @@ object NullSpaceLogger {
         val cleanMsg = LogSanitizer.redact(message.replace('\r', ' ').replace('\n', ' ').trim())
         val paramSuffix = if (params.isNotEmpty()) {
             val joined = params.entries.joinToString(" ") { (k, v) ->
-                val rawVal = v?.toString() ?: "null"
+                val rawVal = (v?.toString() ?: "null").replace('\r', ' ').replace('\n', ' ').trim()
                 if (k == "sid" && safeSessionIdRegex.matches(rawVal)) {
                     "sid=$rawVal"
                 } else {

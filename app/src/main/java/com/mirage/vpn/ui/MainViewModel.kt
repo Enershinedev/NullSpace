@@ -21,6 +21,7 @@ import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingStatus
@@ -469,7 +470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val saved = commitLibraryState { SubscriptionManager.renameProfile(it, profile.id, newName) }
             if (saved.getOrNull()?.changed == true) {
-                NullSpaceLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id, "newName" to newName.trim()))
+                NullSpaceLogger.i(appCtx, "UI", "Сервер переименован", mapOf("profileId" to profile.id))
             }
         }
     }
@@ -499,7 +500,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val saved = commitLibraryState { SubscriptionManager.renameSubscription(it, group.id, newName) }
             if (saved.getOrNull()?.changed == true) {
-                NullSpaceLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id, "newName" to newName.trim()))
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка переименована", mapOf("subId" to group.id))
             }
         }
     }
@@ -507,7 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSubscription(group: SubscriptionGroup) {
         viewModelScope.launch(errors) {
             libraryEdits.delete({ SubscriptionManager.deleteSubscription(it, group.id) }) {
-                NullSpaceLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id, "name" to group.name))
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка удалена", mapOf("subId" to group.id))
                 showMessage("Подписка удалена")
             }
         }
@@ -621,7 +622,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (err: Throwable) {
-                NullSpaceLogger.e(appCtx, "Sub", "Ошибка обновления подписки", mapOf("subId" to group.id, "url" to group.url), err)
+                NullSpaceLogger.e(
+                    appCtx,
+                    "Sub",
+                    "Ошибка обновления подписки",
+                    mapOf("subId" to group.id, "code" to LogSanitizer.classifyFailureCode(err)),
+                )
                 showMessage(err.message ?: "Ошибка обновления подписки")
             } finally {
                 isBusy = false
@@ -644,7 +650,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val testedProfiles = targets.associateBy { it.id }
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                NullSpaceLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("label" to label, "count" to targets.size))
+                NullSpaceLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("count" to targets.size))
                 val results = LatencyTester.testProfiles(
                     context = appCtx,
                     xrayEngine = xrayEngine,
@@ -658,10 +664,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
             } catch (error: CancellationException) {
-                NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("label" to label))
+                NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("count" to targets.size))
                 throw error
             } catch (t: Throwable) {
-                NullSpaceLogger.e(appCtx, "Ping", "Ошибка URL-теста", mapOf("label" to label), t)
+                NullSpaceLogger.e(
+                    appCtx,
+                    "Ping",
+                    "Ошибка URL-теста",
+                    mapOf("count" to targets.size, "code" to LogSanitizer.classifyFailureCode(t)),
+                )
                 showMessage(t.message ?: "Ошибка URL-теста")
             } finally {
                 if (pingJob === coroutineContext[Job]) {
