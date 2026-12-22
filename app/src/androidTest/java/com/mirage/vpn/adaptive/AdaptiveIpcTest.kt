@@ -6,6 +6,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.mirage.vpn.data.AdaptiveLibraryStamp
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.ProfileProtocol
@@ -72,6 +73,26 @@ class AdaptiveIpcTest {
 
     @Test
     fun storageStampTracksLibraryMutationsButIgnoresVpnStateWrites() {
+        val baseSettings = AppSettings(selectedProfileId = "adaptive_ipc_base_p0")
+        val baseProfile = VpnProfile(
+            id = "adaptive_ipc_base_p0",
+            name = "BaseSynthetic",
+            protocol = ProfileProtocol.VLESS,
+            address = "198.51.100.10",
+            port = 443,
+            rawUri = "",
+            configJson = "{}",
+            subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+        )
+        IsolatedStorageFixture.seedSyntheticLibrary(context) {
+            IsolatedStorageFixture.SyntheticLibrarySeed(
+                profiles = listOf(baseProfile),
+                selectedProfileId = baseProfile.id,
+                settings = baseSettings,
+                payload = Unit,
+            )
+        }
+
         val initial = NullSpaceStorage.readLibraryWithStamp(context)
         assertNotNull(initial.stamp)
 
@@ -87,56 +108,48 @@ class AdaptiveIpcTest {
         val afterVpnWrite = NullSpaceStorage.readLibraryStamp(context)
         assertEquals(initial.stamp, afterVpnWrite)
 
-        val previousSettings = NullSpaceStorage.readSettings(context)
-        try {
-            val profile = VpnProfile(
-                id = "adaptive_ipc_test_p1",
-                name = "Test",
-                protocol = ProfileProtocol.VLESS,
-                address = "198.51.100.1",
-                port = 443,
-                rawUri = "",
-                configJson = "{}",
-                subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+        val profile = VpnProfile(
+            id = "adaptive_ipc_test_p1",
+            name = "Test",
+            protocol = ProfileProtocol.VLESS,
+            address = "198.51.100.1",
+            port = 443,
+            rawUri = "",
+            configJson = "{}",
+            subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+        )
+        NullSpaceStorage.editLibrary(context) { cur ->
+            cur.copy(
+                subscriptions = if (cur.subscriptions.any { it.id == SubscriptionGroup.MANUAL_GROUP_ID }) {
+                    cur.subscriptions
+                } else {
+                    cur.subscriptions + SubscriptionGroup.manualGroup()
+                },
+                profiles = cur.profiles.filterNot { it.id == profile.id } + profile,
+                selectedProfileId = profile.id,
             )
-            NullSpaceStorage.editLibrary(context) { cur ->
-                cur.copy(
-                    subscriptions = if (cur.subscriptions.any { it.id == SubscriptionGroup.MANUAL_GROUP_ID }) {
-                        cur.subscriptions
-                    } else {
-                        cur.subscriptions + SubscriptionGroup.manualGroup()
-                    },
-                    profiles = cur.profiles.filterNot { it.id == profile.id } + profile,
-                    selectedProfileId = profile.id,
-                )
-            }
-            val afterLibraryEdit = NullSpaceStorage.readLibraryStamp(context)
-            assertNotNull(afterLibraryEdit)
-            assertNotEquals(initial.stamp, afterLibraryEdit)
-
-            val historyFile = File(context.noBackupFilesDir, AdaptiveLibraryStamp.HISTORY_FILE_NAME)
-            historyFile.writeText("""{"v":1}""")
-            NullSpaceStorage.saveSettings(
-                context,
-                previousSettings.copy(adaptiveRecovery = true, adaptiveResetGeneration = 3L),
-            )
-            val stampBeforeRestore = NullSpaceStorage.readLibraryStamp(context)
-            NullSpaceStorage.editLibrary(
-                context,
-                replacementSettings = previousSettings.copy(adaptiveRecovery = true),
-            ) {
-                LibraryState(initial.subscriptions, initial.profiles, initial.settings.selectedProfileId)
-            }
-            val restored = NullSpaceStorage.readSettings(context)
-            assertFalse(restored.adaptiveRecovery)
-            assertEquals(4L, restored.adaptiveResetGeneration)
-            assertFalse(historyFile.exists())
-            assertNotEquals(stampBeforeRestore, NullSpaceStorage.readLibraryStamp(context))
-        } finally {
-            NullSpaceStorage.editLibrary(context, replacementSettings = previousSettings) {
-                LibraryState(initial.subscriptions, initial.profiles, initial.settings.selectedProfileId)
-            }
-            NullSpaceStorage.saveSettings(context, previousSettings)
         }
+        val afterLibraryEdit = NullSpaceStorage.readLibraryStamp(context)
+        assertNotNull(afterLibraryEdit)
+        assertNotEquals(initial.stamp, afterLibraryEdit)
+
+        val historyFile = File(context.noBackupFilesDir, AdaptiveLibraryStamp.HISTORY_FILE_NAME)
+        historyFile.writeText("""{"v":1}""")
+        NullSpaceStorage.saveSettings(
+            context,
+            baseSettings.copy(adaptiveRecovery = true, adaptiveResetGeneration = 3L),
+        )
+        val stampBeforeRestore = NullSpaceStorage.readLibraryStamp(context)
+        NullSpaceStorage.editLibrary(
+            context,
+            replacementSettings = baseSettings.copy(adaptiveRecovery = true),
+        ) {
+            LibraryState(initial.subscriptions, initial.profiles, initial.settings.selectedProfileId)
+        }
+        val restored = NullSpaceStorage.readSettings(context)
+        assertFalse(restored.adaptiveRecovery)
+        assertEquals(4L, restored.adaptiveResetGeneration)
+        assertFalse(historyFile.exists())
+        assertNotEquals(stampBeforeRestore, NullSpaceStorage.readLibraryStamp(context))
     }
 }

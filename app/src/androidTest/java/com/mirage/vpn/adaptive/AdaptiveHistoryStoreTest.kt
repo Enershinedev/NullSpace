@@ -39,6 +39,7 @@ class AdaptiveHistoryStoreTest {
     @Test
     fun keystoreBackedStorePersistsAcrossRestartAndRespectsReset() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        IsolatedStorageFixture.requireIsolated(context)
         val dir = File(context.noBackupFilesDir, "test_adaptive_history_store").apply {
             deleteRecursively()
             mkdirs()
@@ -119,49 +120,40 @@ class AdaptiveHistoryStoreTest {
     @Test
     fun promoterProtectsManualSelectionOfCWhenBSucceeds() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val pA = testProfile("pA", "203.0.113.1")
-        val pB = testProfile("pB", "203.0.113.2")
-        val pC = testProfile("pC", "203.0.113.3")
-        val original = NullSpaceStorage.readLibrary(context)
-        try {
-            NullSpaceStorage.editLibrary(context, replacementSettings = AppSettings(selectedProfileId = pA.id)) {
-                it.copy(
-                    subscriptions = listOf(SubscriptionGroup.manualGroup()),
-                    profiles = listOf(pA, pB, pC),
-                    selectedProfileId = pA.id,
-                )
-            }
-            // User manually selects C while B is confirming.
-            NullSpaceStorage.selectProfile(context, pC.id)
-
-            val promoted = AdaptiveProfilePromoter.promoteIfUnchanged(
-                context = context,
-                expectedSelectedProfileId = pA.id,
-                expectedSourceFingerprint = AdaptiveHmac.profileFingerprint(pA),
-                activeProfileId = pB.id,
-                expectedActiveFingerprint = AdaptiveHmac.profileFingerprint(pB),
+        val (pA, pB, pC) = IsolatedStorageFixture.seedSyntheticLibrary(context) {
+            val a = testProfile("pA", "203.0.113.1")
+            val b = testProfile("pB", "203.0.113.2")
+            val c = testProfile("pC", "203.0.113.3")
+            IsolatedStorageFixture.SyntheticLibrarySeed(
+                profiles = listOf(a, b, c),
+                selectedProfileId = a.id,
+                settings = AppSettings(selectedProfileId = a.id),
+                payload = Triple(a, b, c),
             )
-            assertFalse(promoted)
-            assertEquals(pC.id, NullSpaceStorage.readSettings(context).selectedProfileId)
-
-            // When user did not change selection from C, promoting B succeeds.
-            val promotedFromC = AdaptiveProfilePromoter.promoteIfUnchanged(
-                context = context,
-                expectedSelectedProfileId = pC.id,
-                expectedSourceFingerprint = AdaptiveHmac.profileFingerprint(pC),
-                activeProfileId = pB.id,
-                expectedActiveFingerprint = AdaptiveHmac.profileFingerprint(pB),
-            )
-            assertTrue(promotedFromC)
-            assertEquals(pB.id, NullSpaceStorage.readSettings(context).selectedProfileId)
-        } finally {
-            NullSpaceStorage.editLibrary(context, replacementSettings = original.third) {
-                it.copy(
-                    subscriptions = original.first,
-                    profiles = original.second,
-                    selectedProfileId = original.third.selectedProfileId,
-                )
-            }
         }
+
+        // User manually selects C while B is confirming.
+        NullSpaceStorage.selectProfile(context, pC.id)
+
+        val promoted = AdaptiveProfilePromoter.promoteIfUnchanged(
+            context = context,
+            expectedSelectedProfileId = pA.id,
+            expectedSourceFingerprint = AdaptiveHmac.profileFingerprint(pA),
+            activeProfileId = pB.id,
+            expectedActiveFingerprint = AdaptiveHmac.profileFingerprint(pB),
+        )
+        assertFalse(promoted)
+        assertEquals(pC.id, NullSpaceStorage.readSettings(context).selectedProfileId)
+
+        // When user did not change selection from C, promoting B succeeds.
+        val promotedFromC = AdaptiveProfilePromoter.promoteIfUnchanged(
+            context = context,
+            expectedSelectedProfileId = pC.id,
+            expectedSourceFingerprint = AdaptiveHmac.profileFingerprint(pC),
+            activeProfileId = pB.id,
+            expectedActiveFingerprint = AdaptiveHmac.profileFingerprint(pB),
+        )
+        assertTrue(promotedFromC)
+        assertEquals(pB.id, NullSpaceStorage.readSettings(context).selectedProfileId)
     }
 }

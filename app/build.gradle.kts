@@ -32,7 +32,7 @@ android {
         applicationId = "com.mirage.vpn"
         minSdk = 29
         targetSdk = 36
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "com.mirage.vpn.IsolatedTestRunner"
         versionCode = releaseCode
         versionName = releaseName
 
@@ -40,6 +40,8 @@ android {
             abiFilters += "arm64-v8a"
         }
     }
+
+    testBuildType = "isolatedDebug"
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -53,6 +55,11 @@ android {
     }
 
     buildTypes {
+        create("isolatedDebug") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".isolated"
+            matchingFallbacks += listOf("debug")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -80,6 +87,69 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+}
+
+androidComponents {
+    beforeVariants { variantBuilder ->
+        if (variantBuilder.buildType == "debug") {
+            variantBuilder.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
+            variantBuilder.androidTest.enable = false
+        }
+    }
+    onVariants { variant ->
+        variant.androidTest?.let {
+            check(variant.name == "isolatedDebug") {
+                "androidTest must only target 'isolatedDebug', got '${variant.name}'"
+            }
+        }
+    }
+}
+
+val verifyIsolatedAndroidTestManifests = tasks.register("verifyIsolatedAndroidTestManifests") {
+    dependsOn(
+        "processDebugMainManifest",
+        "processIsolatedDebugMainManifest",
+        "processIsolatedDebugAndroidTestManifest",
+    )
+    val debugManifestFile = layout.buildDirectory.file(
+        "intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml",
+    )
+    val appManifestFile = layout.buildDirectory.file(
+        "intermediates/merged_manifest/isolatedDebug/processIsolatedDebugMainManifest/AndroidManifest.xml",
+    )
+    val testManifestFile = layout.buildDirectory.file(
+        "intermediates/packaged_manifests/isolatedDebugAndroidTest/processIsolatedDebugAndroidTestManifest/AndroidManifest.xml",
+    )
+    inputs.files(debugManifestFile, appManifestFile, testManifestFile)
+    doLast {
+        val debugXml = debugManifestFile.get().asFile.readText()
+        val appXml = appManifestFile.get().asFile.readText()
+        val testXml = testManifestFile.get().asFile.readText()
+        check(debugXml.contains("""package="com.mirage.vpn"""")) {
+            "Expected debug app manifest package='com.mirage.vpn'"
+        }
+        check(appXml.contains("""package="com.mirage.vpn.isolated"""")) {
+            "Expected isolatedDebug app manifest package='com.mirage.vpn.isolated'"
+        }
+        check(testXml.contains("""package="com.mirage.vpn.isolated.test"""")) {
+            "Expected isolatedDebugAndroidTest manifest package='com.mirage.vpn.isolated.test'"
+        }
+        check(testXml.contains("""android:targetPackage="com.mirage.vpn.isolated"""")) {
+            "Expected isolatedDebugAndroidTest android:targetPackage='com.mirage.vpn.isolated'"
+        }
+        check(!testXml.contains("""android:targetPackage="com.mirage.vpn"""")) {
+            "androidTest manifest must never target production package 'com.mirage.vpn'"
+        }
+        check(testXml.contains("""android:name="com.mirage.vpn.IsolatedTestRunner"""")) {
+            "Expected isolatedDebugAndroidTest runner='com.mirage.vpn.IsolatedTestRunner'"
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "assembleIsolatedDebugAndroidTest") {
+        dependsOn(verifyIsolatedAndroidTestManifests)
     }
 }
 

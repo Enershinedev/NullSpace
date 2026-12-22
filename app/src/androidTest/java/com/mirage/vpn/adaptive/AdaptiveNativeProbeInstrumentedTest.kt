@@ -21,14 +21,14 @@ class AdaptiveNativeProbeInstrumentedTest {
 
     @Test
     fun nativeHy2ProbeCleansConfigFilesAndPreservesActiveVpnFile() = runBlocking {
+        IsolatedStorageFixture.requireIsolated(context)
         val bin = File(context.applicationInfo.nativeLibraryDir, "libhysteria2.so")
         assertTrue("libhysteria2.so must be packaged in nativeLibraryDir", bin.exists())
 
         val activeDir = hy2Directory(context.cacheDir, probe = false)
         val activeSentinel = File(activeDir, "active.json")
-        val hadActive = activeSentinel.exists()
-        val previousContent = if (hadActive) activeSentinel.readText() else null
-        if (!hadActive) activeSentinel.writeText("""{"sentinel":true}""")
+        val sentinelContent = """{"sentinel":true,"synthetic":true}"""
+        activeSentinel.writeText(sentinelContent)
 
         val probeDir = hy2Directory(context.cacheDir, probe = true)
         val probe = NativeCandidateProbe(ownerPrefix = "adaptive_test")
@@ -60,12 +60,9 @@ class AdaptiveNativeProbeInstrumentedTest {
             assertFalse(probe.hasPendingStops())
             val leftover = probeDir.listFiles()?.filter { it.name.startsWith("adaptive_test_") }.orEmpty()
             assertTrue("Expected no leftover probe config files, found $leftover", leftover.isEmpty())
-            assertEquals(
-                previousContent ?: """{"sentinel":true}""",
-                activeSentinel.readText(),
-            )
+            assertEquals(sentinelContent, activeSentinel.readText())
         } finally {
-            if (!hadActive) activeSentinel.delete()
+            activeSentinel.delete()
         }
     }
 }

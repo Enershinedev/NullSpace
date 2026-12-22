@@ -36,17 +36,20 @@ class AdaptiveWorkerInstrumentedTest {
 
     @Test
     fun workerRejectsStaleAndNeedsNativeWhilePrimaryXrayStaysRunning() = runBlocking {
-        val hy2GeckoProfile = SubscriptionParser.parse(
-            "hysteria2://secret@entry.example:443?sni=entry.example&obfs=gecko&obfs-password=longsecret#gecko",
-        ).single()
-        val vlessProfile = SubscriptionParser.parse(
-            "vless://11111111-1111-1111-1111-111111111111@entry.example:443?encryption=none&security=tls&sni=entry.example&type=tcp#vless",
-        ).single()
-
         val savedSettings = AppSettings(hy2ViaXray = true)
-        val originalLib = runCatching { NullSpaceStorage.readLibrary(context) }.getOrNull()
-        NullSpaceStorage.editLibrary(context, replacementSettings = savedSettings) { state ->
-            state.copy(profiles = listOf(vlessProfile, hy2GeckoProfile), selectedProfileId = vlessProfile.id)
+        val (vlessProfile, hy2GeckoProfile) = IsolatedStorageFixture.seedSyntheticLibrary(context) {
+            val hy2 = SubscriptionParser.parse(
+                "hysteria2://secret@entry.example:443?sni=entry.example&obfs=gecko&obfs-password=longsecret#gecko",
+            ).single()
+            val vless = SubscriptionParser.parse(
+                "vless://11111111-1111-1111-1111-111111111111@entry.example:443?encryption=none&security=tls&sni=entry.example&type=tcp#vless",
+            ).single()
+            IsolatedStorageFixture.SyntheticLibrarySeed(
+                profiles = listOf(vless, hy2),
+                selectedProfileId = vless.id,
+                settings = savedSettings.copy(selectedProfileId = vless.id),
+                payload = vless to hy2,
+            )
         }
 
         val primaryEngine = XrayCoreEngine(context)
@@ -118,15 +121,6 @@ class AdaptiveWorkerInstrumentedTest {
             }
         } finally {
             pool.close()
-            if (originalLib != null) {
-                NullSpaceStorage.editLibrary(context, replacementSettings = originalLib.third) {
-                    it.copy(
-                        subscriptions = originalLib.first,
-                        profiles = originalLib.second,
-                        selectedProfileId = originalLib.third.selectedProfileId,
-                    )
-                }
-            }
         }
     }
 }

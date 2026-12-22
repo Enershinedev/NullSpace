@@ -24,24 +24,22 @@ class AdaptiveUiStateTest {
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
 
-        val original = NullSpaceStorage.readSettings(context)
-        try {
-            val beforeGen = original.adaptiveResetGeneration
-            val afterReset = NullSpaceStorage.resetAdaptiveHistory(context)
-            assertTrue(afterReset.adaptiveResetGeneration > beforeGen)
-            assertEquals(original.selectedProfileId, afterReset.selectedProfileId)
+        val synthetic = IsolatedStorageFixture.seedSyntheticSettings(
+            context,
+            AppSettings(selectedProfileId = "synthetic_ui_p1", adaptiveResetGeneration = 1L),
+        )
+        val afterReset = NullSpaceStorage.resetAdaptiveHistory(context)
+        assertTrue(afterReset.adaptiveResetGeneration > synthetic.adaptiveResetGeneration)
+        assertEquals(synthetic.selectedProfileId, afterReset.selectedProfileId)
 
-            val runningVariant = VpnStatusSnapshot(
-                state = VpnConnectionState.RUNNING,
-                socksPort = 10808,
-                adaptiveActive = true,
-                adaptivePhase = AdaptivePhase.WATCH,
-                strategy = StrategyId.TLS_RECORD_1,
-            )
-            assertTrue(VpnStateSync.needsBaseReturnAction(runningVariant, AppSettings(adaptiveRecovery = false)))
-            assertFalse(VpnStateSync.needsBaseReturnAction(runningVariant.copy(strategy = StrategyId.BASE), AppSettings(adaptiveRecovery = true)))
-        } finally {
-            NullSpaceStorage.saveSettings(context, original)
-        }
+        val runningVariant = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            socksPort = 10808,
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.WATCH,
+            strategy = StrategyId.TLS_RECORD_1,
+        )
+        assertTrue(VpnStateSync.needsBaseReturnAction(runningVariant, AppSettings(adaptiveRecovery = false)))
+        assertFalse(VpnStateSync.needsBaseReturnAction(runningVariant.copy(strategy = StrategyId.BASE), AppSettings(adaptiveRecovery = true)))
     }
 }

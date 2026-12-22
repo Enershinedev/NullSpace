@@ -49,7 +49,7 @@ class AdaptiveAcceptanceTest {
             "android.permission.RECEIVE_BOOT_COMPLETED",
             // Merged from existing 0.4.0 dependencies (AndroidX / ZXing QR scanner).
             "android.permission.WAKE_LOCK",
-            "com.mirage.vpn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            "${context.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
             "android.permission.CAMERA",
         )
         val actual = pkgInfo.requestedPermissions?.toSet().orEmpty()
