@@ -34,7 +34,7 @@ object NullSpaceStorage {
                 if (!library) return@synchronized block()
                 libraryLocked = true
                 try {
-                    completeCommit(context.filesDir)
+                    completeCommit(context.filesDir, context.noBackupFilesDir)
                     block()
                 } finally {
                     libraryLocked = false
@@ -43,9 +43,12 @@ object NullSpaceStorage {
         }
     }
 
-    internal fun completeCommit(directory: File) {
+    internal fun completeCommit(directory: File, stampDirectory: File? = null) {
         val marker = File(directory, ".library.commit")
         if (!marker.exists()) return
+        if (stampDirectory != null) {
+            AdaptiveLibraryStamp.rotate(stampDirectory)
+        }
         for (name in libraryFiles) {
             val staged = File(directory, "$name.pending")
             if (staged.exists()) replaceFile(staged, File(directory, name))
@@ -58,18 +61,46 @@ object NullSpaceStorage {
             readSettingsUnlocked(context, strict = true))
     }
 
+    internal fun readLibraryWithStamp(context: Context): AdaptiveLibrarySnapshot = withFileLock(context, "library") {
+        val subs = readSubscriptions(context, strict = true)
+        val profiles = readProfilesUnlocked(context, strict = true)
+        val settings = readSettingsUnlocked(context, strict = true)
+        val stamp = AdaptiveLibraryStamp.readOrInit(context.noBackupFilesDir)
+        AdaptiveLibrarySnapshot(subs, profiles, settings, stamp)
+    }
+
+    internal fun readLibraryStamp(context: Context): String? = withFileLock(context, "library") {
+        AdaptiveLibraryStamp.readOrInit(context.noBackupFilesDir)
+    }
+
     internal fun editLibrary(
         context: Context,
         replacementSettings: AppSettings? = null,
         transform: (LibraryState) -> LibraryState,
     ): LibraryEdit = withFileLock(context, "library") {
-        val settings = replacementSettings ?: readSettingsUnlocked(context, strict = true)
+        val settings = if (replacementSettings != null) {
+            val previousGen = runCatching { readSettingsUnlocked(context, strict = false).adaptiveResetGeneration }
+                .getOrDefault(0L)
+            replacementSettings.copy(
+                adaptiveRecovery = false,
+                adaptiveOtherGroups = false,
+                adaptiveCarrierHint = false,
+                adaptiveExperiments = false,
+                adaptiveResetGeneration = nextAdaptiveResetGeneration(previousGen),
+            )
+        } else {
+            readSettingsUnlocked(context, strict = true)
+        }
         val current = if (replacementSettings == null) {
             LibraryState(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true), settings.selectedProfileId)
         } else LibraryState(emptyList(), emptyList(), null)
         val next = transform(current)
         val edit = LibraryEdit(current, next)
         if (replacementSettings == null && !edit.changed) return@withFileLock edit
+        AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
+        if (replacementSettings != null) {
+            AdaptiveLibraryStamp.clearHistoryBestEffort(context.noBackupFilesDir)
+        }
         // No marker means an earlier staging attempt failed before commit.
         for (name in libraryFiles) {
             val file = File(context.filesDir, "$name.pending")
@@ -82,7 +113,7 @@ object NullSpaceStorage {
         if (replacementSettings != null || current.selectedProfileId != next.selectedProfileId)
             saveSettingsUnlocked(context, settings.copy(selectedProfileId = next.selectedProfileId), staged = true)
         writeAtomic(File(context.filesDir, ".library.commit"), "ready")
-        completeCommit(context.filesDir)
+        completeCommit(context.filesDir, context.noBackupFilesDir)
         edit
     }
 
@@ -109,6 +140,7 @@ object NullSpaceStorage {
             // Drop the retired routing flag without rewriting unrelated settings.
             if (json.has("bypassRu")) {
                 json.remove("bypassRu")
+                AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
                 writeAtomic(file, json.toString())
             }
             val (loaded, shouldMigrateDns) = LibraryJsonCodec.parseSettings(
@@ -152,6 +184,7 @@ object NullSpaceStorage {
         }
 
     private fun saveSettingsUnlocked(context: Context, settings: AppSettings, staged: Boolean = false) {
+        if (!staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
         val json = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = true)
         writeAtomic(settingsFile(context), json.toString(), staged)
     }
@@ -176,6 +209,7 @@ object NullSpaceStorage {
     }
 
     private fun saveProfilesUnlocked(context: Context, profiles: List<VpnProfile>, staged: Boolean = false) {
+        if (!staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
         val arr = LibraryJsonCodec.serializeProfiles(profiles)
         writeAtomic(profilesFile(context), arr.toString(), staged)
     }
@@ -198,6 +232,7 @@ object NullSpaceStorage {
     }
 
     private fun saveSubscriptionsUnlocked(context: Context, groups: List<SubscriptionGroup>, staged: Boolean = false) {
+        if (!staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
         val arr = LibraryJsonCodec.serializeSubscriptions(groups)
         writeAtomic(subscriptionsFile(context), arr.toString(), staged)
     }
@@ -279,50 +314,14 @@ object NullSpaceStorage {
         if (!file.exists()) return@withFileLock VpnStatusSnapshot()
         runCatching {
             val json = JSONObject(file.readText(Charsets.UTF_8))
-            val state = VpnConnectionState.valueOf(json.getString("state"))
-            VpnStatusSnapshot(
-                state = state,
-                profileId = json.optString("profileId", "").ifBlank { null },
-                profileName = json.optString("profileName", ""),
-                engineName = json.optString("engineName", ""),
-                mtu = json.optInt("mtu", 1240),
-                socksPort = if (state == VpnConnectionState.RUNNING) json.optInt("socksPort", 0) else 0,
-                errorMessage = json.optString("errorMessage", "").ifBlank { null },
-                connectedSinceMs = json.optLong("connectedSinceMs", 0L),
-                servicePid = json.optInt("servicePid", 0),
-                updatedAtMs = json.optLong("updatedAtMs", 0L),
-                operationId = json.optLong("operationId", 0L),
-                commandId = json.optLong("commandId", 0L),
-                alwaysOn = json.optBoolean("alwaysOn"),
-                lockdown = json.optBoolean("lockdown"),
-                networkNotice = json.optString("networkNotice"),
-                health = ConnectionHealth.parse(json.optString("health")),
-                failoverActive = json.optBoolean("failoverActive"),
-            )
+            LibraryJsonCodec.parseVpnState(json)
         }.onFailure { err ->
             NullSpaceLogger.w(context, TAG, "Ошибка чтения vpn_state.json", throwable = err)
         }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }
     }
 
     fun saveVpnState(context: Context, snapshot: VpnStatusSnapshot) = withFileLock(context, "vpn_state") {
-        val json = JSONObject()
-            .put("state", snapshot.state.name)
-            .put("profileId", snapshot.profileId ?: "")
-            .put("profileName", snapshot.profileName)
-            .put("engineName", snapshot.engineName)
-            .put("mtu", snapshot.mtu)
-            .put("socksPort", snapshot.socksPort)
-            .put("errorMessage", snapshot.errorMessage ?: "")
-            .put("connectedSinceMs", snapshot.connectedSinceMs)
-            .put("servicePid", snapshot.servicePid)
-            .put("updatedAtMs", snapshot.updatedAtMs)
-            .put("operationId", snapshot.operationId)
-            .put("commandId", snapshot.commandId)
-            .put("alwaysOn", snapshot.alwaysOn)
-            .put("lockdown", snapshot.lockdown)
-            .put("networkNotice", snapshot.networkNotice)
-            .put("health", snapshot.health.name)
-            .put("failoverActive", snapshot.failoverActive)
+        val json = LibraryJsonCodec.serializeVpnState(snapshot)
         writeAtomic(vpnStateFile(context), json.toString())
     }
 

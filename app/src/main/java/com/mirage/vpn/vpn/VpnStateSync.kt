@@ -4,8 +4,11 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 
@@ -55,6 +58,15 @@ object VpnStateSync {
         return incoming.servicePid != current.servicePid || incoming.operationId >= current.operationId
     }
 
+    private fun hasStaleAdaptiveFields(snapshot: VpnStatusSnapshot): Boolean =
+        snapshot.adaptiveActive ||
+            snapshot.adaptivePhase != AdaptivePhase.OFF ||
+            snapshot.adaptiveReason != AdaptiveReason.NONE ||
+            snapshot.strategy != StrategyId.BASE ||
+            snapshot.attemptCount != 0 ||
+            snapshot.nextRetryAtElapsedMs != 0L ||
+            snapshot.trafficHeld
+
     fun reconcileSnapshot(
         saved: VpnStatusSnapshot,
         liveVpnPid: Int?,
@@ -62,7 +74,7 @@ object VpnStateSync {
         nowMs: Long = System.currentTimeMillis(),
     ): ReconcileResult {
         if (liveVpnPid == null) {
-            if (saved.state != VpnConnectionState.STOPPED) {
+            if (saved.state != VpnConnectionState.STOPPED || hasStaleAdaptiveFields(saved)) {
                 return ReconcileResult(
                     snapshot = VpnStatusSnapshot(
                         state = VpnConnectionState.STOPPED,
@@ -78,7 +90,9 @@ object VpnStateSync {
             return ReconcileResult(snapshot = saved, corrected = false)
         }
 
-        if (saved.servicePid != 0 && saved.servicePid != liveVpnPid && saved.state != VpnConnectionState.STOPPED) {
+        if (saved.servicePid != 0 && saved.servicePid != liveVpnPid &&
+            (saved.state != VpnConnectionState.STOPPED || hasStaleAdaptiveFields(saved))
+        ) {
             return ReconcileResult(
                 snapshot = VpnStatusSnapshot(
                     state = VpnConnectionState.STOPPED,

@@ -163,6 +163,12 @@ data class AppSettings(
     val adaptiveMonitoring: Boolean = false,
     val qualityDiagnosticsEnabled: Boolean = false,
     val autoFailoverEnabled: Boolean = false,
+    val adaptiveRecovery: Boolean = false,
+    val adaptiveRemember: Boolean = true,
+    val adaptiveOtherGroups: Boolean = false,
+    val adaptiveCarrierHint: Boolean = false,
+    val adaptiveExperiments: Boolean = false,
+    val adaptiveResetGeneration: Long = 0L,
     val selectedProfileId: String? = null,
     val favoritesCollapsed: Boolean = false,
     val autoUpdateEnabled: Boolean = false,
@@ -238,6 +244,13 @@ data class VpnStatusSnapshot(
     val networkNotice: String = "",
     val health: ConnectionHealth = ConnectionHealth.HEALTHY,
     val failoverActive: Boolean = false,
+    val adaptiveActive: Boolean = false,
+    val adaptivePhase: AdaptivePhase = AdaptivePhase.OFF,
+    val adaptiveReason: AdaptiveReason = AdaptiveReason.NONE,
+    val strategy: StrategyId = StrategyId.BASE,
+    val attemptCount: Int = 0,
+    val nextRetryAtElapsedMs: Long = 0L,
+    val trafficHeld: Boolean = false,
 ) {
     internal fun activeSession(): VpnSession? {
         if (state != VpnConnectionState.RUNNING && state != VpnConnectionState.STARTING) return null

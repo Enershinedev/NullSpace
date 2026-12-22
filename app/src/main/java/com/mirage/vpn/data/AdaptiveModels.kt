@@ -9,7 +9,7 @@ internal object AdaptiveFeatures {
     const val enabled: Boolean = false
 }
 
-internal enum class StrategyId {
+enum class StrategyId {
     BASE,
     TLS_RECORD_1,
     TCP_WRITE_1,
@@ -18,8 +18,57 @@ internal enum class StrategyId {
     DNS_V6,
     GECKO_XRAY,
     HY2_NO_PARROT,
-    CHAIN_LAB,
+    CHAIN_LAB;
+
+    companion object {
+        fun parseOrNull(value: String?): StrategyId? =
+            if (value.isNullOrBlank()) null else entries.firstOrNull { it.name == value }
+    }
 }
+
+enum class AdaptivePhase {
+    OFF,
+    WATCH,
+    CONFIRM,
+    SEARCH,
+    SWITCH,
+    VERIFY,
+    BACKOFF,
+    HELD,
+    WAIT_LINK,
+    REPAIR,
+    BLOCKED_LOCAL;
+
+    companion object {
+        fun parseOrNull(value: String?): AdaptivePhase? =
+            if (value.isNullOrBlank()) null else entries.firstOrNull { it.name == value }
+    }
+}
+
+enum class AdaptiveReason {
+    NONE,
+    UNVALIDATED,
+    ROUTE_UNKNOWN,
+    PORTAL,
+    NO_LINK,
+    IDLE,
+    PATH_FAILURE,
+    TARGET,
+    LOCAL,
+    NO_CANDIDATES,
+    BUDGET,
+    CLEANUP,
+    POLICY_CHANGED,
+    WORKER_UNAVAILABLE;
+
+    companion object {
+        fun parseOrNull(value: String?): AdaptiveReason? =
+            if (value.isNullOrBlank()) null else entries.firstOrNull { it.name == value }
+    }
+}
+
+internal fun nextAdaptiveResetGeneration(current: Long): Long =
+    if (current < 0L || current == Long.MAX_VALUE) 1L else current + 1L
 
 internal enum class EngineKind {
     XRAY,

@@ -272,6 +272,141 @@ class BackupManagerTest {
         assertNull(VpnIpc.stopId("stop:corrupt"))
     }
 
+    @Test
+    fun adaptiveSettingsMigrateFromEmptyJsonAndParseStrictly() {
+        val (fromEmpty, _) = LibraryJsonCodec.parseSettings(
+            obj = JSONObject("{}"),
+            migrateLegacyDefaultDns = true,
+            includeRuntimeTimestamps = true,
+        )
+        assertFalse(fromEmpty.adaptiveRecovery)
+        assertTrue(fromEmpty.adaptiveRemember)
+        assertFalse(fromEmpty.adaptiveOtherGroups)
+        assertFalse(fromEmpty.adaptiveCarrierHint)
+        assertFalse(fromEmpty.adaptiveExperiments)
+        assertEquals(0L, fromEmpty.adaptiveResetGeneration)
+        assertFalse(fromEmpty.adaptiveMonitoring)
+
+        val malformed = JSONObject(
+            """{
+              "adaptiveRecovery": "true",
+              "adaptiveRemember": "false",
+              "adaptiveOtherGroups": 1,
+              "adaptiveCarrierHint": "yes",
+              "adaptiveExperiments": "true",
+              "adaptiveResetGeneration": -5
+            }""",
+        )
+        val (safe, _) = LibraryJsonCodec.parseSettings(
+            obj = malformed,
+            migrateLegacyDefaultDns = false,
+            includeRuntimeTimestamps = true,
+        )
+        assertFalse(safe.adaptiveRecovery)
+        assertTrue(safe.adaptiveRemember)
+        assertFalse(safe.adaptiveOtherGroups)
+        assertFalse(safe.adaptiveCarrierHint)
+        assertFalse(safe.adaptiveExperiments)
+        assertEquals(0L, safe.adaptiveResetGeneration)
+
+        val valid = AppSettings(
+            adaptiveRecovery = true,
+            adaptiveRemember = false,
+            adaptiveOtherGroups = true,
+            adaptiveCarrierHint = true,
+            adaptiveExperiments = true,
+            adaptiveResetGeneration = 7L,
+        )
+        val encoded = LibraryJsonCodec.serializeSettings(valid, includeRuntimeTimestamps = true)
+        val (decoded, _) = LibraryJsonCodec.parseSettings(encoded, false, includeRuntimeTimestamps = true)
+        assertEquals(valid, decoded)
+
+        assertEquals(1L, nextAdaptiveResetGeneration(0L))
+        assertEquals(1L, nextAdaptiveResetGeneration(Long.MAX_VALUE))
+        assertEquals(1L, nextAdaptiveResetGeneration(-10L))
+    }
+
+    @Test
+    fun backupNeverExportsAdaptiveKeysAndForcesDisabledOnRestore() {
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            adaptiveRemember = false,
+            adaptiveOtherGroups = true,
+            adaptiveCarrierHint = true,
+            adaptiveExperiments = true,
+            adaptiveResetGeneration = 42L,
+        )
+        val exported = BackupManager.exportToJson(settings, emptyList(), emptyList())
+        for (key in listOf(
+            "adaptiveRecovery",
+            "adaptiveRemember",
+            "adaptiveOtherGroups",
+            "adaptiveCarrierHint",
+            "adaptiveExperiments",
+            "adaptiveResetGeneration",
+        )) {
+            assertFalse("Backup must not contain $key", key in exported)
+        }
+
+        val injected = JSONObject(exported)
+        injected.getJSONObject("settings")
+            .put("adaptiveRecovery", true)
+            .put("adaptiveRemember", false)
+            .put("adaptiveOtherGroups", true)
+            .put("adaptiveCarrierHint", true)
+            .put("adaptiveExperiments", true)
+            .put("adaptiveResetGeneration", 99L)
+        val restored = BackupManager.parseBackupJson(injected.toString()).getOrThrow().settings
+        assertFalse(restored.adaptiveRecovery)
+        assertTrue(restored.adaptiveRemember)
+        assertFalse(restored.adaptiveOtherGroups)
+        assertFalse(restored.adaptiveCarrierHint)
+        assertFalse(restored.adaptiveExperiments)
+        assertEquals(0L, restored.adaptiveResetGeneration)
+    }
+
+    @Test
+    fun vpnStateJsonCodecHandlesLegacyAndUnknownAdaptiveEnums() {
+        val legacy = LibraryJsonCodec.parseVpnState(JSONObject("""{"state":"RUNNING","socksPort":10808}"""))
+        assertEquals(VpnConnectionState.RUNNING, legacy.state)
+        assertFalse(legacy.adaptiveActive)
+        assertEquals(AdaptivePhase.OFF, legacy.adaptivePhase)
+        assertEquals(AdaptiveReason.NONE, legacy.adaptiveReason)
+        assertEquals(StrategyId.BASE, legacy.strategy)
+        assertEquals(0, legacy.attemptCount)
+        assertEquals(0L, legacy.nextRetryAtElapsedMs)
+        assertFalse(legacy.trafficHeld)
+
+        val rich = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            socksPort = 10808,
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.SEARCH,
+            adaptiveReason = AdaptiveReason.UNVALIDATED,
+            strategy = StrategyId.BASE,
+            attemptCount = 3,
+            nextRetryAtElapsedMs = 55_000L,
+            trafficHeld = false,
+        )
+        val roundTripped = LibraryJsonCodec.parseVpnState(LibraryJsonCodec.serializeVpnState(rich))
+        assertEquals(rich, roundTripped)
+
+        val unknownPhase = LibraryJsonCodec.serializeVpnState(rich)
+            .put("adaptivePhase", "FUTURE_PHASE")
+        val fallbackPhase = LibraryJsonCodec.parseVpnState(unknownPhase)
+        assertEquals(AdaptivePhase.OFF, fallbackPhase.adaptivePhase)
+        assertEquals(StrategyId.BASE, fallbackPhase.strategy)
+        assertFalse(fallbackPhase.adaptiveActive)
+        assertEquals(0L, fallbackPhase.nextRetryAtElapsedMs)
+
+        val unknownStrategy = LibraryJsonCodec.serializeVpnState(rich)
+            .put("strategy", "FUTURE_STRATEGY")
+        val fallbackStrategy = LibraryJsonCodec.parseVpnState(unknownStrategy)
+        assertEquals(AdaptivePhase.OFF, fallbackStrategy.adaptivePhase)
+        assertEquals(StrategyId.BASE, fallbackStrategy.strategy)
+        assertFalse(fallbackStrategy.adaptiveActive)
+    }
+
     private fun backup(groups: JSONArray = JSONArray(), profiles: JSONArray = JSONArray()) = JSONObject()
         .put("backupVersion", 1)
         .put("settings", JSONObject())

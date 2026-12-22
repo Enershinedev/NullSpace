@@ -1,5 +1,7 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.TrafficStatsSnapshot
 import com.mirage.vpn.data.TrafficStatsUpdate
@@ -24,6 +26,25 @@ class VpnTelemetryTest {
             persistence.saveIfChanged(snapshot) { writes.add(it) }
         }
         assertEquals(listOf(running, lockdown, blocked, stopping, stopped), writes)
+    }
+
+    @Test fun saveIfChangedPersistsAdaptiveTransitionsAndSkipsIdenticalSnapshots() {
+        val persistence = VpnStatePersistence()
+        val writes = mutableListOf<VpnStatusSnapshot>()
+        val watch = running.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.WATCH, updatedAtMs = 100)
+        val duplicate = watch.copy(updatedAtMs = 200)
+        val backoff = watch.copy(
+            adaptivePhase = AdaptivePhase.BACKOFF,
+            adaptiveReason = AdaptiveReason.BUDGET,
+            attemptCount = 2,
+            nextRetryAtElapsedMs = 30_000L,
+            updatedAtMs = 300,
+        )
+        val held = backoff.copy(adaptivePhase = AdaptivePhase.HELD, trafficHeld = true, socksPort = 0, updatedAtMs = 400)
+        for (snapshot in listOf(watch, duplicate, backoff, backoff.copy(updatedAtMs = 350), held)) {
+            persistence.saveIfChanged(snapshot) { writes.add(it) }
+        }
+        assertEquals(listOf(watch, backoff, held), writes)
     }
 
     @Test fun failedPersistenceCanBeRetriedByTheNextReply() {

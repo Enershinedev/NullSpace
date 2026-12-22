@@ -47,6 +47,13 @@ object VpnIpc {
     private const val EXTRA_ALWAYS_ON = "extra_always_on"
     private const val EXTRA_LOCKDOWN = "extra_lockdown"
     private const val EXTRA_FAILOVER = "extra_failover"
+    private const val EXTRA_ADAPTIVE_ACTIVE = "extra_adaptive_active"
+    private const val EXTRA_ADAPTIVE_PHASE = "extra_adaptive_phase"
+    private const val EXTRA_ADAPTIVE_REASON = "extra_adaptive_reason"
+    private const val EXTRA_ADAPTIVE_STRATEGY = "extra_adaptive_strategy"
+    private const val EXTRA_ADAPTIVE_ATTEMPTS = "extra_adaptive_attempts"
+    private const val EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS = "extra_adaptive_next_retry_elapsed_ms"
+    private const val EXTRA_TRAFFIC_HELD = "extra_traffic_held"
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
@@ -135,8 +142,13 @@ object VpnIpc {
         context.sendBroadcast(intent)
     }
 
-    fun notifyStateChanged(context: Context, snapshot: VpnStatusSnapshot) {
-        val intent = Intent(ACTION_STATE_CHANGED).setPackage(context.packageName).apply {
+    internal data class ParsedVpnSnapshot(
+        val snapshot: VpnStatusSnapshot,
+        val requiresRefresh: Boolean,
+    )
+
+    internal fun buildStateChangedIntent(packageName: String, snapshot: VpnStatusSnapshot): Intent =
+        Intent(ACTION_STATE_CHANGED).setPackage(packageName).apply {
             putExtra(EXTRA_STATE, snapshot.state.name)
             putExtra(EXTRA_PROFILE_ID, snapshot.profileId)
             putExtra(EXTRA_PROFILE_NAME, snapshot.profileName)
@@ -154,15 +166,42 @@ object VpnIpc {
             putExtra(EXTRA_NOTICE, snapshot.networkNotice)
             putExtra(EXTRA_HEALTH, snapshot.health.name)
             putExtra(EXTRA_FAILOVER, snapshot.failoverActive)
+            putExtra(EXTRA_ADAPTIVE_ACTIVE, snapshot.adaptiveActive)
+            putExtra(EXTRA_ADAPTIVE_PHASE, snapshot.adaptivePhase.name)
+            putExtra(EXTRA_ADAPTIVE_REASON, snapshot.adaptiveReason.name)
+            putExtra(EXTRA_ADAPTIVE_STRATEGY, snapshot.strategy.name)
+            putExtra(EXTRA_ADAPTIVE_ATTEMPTS, snapshot.attemptCount.coerceAtLeast(0))
+            putExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, snapshot.nextRetryAtElapsedMs.coerceAtLeast(0L))
+            putExtra(EXTRA_TRAFFIC_HELD, snapshot.trafficHeld)
         }
-        context.sendBroadcast(intent)
+
+    fun notifyStateChanged(context: Context, snapshot: VpnStatusSnapshot) {
+        context.sendBroadcast(buildStateChangedIntent(context.packageName, snapshot))
     }
 
-    fun parseSnapshotFromIntent(intent: Intent?): VpnStatusSnapshot? {
+    internal fun parseSnapshotWithMeta(intent: Intent?): ParsedVpnSnapshot? {
         if (intent == null || !intent.hasExtra(EXTRA_STATE)) return null
         val stateName = intent.getStringExtra(EXTRA_STATE) ?: return null
         val state = runCatching { VpnConnectionState.valueOf(stateName) }.getOrNull() ?: return null
-        return VpnStatusSnapshot(
+
+        val rawPhase = intent.getStringExtra(EXTRA_ADAPTIVE_PHASE)
+        val parsedPhase = if (rawPhase != null) AdaptivePhase.parseOrNull(rawPhase) else AdaptivePhase.OFF
+        val rawStrategy = intent.getStringExtra(EXTRA_ADAPTIVE_STRATEGY)
+        val parsedStrategy = if (rawStrategy != null) StrategyId.parseOrNull(rawStrategy) else StrategyId.BASE
+        val rawReason = intent.getStringExtra(EXTRA_ADAPTIVE_REASON)
+        val parsedReason = if (rawReason != null) AdaptiveReason.parseOrNull(rawReason) else AdaptiveReason.NONE
+
+        val unknownCritical = parsedPhase == null || parsedStrategy == null
+        val requiresRefresh = unknownCritical || parsedReason == null
+        val effectivePhase = if (unknownCritical) AdaptivePhase.OFF else parsedPhase
+        val effectiveStrategy = if (unknownCritical) StrategyId.BASE else parsedStrategy
+        val effectiveReason = parsedReason ?: AdaptiveReason.NONE
+        val effectiveActive = if (unknownCritical) false else intent.getBooleanExtra(EXTRA_ADAPTIVE_ACTIVE, false)
+        val effectiveAttempts = if (unknownCritical) 0 else intent.getIntExtra(EXTRA_ADAPTIVE_ATTEMPTS, 0).coerceAtLeast(0)
+        val effectiveNextRetry = if (unknownCritical) 0L else intent.getLongExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, 0L).coerceAtLeast(0L)
+        val effectiveTrafficHeld = if (unknownCritical) false else intent.getBooleanExtra(EXTRA_TRAFFIC_HELD, false)
+
+        val snapshot = VpnStatusSnapshot(
             state = state,
             profileId = intent.getStringExtra(EXTRA_PROFILE_ID)?.ifBlank { null },
             profileName = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty(),
@@ -180,8 +219,19 @@ object VpnIpc {
             networkNotice = intent.getStringExtra(EXTRA_NOTICE).orEmpty(),
             health = ConnectionHealth.parse(intent.getStringExtra(EXTRA_HEALTH)),
             failoverActive = intent.getBooleanExtra(EXTRA_FAILOVER, false),
+            adaptiveActive = effectiveActive,
+            adaptivePhase = effectivePhase,
+            adaptiveReason = effectiveReason,
+            strategy = effectiveStrategy,
+            attemptCount = effectiveAttempts,
+            nextRetryAtElapsedMs = effectiveNextRetry,
+            trafficHeld = effectiveTrafficHeld,
         )
+        return ParsedVpnSnapshot(snapshot, requiresRefresh)
     }
+
+    fun parseSnapshotFromIntent(intent: Intent?): VpnStatusSnapshot? =
+        parseSnapshotWithMeta(intent)?.snapshot
 
     fun notifyLogsUpdated(context: Context) {
         val intent = Intent(ACTION_LOGS_UPDATED).setPackage(context.packageName)

@@ -55,6 +55,12 @@ internal object LibraryJsonCodec {
         if (includeRuntimeTimestamps) {
             json.put("lastAutoUpdateMs", clamped.lastAutoUpdateMs)
             json.put("nextAutoUpdateMs", clamped.nextAutoUpdateMs)
+            json.put("adaptiveRecovery", clamped.adaptiveRecovery)
+            json.put("adaptiveRemember", clamped.adaptiveRemember)
+            json.put("adaptiveOtherGroups", clamped.adaptiveOtherGroups)
+            json.put("adaptiveCarrierHint", clamped.adaptiveCarrierHint)
+            json.put("adaptiveExperiments", clamped.adaptiveExperiments)
+            json.put("adaptiveResetGeneration", clamped.adaptiveResetGeneration.coerceAtLeast(0L))
         }
         return json
     }
@@ -102,6 +108,12 @@ internal object LibraryJsonCodec {
             adaptiveMonitoring = obj.optBoolean("adaptiveMonitoring", false),
             qualityDiagnosticsEnabled = obj.optBoolean("qualityDiagnosticsEnabled", false),
             autoFailoverEnabled = obj.optBoolean("autoFailoverEnabled", false),
+            adaptiveRecovery = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveRecovery", false) else false,
+            adaptiveRemember = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveRemember", true) else true,
+            adaptiveOtherGroups = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveOtherGroups", false) else false,
+            adaptiveCarrierHint = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveCarrierHint", false) else false,
+            adaptiveExperiments = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveExperiments", false) else false,
+            adaptiveResetGeneration = if (includeRuntimeTimestamps) strictNonNegativeLong(obj, "adaptiveResetGeneration", 0L) else 0L,
             selectedProfileId = obj.optString("selectedProfileId", "").ifBlank { null },
             favoritesCollapsed = obj.optBoolean("favoritesCollapsed", false),
             autoUpdateEnabled = obj.optBoolean("autoUpdateEnabled", false),
@@ -315,6 +327,109 @@ internal object LibraryJsonCodec {
         val engine = PingEngine.entries.firstOrNull { it.name == obj.optString("engine") }
         val method = PingMethod.entries.firstOrNull { it.name == obj.optString("method") }
         return PingMeasurement(measuredAtMs, networkType, engine, obj.opt("hy2ViaXray") as? Boolean, method)
+    }
+
+    fun serializeVpnState(snapshot: VpnStatusSnapshot): JSONObject = JSONObject()
+        .put("state", snapshot.state.name)
+        .put("profileId", snapshot.profileId ?: "")
+        .put("profileName", snapshot.profileName)
+        .put("engineName", snapshot.engineName)
+        .put("mtu", snapshot.mtu)
+        .put("socksPort", snapshot.socksPort)
+        .put("errorMessage", snapshot.errorMessage ?: "")
+        .put("connectedSinceMs", snapshot.connectedSinceMs)
+        .put("servicePid", snapshot.servicePid)
+        .put("updatedAtMs", snapshot.updatedAtMs)
+        .put("operationId", snapshot.operationId)
+        .put("commandId", snapshot.commandId)
+        .put("alwaysOn", snapshot.alwaysOn)
+        .put("lockdown", snapshot.lockdown)
+        .put("networkNotice", snapshot.networkNotice)
+        .put("health", snapshot.health.name)
+        .put("failoverActive", snapshot.failoverActive)
+        .put("adaptiveActive", snapshot.adaptiveActive)
+        .put("adaptivePhase", snapshot.adaptivePhase.name)
+        .put("adaptiveReason", snapshot.adaptiveReason.name)
+        .put("strategy", snapshot.strategy.name)
+        .put("attemptCount", snapshot.attemptCount.coerceAtLeast(0))
+        .put("nextRetryAtElapsedMs", snapshot.nextRetryAtElapsedMs.coerceAtLeast(0L))
+        .put("trafficHeld", snapshot.trafficHeld)
+
+    fun parseVpnState(json: JSONObject): VpnStatusSnapshot {
+        val state = VpnConnectionState.valueOf(json.getString("state"))
+        val rawPhase = if (json.has("adaptivePhase") && !json.isNull("adaptivePhase")) {
+            json.opt("adaptivePhase") as? String
+        } else null
+        val parsedPhase = if (rawPhase != null) AdaptivePhase.parseOrNull(rawPhase) else AdaptivePhase.OFF
+        val rawStrategy = if (json.has("strategy") && !json.isNull("strategy")) {
+            json.opt("strategy") as? String
+        } else null
+        val parsedStrategy = if (rawStrategy != null) StrategyId.parseOrNull(rawStrategy) else StrategyId.BASE
+        val rawReason = if (json.has("adaptiveReason") && !json.isNull("adaptiveReason")) {
+            json.opt("adaptiveReason") as? String
+        } else null
+        val parsedReason = if (rawReason != null) AdaptiveReason.parseOrNull(rawReason) else AdaptiveReason.NONE
+
+        val unknownAdaptive = parsedPhase == null || parsedStrategy == null
+        val effectivePhase = if (unknownAdaptive) AdaptivePhase.OFF else parsedPhase
+        val effectiveStrategy = if (unknownAdaptive) StrategyId.BASE else parsedStrategy
+        val effectiveReason = parsedReason ?: AdaptiveReason.NONE
+        val effectiveActive = if (unknownAdaptive) false else strictBoolean(json, "adaptiveActive", false)
+        val effectiveAttemptCount = if (unknownAdaptive) 0 else strictNonNegativeInt(json, "attemptCount", 0)
+        val effectiveNextRetry = if (unknownAdaptive) 0L else strictNonNegativeLong(json, "nextRetryAtElapsedMs", 0L)
+        val effectiveTrafficHeld = if (unknownAdaptive) false else strictBoolean(json, "trafficHeld", false)
+
+        return VpnStatusSnapshot(
+            state = state,
+            profileId = json.optString("profileId", "").ifBlank { null },
+            profileName = json.optString("profileName", ""),
+            engineName = json.optString("engineName", ""),
+            mtu = json.optInt("mtu", 1240),
+            socksPort = if (state == VpnConnectionState.RUNNING) json.optInt("socksPort", 0) else 0,
+            errorMessage = json.optString("errorMessage", "").ifBlank { null },
+            connectedSinceMs = json.optLong("connectedSinceMs", 0L),
+            servicePid = json.optInt("servicePid", 0),
+            updatedAtMs = json.optLong("updatedAtMs", 0L),
+            operationId = json.optLong("operationId", 0L),
+            commandId = json.optLong("commandId", 0L),
+            alwaysOn = json.optBoolean("alwaysOn"),
+            lockdown = json.optBoolean("lockdown"),
+            networkNotice = json.optString("networkNotice"),
+            health = ConnectionHealth.parse(json.optString("health")),
+            failoverActive = json.optBoolean("failoverActive"),
+            adaptiveActive = effectiveActive,
+            adaptivePhase = effectivePhase,
+            adaptiveReason = effectiveReason,
+            strategy = effectiveStrategy,
+            attemptCount = effectiveAttemptCount,
+            nextRetryAtElapsedMs = effectiveNextRetry,
+            trafficHeld = effectiveTrafficHeld,
+        )
+    }
+
+    private fun strictBoolean(obj: JSONObject, key: String, default: Boolean): Boolean {
+        if (!obj.has(key)) return default
+        return obj.opt(key) as? Boolean ?: default
+    }
+
+    private fun strictNonNegativeInt(obj: JSONObject, key: String, default: Int): Int {
+        if (!obj.has(key)) return default
+        val raw = when (val v = obj.opt(key)) {
+            is Int -> v
+            is Long -> if (v in 0L..Int.MAX_VALUE.toLong()) v.toInt() else default
+            else -> default
+        }
+        return if (raw >= 0) raw else default
+    }
+
+    private fun strictNonNegativeLong(obj: JSONObject, key: String, default: Long): Long {
+        if (!obj.has(key)) return default
+        val raw = when (val v = obj.opt(key)) {
+            is Int -> v.toLong()
+            is Long -> v
+            else -> default
+        }
+        return if (raw >= 0L) raw else default
     }
 
     private fun readStringSet(arr: JSONArray?): Set<String> = buildSet {
