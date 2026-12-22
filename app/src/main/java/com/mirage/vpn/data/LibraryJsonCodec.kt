@@ -70,8 +70,12 @@ internal object LibraryJsonCodec {
         obj: JSONObject?,
         migrateLegacyDefaultDns: Boolean,
         includeRuntimeTimestamps: Boolean,
+        fromBackup: Boolean = false,
     ): Pair<AppSettings, Boolean> {
         if (obj == null) return AppSettings() to false
+        if (fromBackup) {
+            return parseBackupSettings(obj, includeRuntimeTimestamps) to false
+        }
         val excluded = readStringSet(obj.optJSONArray("excludedApps"))
         val allowed = readStringSet(obj.optJSONArray("allowedApps"))
         val splitMode = runCatching {
@@ -442,5 +446,122 @@ internal object LibraryJsonCodec {
                 if (item.isNotBlank()) add(item)
             }
         }
+    }
+
+    private fun parseBackupSettings(
+        obj: JSONObject,
+        includeRuntimeTimestamps: Boolean,
+    ): AppSettings {
+        val excluded = backupStringSet(obj, "excludedApps")
+        val allowed = backupStringSet(obj, "allowedApps")
+        val splitMode = backupEnum(obj, "splitTunnelMode", SplitTunnelMode.EXCLUDE, SplitTunnelMode.entries)
+        val dnsServer = backupDnsServer(obj)
+        val dnsCustomSet = backupBoolean(obj, "dnsCustomSet", false)
+        val updateMode = backupEnum(obj, "autoUpdateMode", AutoUpdateMode.INTERVAL, AutoUpdateMode.entries)
+        val selectedProfileId = if (!obj.has("selectedProfileId") || obj.isNull("selectedProfileId")) {
+            null
+        } else {
+            val raw = obj.opt("selectedProfileId") as? String
+                ?: throw IllegalArgumentException("Настройки: неверный тип поля selectedProfileId")
+            raw.ifBlank { null }
+        }
+        return AppSettings(
+            mtu = backupIntInRange(obj, "mtu", 1240, 1200..1500),
+            dnsServer = dnsServer,
+            dnsCustomSet = dnsCustomSet,
+            ipv6Enabled = backupBoolean(obj, "ipv6Enabled", false),
+            bypassLan = backupBoolean(obj, "bypassLan", true),
+            hy2ViaXray = backupBoolean(obj, "hy2ViaXray", true),
+            excludedApps = excluded,
+            splitTunnelMode = splitMode,
+            allowedApps = allowed,
+            autoConnectOnBoot = backupBoolean(obj, "autoConnectOnBoot", false),
+            monitorEnabled = backupBoolean(obj, "monitorEnabled", true),
+            notifyLoss = backupBoolean(obj, "notifyLoss", true),
+            notifyRecovery = backupBoolean(obj, "notifyRecovery", true),
+            checkIntervalSec = backupInt(obj, "checkIntervalSec", 15).takeIf { it in checkIntervals } ?: 15,
+            adaptiveMonitoring = backupBoolean(obj, "adaptiveMonitoring", false),
+            qualityDiagnosticsEnabled = backupBoolean(obj, "qualityDiagnosticsEnabled", false),
+            autoFailoverEnabled = backupBoolean(obj, "autoFailoverEnabled", false),
+            adaptiveRecovery = false,
+            adaptiveRemember = true,
+            adaptiveOtherGroups = false,
+            adaptiveCarrierHint = false,
+            adaptiveExperiments = false,
+            adaptiveResetGeneration = 0L,
+            selectedProfileId = selectedProfileId,
+            favoritesCollapsed = backupBoolean(obj, "favoritesCollapsed", false),
+            autoUpdateEnabled = backupBoolean(obj, "autoUpdateEnabled", false),
+            autoUpdateMode = updateMode,
+            autoUpdateIntervalMinutes = backupIntInRange(obj, "autoUpdateIntervalMinutes", 360, 15..(7 * 24 * 60)),
+            autoUpdateDailyHour = backupIntInRange(obj, "autoUpdateDailyHour", 4, 0..23),
+            autoUpdateDailyMinute = backupIntInRange(obj, "autoUpdateDailyMinute", 0, 0..59),
+            lastAutoUpdateMs = if (includeRuntimeTimestamps) obj.optLong("lastAutoUpdateMs", 0L) else 0L,
+            nextAutoUpdateMs = if (includeRuntimeTimestamps) obj.optLong("nextAutoUpdateMs", 0L) else 0L,
+            accent = backupIntInRange(obj, "accent", 0, 0..3),
+            amoled = backupBoolean(obj, "amoled", false),
+        )
+    }
+
+    private fun backupBoolean(obj: JSONObject, key: String, default: Boolean): Boolean {
+        if (!obj.has(key)) return default
+        if (obj.isNull(key)) throw IllegalArgumentException("Настройки: недопустимое значение null для $key")
+        return obj.opt(key) as? Boolean
+            ?: throw IllegalArgumentException("Настройки: неверный тип поля $key")
+    }
+
+    private fun backupInt(obj: JSONObject, key: String, default: Int): Int {
+        if (!obj.has(key)) return default
+        if (obj.isNull(key)) throw IllegalArgumentException("Настройки: недопустимое значение null для $key")
+        return when (val v = obj.opt(key)) {
+            is Int -> v
+            is Long -> if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt()
+            else throw IllegalArgumentException("Настройки: недопустимое значение поля $key")
+            else -> throw IllegalArgumentException("Настройки: неверный тип поля $key")
+        }
+    }
+
+    private fun backupIntInRange(obj: JSONObject, key: String, default: Int, range: IntRange): Int {
+        val value = backupInt(obj, key, default)
+        require(value in range) { "Настройки: недопустимое значение поля $key" }
+        return value
+    }
+
+    private fun <T : Enum<T>> backupEnum(obj: JSONObject, key: String, default: T, values: List<T>): T {
+        if (!obj.has(key)) return default
+        if (obj.isNull(key)) throw IllegalArgumentException("Настройки: недопустимое значение null для $key")
+        val raw = obj.opt(key) as? String
+            ?: throw IllegalArgumentException("Настройки: неверный тип поля $key")
+        return values.firstOrNull { it.name == raw }
+            ?: throw IllegalArgumentException("Настройки: недопустимое значение поля $key")
+    }
+
+    private fun backupStringSet(obj: JSONObject, key: String): Set<String> {
+        if (!obj.has(key)) return emptySet()
+        if (obj.isNull(key)) throw IllegalArgumentException("Настройки: недопустимое значение null для $key")
+        val arr = obj.opt(key) as? JSONArray
+            ?: throw IllegalArgumentException("Настройки: ожидается список для поля $key")
+        return buildSet(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val raw = arr.opt(i)
+                if (raw == null || raw === JSONObject.NULL) {
+                    throw IllegalArgumentException("Настройки: недопустимый элемент в списке $key")
+                }
+                val item = raw as? String
+                    ?: throw IllegalArgumentException("Настройки: нестроковый элемент в списке $key")
+                require(item.isNotBlank()) { "Настройки: пустой элемент в списке $key" }
+                add(item)
+            }
+        }
+    }
+
+    private fun backupDnsServer(obj: JSONObject): String {
+        if (!obj.has("dnsServer")) return NetworkValidators.DEFAULT_DNS_STRING
+        if (obj.isNull("dnsServer")) throw IllegalArgumentException("Настройки: недопустимое значение null для dnsServer")
+        val raw = obj.opt("dnsServer") as? String
+            ?: throw IllegalArgumentException("Настройки: неверный тип поля dnsServer")
+        if (raw.isBlank()) return NetworkValidators.DEFAULT_DNS_STRING
+        require(NetworkValidators.isValidDnsList(raw)) { "Настройки: недопустимое значение поля dnsServer" }
+        return raw
     }
 }

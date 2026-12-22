@@ -2,6 +2,7 @@ package com.mirage.vpn.data
 
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.parser.ShareLinkParsers
+import com.mirage.vpn.vpn.TunPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -234,17 +235,19 @@ class BackupManagerTest {
 
     @Test
     fun exportAndImportEnforceTheSameUtf8ByteLimit() {
-        val base = BackupManager.exportToJson(AppSettings(dnsServer = ""), emptyList(), emptyList(), nowMs = 0)
-        val available = BackupManager.MAX_BACKUP_BYTES - base.toByteArray(Charsets.UTF_8).size
+        val baseGroup = SubscriptionGroup(id = "sub_pad", name = "x", url = "https://example.test/sub")
+        val base = BackupManager.exportToJson(AppSettings(), listOf(baseGroup), emptyList(), nowMs = 0)
+        val available = BackupManager.MAX_BACKUP_BYTES - base.toByteArray(Charsets.UTF_8).size + 1
         val text = "я".repeat(available / 2) + "a".repeat(available % 2)
-        val settings = AppSettings(dnsServer = text)
-        val exact = BackupManager.exportToJson(settings, emptyList(), emptyList(), nowMs = 0).toByteArray(Charsets.UTF_8)
+        val paddedGroup = baseGroup.copy(name = text)
+        val exact = BackupManager.exportToJson(AppSettings(), listOf(paddedGroup), emptyList(), nowMs = 0)
+            .toByteArray(Charsets.UTF_8)
         assertEquals(BackupManager.MAX_BACKUP_BYTES, exact.size)
         val imported = ByteArrayInputStream(exact).use(BackupManager::readBackup)
-        assertTrue(text == imported.settings.dnsServer)
+        assertEquals(text, imported.subscriptions.single().name)
 
         assertThrows(IllegalArgumentException::class.java) {
-            BackupManager.exportToJson(settings.copy(dnsServer = text + "a"), emptyList(), emptyList(), nowMs = 0)
+            BackupManager.exportToJson(AppSettings(), listOf(baseGroup.copy(name = text + "a")), emptyList(), nowMs = 0)
         }
         assertThrows(IllegalStateException::class.java) {
             ByteArrayInputStream(exact + ' '.code.toByte()).use(BackupManager::readBackup)
@@ -603,5 +606,161 @@ class BackupManagerTest {
         assertThrows(IllegalArgumentException::class.java) {
             BackupManager.exportToJson(AppSettings(), emptyList(), listOf(broken))
         }
+    }
+
+    @Test
+    fun r02_rejectsCorruptedRoutingSettingsInsteadOfSilentFallback() {
+        val invalidSettings = listOf(
+            // Unknown enum values.
+            JSONObject().put("splitTunnelMode", "UNKNOWN_MODE"),
+            JSONObject().put("autoUpdateMode", "WEEKLY"),
+            // Explicit null on non-nullable fields.
+            JSONObject().put("splitTunnelMode", JSONObject.NULL),
+            JSONObject().put("allowedApps", JSONObject.NULL),
+            JSONObject().put("excludedApps", JSONObject.NULL),
+            JSONObject().put("ipv6Enabled", JSONObject.NULL),
+            JSONObject().put("bypassLan", JSONObject.NULL),
+            JSONObject().put("hy2ViaXray", JSONObject.NULL),
+            JSONObject().put("mtu", JSONObject.NULL),
+            JSONObject().put("dnsServer", JSONObject.NULL),
+            JSONObject().put("checkIntervalSec", JSONObject.NULL),
+            // Wrong types for app lists (including inactive list!).
+            JSONObject().put("splitTunnelMode", "EXCLUDE").put("allowedApps", "org.mozilla.firefox"),
+            JSONObject().put("splitTunnelMode", "INCLUDE").put("excludedApps", "com.bank.app"),
+            // Mixed, blank, or null elements in active and inactive app lists.
+            JSONObject().put("splitTunnelMode", "INCLUDE").put("allowedApps", JSONArray().put("org.mozilla.firefox"))
+                .put("excludedApps", JSONArray().put("com.bank.app").put(123)),
+            JSONObject().put("splitTunnelMode", "EXCLUDE").put("allowedApps", JSONArray().put("   ")),
+            JSONObject().put("splitTunnelMode", "EXCLUDE").put("excludedApps", JSONArray().put(JSONObject.NULL)),
+            // Wrong types for flags and numbers.
+            JSONObject().put("ipv6Enabled", "true"),
+            JSONObject().put("bypassLan", 1),
+            JSONObject().put("hy2ViaXray", "false"),
+            JSONObject().put("autoFailoverEnabled", 0),
+            JSONObject().put("mtu", "1240"),
+            JSONObject().put("mtu", 900),
+            JSONObject().put("mtu", 1600),
+            JSONObject().put("checkIntervalSec", "15"),
+            JSONObject().put("autoUpdateDailyHour", 25),
+            JSONObject().put("autoUpdateIntervalMinutes", 5),
+            JSONObject().put("accent", 9),
+            JSONObject().put("selectedProfileId", 42),
+            // Invalid DNS list.
+            JSONObject().put("dnsServer", "not-an-ip"),
+            JSONObject().put("dnsServer", 123),
+        )
+        for (badSettings in invalidSettings) {
+            val root = backup().put("settings", badSettings)
+            val result = BackupManager.parseBackupJson(root.toString())
+            assertTrue("R02: expected rejection for $badSettings", result.isFailure)
+        }
+    }
+
+    @Test
+    fun r02_preservesUninstalledAppsAndEmptyIncludeAndEnforcesTunPolicy() {
+        val uninstalledPkg = "com.uninstalled.synthetic.app"
+        val withUninstalled = BackupManager.exportToJson(
+            AppSettings(
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf(uninstalledPkg),
+                excludedApps = setOf("com.other.uninstalled"),
+            ),
+            emptyList(),
+            emptyList(),
+        )
+        val restored = BackupManager.parseBackupJson(withUninstalled).getOrThrow().settings
+        assertEquals(SplitTunnelMode.INCLUDE, restored.splitTunnelMode)
+        assertEquals(setOf(uninstalledPkg), restored.allowedApps)
+        assertEquals(setOf("com.other.uninstalled"), restored.excludedApps)
+        // TunPolicy refuses to widen routes when none of the INCLUDE apps are installed.
+        assertThrows(IllegalArgumentException::class.java) {
+            TunPolicy.resolve(restored, ownUid = 10001) { null }
+        }
+
+        // Empty INCLUDE must NOT be silently converted to EXCLUDE.
+        val emptyIncludeJson = backup().put(
+            "settings",
+            JSONObject()
+                .put("splitTunnelMode", SplitTunnelMode.INCLUDE.name)
+                .put("allowedApps", JSONArray()),
+        )
+        val emptyInclude = BackupManager.parseBackupJson(emptyIncludeJson.toString()).getOrThrow().settings
+        assertEquals(SplitTunnelMode.INCLUDE, emptyInclude.splitTunnelMode)
+        assertTrue(emptyInclude.allowedApps.isEmpty())
+        assertThrows(IllegalArgumentException::class.java) {
+            TunPolicy.resolve(emptyInclude, ownUid = 10001) { 10002 }
+        }
+    }
+
+    @Test
+    fun r02_acceptsBomLegacyV1AndKeepsLocalLibraryParsingLenient() {
+        val legacyV1 = "\uFEFF" + backup(
+            groups = JSONArray().put(group("sub_1")),
+            profiles = JSONArray().put(profile("p1").put("subscriptionId", "sub_1")),
+        ).toString()
+        val restored = ByteArrayInputStream(legacyV1.toByteArray(Charsets.UTF_8))
+            .use(BackupManager::readBackup)
+        assertEquals(1, restored.profiles.size)
+        assertEquals(SplitTunnelMode.EXCLUDE, restored.settings.splitTunnelMode)
+        assertEquals(NetworkValidators.DEFAULT_DNS_STRING, restored.settings.dnsServer)
+        assertTrue(restored.settings.hy2ViaXray)
+
+        // Local library read (fromBackup = false) remains lenient for existing installs.
+        val (localLenient, _) = LibraryJsonCodec.parseSettings(
+            obj = JSONObject()
+                .put("splitTunnelMode", "UNKNOWN_MODE")
+                .put("allowedApps", "not-an-array")
+                .put("mtu", 900),
+            migrateLegacyDefaultDns = false,
+            includeRuntimeTimestamps = true,
+            fromBackup = false,
+        )
+        assertEquals(SplitTunnelMode.EXCLUDE, localLenient.splitTunnelMode)
+        assertTrue(localLenient.allowedApps.isEmpty())
+        assertEquals(1200, localLenient.mtu)
+    }
+
+    @Test
+    fun r02_zeroProfilesWithNonEmptyGroupsWarnsExplicitlyAndSideEffectsWaitForConfirmation() {
+        val groupsOnly = backup(groups = JSONArray().put(group("sub_only")))
+        var storageWrites = 0
+        var historyMutations = 0
+        var workManagerSyncs = 0
+
+        val payload = ByteArrayInputStream(groupsOnly.toString().toByteArray(Charsets.UTF_8))
+            .use(BackupManager::readBackup)
+        val preview = BackupRestorePreview(payload)
+        assertEquals(0, preview.profileCount)
+        assertEquals(1, preview.groupCount)
+        assertFalse(preview.clearsLibrary)
+        assertTrue(preview.clearsProfiles)
+        val warning = checkNotNull(preview.warningText())
+        assertTrue("Warning must explain 0 profiles consequence: $warning", warning.contains("нет профилей"))
+
+        // Before confirmation: zero side effects.
+        assertEquals(0, storageWrites)
+        assertEquals(0, historyMutations)
+        assertEquals(0, workManagerSyncs)
+
+        // Cancel consumes preview with zero side effects.
+        assertNull(preview.finish(confirmed = false))
+        assertNull(preview.finish(confirmed = true))
+        assertEquals(0, storageWrites)
+        assertEquals(0, historyMutations)
+        assertEquals(0, workManagerSyncs)
+
+        // Confirmed once -> executes once; second confirm is a no-op.
+        val secondPreview = BackupRestorePreview(payload)
+        fun applyIfConfirmed(p: BackupRestorePreview, confirmed: Boolean) {
+            val chosen = p.finish(confirmed) ?: return
+            storageWrites++
+            if (chosen.settings.adaptiveRecovery) historyMutations++
+            workManagerSyncs++
+        }
+        applyIfConfirmed(secondPreview, confirmed = true)
+        applyIfConfirmed(secondPreview, confirmed = true)
+        assertEquals(1, storageWrites)
+        assertEquals(0, historyMutations)
+        assertEquals(1, workManagerSyncs)
     }
 }

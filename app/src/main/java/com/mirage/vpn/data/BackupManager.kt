@@ -20,8 +20,21 @@ internal class BackupRestorePreview(payload: BackupPayload) {
     val profileCount = payload.profiles.size
     val groupCount = payload.subscriptions.size
     val clearsLibrary = profileCount == 0 && groupCount == 0
+    val clearsProfiles = profileCount == 0
 
     private var pendingPayload: BackupPayload? = payload
+
+    fun warningText(): String? = when {
+        clearsLibrary -> "Копия пуста. Продолжение удалит все текущие профили и группы."
+        clearsProfiles -> "В копии нет профилей. Продолжение удалит все текущие серверы и оставит только группы подписок ($groupCount)."
+        else -> null
+    }
+
+    fun confirmButtonLabel(): String = when {
+        clearsLibrary -> "Очистить библиотеку"
+        clearsProfiles -> "Заменить без серверов"
+        else -> "Восстановить"
+    }
 
     fun finish(confirmed: Boolean): BackupPayload? {
         val payload = pendingPayload
@@ -119,6 +132,7 @@ object BackupManager {
             obj = settings,
             migrateLegacyDefaultDns = false,
             includeRuntimeTimestamps = false,
+            fromBackup = true,
         )
 
         val resolvedSelected = rawSettings.selectedProfileId?.takeIf { it in profileIds } ?: profiles.firstOrNull()?.id

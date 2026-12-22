@@ -879,14 +879,12 @@ internal fun BackupRestoreDialog(
                 Text("Сейчас в библиотеке: профилей $currentProfiles, групп $currentGroups.")
                 Text("Будет восстановлено профилей: ${preview.profileCount}, групп: ${preview.groupCount}.")
                 Text("Восстановление полностью заменит текущую библиотеку и настройки.")
-                if (preview.clearsLibrary) {
-                    Text("Копия пуста. Продолжение удалит все текущие профили и группы.")
-                }
+                preview.warningText()?.let { Text(it) }
             }
         },
         confirmButton = {
             TextButton(onClick = onConfirm) {
-                Text(if (preview.clearsLibrary) "Очистить библиотеку" else "Восстановить")
+                Text(preview.confirmButtonLabel())
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
