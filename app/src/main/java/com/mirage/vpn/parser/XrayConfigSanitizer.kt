@@ -18,6 +18,57 @@ object XrayConfigSanitizer {
     )
     private val auxiliaryProtocols = reservedTags.values.flatten().toSet() + setOf("loopback", "reverse")
 
+    internal data class InspectedOutbounds(
+        val primary: JSONObject,
+        val retained: List<JSONObject>,
+        val tags: Set<String>,
+    )
+
+    internal fun inspectOutbounds(sourceRoot: JSONObject, strictEntries: Boolean = false): InspectedOutbounds {
+        val rawOutbounds = if (strictEntries) {
+            sourceRoot.opt("outbounds") as? JSONArray
+                ?: throw IllegalArgumentException("Отсутствует массив outbounds")
+        } else {
+            sourceRoot.optJSONArray("outbounds") ?: JSONArray()
+        }
+        val retained = mutableListOf<JSONObject>()
+        val tags = mutableSetOf<String>()
+        for (i in 0 until rawOutbounds.length()) {
+            val ob = if (strictEntries) {
+                rawOutbounds.opt(i) as? JSONObject
+                    ?: throw IllegalArgumentException("Элемент outbounds не является объектом")
+            } else {
+                rawOutbounds.optJSONObject(i) ?: continue
+            }
+            val rawProtocol = if (strictEntries) {
+                (ob.opt("protocol") as? String)?.trim()?.lowercase()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: throw IllegalArgumentException("Отсутствует протокол outbound")
+            } else {
+                ob.optString("protocol").trim().lowercase()
+            }
+            if (rawProtocol == "reverse") continue
+            val tag = if (strictEntries && ob.has("tag") && !ob.isNull("tag")) {
+                ob.opt("tag") as? String
+                    ?: throw IllegalArgumentException("Повреждён тег outbound")
+            } else {
+                ob.optString("tag")
+            }
+            require(tag == tag.trim()) { "Пробелы по краям тега outbound: $tag" }
+            require(tag.isEmpty() || tags.add(tag)) { "Повторяется тег outbound: $tag" }
+            reservedTags[tag]?.let {
+                require(rawProtocol in it) { "Тег $tag несовместим с протоколом $rawProtocol" }
+            }
+            if (tag == "dns-out") continue // Always regenerated below.
+            retained.add(ob)
+        }
+
+        // Xray sends unmatched traffic through the first outbound, including internal DNS.
+        val primary = retained.firstOrNull(::isProxy)
+            ?: throw IllegalArgumentException("В конфиге отсутствует прокси-outbound")
+        return InspectedOutbounds(primary = primary, retained = retained, tags = tags)
+    }
+
     private fun isProxy(outbound: JSONObject): Boolean {
         val protocol = outbound.optString("protocol").trim().lowercase()
         return protocol.isNotEmpty() && protocol !in auxiliaryProtocols &&
@@ -95,27 +146,12 @@ object XrayConfigSanitizer {
             )
         if (socksPort != null) cleanRoot.put("inbounds", JSONArray().put(socksInbound))
 
-        val rawOutbounds = sourceRoot.optJSONArray("outbounds") ?: JSONArray()
-        val retained = mutableListOf<JSONObject>()
-        val tags = mutableSetOf<String>()
-        for (i in 0 until rawOutbounds.length()) {
-            val ob = rawOutbounds.optJSONObject(i) ?: continue
-            val protocol = ob.optString("protocol").trim().lowercase()
-            if (protocol == "reverse") continue
-            val tag = ob.optString("tag")
-            require(tag == tag.trim()) { "Пробелы по краям тега outbound: $tag" }
-            require(tag.isEmpty() || tags.add(tag)) { "Повторяется тег outbound: $tag" }
-            reservedTags[tag]?.let {
-                require(protocol in it) { "Тег $tag несовместим с протоколом $protocol" }
-            }
-            if (tag == "dns-out") continue // Always regenerated below.
-            removeKeyRecursively(ob, "allowInsecure")
-            retained.add(ob)
-        }
+        val inspected = inspectOutbounds(sourceRoot, strictEntries = false)
+        val retained = inspected.retained
+        val tags = inspected.tags
+        retained.forEach { removeKeyRecursively(it, "allowInsecure") }
 
-        // Xray sends unmatched traffic through the first outbound, including internal DNS.
-        val primary = retained.firstOrNull(::isProxy)
-            ?: throw IllegalArgumentException("В конфиге отсутствует прокси-outbound")
+        val primary = inspected.primary
         if (primary.optString("tag").isBlank()) {
             var tag = "proxy"
             var suffix = 1

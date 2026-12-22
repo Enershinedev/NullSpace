@@ -1,6 +1,7 @@
 package com.mirage.vpn.data
 
 import com.mirage.vpn.parser.NetworkValidators
+import com.mirage.vpn.parser.ShareLinkParsers
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -51,10 +52,10 @@ class BackupManagerTest {
                 id = "p1",
                 name = "DE-1",
                 protocol = ProfileProtocol.VLESS,
-                address = "1.2.3.4",
+                address = "198.51.100.10",
                 port = 443,
-                rawUri = "vless://uuid@1.2.3.4:443#DE-1",
-                configJson = """{"outbounds":[{"protocol":"vless"}]}""",
+                rawUri = "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443#DE-1",
+                configJson = validVlessConfigJson(),
                 latencyMs = 45L,
                 subscriptionId = "sub_1",
                 isFavorite = true,
@@ -109,14 +110,20 @@ class BackupManagerTest {
         val badVersion = """{"backupVersion":99,"subscriptions":[],"profiles":[]}"""
         assertTrue(BackupManager.parseBackupJson(badVersion).isFailure)
 
-        val missingSelected = """
-            {
-              "backupVersion": 1,
-              "settings": {"selectedProfileId": "missing_id"},
-              "subscriptions": [],
-              "profiles": [{"id": "p2", "name": "NL", "configJson": "{}"}]
-            }
-        """.trimIndent()
+        val missingSelected = JSONObject()
+            .put("backupVersion", 1)
+            .put("settings", JSONObject().put("selectedProfileId", "missing_id"))
+            .put("subscriptions", JSONArray())
+            .put(
+                "profiles",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", "p2")
+                        .put("name", "NL")
+                        .put("configJson", validLegacyXrayConfigJson()),
+                ),
+            )
+            .toString()
         val parsed = BackupManager.parseBackupJson(missingSelected).getOrThrow()
         assertEquals("p2", parsed.settings.selectedProfileId)
         assertEquals(SubscriptionGroup.manualGroup(), parsed.subscriptions.single())
@@ -421,5 +428,180 @@ class BackupManagerTest {
     private fun profile(id: String = "p1") = JSONObject()
         .put("id", id)
         .put("name", "NL")
-        .put("configJson", "{}")
+        .put("configJson", validLegacyXrayConfigJson())
+
+    private fun validVlessConfigJson(): String =
+        checkNotNull(
+            ShareLinkParsers.parseUri(
+                "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?encryption=none&type=tcp&security=none#vless-sample",
+                0,
+            ),
+        ).configJson
+
+    private fun validLegacyXrayConfigJson(): String =
+        """{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","encryption":"none"}]}]}}]}"""
+
+    @Test
+    fun r01_rejectsEmptyObjectVlessConfigJsonViaPublicImport() {
+        val damaged = backup(
+            profiles = JSONArray().put(
+                JSONObject()
+                    .put("id", "p-empty")
+                    .put("name", "Broken VLESS")
+                    .put("protocol", ProfileProtocol.VLESS.name)
+                    .put("configJson", "{}"),
+            ),
+        )
+        val result = BackupManager.parseBackupJson(damaged.toString())
+        assertTrue("R01: VLESS with empty {} configJson must be rejected", result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Профиль №1"))
+    }
+
+    @Test
+    fun r01_sixProtocolFamiliesRoundTripExportAndImportPreserveConfigAndGroup() {
+        val vless = checkNotNull(
+            ShareLinkParsers.parseUri(
+                "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?encryption=none&type=tcp&security=tls&sni=example.test#VLESS-1",
+                0,
+            ),
+        ).copy(id = "p-vless", subscriptionId = "sub_a")
+        val vmessJson = """{"v":"2","ps":"VMESS-1","add":"198.51.100.2","port":"443","id":"22222222-2222-3333-4444-555555555555","net":"ws","tls":"tls"}"""
+        val vmessB64 = java.util.Base64.getEncoder().encodeToString(vmessJson.toByteArray(Charsets.UTF_8))
+        val vmess = checkNotNull(ShareLinkParsers.parseUri("vmess://$vmessB64", 1))
+            .copy(id = "p-vmess", subscriptionId = "sub_a")
+        val trojan = checkNotNull(
+            ShareLinkParsers.parseUri("trojan://synthetic-trojan-pass@198.51.100.3:443?sni=example.test#TROJAN-1", 2),
+        ).copy(id = "p-trojan", subscriptionId = "sub_b")
+        val ssCreds = java.util.Base64.getEncoder().encodeToString("aes-256-gcm:synthetic-ss-pass".toByteArray(Charsets.UTF_8))
+        val ss = checkNotNull(ShareLinkParsers.parseUri("ss://$ssCreds@198.51.100.4:8388#SS-1", 3))
+            .copy(id = "p-ss", subscriptionId = "sub_b")
+        // Native-only Hy2 (insecure=1 without pinSHA256 + gecko obfs) that Hysteria2XrayConverter rejects.
+        val hy2 = checkNotNull(
+            ShareLinkParsers.parseUri(
+                "hy2://synthetic-hy2-auth@198.51.100.5:443?sni=example.test&insecure=1&obfs=gecko&obfs-password=gecko-secret#HY2-1",
+                4,
+            ),
+        ).copy(id = "p-hy2", subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID)
+        val multiOutboundXray = VpnProfile(
+            id = "p-xray",
+            name = "XRAY-CHAIN",
+            protocol = ProfileProtocol.XRAY_JSON,
+            address = "198.51.100.6",
+            port = 443,
+            rawUri = "",
+            configJson = """{
+                "outbounds": [
+                    {"tag":"direct","protocol":"freedom"},
+                    {"tag":"hop-a","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.6","port":443,"users":[{"id":"33333333-2222-3333-4444-555555555555"}]}]},"streamSettings":{"sockopt":{"dialerProxy":"hop-b"}}},
+                    {"tag":"hop-b","protocol":"socks","settings":{"servers":[{"address":"198.51.100.7","port":1080}]}}
+                ]
+            }""",
+            subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+        )
+
+        val groups = listOf(
+            SubscriptionGroup(id = "sub_a", name = "Sub A", url = "https://sub-a.example.test/list"),
+            SubscriptionGroup(id = "sub_b", name = "Sub B", url = "https://sub-b.example.test/list"),
+            SubscriptionGroup.manualGroup(),
+        )
+        val all = listOf(vless, vmess, trojan, ss, hy2, multiOutboundXray)
+
+        val exported = BackupManager.exportToJson(AppSettings(selectedProfileId = "p-hy2"), groups, all, nowMs = 10_000L)
+        val restored = BackupManager.parseBackupJson(exported).getOrThrow()
+
+        assertEquals(all.size, restored.profiles.size)
+        for ((expected, actual) in all.zip(restored.profiles)) {
+            assertEquals(expected.id, actual.id)
+            assertEquals(expected.protocol, actual.protocol)
+            assertEquals(expected.subscriptionId, actual.subscriptionId)
+            assertEquals("configJson must not be mutated", expected.configJson, actual.configJson)
+            assertEquals("rawUri must not be mutated", expected.rawUri, actual.rawUri)
+        }
+    }
+
+    @Test
+    fun r01_rejectsDamagedConfigsInMiddleAndPreventsPreviewOrWriteAndLeaksNoSecrets() {
+        val secretHost = "secret-node.internal.test"
+        val secretPass = "ultra-secret-password-999"
+        val ok1 = JSONObject()
+            .put("id", "ok-1")
+            .put("name", "OK 1")
+            .put("protocol", ProfileProtocol.VLESS.name)
+            .put("configJson", validVlessConfigJson())
+        val ok2 = JSONObject()
+            .put("id", "ok-2")
+            .put("name", "OK 2")
+            .put("protocol", ProfileProtocol.VLESS.name)
+            .put("configJson", validVlessConfigJson())
+
+        val invalidConfigs = listOf(
+            // Empty object for explicit VLESS and for legacy omitted protocol.
+            JSONObject().put("id", "bad").put("name", "Empty VLESS").put("protocol", ProfileProtocol.VLESS.name).put("configJson", "{}"),
+            JSONObject().put("id", "bad").put("name", "Empty Legacy").put("configJson", "{}"),
+            // Missing required branch (vnext / servers / users / server).
+            JSONObject().put("id", "bad").put("name", "No vnext").put("protocol", ProfileProtocol.VLESS.name)
+                .put("configJson", """{"outbounds":[{"protocol":"vless","settings":{}}]}"""),
+            JSONObject().put("id", "bad").put("name", "Empty users").put("protocol", ProfileProtocol.VMESS.name)
+                .put("configJson", """{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"$secretHost","port":443,"users":[]}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "No password").put("protocol", ProfileProtocol.TROJAN.name)
+                .put("configJson", """{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"$secretHost","port":443}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "No method").put("protocol", ProfileProtocol.SHADOWSOCKS.name)
+                .put("configJson", """{"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"$secretHost","port":8388,"password":"$secretPass"}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "No server").put("protocol", ProfileProtocol.HYSTERIA2.name)
+                .put("configJson", """{"auth":"$secretPass"}"""),
+            // Wrong types and invalid ports.
+            JSONObject().put("id", "bad").put("name", "Port zero").put("protocol", ProfileProtocol.VLESS.name)
+                .put("configJson", """{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"$secretHost","port":0,"users":[{"id":"$secretPass"}]}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "Port string").put("protocol", ProfileProtocol.TROJAN.name)
+                .put("configJson", """{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"$secretHost","port":"443","password":"$secretPass"}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "Outbounds not array").put("protocol", ProfileProtocol.XRAY_JSON.name)
+                .put("configJson", """{"outbounds":{}}"""),
+            JSONObject().put("id", "bad").put("name", "Hy2 bad tls type").put("protocol", ProfileProtocol.HYSTERIA2.name)
+                .put("configJson", """{"server":"$secretHost:443","auth":"$secretPass","tls":"bad"}"""),
+            // Incompatible explicit protocol.
+            JSONObject().put("id", "bad").put("name", "Mismatch VLESS vs Trojan").put("protocol", ProfileProtocol.VLESS.name)
+                .put("configJson", """{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"$secretHost","port":443,"password":"$secretPass"}]}}]}"""),
+            JSONObject().put("id", "bad").put("name", "Mismatch Hy2 vs Xray").put("protocol", ProfileProtocol.HYSTERIA2.name)
+                .put("configJson", validVlessConfigJson()),
+            // Missing dialerProxy target outbound.
+            JSONObject().put("id", "bad").put("name", "Missing dialerProxy").put("protocol", ProfileProtocol.XRAY_JSON.name)
+                .put("configJson", """{"outbounds":[{"tag":"p","protocol":"vless","settings":{"vnext":[{"address":"$secretHost","port":443,"users":[{"id":"$secretPass"}]}]},"streamSettings":{"sockopt":{"dialerProxy":"nonexistent-hop"}}}]}"""),
+        )
+
+        for (bad in invalidConfigs) {
+            val root = backup(profiles = JSONArray().put(ok1).put(bad).put(ok2))
+            var previewCreated = false
+            var writeCalls = 0
+            val failure = runCatching {
+                val payload = ByteArrayInputStream(root.toString().toByteArray(Charsets.UTF_8))
+                    .use(BackupManager::readBackup)
+                previewCreated = true
+                BackupRestorePreview(payload).finish(confirmed = true)?.let { writeCalls++ }
+            }.exceptionOrNull()
+
+            assertTrue("Expected failure for ${bad.optString("name")}", failure != null)
+            assertFalse("No preview may be created on damaged backup", previewCreated)
+            assertEquals("Zero write calls allowed on damaged backup", 0, writeCalls)
+            val msg = failure?.message.orEmpty()
+            assertTrue("Error must mention ordinal Профиль №2: $msg", msg.contains("Профиль №2"))
+            assertFalse("Error must not leak host: $msg", msg.contains(secretHost))
+            assertFalse("Error must not leak secret: $msg", msg.contains(secretPass))
+        }
+    }
+
+    @Test
+    fun r01_exportToJsonRejectsUnrestorableProfile() {
+        val broken = VpnProfile(
+            id = "p-broken",
+            name = "Broken",
+            protocol = ProfileProtocol.VLESS,
+            address = "198.51.100.1",
+            port = 443,
+            rawUri = "",
+            configJson = "{}",
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            BackupManager.exportToJson(AppSettings(), emptyList(), listOf(broken))
+        }
+    }
 }

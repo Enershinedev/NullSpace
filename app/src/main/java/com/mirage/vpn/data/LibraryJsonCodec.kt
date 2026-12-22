@@ -1,6 +1,7 @@
 package com.mirage.vpn.data
 
 import com.mirage.vpn.parser.NetworkValidators
+import com.mirage.vpn.parser.ProfileConfigValidator
 import com.mirage.vpn.parser.ShareLinkParsers
 import org.json.JSONArray
 import org.json.JSONException
@@ -308,17 +309,19 @@ internal object LibraryJsonCodec {
     }
 
     private fun validateBackupProfile(obj: JSONObject, configJson: String, label: String): ProfileProtocol {
-        require(runCatching { readJsonObject(configJson) }.isSuccess) {
-            "$label: повреждена конфигурация подключения"
-        }
         require(!obj.has("subscriptionId") || obj.opt("subscriptionId") is String) {
             "$label: повреждено поле subscriptionId"
         }
-        if (!obj.has("protocol")) return ProfileProtocol.XRAY_JSON
-        val protocol = requiredText(obj, "protocol", label)
-        return requireNotNull(ProfileProtocol.entries.firstOrNull { it.name == protocol }) {
-            "$label: неизвестный протокол"
+        val resolved = if (!obj.has("protocol")) {
+            ProfileProtocol.XRAY_JSON
+        } else {
+            val protocol = requiredText(obj, "protocol", label)
+            requireNotNull(ProfileProtocol.entries.firstOrNull { it.name == protocol }) {
+                "$label: неизвестный протокол"
+            }
         }
+        ProfileConfigValidator.validate(resolved, configJson, label)
+        return resolved
     }
 
     private fun parsePingMeasurement(obj: JSONObject): PingMeasurement? {
