@@ -137,6 +137,8 @@ class CoreVpnService : VpnService() {
     private val tun = TunOwner<ParcelFileDescriptor>()
     private val tunInterface get() = tun.current
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var observedPhysicalNetwork: Network? = null
     private val networkLock = Any()
     @Volatile private var recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)
     private var budget = RecoveryBudget(SystemClock::elapsedRealtime)
@@ -1552,6 +1554,7 @@ class CoreVpnService : VpnService() {
                     else -> "OTHER"
                 }
                 val link = selected.takeIf { usable || c == null }
+                observedPhysicalNetwork = link
                 val validated = usable && c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
                 if (recovery.update(PhysicalLink(link?.toString(), transport, validated, picked?.value?.signature))) {
                     VpnTiming.mark(
@@ -1718,6 +1721,7 @@ class CoreVpnService : VpnService() {
         val cb = synchronized(networkLock) {
             val old = networkCallback ?: return
             networkCallback = null
+            observedPhysicalNetwork = null
             activeProbe?.cancel()
             activeProbe = null
             recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)

@@ -347,4 +347,14 @@ class RecoveryCoordinatorTest {
             assertEquals(successor, finished.await())
         }
     }
+
+    @Test fun physicalLinkEqualityAndReadySemanticsRemainUnchanged() {
+        val unvalidated = PhysicalLink("100", "CELLULAR", validated = false, signature = "rmnet0")
+        assertFalse(unvalidated.ready)
+        assertNull(unvalidated.pingNetworkType)
+        assertEquals(unvalidated, PhysicalLink("100", "CELLULAR", validated = false, signature = "rmnet0"))
+        val validated = unvalidated.copy(validated = true)
+        assertTrue(validated.ready)
+        assertEquals(com.mirage.vpn.data.PingNetworkType.CELLULAR, validated.pingNetworkType)
+    }
 }
