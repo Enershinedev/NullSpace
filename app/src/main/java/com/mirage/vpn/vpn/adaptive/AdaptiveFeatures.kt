@@ -75,6 +75,13 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugPayloadProbeLabEnabled: Boolean = false
 
+    /**
+     * E7: isolated DEBUG lab switch for explicit owner-selected Xray A->B chain tests.
+     * Never added to general strategies or user subscriptions (spec 13, E7).
+     */
+    @Volatile
+    private var debugChainLabEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -98,6 +105,9 @@ internal object AdaptiveRuntimeFeatures {
 
     val isPayloadProbeLabEnabled: Boolean
         get() = BuildConfig.DEBUG && debugPayloadProbeLabEnabled
+
+    val isChainLabEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugChainLabEnabled
 
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
@@ -202,6 +212,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setPayloadProbeLabForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugPayloadProbeLabEnabled = enabled
+        }
+    }
+
+    fun setChainLabForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugChainLabEnabled = enabled
         }
     }
 }
