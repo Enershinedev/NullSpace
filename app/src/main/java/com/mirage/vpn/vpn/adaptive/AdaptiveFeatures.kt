@@ -2,6 +2,7 @@ package com.mirage.vpn.vpn.adaptive
 
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
+import com.mirage.vpn.data.StrategyId
 
 /**
  * Runtime feature switches for adaptive recovery integration in `:vpn`.
@@ -31,6 +32,20 @@ internal object AdaptiveRuntimeFeatures {
 
     @Volatile
     private var debugMaxProbeSlotsOverride: Int? = null
+
+    @Volatile
+    private var debugTlsRecordEnabled: Boolean = false
+
+    val isTlsRecordEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugTlsRecordEnabled
+
+    val activeExperimentalStrategies: Set<StrategyId>
+        get() = buildSet {
+            if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
+        }
+
+    fun isStrategyEnabled(strategy: StrategyId): Boolean =
+        strategy in AdaptiveFeatures.allowedStrategies || strategy in activeExperimentalStrategies
 
     val maxProbeSlots: Int
         get() = if (BuildConfig.DEBUG) {
@@ -71,6 +86,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setMaxProbeSlotsForTest(slots: Int?) {
         if (BuildConfig.DEBUG) {
             debugMaxProbeSlotsOverride = slots?.coerceIn(1, 2)
+        }
+    }
+
+    fun setTlsRecordForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugTlsRecordEnabled = enabled
         }
     }
 }

@@ -11,6 +11,7 @@ import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.Hy2Config
 import com.mirage.vpn.parser.ShareLinkParsers
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet6Address
@@ -367,11 +368,17 @@ internal object ProfileCapabilities {
             ?: return ProfileInspection.rejected("missing_credential")
 
         val outer = if (network == "xhttp") OuterTransport.UNKNOWN else OuterTransport.TCP
+        val strategies = buildSet {
+            add(StrategyId.BASE)
+            if (AdaptiveRuntimeFeatures.isTlsRecordEnabled && TlsFragmentProjection.isRawTlsEligible(profile, root)) {
+                add(StrategyId.TLS_RECORD_1)
+            }
+        }
         return ProfileInspection(
             eligible = true,
             outerTransport = outer,
             preferredEngine = EngineKind.XRAY,
-            allowedStrategies = setOf(StrategyId.BASE),
+            allowedStrategies = strategies,
             endpointKey = AdaptiveHmac.macHex("ep", profile.address.lowercase(), profile.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", profile.protocol.name.lowercase(), credSecret),
         )

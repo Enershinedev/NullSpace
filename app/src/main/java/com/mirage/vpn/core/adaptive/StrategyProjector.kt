@@ -2,6 +2,7 @@ package com.mirage.vpn.core.adaptive
 
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 
 internal sealed class ProjectionResult {
     data class Accepted(
@@ -22,13 +23,16 @@ internal object StrategyProjector {
         strategy: StrategyId,
         ephemeralAddress: String? = null,
     ): ProjectionResult {
-        if (strategy != StrategyId.BASE) {
+        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(strategy)) {
             return ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
         if (ephemeralAddress != null) {
             return ProjectionResult.Rejected("ephemeral_address_not_enabled")
         }
-        // For BASE, pass the original immutable VpnProfile instance unchanged.
-        return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.BASE)
+        return when (strategy) {
+            StrategyId.BASE -> ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.BASE)
+            StrategyId.TLS_RECORD_1 -> TlsFragmentProjection.applyTlsRecord(profile)
+            else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
+        }
     }
 }

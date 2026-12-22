@@ -77,7 +77,7 @@ internal object AdaptivePlan {
         if (!plan.nativeHy2) {
             primaryTag = runCatching { XrayConfigSanitizer.findPrimaryOutboundTag(plan.config) }.getOrNull()
                 ?: return AdaptivePlanResult.Rejected("missing_primary_outbound")
-            if (!verifyXrayPostConditions(plan.config, primaryTag, isolateControlTargets)) {
+            if (!verifyXrayPostConditions(plan.config, primaryTag, isolateControlTargets, strategy)) {
                 return AdaptivePlanResult.Rejected("xray_post_condition_failed")
             }
         }
@@ -101,11 +101,15 @@ internal object AdaptivePlan {
         sanitizedConfig: String,
         primaryTag: String,
         isolateControlTargets: Boolean,
+        strategy: StrategyId,
     ): Boolean {
         val root = runCatching { JSONObject(sanitizedConfig) }.getOrNull() ?: return false
         val outbounds = root.optJSONArray("outbounds") ?: return false
         if (outbounds.length() == 0) return false
         if (outbounds.optJSONObject(0)?.optString("tag") != primaryTag) return false
+        if (!TlsFragmentProjection.verifySanitizedMaskPreserved(sanitizedConfig, strategy)) {
+            return false
+        }
 
         val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: return false
         if (rules.length() == 0) return false
