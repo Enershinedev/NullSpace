@@ -55,3 +55,53 @@ HTTPS-цели и полный обрыв. Сверяйте сообщения �
 `PROBE_STARTED`, `SOCKS_RESPONSE` и `PATH_FAILURE_CONFIRMED`.
 Работающий LTE должен подтверждаться ответом через SOCKS. На сети без
 валидации Android автоматическая смена профиля запрещена.
+
+## Приёмка базового режима адаптивного восстановления (0.4.0 vs OFF vs BASE)
+
+Сравнение выполнено между исходной сборкой `0.4.0` (`1cb0d69`, отдельное
+рабочее дерево Git, 262 unit-теста, 7 разрешений, 1 фоновый процесс `:vpn`)
+и текущей сборкой в режимах `OFF` (`adaptiveRecovery=false`) и `BASE`
+(`adaptiveRecovery=true`, `allowedStrategies={BASE}`, `automaticNativeHy2Enabled=false`).
+При `OFF` число разрешений (7) совпадает с `0.4.0`, адаптивные процессы
+`:adaptive0` / `:adaptive1` не стартуют, файл истории и ключ Keystore не создаются.
+
+### Лабораторная матрица (уровень A, JVM, виртуальные часы)
+
+Только обезличенные агрегаты по синтетической библиотеке (30 пар на сценарий,
+без реальных профилей, адресов и сетевого трафика):
+
+| scenario | build | mode | outerClass | networkClass | sampleCount | success15 | success30 | success60 | p50Ms | p95Ms | falseSwitches | trialCount | bytes | peakPssMiB | energyRatio |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| third_entry_after_two_down | 0.4.0 | legacy_failover | TCP | lab_jvm | 30 | 0/30 | 0/30 | 0/30 | >60000 | >60000 | 0 | 0 | n/a | n/a | n/a |
+| third_entry_after_two_down | current | OFF | TCP | lab_jvm | 30 | 0/30 | 0/30 | 0/30 | >60000 | >60000 | 0 | 0 | n/a | n/a | n/a |
+| third_entry_after_two_down | current | BASE_1slot | TCP | lab_jvm | 30 | 30/30 | 30/30 | 30/30 | 10180 | 10200 | 0 | 60 | n/a | n/a | n/a |
+| transient_and_target_faults | current | BASE_1slot | TCP | lab_jvm | 30 | n/a | n/a | n/a | n/a | n/a | 0 | 10 | n/a | n/a | n/a |
+| hung_first_candidate_pair | current | BASE_1slot | TCP | lab_jvm | 30 | 0/30 | 30/30 | 30/30 | 17750 | 17800 | 0 | 60 | n/a | n/a | n/a |
+| hung_first_candidate_pair | current | BASE_2slots | TCP | lab_jvm | 30 | 30/30 | 30/30 | 30/30 | 1530 | 1590 | 0 | 60 | n/a | n/a | n/a |
+
+### Стендовые и полевые проверки (уровни B и C — не завершены)
+
+- Инструментальные тесты на устройстве (`D`, `:app:connectedDebugAndroidTest`
+  на `arm64`, Android 14) заблокированы ограничением MIUI
+  `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`.
+- Стендовые измерения (`P`): замеры PSS (`dumpsys meminfo :vpn`, `:adaptive0`,
+  `:adaptive1`), расход энергии (`batterystats`), Doze, проверка утечек
+  отдельного UID (`com.mirage.vpn.test`) без Lockdown на управляемом шлюзе и
+  проверка завершения осиротевшего `libhysteria2.so` после `SIGKILL` родителя
+  не выполнены (отсутствует управляемый шлюз/стенд).
+- Полевые испытания на двух независимых мобильных сетях и Wi-Fi не выполнены
+  (доступны только USB и одна мобильная сеть).
+
+### Раздельное решение о допуске
+
+- **Базовый режим `BASE` (1 слот):** лабораторная приёмка (уровень A) пройдена
+  без регрессий (30/30 восстановлений через третий вход ровно одной сменой,
+  0/30 ложных смен, 0 утечек синтетических секретов, поведение `OFF` совпадает
+  с `0.4.0`). Из-за незавершённых проверок `D+P` доступ остаётся **только в
+  `DEBUG`** (`AdaptiveFeatures.enabled = BuildConfig.DEBUG`, по умолчанию выключено).
+- **Второй слот (`:adaptive1`):** код и JVM-модель на 30 парах подтвердили
+  снижение p95 более чем на 20%, но без замеров PSS (≤ 120 МиБ пик и ≤ 15 МиБ
+  через 60 с) и 30 пар на устройстве **не допущен** — зафиксировано
+  `AdaptiveFeatures.maxProbeSlots = 1`.
+- **Автоматический `NATIVE_HY2`:** **закрыт** (`automaticNativeHy2Enabled = false`)
+  до стендового подтверждения отсутствия осиротевшего процесса `libhysteria2.so`.

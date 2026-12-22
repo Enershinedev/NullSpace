@@ -24,6 +24,8 @@
 | Публикация состояния | `HEV_RUNNING` → `RUNNING_PUBLISHED`, включая регистрацию callback |
 | Проверка через SOCKS | `PROBE_STARTED` → `SOCKS_RESPONSE` или `PROBE_*_ERROR` |
 | Первый наблюдаемый ответ через TUN | `COMMAND_SENT` или начало сбоя → `TUN_RESPONSE` |
+| Адаптивный поиск и выбор кандидата (`t2` → `t4`) | `ADAPTIVE_SEARCH_STARTED` → `ADAPTIVE_TRIAL_STARTED` → `ADAPTIVE_TRIAL_FINISHED` → `ADAPTIVE_ADOPT` (или `ADAPTIVE_WOULD_SWITCH` / `ADAPTIVE_CANCELLED`) |
+| Адаптивное удержание и подтверждение (`t4` → `t6`) | `ADAPTIVE_ADOPT` → `ADAPTIVE_HELD` (при сбое после принятия) или `ADAPTIVE_ACTIVE_VERIFIED` |
 
 У системного запуска без команды UI отсчёт начинается с
 `COMMAND_RECEIVED`. При повторном выборе порта и fallback на нативную

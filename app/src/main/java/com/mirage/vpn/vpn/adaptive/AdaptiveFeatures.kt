@@ -6,9 +6,13 @@ import com.mirage.vpn.data.AdaptiveFeatures
 /**
  * Runtime feature switches for adaptive recovery integration in `:vpn`.
  *
- * User-facing adaptive mode remains closed (`AdaptiveFeatures.enabled == false`).
- * The debug-only dry-run switch enables card 08a search-without-switch testing
- * (`WouldSwitch`) and is unreachable in release builds (`BuildConfig.DEBUG == false`).
+ * Card 12 acceptance decision:
+ * - BASE (1 slot): remains gated to `BuildConfig.DEBUG` (`AdaptiveFeatures.enabled`) until
+ *   on-device (`D`) and stand/field (`P`) measurements pass.
+ * - Second slot (`:adaptive1`): remains disabled (`AdaptiveFeatures.maxProbeSlots = 1`) until
+ *   30 paired arm64 trials (>= 20% p95 reduction) and PSS limits pass.
+ * - Automatic `NATIVE_HY2`: remains disabled (`automaticNativeHy2Enabled = false`) until orphan
+ *   child termination on parent `SIGKILL` is verified on stand.
  */
 internal object AdaptiveRuntimeFeatures {
     const val MAX_PROBE_SLOTS: Int = AdaptiveFeatures.maxProbeSlots
