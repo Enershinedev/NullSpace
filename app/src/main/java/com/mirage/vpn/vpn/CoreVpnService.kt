@@ -1980,6 +1980,19 @@ class CoreVpnService : VpnService() {
                 }
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
+                val roundContext = synchronized(networkLock) {
+                    MonitorRoundContext(
+                        opId = id,
+                        ticket = ticket,
+                        coordinatorIdentity = CoordinatorIdentity(recovery),
+                        bridgeGeneration = bridgeGeneration,
+                        sessionEpoch = adaptiveSession.sessionEpoch,
+                        ownerEpoch = claimedOwnerEpoch,
+                        linkEpoch = latestAdaptiveLinkSnapshot.linkEpoch,
+                        policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
+                        adaptiveActive = adaptiveRuntime != null,
+                    )
+                }
                 val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
                     roundId = roundId,
                     operationId = id,
@@ -2034,10 +2047,21 @@ class CoreVpnService : VpnService() {
                 var failover: FailoverDecision? = null
                 var qualityWarning: QualityWarning? = null
                 var qualityEntry: QualityHistoryEntry? = null
+                var roundAdmitted = false
                 synchronized(networkLock) {
-                    if (!recovery.valid(ticket)) {
-                        monitor.reset()
-                        wait = 0
+                    val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
+                    val admissionCheck = MonitorRoundAdmission.checkLocked(
+                        context = roundContext,
+                        recovery = recovery,
+                        currentBridgeGeneration = bridgeGeneration,
+                        currentLinkEpoch = liveLinkEpoch,
+                        adaptiveSession = adaptiveSession,
+                    )
+                    if (admissionCheck is MonitorRoundCheck.Rejected) {
+                        if (admissionCheck.shouldResetMonitor) {
+                            monitor.reset()
+                            wait = 0
+                        }
                         return@synchronized
                     }
                     val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
@@ -2050,6 +2074,7 @@ class CoreVpnService : VpnService() {
                     val result = monitor.sample(revision, recovery.revision, ticket.ready, verdict) ?: return@synchronized
                     commands.commit(id) {
                         if (currentState != VpnConnectionState.RUNNING) return@commit
+                        roundAdmitted = true
                         val resultStage = when (probe.destination) {
                             ProbeDestination.PRIMARY -> TimingStage.PROBE_RESULT_PRIMARY
                             ProbeDestination.SECONDARY -> TimingStage.PROBE_RESULT_SECONDARY
@@ -2143,6 +2168,11 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 }
+                if (!roundAdmitted) {
+                    continue
+                }
+                val admittedEvidence = roundEvidence
+                roundEvidence = null
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 qualityEntry?.let { entry ->
                     qualityHistory.record(entry)
@@ -2196,13 +2226,26 @@ class CoreVpnService : VpnService() {
                             wait = POST_RELOAD_VERIFY_DELAY_MS
                         }
                     }
-                } else if (adaptiveRuntime != null && roundEvidence != null && activeKey != null) {
+                } else if (adaptiveRuntime != null && admittedEvidence != null && activeKey != null) {
+                    val stillValid = commands.isCurrent(id) && synchronized(networkLock) {
+                        val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
+                        MonitorRoundAdmission.checkLocked(
+                            context = roundContext,
+                            recovery = recovery,
+                            currentBridgeGeneration = bridgeGeneration,
+                            currentLinkEpoch = liveLinkEpoch,
+                            adaptiveSession = adaptiveSession,
+                        ) is MonitorRoundCheck.Admitted
+                    }
+                    if (!stillValid) {
+                        continue
+                    }
                     val nowRound = SystemClock.elapsedRealtime()
-                    if (roundEvidence.verdict == ProbeVerdict.SUCCESS) {
+                    if (admittedEvidence.verdict == ProbeVerdict.SUCCESS) {
                         val stableToken = StablePathToken(
-                            sessionEpoch = adaptiveSession.sessionEpoch,
+                            sessionEpoch = roundContext.sessionEpoch,
                             opId = id,
-                            linkEpoch = latestAdaptiveLinkSnapshot.linkEpoch,
+                            linkEpoch = roundContext.linkEpoch,
                             candidateKey = activeKey,
                         )
                         if (stableTracker.onSuccess(stableToken, nowRound)) {
@@ -2219,7 +2262,7 @@ class CoreVpnService : VpnService() {
                                         hint = hint,
                                         engine = activeKey.engineKind,
                                         strategy = activeKey.strategyId,
-                                        latencyMs = roundEvidence.durationMs,
+                                        latencyMs = admittedEvidence.durationMs,
                                         expectedResetGeneration = settings.adaptiveResetGeneration,
                                     )
                                 }
@@ -2237,7 +2280,7 @@ class CoreVpnService : VpnService() {
                     } else {
                         stableTracker.onFailure()
                     }
-                    adaptiveRuntime.onMainRoundCompleted(roundEvidence, activeKey, nowRound)
+                    adaptiveRuntime.onMainRoundCompleted(admittedEvidence, activeKey, nowRound)
                     adaptiveRuntime.drainEvents(nowRound)
                     wait = adaptiveRuntime.nextWaitMs(nowRound, wait)
                 }
@@ -2303,7 +2346,7 @@ class CoreVpnService : VpnService() {
                 isTunValid = { tunInterface?.fileDescriptor?.valid() == true },
                 readEnvironment = {
                     val settings = NullSpaceStorage.readSettings(applicationContext)
-                    val ticket = synchronized(networkLock) { recovery.take() }
+                    val ticket = synchronized(networkLock) { recovery.peek() }
                     val tracker = adaptiveLinkTracker
                     val linkSnapshot = tracker?.snapshot() ?: AdaptiveLinkSnapshot()
                     val linkEligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
@@ -2359,10 +2402,13 @@ class CoreVpnService : VpnService() {
         readLibrary = { NullSpaceStorage.readLibraryWithStamp(applicationContext) },
         runControlProbe = { requestId ->
             val startedMs = SystemClock.elapsedRealtime()
+            val startTicket = synchronized(networkLock) { recovery.peek() }
+            val startCoordinator = CoordinatorIdentity(recovery)
+            val startLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch
             val collector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
                 roundId = requestId,
                 operationId = id,
-                revision = recovery.revision,
+                revision = startTicket.revision,
                 startedElapsedMs = startedMs,
             )
             try {
@@ -2371,7 +2417,14 @@ class CoreVpnService : VpnService() {
                     onAttempt = collector::onAttemptEvent,
                     onOutcome = collector::recordOutcome,
                 )
-                collector.finish(res)
+                val stillValid = commands.isCurrent(id) && synchronized(networkLock) {
+                    startCoordinator.matches(recovery) && recovery.valid(startTicket)
+                } && adaptiveLinkTracker?.snapshot()?.linkEpoch == startLinkEpoch
+                if (stillValid) {
+                    collector.finish(res)
+                } else {
+                    collector.finishCancelled(SystemClock.elapsedRealtime())
+                }
             } catch (e: CancellationException) {
                 collector.finishCancelled(SystemClock.elapsedRealtime())
                 throw e
@@ -2379,7 +2432,7 @@ class CoreVpnService : VpnService() {
         },
         runTrial = { candidate, trialProfile, trialSettings, requestId ->
             val tracker = adaptiveLinkTracker
-            val ticket = synchronized(networkLock) { recovery.take() }
+            val ticket = synchronized(networkLock) { recovery.peek() }
             val eligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
             if (eligibility !is AdaptiveLinkEligibility.Eligible) {
                 TrialExecutionResult(AdaptiveOutcome.STALE, SystemClock.elapsedRealtime())

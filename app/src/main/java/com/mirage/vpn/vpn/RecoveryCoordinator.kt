@@ -90,6 +90,9 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
         return delayMs()
     }
 
+    /** Non-mutating snapshot for auxiliary probes; preserves pendingLocal, due, and retryAt. */
+    fun peek(): Ticket = Ticket(revision, link.ready, roaming, pendingLocal, link.id != null)
+
     fun take(): Ticket {
         val ticket = Ticket(revision, link.ready, roaming, pendingLocal, link.id != null)
         if (link.ready && !roaming && !pendingLocal) {
