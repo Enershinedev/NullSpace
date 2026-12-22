@@ -11,7 +11,7 @@ import com.mirage.vpn.data.AdaptiveFeatures
  * (`WouldSwitch`) and is unreachable in release builds (`BuildConfig.DEBUG == false`).
  */
 internal object AdaptiveRuntimeFeatures {
-    const val MAX_PROBE_SLOTS: Int = 1
+    const val MAX_PROBE_SLOTS: Int = AdaptiveFeatures.maxProbeSlots
 
     val enabled: Boolean
         get() = AdaptiveFeatures.enabled
@@ -24,6 +24,16 @@ internal object AdaptiveRuntimeFeatures {
 
     @Volatile
     private var debugTestSwitchOverride: Boolean = false
+
+    @Volatile
+    private var debugMaxProbeSlotsOverride: Int? = null
+
+    val maxProbeSlots: Int
+        get() = if (BuildConfig.DEBUG) {
+            (debugMaxProbeSlotsOverride ?: AdaptiveFeatures.maxProbeSlots).coerceIn(1, 2)
+        } else {
+            AdaptiveFeatures.maxProbeSlots.coerceIn(1, 2)
+        }
 
     val isDryRunSearchEnabled: Boolean
         get() = BuildConfig.DEBUG && debugDryRunSearchOverride
@@ -51,6 +61,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setTestSwitchForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugTestSwitchOverride = enabled
+        }
+    }
+
+    fun setMaxProbeSlotsForTest(slots: Int?) {
+        if (BuildConfig.DEBUG) {
+            debugMaxProbeSlotsOverride = slots?.coerceIn(1, 2)
         }
     }
 }

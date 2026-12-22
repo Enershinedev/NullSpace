@@ -454,3 +454,7 @@ open class AdaptiveProbeService : Service() {
 class AdaptiveProbeService0 : AdaptiveProbeService() {
     override val expectedProcessSuffix: String = ":adaptive0"
 }
+
+class AdaptiveProbeService1 : AdaptiveProbeService() {
+    override val expectedProcessSuffix: String = ":adaptive1"
+}

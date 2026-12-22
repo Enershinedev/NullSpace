@@ -14,7 +14,10 @@ internal object AdaptiveFeatures {
     val enabled: Boolean
         get() = BuildConfig.DEBUG
 
-    /** Single probe slot allowed in card 10. */
+    /**
+     * Card 11: second slot (`:adaptive1`) is implemented, but stays disabled (`maxProbeSlots = 1`)
+     * until 30 paired trials (>= 20% p95 reduction) and PSS limits pass on device stand.
+     */
     const val maxProbeSlots: Int = 1
 
     /** Only BASE strategy is allowed in card 10. */

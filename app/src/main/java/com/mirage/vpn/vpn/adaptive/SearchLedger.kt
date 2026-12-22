@@ -76,6 +76,21 @@ internal data class SearchLedger(
         return due
     }
 
+    fun remainingProbeBudget(nowElapsedMs: Long, screenOffOrPowerSave: Boolean): Int {
+        if (nextSwitchAllowedAt(nowElapsedMs) > nowElapsedMs) return 0
+        val pruned = probeStarts.filter { nowElapsedMs - it < PROBE_WINDOW_LONG_MS }
+        val recent2m = pruned.count { nowElapsedMs - it < PROBE_WINDOW_SHORT_MS }
+        var remaining = minOf(
+            (MAX_PROBES_2M - recent2m).coerceAtLeast(0),
+            (MAX_PROBES_30M - pruned.size).coerceAtLeast(0),
+        )
+        if (screenOffOrPowerSave) {
+            val recent15m = pruned.count { nowElapsedMs - it < PROBE_WINDOW_SCREEN_OFF_MS }
+            remaining = minOf(remaining, (MAX_PROBES_SCREEN_OFF_15M - recent15m).coerceAtLeast(0))
+        }
+        return remaining
+    }
+
     fun canLaunchProbe(nowElapsedMs: Long, screenOffOrPowerSave: Boolean): Boolean =
         nextProbeAllowedAt(nowElapsedMs, screenOffOrPowerSave) <= nowElapsedMs &&
             nextSwitchAllowedAt(nowElapsedMs) <= nowElapsedMs

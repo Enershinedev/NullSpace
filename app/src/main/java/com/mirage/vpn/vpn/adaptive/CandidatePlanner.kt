@@ -62,7 +62,18 @@ internal data class PlannerInput(
 internal object CandidatePlanner {
 
     fun nextWave(input: PlannerInput, ledger: SearchLedger): PlannedWave {
-        val maxSlots = input.maxWaveSize.coerceIn(1, 2)
+        val rawMaxSlots = input.maxWaveSize.coerceIn(1, 2)
+        val availableSlots = (rawMaxSlots - input.inFlight.size).coerceAtLeast(0)
+        if (availableSlots == 0) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = null,
+                anyEligibleInScope = true,
+            )
+        }
+        val maxSlots = availableSlots
         val groupById = input.groups.associateBy { it.id }
 
         val activeProfile = input.profiles.firstOrNull { it.id == input.activeProfileId }

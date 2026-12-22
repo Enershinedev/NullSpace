@@ -77,6 +77,11 @@
             android:exported="false"
             android:process=":adaptive0" />
 
+        <service
+            android:name=".vpn.adaptive.AdaptiveProbeService1"
+            android:exported="false"
+            android:process=":adaptive1" />
+
         <receiver
             android:name=".vpn.VpnStopReceiver"
             android:exported="false" />

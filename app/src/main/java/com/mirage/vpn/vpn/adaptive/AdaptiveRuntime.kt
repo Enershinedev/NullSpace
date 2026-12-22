@@ -13,11 +13,12 @@ import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.FailoverPingContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -65,6 +66,7 @@ internal class AdaptiveRuntime(
     private val onConfirmedDoubleFailure: () -> Unit = {},
     private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
     private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
+    private val maxProbeSlots: () -> Int = { AdaptiveRuntimeFeatures.maxProbeSlots },
     private val nowElapsedMs: () -> Long,
     private val nowEpochSec: () -> Long = { System.currentTimeMillis() / 1000L },
     private val jitter: () -> Double = { 0.0 },
@@ -78,6 +80,9 @@ internal class AdaptiveRuntime(
     private val eventQueue = Channel<QueuedAdaptiveEvent>(capacity = EVENT_QUEUE_CAPACITY)
     private val trialJobs = ConcurrentHashMap<Long, Job>()
     private val closed = AtomicBoolean(false)
+
+    @Volatile
+    private var waveStaggerWake: CompletableDeferred<Unit>? = null
 
     @Volatile
     private var controlProbeJob: Job? = null
@@ -452,8 +457,19 @@ internal class AdaptiveRuntime(
         delayMs: Long,
     ) {
         val capturedOwner = ownerEpoch
+        val staggerWake = if (delayMs == 0L) {
+            CompletableDeferred<Unit>().also { waveStaggerWake = it }
+        } else {
+            waveStaggerWake
+        }
         val job = scope.launch {
-            if (delayMs > 0L) delay(delayMs)
+            if (delayMs > 0L) {
+                if (staggerWake != null) {
+                    withTimeoutOrNull(delayMs) { staggerWake.await() }
+                } else {
+                    withTimeoutOrNull(delayMs) { CompletableDeferred<Unit>().await() }
+                }
+            }
             onTimingEvent("TRIAL_STARTED", requestId)
             val lib = readLibrary()
             val policy = session.policy
@@ -478,6 +494,10 @@ internal class AdaptiveRuntime(
                 } catch (_: Throwable) {
                     TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
                 }
+            }
+            // Spec 7.3(4): on fast failure of slot 0, wake staggered slot 1 immediately.
+            if (candidate.ordinal == 0 && result.outcome != AdaptiveOutcome.VERIFIED) {
+                staggerWake?.complete(Unit)
             }
             onTimingEvent("TRIAL_FINISHED", requestId)
             enqueueTerminal(
@@ -555,8 +575,8 @@ internal class AdaptiveRuntime(
         )
         val effectiveSettings = policy.toEffectiveSettings(lib.settings)
         val maxSlots = when {
-            pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave -> 1
-            else -> AdaptiveRuntimeFeatures.MAX_PROBE_SLOTS
+            pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave || state.dozing -> 1
+            else -> maxProbeSlots().coerceIn(1, 2)
         }
         val allowNative = nativeHy2Allowed()
         val historyRanks = if (effectiveSettings.adaptiveRemember) {

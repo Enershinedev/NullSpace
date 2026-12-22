@@ -70,6 +70,8 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptResult
+import com.mirage.vpn.vpn.adaptive.AdaptiveProbeService0
+import com.mirage.vpn.vpn.adaptive.AdaptiveProbeService1
 import com.mirage.vpn.vpn.adaptive.AdaptiveProfilePromoter
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
@@ -2341,8 +2343,12 @@ class CoreVpnService : VpnService() {
     private fun ensureAdaptiveProbePool(): CandidateProbePool {
         adaptiveProbePool?.let { return it }
         val pool = CandidateProbePool(
-            admission = ProbeAdmission(noBackupFilesDir),
-            xrayBackend = MessengerProbeSlotBackend(applicationContext),
+            admission = ProbeAdmission.forContext(applicationContext),
+            xrayBackends = listOf(
+                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService0::class.java),
+                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService1::class.java),
+            ),
+            maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
         )
         adaptiveProbePool = pool
         return pool
@@ -2354,7 +2360,7 @@ class CoreVpnService : VpnService() {
         am.getMemoryInfo(info)
         return when {
             info.lowMemory -> MemoryPressure.CRITICAL
-            am.isLowRamDevice -> MemoryPressure.CONSTRAINED
+            am.isLowRamDevice || (info.threshold > 0L && info.availMem <= info.threshold * 2L) -> MemoryPressure.CONSTRAINED
             else -> MemoryPressure.NORMAL
         }
     }

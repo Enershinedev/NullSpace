@@ -840,6 +840,15 @@ internal class AdaptiveController(
             return tryAdmitPendingWinner(current, nowElapsedMs, prefixEffects)
         }
 
+        // Spec 7.3(4): if a verified winner is already ready while waiting on control probe,
+        // cancel any remaining in-flight/staggered trials without penalizing them.
+        if (validWinner != null && current.inFlight.values.any { !it.cancelling }) {
+            val toCancel = current.inFlight.filterValues { !it.cancelling }
+            val cancels = toCancel.keys.map { reqId -> AdaptiveEffect.CancelTrial(reqId, "winner_ready") }
+            val marked = current.inFlight.mapValues { (_, v) -> v.copy(cancelling = true) }
+            return AdaptiveTransition(current.copy(inFlight = marked), prefixEffects + cancels)
+        }
+
         // Still waiting on trials or control probe.
         if (current.inFlight.isNotEmpty() || current.controlProbeRequestId != null) {
             return AdaptiveTransition(current, prefixEffects)
@@ -1038,9 +1047,11 @@ internal class AdaptiveController(
             effects.add(AdaptiveEffect.ProbeCurrent(controlReqId, isControlProbe = true))
         }
 
+        val remainingBudget = workingLedger.remainingProbeBudget(nowElapsedMs, state.screenOffOrPowerSave)
+        val boundedCandidates = wave.candidates.take(remainingBudget.coerceAtLeast(1))
         val inFlight = LinkedHashMap<Long, ActiveTrial>()
         var attempts = state.attemptCount
-        wave.candidates.forEachIndexed { idx, candidate ->
+        boundedCandidates.forEachIndexed { idx, candidate ->
             val trialReqId = reqId++
             workingLedger = workingLedger.recordProbeLaunch(candidate.key, nowElapsedMs)
             inFlight[trialReqId] = ActiveTrial(trialReqId, candidate)
