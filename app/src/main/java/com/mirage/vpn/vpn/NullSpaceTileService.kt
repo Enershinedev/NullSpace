@@ -14,8 +14,16 @@ import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.data.VpnStartDispatchResult
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.data.labelAt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class QuickSettingsPresentation(val state: Int, val subtitle: String)
 
@@ -30,6 +38,10 @@ internal fun VpnStatusSnapshot.quickSettingsAt(now: Long) = QuickSettingsPresent
 class NullSpaceTileService : TileService() {
 
     private var receiverRegistered = false
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var startJob: Job? = null
+    @Volatile
+    private var startGeneration: Long = 0L
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -65,38 +77,73 @@ class NullSpaceTileService : TileService() {
         super.onStopListening()
     }
 
+    override fun onDestroy() {
+        startJob?.cancel()
+        tileScope.cancel()
+        super.onDestroy()
+    }
+
     override fun onClick() {
         super.onClick()
         val status = VpnStateSync.reconcile(applicationContext).snapshot
         NullSpaceLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
         if (status.state.canStopFromTile()) {
+            startGeneration++
+            startJob?.cancel()
+            startJob = null
             VpnIpc.stopVpn(applicationContext)
             refreshTile(forceState = VpnConnectionState.STOPPING, overrideSnapshot = status)
             return
         }
         if (status.state == VpnConnectionState.STOPPING) return
 
+        val stamp = VpnIpc.captureStartStamp()
+        val generation = ++startGeneration
+        startJob?.cancel()
         val prepareIntent = VpnService.prepare(applicationContext)
-        val (_, profiles, settings) = runCatching { NullSpaceStorage.readLibrary(applicationContext) }.getOrElse {
-            NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
+        if (prepareIntent != null) {
+            NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to true))
             openMainActivity()
             return
         }
-        val profile = if (settings.selectedProfileId == null) profiles.firstOrNull()
-            else profiles.firstOrNull { it.id == settings.selectedProfileId }
 
-        if (prepareIntent == null && profile != null) {
-            VpnIpc.startVpn(applicationContext, profile.id)
-                .onSuccess {
+        startJob = tileScope.launch {
+            val libraryResult = withContext(Dispatchers.IO) {
+                runCatching { NullSpaceStorage.readLibrary(applicationContext) }
+            }
+            if (generation != startGeneration || !VpnIpc.isStartStampCurrent(stamp)) return@launch
+            val (_, profiles, settings) = libraryResult.getOrElse {
+                NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
+                openMainActivity()
+                return@launch
+            }
+            val profile = if (settings.selectedProfileId == null) profiles.firstOrNull()
+                else profiles.firstOrNull { it.id == settings.selectedProfileId }
+
+            if (profile == null) {
+                NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to false, "hasProfile" to false))
+                openMainActivity()
+                return@launch
+            }
+
+            val dispatch = withContext(Dispatchers.IO) {
+                VpnIpc.startVpnIfCurrent(applicationContext, profile.id, stamp) {
+                    generation == startGeneration && VpnIpc.isStartStampCurrent(stamp)
+                }
+            }
+            if (generation != startGeneration) return@launch
+            when (dispatch) {
+                is VpnStartDispatchResult.Dispatched -> {
                     refreshTile(forceState = VpnConnectionState.STARTING, overrideSnapshot = status)
                 }
-                .onFailure { err ->
-                    NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), err)
+                VpnStartDispatchResult.Superseded -> {
+                    refreshTile()
+                }
+                is VpnStartDispatchResult.Failed -> {
+                    NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), dispatch.error)
                     refreshTile(forceState = VpnConnectionState.STOPPED, overrideSnapshot = status)
                 }
-        } else {
-            NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to (prepareIntent != null), "hasProfile" to (profile != null)))
-            openMainActivity()
+            }
         }
     }
 

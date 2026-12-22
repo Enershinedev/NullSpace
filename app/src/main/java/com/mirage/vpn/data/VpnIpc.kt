@@ -11,7 +11,123 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.CopyOnWriteArrayList
+
+internal data class VpnStartStamp(
+    val stopEpoch: Long,
+    val stopCommandId: Long,
+    val createdAtCommandId: Long,
+)
+
+internal sealed interface VpnStartDispatchResult {
+    data class Dispatched(val commandId: Long) : VpnStartDispatchResult
+    data object Superseded : VpnStartDispatchResult
+    data class Failed(val error: Throwable) : VpnStartDispatchResult
+}
+
+internal class VpnCommandGate(
+    private val clockNs: () -> Long,
+) {
+    private val stopRequestsFlow = MutableStateFlow(0L)
+    val latestStopRequest: StateFlow<Long> = stopRequestsFlow.asStateFlow()
+
+    @Volatile
+    private var stopEpoch: Long = 0L
+
+    @Volatile
+    private var latestStopId: Long = 0L
+
+    private var lastGeneratedId: Long = 0L
+    private val stopListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    @Synchronized
+    private fun nextId(): Long {
+        val now = clockNs()
+        val next = if (now > lastGeneratedId) now else lastGeneratedId + 1L
+        lastGeneratedId = next
+        return next
+    }
+
+    fun addStopListener(listener: () -> Unit): () -> Unit {
+        stopListeners.add(listener)
+        return { stopListeners.remove(listener) }
+    }
+
+    @Synchronized
+    fun captureStartStamp(): VpnStartStamp {
+        val createdAt = nextId()
+        return VpnStartStamp(
+            stopEpoch = stopEpoch,
+            stopCommandId = latestStopId,
+            createdAtCommandId = createdAt,
+        )
+    }
+
+    fun isStampCurrentInMemory(stamp: VpnStartStamp): Boolean =
+        stamp.stopEpoch == stopEpoch && stamp.stopCommandId == latestStopId
+
+    fun recordStop(
+        writeCommand: (String) -> Unit,
+        dispatch: (Long) -> Unit,
+    ): Long {
+        val id: Long
+        synchronized(this) {
+            id = nextId()
+            stopEpoch++
+            latestStopId = id
+            stopRequestsFlow.value = id
+            writeCommand("stop:$id")
+            dispatch(id)
+        }
+        for (listener in stopListeners) {
+            runCatching { listener() }
+        }
+        return id
+    }
+
+    @Synchronized
+    fun dispatchStart(
+        stamp: VpnStartStamp?,
+        canCommit: () -> Boolean = { true },
+        readCommand: () -> String?,
+        writeCommand: (String) -> Unit,
+        deleteCommand: () -> Unit,
+        sendStart: (Long) -> Unit,
+    ): VpnStartDispatchResult {
+        if (!canCommit()) return VpnStartDispatchResult.Superseded
+        val previous = runCatching { readCommand() }.getOrNull()
+        if (stamp != null) {
+            if (stamp.stopEpoch != stopEpoch || stamp.stopCommandId != latestStopId) {
+                return VpnStartDispatchResult.Superseded
+            }
+            val fileStopId = VpnIpc.stopId(previous)
+            if (fileStopId != null && fileStopId > stamp.createdAtCommandId) {
+                stopEpoch++
+                if (fileStopId > latestStopId) {
+                    latestStopId = fileStopId
+                    stopRequestsFlow.value = fileStopId
+                }
+                return VpnStartDispatchResult.Superseded
+            }
+        }
+        val id = nextId()
+        return try {
+            writeCommand("start:$id")
+            sendStart(id)
+            VpnStartDispatchResult.Dispatched(id)
+        } catch (e: Throwable) {
+            runCatching {
+                if (previous != null) writeCommand(previous) else deleteCommand()
+            }
+            VpnStartDispatchResult.Failed(e)
+        }
+    }
+
+    @Synchronized
+    fun <T> synchronizedCommand(block: () -> T): T = block()
+}
 
 object VpnIpc {
 
@@ -58,8 +174,14 @@ object VpnIpc {
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
 
-    private val stopRequests = MutableStateFlow(0L)
-    internal val latestStopRequest = stopRequests.asStateFlow()
+    private val commandGate = VpnCommandGate(SystemClock::elapsedRealtimeNanos)
+    internal val latestStopRequest = commandGate.latestStopRequest
+
+    internal fun captureStartStamp(): VpnStartStamp = commandGate.captureStartStamp()
+
+    internal fun isStartStampCurrent(stamp: VpnStartStamp): Boolean = commandGate.isStampCurrentInMemory(stamp)
+
+    internal fun addStopListener(listener: () -> Unit): () -> Unit = commandGate.addStopListener(listener)
 
     // Activity, tile and boot receiver share the app process. Publish before
     // dispatch so even a STOP sent before :vpn exists supersedes a queued START.
@@ -76,11 +198,10 @@ object VpnIpc {
     }.getOrNull()
 
     // The UI can request a refresh before the VPN process publishes STARTING.
-    @Synchronized
-    internal fun lastStartId(context: Context): Long? {
+    internal fun lastStartId(context: Context): Long? = commandGate.synchronizedCommand {
         val file = commandFile(context)
-        if (!file.exists()) return null
-        return startId(file.readText())
+        if (!file.exists()) return@synchronizedCommand null
+        startId(file.readText())
     }
 
     private fun remember(context: Context, command: String) {
@@ -90,37 +211,51 @@ object VpnIpc {
         Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
-    @Synchronized
-    fun startVpn(context: Context, profileId: String): Result<Unit> = runCatching {
-        val id = SystemClock.elapsedRealtimeNanos()
-        val previous = commandFile(context).takeIf { it.exists() }?.readText()
-        remember(context, "start:$id")
-        val intent = Intent(context, CoreVpnService::class.java).apply {
-            action = ACTION_START
-            putExtra(EXTRA_PROFILE_ID, profileId)
-            putExtra(EXTRA_COMMAND_ID, id)
-        }
-        try {
+    internal fun startVpnIfCurrent(
+        context: Context,
+        profileId: String,
+        stamp: VpnStartStamp?,
+        canCommit: () -> Boolean = { true },
+    ): VpnStartDispatchResult = commandGate.dispatchStart(
+        stamp = stamp,
+        canCommit = canCommit,
+        readCommand = { commandFile(context).takeIf { it.exists() }?.readText() },
+        writeCommand = { remember(context, it) },
+        deleteCommand = { commandFile(context).delete() },
+        sendStart = { id ->
+            val intent = Intent(context, CoreVpnService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PROFILE_ID, profileId)
+                putExtra(EXTRA_COMMAND_ID, id)
+            }
             checkNotNull(ContextCompat.startForegroundService(context, intent))
-        } catch (e: Exception) {
-            if (previous != null) remember(context, previous) else commandFile(context).delete()
-            throw e
-        }
-    }
+        },
+    )
 
-    @Synchronized
+    fun startVpn(context: Context, profileId: String): Result<Unit> =
+        when (val result = startVpnIfCurrent(context, profileId, stamp = null)) {
+            is VpnStartDispatchResult.Dispatched, VpnStartDispatchResult.Superseded -> Result.success(Unit)
+            is VpnStartDispatchResult.Failed -> Result.failure(result.error)
+        }
+
     fun stopVpn(context: Context) {
-        val id = SystemClock.elapsedRealtimeNanos()
-        stopRequests.value = id
-        runCatching { remember(context, "stop:$id") }.onFailure {
-            NullSpaceLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
-        }
-        val intent = Intent(context, CoreVpnService::class.java)
-            .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
-        runCatching { checkNotNull(context.startService(intent)) }.onFailure {
-            NullSpaceLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
-            context.sendBroadcast(Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id))
-        }
+        commandGate.recordStop(
+            writeCommand = { command ->
+                runCatching { remember(context, command) }.onFailure {
+                    NullSpaceLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
+                }
+            },
+            dispatch = { id ->
+                val intent = Intent(context, CoreVpnService::class.java)
+                    .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
+                runCatching { checkNotNull(context.startService(intent)) }.onFailure {
+                    NullSpaceLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
+                    context.sendBroadcast(
+                        Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id),
+                    )
+                }
+            },
+        )
     }
 
     internal fun stopVpnSession(context: Context, session: VpnSession) {

@@ -60,6 +60,7 @@ import com.mirage.vpn.ui.NullSpaceTab
 import com.mirage.vpn.ui.NullSpaceTheme
 import com.mirage.vpn.ui.QrCodeHelper
 import com.mirage.vpn.ui.SettingsScreen
+import com.mirage.vpn.ui.VpnStartCoordinator
 import kotlinx.coroutines.Dispatchers
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
@@ -68,40 +69,81 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
-    companion object {
-        private const val KEY_PENDING_PROFILE_ID = "pending_profile_id"
-        private const val KEY_PENDING_AUTO_GENERATION = "pending_auto_generation"
-    }
-
-    private data class VpnStart(val profileId: String, val automatic: AutomaticConnection.Request? = null)
-
-    private var startPreparation: kotlinx.coroutines.Job? = null
-    private var pendingStart: VpnStart? = null
     private val pendingUiNotice = mutableStateOf<String?>(null)
     private val viewModel by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
+    private val startCoordinator: VpnStartCoordinator by lazy {
+        VpnStartCoordinator(
+            scope = lifecycleScope,
+            ioDispatcher = Dispatchers.IO,
+            captureStopStamp = VpnIpc::captureStartStamp,
+            isStopStampCurrent = VpnIpc::isStartStampCurrent,
+            subscribeStop = VpnIpc::addStopListener,
+            currentVpnState = { viewModel.vpnState.state },
+            cancelAutoSelection = viewModel::cancelAutoSelection,
+            currentAutomaticStart = viewModel::currentAutomaticStart,
+            finishAutomaticStart = viewModel::finishAutomaticStart,
+            awaitSaved = viewModel::awaitSaved,
+            validateTunPolicy = {
+                val settings = viewModel.settings
+                if (settings.splitTunnelMode == com.mirage.vpn.data.SplitTunnelMode.INCLUDE) {
+                    withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings); Unit } }
+                } else {
+                    Result.success(Unit)
+                }
+            },
+            hasNotificationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    true
+                }
+            },
+            needsVpnPrepare = { VpnService.prepare(applicationContext) != null },
+            launchNotificationPermission = {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            },
+            launchVpnPermission = {
+                val prepareIntent = VpnService.prepare(applicationContext)
+                if (prepareIntent != null) {
+                    vpnPermissionLauncher.launch(prepareIntent)
+                } else {
+                    startCoordinator.onVpnPermissionResult(granted = true)
+                }
+            },
+            canShowPermissionPrompt = { lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
+            dispatchStart = { profileId, stamp, canCommit ->
+                VpnIpc.startVpnIfCurrent(applicationContext, profileId, stamp, canCommit)
+            },
+            onMessage = { msg -> pendingUiNotice.value = msg },
+            onDispatchFailure = { profileId, err ->
+                val msg = err.message ?: "Не удалось запустить VPN-сервис"
+                NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId), err)
+                viewModel.showMessage(msg)
+                viewModel.refreshVpnState()
+            },
+        )
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val request = pendingStart ?: return@registerForActivityResult
-        pendingStart = null
-        if (!canStartVpn(request)) return@registerForActivityResult
-        if (result.resultCode == RESULT_OK) {
-            NullSpaceLogger.i(applicationContext, "Perm", "Разрешение VPN получено", mapOf("profileId" to request.profileId))
-            dispatchVpnStart(request)
+        val granted = result.resultCode == RESULT_OK
+        if (granted) {
+            NullSpaceLogger.i(applicationContext, "Perm", "Разрешение VPN получено")
         } else {
-            request.automatic?.let(viewModel::finishAutomaticStart)
             NullSpaceLogger.w(applicationContext, "Perm", "Пользователь отклонил разрешение VPN", mapOf("resultCode" to result.resultCode))
-            pendingUiNotice.value = "Разрешение VPN не предоставлено"
         }
+        startCoordinator.onVpnPermissionResult(granted)
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         NullSpaceLogger.i(applicationContext, "Perm", "Результат POST_NOTIFICATIONS", mapOf("granted" to granted))
-        val request = pendingStart ?: return@registerForActivityResult
-        if (canStartVpn(request)) launchVpnWithPrepare(request) else pendingStart = null
+        startCoordinator.onNotificationPermissionResult(granted)
     }
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -194,81 +236,12 @@ class MainActivity : ComponentActivity() {
         qrScanLauncher.launch(options)
     }
 
-    private fun startServiceSafe(profileId: String): Boolean {
-        val res = VpnIpc.startVpn(applicationContext, profileId)
-        res.onFailure { err ->
-            val msg = err.message ?: "Не удалось запустить VPN-сервис"
-            NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId), err)
-            viewModel.showMessage(msg)
-            viewModel.refreshVpnState()
-        }
-        return res.isSuccess
-    }
-
     private fun clearStartPreparation() {
-        startPreparation?.cancel()
-        startPreparation = null
-        pendingStart = null
-    }
-
-    private fun canStartVpn(request: VpnStart): Boolean =
-        request.automatic == null || request.automatic == viewModel.currentAutomaticStart()
-
-    private fun dispatchVpnStart(request: VpnStart) {
-        if (request.automatic == null || viewModel.finishAutomaticStart(request.automatic)) {
-            startServiceSafe(request.profileId)
-        }
+        startCoordinator.clear()
     }
 
     private fun startVpnFlow(profileId: String, automatic: AutomaticConnection.Request? = null) {
-        if (automatic == null) viewModel.cancelAutoSelection()
-        clearStartPreparation()
-        val request = VpnStart(profileId, automatic)
-        startPreparation = lifecycleScope.launch {
-            try {
-                if (!viewModel.awaitSaved()) {
-                    return@launch
-                }
-                val settings = viewModel.settings
-                if (settings.splitTunnelMode == com.mirage.vpn.data.SplitTunnelMode.INCLUDE) {
-                    val validation = withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings) } }
-                    if (validation.isFailure) {
-                        if (canStartVpn(request)) viewModel.showMessage(validation.exceptionOrNull()?.message ?: "Проверьте список приложений")
-                        return@launch
-                    }
-                }
-                if (canStartVpn(request) && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    requestPermissions(request)
-                }
-            } finally {
-                if (automatic != null && pendingStart != request) viewModel.finishAutomaticStart(automatic)
-            }
-        }
-    }
-
-    private fun requestPermissions(request: VpnStart) {
-        pendingStart = request
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
-        }
-        launchVpnWithPrepare(request)
-    }
-
-    private fun launchVpnWithPrepare(request: VpnStart) {
-        val prepareIntent = VpnService.prepare(applicationContext)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            pendingStart = null
-            dispatchVpnStart(request)
-        }
+        startCoordinator.start(profileId, automatic)
     }
 
     private fun importFromClipboard() {
@@ -286,12 +259,9 @@ class MainActivity : ComponentActivity() {
         viewModel.importBatch(text)
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        pendingStart?.let { request ->
-            outState.putString(KEY_PENDING_PROFILE_ID, request.profileId)
-            request.automatic?.let { outState.putLong(KEY_PENDING_AUTO_GENERATION, it.generation) }
-        }
+    override fun onDestroy() {
+        startCoordinator.close()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -306,14 +276,6 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        savedInstanceState?.getString(KEY_PENDING_PROFILE_ID)?.let { profileId ->
-            if (savedInstanceState.containsKey(KEY_PENDING_AUTO_GENERATION)) {
-                val automatic = AutomaticConnection.Request(savedInstanceState.getLong(KEY_PENDING_AUTO_GENERATION), profileId)
-                if (viewModel.currentAutomaticStart() == automatic) pendingStart = VpnStart(profileId, automatic)
-            } else {
-                pendingStart = VpnStart(profileId)
-            }
-        }
         if (savedInstanceState == null) {
             intent?.dataString?.let(viewModel::handleDeepLink)
         }
@@ -361,6 +323,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val vpnState = viewModel.vpnState
+                LaunchedEffect(vpnState.state) {
+                    startCoordinator.onVpnStateChanged(vpnState.state)
+                }
                 LaunchedEffect(lifecycleOwner) {
                     lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                         while (true) {
