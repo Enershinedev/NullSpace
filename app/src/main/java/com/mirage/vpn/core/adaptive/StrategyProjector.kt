@@ -32,6 +32,7 @@ internal object StrategyProjector {
         return when (strategy) {
             StrategyId.BASE -> ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.BASE)
             StrategyId.TLS_RECORD_1 -> TlsFragmentProjection.applyTlsRecord(profile)
+            StrategyId.TCP_WRITE_1 -> TlsFragmentProjection.applyTcpWrite(profile)
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
     }

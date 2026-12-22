@@ -20,6 +20,7 @@ class TlsFragmentProjectionTest {
     @After
     fun tearDown() {
         AdaptiveRuntimeFeatures.setTlsRecordForTest(false)
+        AdaptiveRuntimeFeatures.setTcpWriteForTest(false)
     }
 
     private fun parse(uri: String) =
@@ -127,5 +128,46 @@ class TlsFragmentProjectionTest {
         assertEquals(EngineKind.XRAY, plan.engineKind)
         assertEquals(StrategyId.TLS_RECORD_1, plan.candidateKey.strategyId)
         assertTrue(TlsFragmentProjection.verifySanitizedMaskPreserved(plan.config, StrategyId.TLS_RECORD_1))
+    }
+
+    @Test
+    fun tcpWriteFlagIsIsolatedAppliesExactJsonAndRejectsDoublePatching() = runBlocking {
+        assertFalse(AdaptiveRuntimeFeatures.isTcpWriteEnabled)
+        val profile = parse(
+            "trojan://secret-pass@entry.example.com:443?security=tls&sni=entry.example.com&type=tcp#e2",
+        )
+        assertTrue(StrategyProjector.project(profile, StrategyId.TCP_WRITE_1) is ProjectionResult.Rejected)
+
+        AdaptiveRuntimeFeatures.setTcpWriteForTest(true)
+        assertFalse("Enabling E2 must not enable E1", AdaptiveRuntimeFeatures.isTlsRecordEnabled)
+        val inspection = ProfileCapabilities.inspect(profile, AppSettings())
+        assertEquals(setOf(StrategyId.BASE, StrategyId.TCP_WRITE_1), inspection.allowedStrategies)
+
+        val accepted = StrategyProjector.project(profile, StrategyId.TCP_WRITE_1) as ProjectionResult.Accepted
+        val tcpMask = JSONObject(accepted.profile.configJson)
+            .getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings")
+            .getJSONObject("finalmask")
+            .getJSONArray("tcp").getJSONObject(0)
+        assertEquals("fragment", tcpMask.getString("type"))
+        val settings = tcpMask.getJSONObject("settings")
+        assertEquals("1-1", settings.getString("packets"))
+        assertEquals(128, settings.getInt("length"))
+        assertEquals(2, settings.getInt("delay"))
+        assertEquals(2, settings.getInt("maxSplit"))
+
+        // Patching over an already patched profile must be rejected (no stacking).
+        AdaptiveRuntimeFeatures.setTlsRecordForTest(true)
+        assertTrue(StrategyProjector.project(accepted.profile, StrategyId.TLS_RECORD_1) is ProjectionResult.Rejected)
+
+        val plan = AdaptivePlan.build(
+            profile = profile,
+            settings = AppSettings(bypassLan = true),
+            auth = SocksCredentials.generate(24102),
+            strategy = StrategyId.TCP_WRITE_1,
+            isolateControlTargets = true,
+        ) { CoreValidationResult(true, "ok") } as AdaptivePlanResult.Ready
+        assertEquals(StrategyId.TCP_WRITE_1, plan.candidateKey.strategyId)
+        assertTrue(TlsFragmentProjection.verifySanitizedMaskPreserved(plan.config, StrategyId.TCP_WRITE_1))
     }
 }

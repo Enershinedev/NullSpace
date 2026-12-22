@@ -126,3 +126,4 @@
 - Экспериментальные проекции (раздел 13, закрыты отдельными `DEBUG`-флагами в `vpn/adaptive/AdaptiveFeatures.kt`, `approvedExperiments = emptySet()`):
   - `E1` (`TLS_RECORD_1`): `core/adaptive/TlsFragmentProjection.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveTlsRecordTest` (`LocalTlsStand`).
   - `E1R` (REALITY + Vision): только лабораторный `AdaptiveRealityTest` (рабочая матрица сохраняет `BASE` до стендового подтверждения `E1` и собственного REALITY-стенда).
+  - `E2` (`TCP_WRITE_1`): `TlsFragmentProjection.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveTcpWriteTest`.

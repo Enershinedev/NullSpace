@@ -33,6 +33,22 @@ internal object TlsFragmentProjection {
         ),
     )
 
+    fun buildTcpWriteMask(): JSONObject = JSONObject().put(
+        "tcp",
+        JSONArray().put(
+            JSONObject()
+                .put("type", "fragment")
+                .put(
+                    "settings",
+                    JSONObject()
+                        .put("packets", "1-1")
+                        .put("length", 128)
+                        .put("delay", 2)
+                        .put("maxSplit", 2),
+                ),
+        ),
+    )
+
     fun isRawTlsEligible(profile: VpnProfile, parsedRoot: JSONObject? = null): Boolean {
         if (profile.protocol !in allowedProtocols) return false
         val root = parsedRoot ?: runCatching { JSONObject(profile.configJson) }.getOrNull() ?: return false
@@ -63,16 +79,26 @@ internal object TlsFragmentProjection {
         return true
     }
 
-    fun applyTlsRecord(profile: VpnProfile): ProjectionResult {
+    fun applyTlsRecord(profile: VpnProfile): ProjectionResult =
+        applyMask(profile, StrategyId.TLS_RECORD_1, buildTlsRecordMask(), "profile_ineligible_for_tls_record")
+
+    fun applyTcpWrite(profile: VpnProfile): ProjectionResult =
+        applyMask(profile, StrategyId.TCP_WRITE_1, buildTcpWriteMask(), "profile_ineligible_for_tcp_write")
+
+    private fun applyMask(
+        profile: VpnProfile,
+        strategyId: StrategyId,
+        mask: JSONObject,
+        ineligibleReason: String,
+    ): ProjectionResult {
         val originalRoot = runCatching { JSONObject(profile.configJson) }.getOrNull()
             ?: return ProjectionResult.Rejected("invalid_json")
         if (!isRawTlsEligible(profile, originalRoot)) {
-            return ProjectionResult.Rejected("profile_ineligible_for_tls_record")
+            return ProjectionResult.Rejected(ineligibleReason)
         }
 
         val updatedRoot = JSONObject(profile.configJson)
         val stream = updatedRoot.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
-        val mask = buildTlsRecordMask()
         stream.put("finalmask", mask)
 
         if (!verifySingleFinalMaskDiff(originalRoot, updatedRoot, mask)) {
@@ -80,13 +106,14 @@ internal object TlsFragmentProjection {
         }
         return ProjectionResult.Accepted(
             profile = profile.copy(configJson = updatedRoot.toString()),
-            strategyId = StrategyId.TLS_RECORD_1,
+            strategyId = strategyId,
         )
     }
 
     fun verifySanitizedMaskPreserved(sanitizedConfig: String, strategy: StrategyId): Boolean {
         val expectedMask = when (strategy) {
             StrategyId.TLS_RECORD_1 -> buildTlsRecordMask()
+            StrategyId.TCP_WRITE_1 -> buildTcpWriteMask()
             else -> return true
         }
         val root = runCatching { JSONObject(sanitizedConfig) }.getOrNull() ?: return false

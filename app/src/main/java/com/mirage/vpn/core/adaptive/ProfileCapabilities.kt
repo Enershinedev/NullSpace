@@ -368,10 +368,14 @@ internal object ProfileCapabilities {
             ?: return ProfileInspection.rejected("missing_credential")
 
         val outer = if (network == "xhttp") OuterTransport.UNKNOWN else OuterTransport.TCP
+        val rawTlsEligible = TlsFragmentProjection.isRawTlsEligible(profile, root)
         val strategies = buildSet {
             add(StrategyId.BASE)
-            if (AdaptiveRuntimeFeatures.isTlsRecordEnabled && TlsFragmentProjection.isRawTlsEligible(profile, root)) {
+            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTlsRecordEnabled) {
                 add(StrategyId.TLS_RECORD_1)
+            }
+            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTcpWriteEnabled) {
+                add(StrategyId.TCP_WRITE_1)
             }
         }
         return ProfileInspection(

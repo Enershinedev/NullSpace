@@ -36,12 +36,19 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugTlsRecordEnabled: Boolean = false
 
+    @Volatile
+    private var debugTcpWriteEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
+
+    val isTcpWriteEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugTcpWriteEnabled
 
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
+            if (isTcpWriteEnabled) add(StrategyId.TCP_WRITE_1)
         }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
@@ -92,6 +99,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setTlsRecordForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugTlsRecordEnabled = enabled
+        }
+    }
+
+    fun setTcpWriteForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugTcpWriteEnabled = enabled
         }
     }
 }
