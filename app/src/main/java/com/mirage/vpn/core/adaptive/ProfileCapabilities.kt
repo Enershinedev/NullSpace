@@ -266,6 +266,7 @@ internal object ProfileCapabilities {
             EngineKind.XRAY_HY2
         }
         val auth = copy.optString("auth")
+        val debugUiExperiments = com.mirage.vpn.BuildConfig.DEBUG && settings.adaptiveExperiments
         val strategies = buildSet {
             add(StrategyId.BASE)
             if (AdaptiveRuntimeFeatures.allowEndpointDns &&
@@ -274,13 +275,13 @@ internal object ProfileCapabilities {
                 add(StrategyId.DNS_V4)
                 if (settings.ipv6Enabled) add(StrategyId.DNS_V6)
             }
-            if (AdaptiveRuntimeFeatures.isGeckoXrayEnabled &&
+            if ((AdaptiveRuntimeFeatures.isGeckoXrayEnabled || debugUiExperiments) &&
                 settings.hy2ViaXray &&
                 Hysteria2XrayConverter.isEligibleForGeckoXray(copy)
             ) {
                 add(StrategyId.GECKO_XRAY)
             }
-            if (AdaptiveRuntimeFeatures.isHy2NoParrotEnabled &&
+            if ((AdaptiveRuntimeFeatures.isHy2NoParrotEnabled || debugUiExperiments) &&
                 Hysteria2XrayConverter.isEligibleForHy2NoParrot(copy)
             ) {
                 add(StrategyId.HY2_NO_PARROT)
@@ -397,15 +398,16 @@ internal object ProfileCapabilities {
 
         val outer = if (network == "xhttp") OuterTransport.UNKNOWN else OuterTransport.TCP
         val rawTlsEligible = TlsFragmentProjection.isRawTlsEligible(profile, root)
+        val debugUiExperiments = com.mirage.vpn.BuildConfig.DEBUG && settings.adaptiveExperiments
         val strategies = buildSet {
             add(StrategyId.BASE)
-            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTlsRecordEnabled) {
+            if (rawTlsEligible && (AdaptiveRuntimeFeatures.isTlsRecordEnabled || debugUiExperiments)) {
                 add(StrategyId.TLS_RECORD_1)
             }
-            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTcpWriteEnabled) {
+            if (rawTlsEligible && (AdaptiveRuntimeFeatures.isTcpWriteEnabled || debugUiExperiments)) {
                 add(StrategyId.TCP_WRITE_1)
             }
-            if (rawTlsEligible && AdaptiveRuntimeFeatures.isTlsFpFirefoxEnabled && isEligibleForFirefoxFingerprint(root)) {
+            if (rawTlsEligible && (AdaptiveRuntimeFeatures.isTlsFpFirefoxEnabled || debugUiExperiments) && isEligibleForFirefoxFingerprint(root)) {
                 add(StrategyId.TLS_FP_FIREFOX)
             }
             if (AdaptiveRuntimeFeatures.allowEndpointDns && EndpointProjection.isRawTlsEligibleForDns(profile, root)) {

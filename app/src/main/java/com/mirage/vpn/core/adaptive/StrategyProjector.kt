@@ -28,7 +28,7 @@ internal object StrategyProjector {
         ephemeralAddress: String? = null,
         settings: AppSettings = AppSettings(),
     ): ProjectionResult {
-        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(strategy)) {
+        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(strategy, settings)) {
             return ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
         val isEphemeralStrategy = strategy == StrategyId.DNS_V4 || strategy == StrategyId.DNS_V6

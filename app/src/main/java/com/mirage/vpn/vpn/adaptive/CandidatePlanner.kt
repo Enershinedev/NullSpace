@@ -171,39 +171,54 @@ internal object CandidatePlanner {
             groupOrder
         }
 
-        val inspectedCache = HashMap<String, PlannedCandidate?>()
+        val strategyOrder = listOf(
+            StrategyId.BASE,
+            StrategyId.TLS_RECORD_1,
+            StrategyId.TCP_WRITE_1,
+            StrategyId.TLS_FP_FIREFOX,
+            StrategyId.GECKO_XRAY,
+            StrategyId.HY2_NO_PARROT,
+        )
+        val inspectedCache = HashMap<String, List<PlannedCandidate>>()
 
-        fun inspectFinalist(profile: VpnProfile): PlannedCandidate? {
-            if (profile.id in inspectedCache) return inspectedCache[profile.id]
+        fun inspectFinalists(profile: VpnProfile): List<PlannedCandidate> {
+            inspectedCache[profile.id]?.let { return it }
             val group = groupById[profile.subscriptionId]
             val inspection = ProfileCapabilities.inspect(profile, input.settings, group, input.nowEpochSec)
             if (!inspection.eligible || StrategyId.BASE !in inspection.allowedStrategies) {
-                inspectedCache[profile.id] = null
-                return null
+                inspectedCache[profile.id] = emptyList()
+                return emptyList()
             }
-            if (!input.allowCandidate(profile, StrategyId.BASE)) {
-                inspectedCache[profile.id] = null
-                return null
+            val engine = inspection.preferredEngine ?: run {
+                inspectedCache[profile.id] = emptyList()
+                return emptyList()
             }
-            val engine = inspection.preferredEngine ?: return null
             val endpointKey = inspection.endpointKey ?: normalizeEndpointHost(profile.address)
             val credentialKey = inspection.credentialKey ?: AdaptiveHmac.macHex("cred_fallback", profile.id)
-            val key = CandidateKey(
-                fingerprint = AdaptiveHmac.profileFingerprint(profile),
-                strategyId = StrategyId.BASE,
-                engineKind = engine,
-            )
-            val candidate = PlannedCandidate(
-                key = key,
-                profileId = profile.id,
-                groupId = profile.subscriptionId,
-                outer = inspection.outerTransport,
-                endpointKey = endpointKey,
-                credentialKey = credentialKey,
-                ordinal = 0,
-            )
-            inspectedCache[profile.id] = candidate
-            return candidate
+            val fingerprint = AdaptiveHmac.profileFingerprint(profile)
+            val strategiesToConsider = if (com.mirage.vpn.BuildConfig.DEBUG && input.settings.adaptiveExperiments) {
+                strategyOrder.filter { it in inspection.allowedStrategies }
+            } else {
+                listOf(StrategyId.BASE)
+            }
+            val candidates = strategiesToConsider.mapNotNull { strategyId ->
+                if (!input.allowCandidate(profile, strategyId)) return@mapNotNull null
+                PlannedCandidate(
+                    key = CandidateKey(
+                        fingerprint = fingerprint,
+                        strategyId = strategyId,
+                        engineKind = engine,
+                    ),
+                    profileId = profile.id,
+                    groupId = profile.subscriptionId,
+                    outer = inspection.outerTransport,
+                    endpointKey = endpointKey,
+                    credentialKey = credentialKey,
+                    ordinal = 0,
+                )
+            }
+            inspectedCache[profile.id] = candidates
+            return candidates
         }
 
         fun tryPickFromGroup(groupId: String, limit: Int) {
@@ -212,33 +227,37 @@ internal object CandidatePlanner {
             var pickedFromGroup = 0
             for (profile in ordered) {
                 if (picked.size >= maxSlots || pickedFromGroup >= limit) break
-                val candidate = inspectFinalist(profile) ?: continue
+                val candidates = inspectFinalists(profile)
+                if (candidates.isEmpty()) continue
                 anyEligibleInScope = true
 
-                if (candidate.key in inFlightKeys) continue
-                if (ledger.isBlocked(candidate.key, input.nowElapsedMs)) {
-                    blockedKeys.add(candidate.key)
-                    continue
-                }
-                if (ledger.isAttemptedThisPass(candidate.key)) {
-                    anyAttemptedInPass = true
-                    continue
-                }
-                if (candidate.endpointKey in usedEndpoints || candidate.credentialKey in usedCredentials) {
-                    continue
-                }
-                if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && nativeInFlightCount >= 1) {
-                    continue
-                }
+                for (candidate in candidates) {
+                    if (picked.size >= maxSlots || pickedFromGroup >= limit) break
+                    if (candidate.key in inFlightKeys) continue
+                    if (ledger.isBlocked(candidate.key, input.nowElapsedMs)) {
+                        blockedKeys.add(candidate.key)
+                        continue
+                    }
+                    if (ledger.isAttemptedThisPass(candidate.key)) {
+                        anyAttemptedInPass = true
+                        continue
+                    }
+                    if (candidate.endpointKey in usedEndpoints || candidate.credentialKey in usedCredentials) {
+                        continue
+                    }
+                    if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && nativeInFlightCount >= 1) {
+                        continue
+                    }
 
-                val numbered = candidate.copy(ordinal = picked.size)
-                picked.add(numbered)
-                usedEndpoints.add(candidate.endpointKey)
-                usedCredentials.add(candidate.credentialKey)
-                if (candidate.key.engineKind == EngineKind.NATIVE_HY2) {
-                    nativeInFlightCount++
+                    val numbered = candidate.copy(ordinal = picked.size)
+                    picked.add(numbered)
+                    usedEndpoints.add(candidate.endpointKey)
+                    usedCredentials.add(candidate.credentialKey)
+                    if (candidate.key.engineKind == EngineKind.NATIVE_HY2) {
+                        nativeInFlightCount++
+                    }
+                    pickedFromGroup++
                 }
-                pickedFromGroup++
             }
         }
 

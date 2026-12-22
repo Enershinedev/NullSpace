@@ -2,6 +2,7 @@ package com.mirage.vpn.vpn.adaptive
 
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.StrategyId
 
 /**
@@ -122,8 +123,20 @@ internal object AdaptiveRuntimeFeatures {
             if (isHy2NoParrotEnabled) add(StrategyId.HY2_NO_PARROT)
         }
 
+    val debugUiExperimentalStrategies: Set<StrategyId> = setOf(
+        StrategyId.TLS_RECORD_1,
+        StrategyId.TCP_WRITE_1,
+        StrategyId.TLS_FP_FIREFOX,
+        StrategyId.GECKO_XRAY,
+        StrategyId.HY2_NO_PARROT,
+    )
+
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
         strategy in AdaptiveFeatures.allowedStrategies || strategy in activeExperimentalStrategies
+
+    fun isStrategyEnabled(strategy: StrategyId, settings: AppSettings): Boolean =
+        isStrategyEnabled(strategy) ||
+            (BuildConfig.DEBUG && settings.adaptiveExperiments && strategy in debugUiExperimentalStrategies)
 
     val maxProbeSlots: Int
         get() = if (BuildConfig.DEBUG) {
