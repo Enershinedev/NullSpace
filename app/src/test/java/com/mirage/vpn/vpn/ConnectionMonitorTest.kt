@@ -266,4 +266,14 @@ class ConnectionMonitorTest {
         outage.recovered()
         assertEquals("1", Outage.next(profiles, "4", outage.tried)?.id)
     }
+
+    @Test fun singleTransportFailureRemainsCheckingAndRequiresSecondRoundOnSameValidatedRevision() {
+        val m = ConnectionMonitor()
+        assertEquals(CHECKING, m.sample(revision = 5, currentRevision = 5, validated = true, verdict = ProbeVerdict.TRANSPORT))
+        assertEquals(CHECKING, m.checkingHealth)
+        // Stale sample resets the confirmation sequence.
+        assertNull(m.sample(revision = 4, currentRevision = 5, validated = true, verdict = ProbeVerdict.TRANSPORT))
+        assertEquals(CHECKING, m.sample(revision = 5, currentRevision = 5, validated = true, verdict = ProbeVerdict.TRANSPORT))
+        assertEquals(PATH_UNAVAILABLE, m.sample(revision = 5, currentRevision = 5, validated = true, verdict = ProbeVerdict.TRANSPORT))
+    }
 }

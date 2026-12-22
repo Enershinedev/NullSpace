@@ -51,4 +51,25 @@ class CoreContractTest {
         assertEquals("freedom", outbound.getString("protocol"))
         assertFalse(cfg.has("routing"))
     }
+
+    @Test
+    fun buildRequest_omitsPayloadWhenNullAndSupportsCoreLifecycleMethods() {
+        for (method in listOf("xrayVersion", "stopXray", "getXrayState")) {
+            val parsed = JSONObject(XrayInvokeCodec.buildRequest(method = method, payload = null, apiVersion = 3L))
+            assertEquals(3L, parsed.getLong("apiVersion"))
+            assertEquals(method, parsed.getString("method"))
+            assertFalse(parsed.has("payload"))
+        }
+    }
+
+    @Test
+    fun parseResponse_handlesBlankErrorAndMissingData() {
+        val blankError = XrayInvokeCodec.parseResponse("""{"success":false,"error":""}""")
+        assertTrue(blankError.isFailure)
+        assertEquals("Unknown libXray error", blankError.exceptionOrNull()?.message)
+
+        val missingData = XrayInvokeCodec.parseResponse("""{"success":true}""")
+        assertTrue(missingData.isSuccess)
+        assertEquals(0, missingData.getOrThrow().length())
+    }
 }

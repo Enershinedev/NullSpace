@@ -80,4 +80,17 @@ class FailoverDecisionTest {
         assertTrue(outage.canTryAlternative())
         commands.close()
     }
+
+    @Test fun mismatchedOperationIdIsRejectedWithoutConsumingAlternative() = runBlocking {
+        val recovery = RecoveryCoordinator { 0L }
+        val outage = Outage()
+        val commands = TunnelCommands(this)
+        commands.submit { }
+        recovery.update(wifi)
+        val decision = FailoverDecision(recovery, recovery.take(), "primary", outage.tried)
+
+        assertFalse(decision.commitIfCurrent(commands, 999L, recovery, "primary", outage) { fail() })
+        assertTrue(outage.canTryAlternative())
+        commands.close()
+    }
 }

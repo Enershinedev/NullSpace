@@ -122,4 +122,40 @@ class Hy2PlanTest {
             }
         }
     }
+
+    @Test fun geckoAndEchSelectNativeWhileSalamanderUsesXrayWhenEnabled() = runBlocking {
+        val viaXray = AppSettings(hy2ViaXray = true)
+        val nativeOnly = AppSettings(hy2ViaXray = false)
+        val auth = SocksCredentials.generate(14321)
+
+        val gecko = profile("entry.example:443?sni=entry.example&obfs=gecko&obfs-password=secretpass")
+        val geckoPlan = planEngine(gecko, viaXray, auth) { error("gecko must bypass Xray validator") }
+        assertTrue(geckoPlan.nativeHy2)
+        assertNotNull(geckoPlan.fallbackReason)
+
+        val ech = profile("entry.example:443?sni=entry.example&ech=AA==")
+        val echPlan = planEngine(ech, viaXray, auth) { error("ech must bypass Xray validator") }
+        assertTrue(echPlan.nativeHy2)
+        assertNotNull(echPlan.fallbackReason)
+
+        val salamander = profile("entry.example:443?sni=entry.example&obfs=salamander&obfs-password=secretpass")
+        var validatedConfig: String? = null
+        val salamanderPlan = planEngine(salamander, viaXray, auth) { cfg ->
+            validatedConfig = cfg
+            CoreValidationResult(true, "ok")
+        }
+        assertFalse(salamanderPlan.nativeHy2)
+        assertNull(salamanderPlan.fallbackReason)
+        assertNotNull(validatedConfig)
+        val outbound = JSONObject(salamanderPlan.config).getJSONArray("outbounds").getJSONObject(0)
+        val udpMask = outbound.getJSONObject("streamSettings").getJSONObject("finalmask")
+            .getJSONArray("udp").getJSONObject(0)
+        assertEquals("salamander", udpMask.getString("type"))
+        assertEquals("secretpass", udpMask.getJSONObject("settings").getString("password"))
+        assertFalse(udpMask.getJSONObject("settings").has("packetSize"))
+
+        val nativePlan = planEngine(salamander, nativeOnly, auth) { error("hy2ViaXray=false must stay native") }
+        assertTrue(nativePlan.nativeHy2)
+        assertNull(nativePlan.fallbackReason)
+    }
 }
