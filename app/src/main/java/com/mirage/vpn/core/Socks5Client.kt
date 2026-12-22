@@ -159,6 +159,7 @@ object Socks5Client {
         timeoutMs: Int = 15_000,
         maxBodyBytes: Int = 8 * 1024 * 1024,
         statusOnly: Boolean = false,
+        followRedirects: Boolean = true,
         onSocket: (Socket) -> Unit = {},
         onStage: (ProbeStage) -> Unit = {},
     ): SocksHttpResponse {
@@ -241,7 +242,7 @@ object Socks5Client {
                 val response = readStatusResponse(inp)
                 if (statusOnly || response.statusCode == 204) return response
                 val (statusCode, respHeaders) = response
-                if (statusCode in listOf(301, 302, 303, 307, 308)) {
+                if (followRedirects && statusCode in listOf(301, 302, 303, 307, 308)) {
                     val location = respHeaders["location"]
                     if (!location.isNullOrBlank() && redirectIdx < MAX_REDIRECTS) {
                         val nextUrl = URL(parsed, location)

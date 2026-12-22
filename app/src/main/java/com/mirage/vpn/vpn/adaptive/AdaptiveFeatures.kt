@@ -69,6 +69,12 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugHy2NoParrotEnabled: Boolean = false
 
+    /**
+     * E6: isolated DEBUG lab switch for 64 KiB payload probe tests (no public default target, no auto-switch).
+     */
+    @Volatile
+    private var debugPayloadProbeLabEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -89,6 +95,9 @@ internal object AdaptiveRuntimeFeatures {
 
     val isHy2NoParrotEnabled: Boolean
         get() = BuildConfig.DEBUG && debugHy2NoParrotEnabled
+
+    val isPayloadProbeLabEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugPayloadProbeLabEnabled
 
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
@@ -187,6 +196,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setHy2NoParrotForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugHy2NoParrotEnabled = enabled
+        }
+    }
+
+    fun setPayloadProbeLabForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugPayloadProbeLabEnabled = enabled
         }
     }
 }
