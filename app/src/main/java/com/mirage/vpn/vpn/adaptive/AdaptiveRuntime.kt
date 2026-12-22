@@ -61,6 +61,8 @@ internal class AdaptiveRuntime(
     private val onWouldSwitch: (WouldSwitchRecord) -> Unit = {},
     private val onAdmitSwitch: (candidate: PlannedCandidate, requestId: Long, trialFinishedElapsedMs: Long) -> Unit = { _, _, _ -> },
     private val onTimingEvent: (event: String, requestId: Long) -> Unit = { _, _ -> },
+    private val computeHistoryRanks: (profiles: List<VpnProfile>, settings: AppSettings) -> Map<CandidateKey, Int> = { _, _ -> emptyMap() },
+    private val onConfirmedDoubleFailure: () -> Unit = {},
     private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
     private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
     private val nowElapsedMs: () -> Long,
@@ -330,6 +332,9 @@ internal class AdaptiveRuntime(
         }
         if (prev.phase != AdaptivePhase.SEARCH && transition.state.phase == AdaptivePhase.SEARCH) {
             onTimingEvent("SEARCH_STARTED", transition.state.waveIndex.toLong())
+            if (event is AdaptiveEvent.MainRoundCompleted && prev.phase == AdaptivePhase.CONFIRM) {
+                onConfirmedDoubleFailure()
+            }
         }
         if (prev.phase == AdaptivePhase.VERIFY && transition.state.phase == AdaptivePhase.WATCH) {
             onTimingEvent("ACTIVE_VERIFIED", transition.state.attemptCount.toLong())
@@ -554,6 +559,11 @@ internal class AdaptiveRuntime(
             else -> AdaptiveRuntimeFeatures.MAX_PROBE_SLOTS
         }
         val allowNative = nativeHy2Allowed()
+        val historyRanks = if (effectiveSettings.adaptiveRemember) {
+            runCatching { computeHistoryRanks(lib.profiles, effectiveSettings) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
         return CandidatePlanner.nextWave(
             input = PlannerInput(
                 profiles = lib.profiles,
@@ -569,6 +579,7 @@ internal class AdaptiveRuntime(
                 isHeld = state.held,
                 waveIndex = state.waveIndex,
                 inFlight = state.inFlight.values.map { it.candidate },
+                historyRanks = historyRanks,
                 allowCandidate = { profile, _ ->
                     if (!allowNative && CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, effectiveSettings)) {
                         false

@@ -62,4 +62,17 @@ class LibraryCommitTest {
         assertFalse(AdaptiveLibraryStamp.matches("abc", null))
         assertTrue(AdaptiveLibraryStamp.matches("abc", "abc"))
     }
+
+    @Test
+    fun clearHistoryBestEffortRemovesHistoryFileWithoutTouchingStamp() {
+        val noBackupDir = folder.newFolder("no_backup_history")
+        val stamp = AdaptiveLibraryStamp.readOrInit(noBackupDir)
+        assertNotNull(stamp)
+        val historyFile = noBackupDir.resolve(AdaptiveLibraryStamp.HISTORY_FILE_NAME)
+        historyFile.writeText("""{"v":1,"reset":0,"entries":[]}""")
+        assertTrue(historyFile.exists())
+        AdaptiveLibraryStamp.clearHistoryBestEffort(noBackupDir)
+        assertFalse(historyFile.exists())
+        assertEquals(stamp, AdaptiveLibraryStamp.read(noBackupDir))
+    }
 }

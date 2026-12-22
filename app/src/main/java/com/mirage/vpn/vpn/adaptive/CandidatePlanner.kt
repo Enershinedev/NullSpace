@@ -356,6 +356,7 @@ internal object CandidatePlanner {
         val fp = AdaptiveHmac.profileFingerprint(profile)
         val engine = when {
             profile.protocol != ProfileProtocol.HYSTERIA2 -> EngineKind.XRAY
+            CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, settings) -> EngineKind.NATIVE_HY2
             settings.hy2ViaXray -> EngineKind.XRAY_HY2
             else -> EngineKind.NATIVE_HY2
         }

@@ -77,44 +77,69 @@ object NullSpaceStorage {
         context: Context,
         replacementSettings: AppSettings? = null,
         transform: (LibraryState) -> LibraryState,
-    ): LibraryEdit = withFileLock(context, "library") {
-        val settings = if (replacementSettings != null) {
-            val previousGen = runCatching { readSettingsUnlocked(context, strict = false).adaptiveResetGeneration }
-                .getOrDefault(0L)
-            replacementSettings.copy(
-                adaptiveRecovery = false,
-                adaptiveOtherGroups = false,
-                adaptiveCarrierHint = false,
-                adaptiveExperiments = false,
-                adaptiveResetGeneration = nextAdaptiveResetGeneration(previousGen),
-            )
-        } else {
-            readSettingsUnlocked(context, strict = true)
+    ): LibraryEdit {
+        var restoredResetGen: Long? = null
+        val result = withFileLock(context, "library") {
+            val settings = if (replacementSettings != null) {
+                val previousGen = runCatching { readSettingsUnlocked(context, strict = false).adaptiveResetGeneration }
+                    .getOrDefault(0L)
+                val nextGen = nextAdaptiveResetGeneration(previousGen)
+                restoredResetGen = nextGen
+                replacementSettings.copy(
+                    adaptiveRecovery = false,
+                    adaptiveOtherGroups = false,
+                    adaptiveCarrierHint = false,
+                    adaptiveExperiments = false,
+                    adaptiveResetGeneration = nextGen,
+                )
+            } else {
+                readSettingsUnlocked(context, strict = true)
+            }
+            val current = if (replacementSettings == null) {
+                LibraryState(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true), settings.selectedProfileId)
+            } else LibraryState(emptyList(), emptyList(), null)
+            val next = transform(current)
+            val edit = LibraryEdit(current, next)
+            if (replacementSettings == null && !edit.changed) return@withFileLock edit
+            AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
+            if (replacementSettings != null) {
+                AdaptiveLibraryStamp.clearHistoryBestEffort(context.noBackupFilesDir)
+            }
+            // No marker means an earlier staging attempt failed before commit.
+            for (name in libraryFiles) {
+                val file = File(context.filesDir, "$name.pending")
+                if (file.exists()) check(file.delete())
+            }
+            if (replacementSettings != null || current.subscriptions != next.subscriptions)
+                saveSubscriptionsUnlocked(context, next.subscriptions, staged = true)
+            if (replacementSettings != null || current.profiles != next.profiles)
+                saveProfilesUnlocked(context, next.profiles, staged = true)
+            if (replacementSettings != null || current.selectedProfileId != next.selectedProfileId)
+                saveSettingsUnlocked(context, settings.copy(selectedProfileId = next.selectedProfileId), staged = true)
+            writeAtomic(File(context.filesDir, ".library.commit"), "ready")
+            completeCommit(context.filesDir, context.noBackupFilesDir)
+            edit
         }
-        val current = if (replacementSettings == null) {
-            LibraryState(readSubscriptions(context, strict = true), readProfilesUnlocked(context, strict = true), settings.selectedProfileId)
-        } else LibraryState(emptyList(), emptyList(), null)
-        val next = transform(current)
-        val edit = LibraryEdit(current, next)
-        if (replacementSettings == null && !edit.changed) return@withFileLock edit
-        AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
-        if (replacementSettings != null) {
-            AdaptiveLibraryStamp.clearHistoryBestEffort(context.noBackupFilesDir)
+        // Clear persistent strategy history outside the library lock (spec 9.1).
+        restoredResetGen?.let { gen ->
+            com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+                .clearAndAdvanceReset(gen)
         }
-        // No marker means an earlier staging attempt failed before commit.
-        for (name in libraryFiles) {
-            val file = File(context.filesDir, "$name.pending")
-            if (file.exists()) check(file.delete())
+        return result
+    }
+
+    /**
+     * Increments `adaptiveResetGeneration` under the settings lock, then clears the
+     * persistent strategy history under its own separate cross-process lock (spec 9.1).
+     * Never nests library and history locks.
+     */
+    internal fun resetAdaptiveHistory(context: Context): AppSettings {
+        val updated = updateSettings(context) { current ->
+            current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration))
         }
-        if (replacementSettings != null || current.subscriptions != next.subscriptions)
-            saveSubscriptionsUnlocked(context, next.subscriptions, staged = true)
-        if (replacementSettings != null || current.profiles != next.profiles)
-            saveProfilesUnlocked(context, next.profiles, staged = true)
-        if (replacementSettings != null || current.selectedProfileId != next.selectedProfileId)
-            saveSettingsUnlocked(context, settings.copy(selectedProfileId = next.selectedProfileId), staged = true)
-        writeAtomic(File(context.filesDir, ".library.commit"), "ready")
-        completeCommit(context.filesDir, context.noBackupFilesDir)
-        edit
+        com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+            .clearAndAdvanceReset(updated.adaptiveResetGeneration)
+        return updated
     }
 
     private fun writeAtomic(target: File, content: String, staged: Boolean = false) {

@@ -70,9 +70,11 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptResult
+import com.mirage.vpn.vpn.adaptive.AdaptiveProfilePromoter
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import com.mirage.vpn.vpn.adaptive.AdaptiveSession
+import com.mirage.vpn.vpn.adaptive.AndroidCarrierHintSource
 import com.mirage.vpn.vpn.adaptive.AttemptToken
 import com.mirage.vpn.vpn.adaptive.CandidateProbePool
 import com.mirage.vpn.vpn.adaptive.CoordinatorIdentity
@@ -80,12 +82,17 @@ import com.mirage.vpn.vpn.adaptive.HeldReason
 import com.mirage.vpn.vpn.adaptive.HeldSearch
 import com.mirage.vpn.vpn.adaptive.MemoryPressure
 import com.mirage.vpn.vpn.adaptive.MessengerProbeSlotBackend
+import com.mirage.vpn.vpn.adaptive.NetworkHint
 import com.mirage.vpn.vpn.adaptive.ProbeDigest
 import com.mirage.vpn.vpn.adaptive.ProbeProtocol
 import com.mirage.vpn.vpn.adaptive.ProbeRunRequest
 import com.mirage.vpn.vpn.adaptive.RecoveryOwnerGate
 import com.mirage.vpn.vpn.adaptive.RecoveryOwnerKind
 import com.mirage.vpn.vpn.adaptive.RoundEvidence
+import com.mirage.vpn.vpn.adaptive.StableConfirmationTracker
+import com.mirage.vpn.vpn.adaptive.StablePathToken
+import com.mirage.vpn.vpn.adaptive.StrategyHistoryStore
+import com.mirage.vpn.vpn.adaptive.StrategyHistoryWriter
 import com.mirage.vpn.vpn.adaptive.TrialExecutionResult
 import com.mirage.vpn.data.ConnectionHealth
 import kotlinx.coroutines.channels.Channel
@@ -188,6 +195,23 @@ class CoreVpnService : VpnService() {
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     private val adaptiveSession = AdaptiveSession()
     private val recoveryOwner = RecoveryOwnerGate(adaptiveSession)
+    @Volatile private var adaptiveSessionSourceFingerprint: String = ""
+    private val strategyHistoryStore by lazy { StrategyHistoryStore(noBackupFilesDir) }
+    private val carrierHintSource by lazy { AndroidCarrierHintSource(applicationContext) }
+    private val strategyHistoryWriter by lazy {
+        StrategyHistoryWriter(
+            store = strategyHistoryStore,
+            scope = serviceScope,
+            readLatestResetGeneration = {
+                runCatching { NullSpaceStorage.readSettings(applicationContext).adaptiveResetGeneration }
+                    .getOrDefault(0L)
+            },
+            readRememberEnabled = {
+                runCatching { NullSpaceStorage.readSettings(applicationContext).adaptiveRemember }
+                    .getOrDefault(false)
+            },
+        )
+    }
     @Volatile private var activeAdaptiveRuntime: AdaptiveRuntime? = null
     @Volatile private var adaptiveLinkTracker: AdaptiveLinkTracker? = null
     @Volatile private var adaptiveProbePool: CandidateProbePool? = null
@@ -1024,6 +1048,7 @@ class CoreVpnService : VpnService() {
         } else if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
             !isInternalReconnect && !adaptiveSession.isSessionAdaptive
         ) {
+            adaptiveSessionSourceFingerprint = AdaptiveHmac.profileFingerprint(profile)
             adaptiveSession.startManualSession(
                 rootProfileId = profile.id,
                 rootGroupId = profile.subscriptionId,
@@ -1595,6 +1620,7 @@ class CoreVpnService : VpnService() {
             } else {
                 null
             }
+            val stableTracker = StableConfirmationTracker()
             var latestAdaptiveTicket: RecoveryCoordinator.Ticket? = null
             var latestAdaptiveLinkSnapshot: AdaptiveLinkSnapshot = AdaptiveLinkSnapshot()
             var latestAdaptiveLinkEligibility: AdaptiveLinkEligibility =
@@ -1603,6 +1629,7 @@ class CoreVpnService : VpnService() {
                 createAdaptiveRuntime(
                     id = id,
                     activeProfileId = profile.id,
+                    activeProfile = profile,
                     sourceFingerprint = AdaptiveHmac.profileFingerprint(profile),
                     selectedAtPlan = initial.selectedProfileId,
                     sessionEpoch = adaptiveSession.sessionEpoch,
@@ -1874,7 +1901,11 @@ class CoreVpnService : VpnService() {
                             }
                             ConnectionHealth.HEALTHY -> {
                                 lastVerifiedProbeStart = started
-                                promoteSelectedProfile = outage.canPromote(initial.selectedProfileId, profileId)
+                                promoteSelectedProfile = if (adaptiveSessionActive) {
+                                    false
+                                } else {
+                                    outage.canPromote(initial.selectedProfileId, profileId)
+                                }
                                 val health = outage.verifiedHealth()
                                 if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
                                 if (health == ConnectionHealth.RESTORED) {
@@ -1940,6 +1971,7 @@ class CoreVpnService : VpnService() {
                     }.await()
                 }
                 if (fault != null) {
+                    if (adaptiveSessionActive) stableTracker.onFailure()
                     stall = false
                     verify = true
                     if (fault == Fault.SOCKS) {
@@ -1964,6 +1996,45 @@ class CoreVpnService : VpnService() {
                     }
                 } else if (adaptiveRuntime != null && roundEvidence != null && activeKey != null) {
                     val nowRound = SystemClock.elapsedRealtime()
+                    if (roundEvidence.verdict == ProbeVerdict.SUCCESS) {
+                        val stableToken = StablePathToken(
+                            sessionEpoch = adaptiveSession.sessionEpoch,
+                            opId = id,
+                            linkEpoch = latestAdaptiveLinkSnapshot.linkEpoch,
+                            candidateKey = activeKey,
+                        )
+                        if (stableTracker.onSuccess(stableToken, nowRound)) {
+                            if (settings.adaptiveRemember) {
+                                val hint = NetworkHint.fromLinkSnapshot(
+                                    snapshot = latestAdaptiveLinkSnapshot,
+                                    allowCarrierHint = settings.adaptiveCarrierHint,
+                                    carrierSource = carrierHintSource,
+                                )
+                                if (hint != null) {
+                                    strategyHistoryWriter.recordConfirmedSuccess(
+                                        profile = profile,
+                                        settings = settings,
+                                        hint = hint,
+                                        engine = activeKey.engineKind,
+                                        strategy = activeKey.strategyId,
+                                        latencyMs = roundEvidence.durationMs,
+                                        expectedResetGeneration = settings.adaptiveResetGeneration,
+                                    )
+                                }
+                            }
+                            if (profileId != adaptiveSession.state.rootProfileId && stableTracker.markPromoted(id)) {
+                                AdaptiveProfilePromoter.promoteIfUnchanged(
+                                    context = applicationContext,
+                                    expectedSelectedProfileId = initial.selectedProfileId,
+                                    expectedSourceFingerprint = adaptiveSessionSourceFingerprint,
+                                    activeProfileId = profileId,
+                                    expectedActiveFingerprint = activeKey.fingerprint,
+                                )
+                            }
+                        }
+                    } else {
+                        stableTracker.onFailure()
+                    }
                     adaptiveRuntime.onMainRoundCompleted(roundEvidence, activeKey, nowRound)
                     adaptiveRuntime.drainEvents(nowRound)
                     wait = adaptiveRuntime.nextWaitMs(nowRound, wait)
@@ -2009,6 +2080,7 @@ class CoreVpnService : VpnService() {
             val runtime = createAdaptiveRuntime(
                 id = id,
                 activeProfileId = sessionState.activeProfileId,
+                activeProfile = null,
                 sourceFingerprint = sessionState.activeKey?.fingerprint.orEmpty(),
                 selectedAtPlan = selectedAtPlan,
                 sessionEpoch = adaptiveSession.sessionEpoch,
@@ -2066,6 +2138,7 @@ class CoreVpnService : VpnService() {
     private fun createAdaptiveRuntime(
         id: Long,
         activeProfileId: String,
+        activeProfile: VpnProfile?,
         sourceFingerprint: String,
         selectedAtPlan: String?,
         sessionEpoch: Long,
@@ -2218,6 +2291,47 @@ class CoreVpnService : VpnService() {
                 else -> null
             }
             if (stage != null) VpnTiming.mark(id, stage, recovery.revision, roundId = reqId)
+        },
+        computeHistoryRanks = { profiles, effectiveSettings ->
+            if (!effectiveSettings.adaptiveRemember) {
+                emptyMap()
+            } else {
+                val hint = NetworkHint.fromLinkSnapshot(
+                    snapshot = currentLinkSnapshot(),
+                    allowCarrierHint = effectiveSettings.adaptiveCarrierHint,
+                    carrierSource = carrierHintSource,
+                )
+                strategyHistoryStore.computeHistoryRanks(
+                    profiles = profiles,
+                    settings = effectiveSettings,
+                    hint = hint,
+                    currentResetGeneration = effectiveSettings.adaptiveResetGeneration,
+                )
+            }
+        },
+        onConfirmedDoubleFailure = {
+            val active = activeProfile
+            val activeKey = adaptiveSession.state.activeKey
+            if (active != null && activeKey != null) {
+                val currentSettings = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
+                if (currentSettings != null && currentSettings.adaptiveRemember) {
+                    val hint = NetworkHint.fromLinkSnapshot(
+                        snapshot = currentLinkSnapshot(),
+                        allowCarrierHint = currentSettings.adaptiveCarrierHint,
+                        carrierSource = carrierHintSource,
+                    )
+                    if (hint != null) {
+                        strategyHistoryWriter.recordConfirmedDoubleFailure(
+                            profile = active,
+                            settings = currentSettings,
+                            hint = hint,
+                            engine = activeKey.engineKind,
+                            strategy = activeKey.strategyId,
+                            expectedResetGeneration = currentSettings.adaptiveResetGeneration,
+                        )
+                    }
+                }
+            }
         },
         memoryPressure = ::queryMemoryPressure,
         nowElapsedMs = SystemClock::elapsedRealtime,
