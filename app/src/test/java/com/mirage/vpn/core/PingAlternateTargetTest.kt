@@ -51,4 +51,15 @@ class PingAlternateTargetTest {
         }
         assertEquals(expected, results)
     }
+
+    @Test fun primaryAndSecondaryTargetsAreQueriedInOrderOnFailure() = runBlocking {
+        val urls = mutableListOf<String>()
+        LatencyTester.pingWithAlternateTarget(listOf(XrayPingTarget("fixture", "proxy"))) { _, url ->
+            urls.add(url)
+            listOf(PingProbeResult(null, "timeout"))
+        }
+        assertEquals(2, urls.size)
+        assertEquals(LatencyTester.TEST_URL, urls[0])
+        assertNotEquals(LatencyTester.TEST_URL, urls[1])
+    }
 }

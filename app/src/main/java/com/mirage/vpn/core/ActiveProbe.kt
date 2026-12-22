@@ -20,15 +20,58 @@ internal enum class ProbeStage {
     }
 }
 
+internal data class ProbeAttemptOutcome(
+    val destination: ProbeDestination,
+    val verdict: ProbeVerdict?,
+    val stage: ProbeStage?,
+    val timedOut: Boolean,
+    val cancelled: Boolean,
+    val latencyMs: Long? = null,
+) {
+    fun attemptEvent(): ProbeAttemptEvent = when {
+        cancelled -> ProbeAttemptEvent.CANCELLED
+        timedOut -> ProbeAttemptEvent.TIMEOUT
+        else -> when (verdict) {
+            ProbeVerdict.SUCCESS -> ProbeAttemptEvent.SUCCESS
+            ProbeVerdict.LOCAL -> ProbeAttemptEvent.LOCAL
+            ProbeVerdict.TRANSPORT -> ProbeAttemptEvent.TRANSPORT
+            ProbeVerdict.TARGET, null -> ProbeAttemptEvent.TARGET
+        }
+    }
+
+    companion object {
+        fun cancelled(destination: ProbeDestination) = ProbeAttemptOutcome(
+            destination = destination,
+            verdict = null,
+            stage = null,
+            timedOut = false,
+            cancelled = true,
+            latencyMs = null,
+        )
+    }
+}
+
+internal data class ProbeRoundResult(
+    val probe: ActiveProbe,
+    val primary: ProbeAttemptOutcome?,
+    val secondary: ProbeAttemptOutcome?,
+    val startedElapsedMs: Long,
+    val finishedElapsedMs: Long,
+    val cancelled: Boolean = false,
+) {
+    val durationMs: Long get() = (finishedElapsedMs - startedElapsedMs).coerceAtLeast(0L)
+}
+
 internal data class ActiveProbe(
     val stage: ProbeStage,
     val result: Result<Long>,
     val destination: ProbeDestination? = null,
 ) {
     val verdict = result.exceptionOrNull()?.let(stage::classify) ?: ProbeVerdict.SUCCESS
+    val timedOut: Boolean get() = result.exceptionOrNull() is SocketTimeoutException
 
     fun attemptEvent(): ProbeAttemptEvent = when {
-        result.exceptionOrNull() is SocketTimeoutException -> ProbeAttemptEvent.TIMEOUT
+        timedOut -> ProbeAttemptEvent.TIMEOUT
         else -> when (verdict) {
             ProbeVerdict.SUCCESS -> ProbeAttemptEvent.SUCCESS
             ProbeVerdict.LOCAL -> ProbeAttemptEvent.LOCAL
@@ -36,6 +79,15 @@ internal data class ActiveProbe(
             ProbeVerdict.TARGET -> ProbeAttemptEvent.TARGET
         }
     }
+
+    fun toAttemptOutcome(destination: ProbeDestination): ProbeAttemptOutcome = ProbeAttemptOutcome(
+        destination = destination,
+        verdict = verdict,
+        stage = stage,
+        timedOut = timedOut,
+        cancelled = false,
+        latencyMs = result.getOrNull(),
+    )
 
     companion object {
         fun failure(stage: ProbeStage, error: Throwable) = ActiveProbe(stage, Result.failure(error))

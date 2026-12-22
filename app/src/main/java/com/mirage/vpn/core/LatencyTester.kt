@@ -69,11 +69,37 @@ object LatencyTester {
         creds: SocksCredentials?,
         timeoutMs: Int,
         onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
-    ): ActiveProbe {
+    ): ActiveProbe = probeRound(
+        creds = creds,
+        timeoutMs = timeoutMs,
+        onAttempt = onAttempt,
+    ).probe
+
+    internal suspend fun probeRound(
+        creds: SocksCredentials?,
+        timeoutMs: Int,
+        nowElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
+        onOutcome: ((ProbeAttemptOutcome) -> Unit)? = null,
+    ): ProbeRoundResult {
         if (creds == null || creds.port !in 1..65535 || creds.username.isBlank() || creds.password.isBlank()) {
-            return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Нет данных активной сессии SOCKS5"))
+            val now = nowElapsedMs()
+            val failure = ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Нет данных активной сессии SOCKS5"))
+            val outcome = failure.toAttemptOutcome(ProbeDestination.PRIMARY)
+            onOutcome?.invoke(outcome)
+            return ProbeRoundResult(
+                probe = failure,
+                primary = outcome,
+                secondary = null,
+                startedElapsedMs = now,
+                finishedElapsedMs = now,
+            )
         }
-        return probeEndpoints(onAttempt = onAttempt) { url ->
+        return probeEndpointsRound(
+            nowElapsedMs = nowElapsedMs,
+            onAttempt = onAttempt,
+            onOutcome = onOutcome,
+        ) { url ->
             val stage = AtomicReference(ProbeStage.LOCAL)
             try {
                 // A socket read timeout restarts on every read. Also bound the whole attempt.
@@ -112,44 +138,82 @@ object LatencyTester {
         secondaryDelayMs: Long = SECONDARY_DELAY_MS,
         onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
         probe: suspend (String) -> ActiveProbe,
-    ): ActiveProbe = coroutineScope {
-        suspend fun attempt(destination: ProbeDestination, url: String): ActiveProbe {
-            onAttempt?.invoke(destination, ProbeAttemptEvent.STARTED)
-            val result = try {
-                val response = probe(url)
-                // Closing a cancelled socket may surface as an ordinary I/O error.
-                currentCoroutineContext().ensureActive()
-                response.copy(destination = destination)
-            } catch (e: CancellationException) {
-                onAttempt?.invoke(destination, ProbeAttemptEvent.CANCELLED)
-                throw e
+    ): ActiveProbe = probeEndpointsRound(
+        secondaryDelayMs = secondaryDelayMs,
+        onAttempt = onAttempt,
+        probe = probe,
+    ).probe
+
+    internal suspend fun probeEndpointsRound(
+        secondaryDelayMs: Long = SECONDARY_DELAY_MS,
+        nowElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? = null,
+        onOutcome: ((ProbeAttemptOutcome) -> Unit)? = null,
+        probe: suspend (String) -> ActiveProbe,
+    ): ProbeRoundResult {
+        val startedElapsedMs = nowElapsedMs()
+        val primaryOutcome = AtomicReference<ProbeAttemptOutcome?>(null)
+        val secondaryOutcome = AtomicReference<ProbeAttemptOutcome?>(null)
+
+        fun record(outcome: ProbeAttemptOutcome) {
+            val targetRef = if (outcome.destination == ProbeDestination.PRIMARY) primaryOutcome else secondaryOutcome
+            if (targetRef.compareAndSet(null, outcome)) {
+                onOutcome?.invoke(outcome)
             }
-            if (onAttempt != null) onAttempt(destination, result.attemptEvent())
-            return result
         }
 
-        val primary = async { attempt(ProbeDestination.PRIMARY, TEST_URL) }
-        val early = withTimeoutOrNull(secondaryDelayMs) { primary.await() }
-        if (early?.verdict == ProbeVerdict.SUCCESS || early?.verdict == ProbeVerdict.LOCAL) {
-            return@coroutineScope early
-        }
-        // Once both attempts are underway only a success can stop the other attempt.
-        val secondary = async { attempt(ProbeDestination.SECONDARY, SECONDARY_TEST_URL) }
-        try {
-            select {
-                primary.onAwait { result ->
-                    if (result.verdict == ProbeVerdict.SUCCESS) result
-                    else combineProbes(result, secondary.await())
+        val finalProbe = coroutineScope {
+            suspend fun attempt(destination: ProbeDestination, url: String): ActiveProbe {
+                onAttempt?.invoke(destination, ProbeAttemptEvent.STARTED)
+                val result = try {
+                    val response = probe(url)
+                    // Closing a cancelled socket may surface as an ordinary I/O error.
+                    currentCoroutineContext().ensureActive()
+                    response.copy(destination = destination)
+                } catch (e: CancellationException) {
+                    record(ProbeAttemptOutcome.cancelled(destination))
+                    onAttempt?.invoke(destination, ProbeAttemptEvent.CANCELLED)
+                    throw e
                 }
-                secondary.onAwait { result ->
-                    if (result.verdict == ProbeVerdict.SUCCESS) result
-                    else combineProbes(primary.await(), result)
-                }
+                val outcome = result.toAttemptOutcome(destination)
+                record(outcome)
+                if (onAttempt != null) onAttempt(destination, outcome.attemptEvent())
+                return result
             }
-        } finally {
-            primary.cancel()
-            secondary.cancel()
+
+            val primary = async { attempt(ProbeDestination.PRIMARY, TEST_URL) }
+            val early = withTimeoutOrNull(secondaryDelayMs) { primary.await() }
+            if (early?.verdict == ProbeVerdict.SUCCESS || early?.verdict == ProbeVerdict.LOCAL) {
+                return@coroutineScope early
+            }
+            // Once both attempts are underway only a success can stop the other attempt.
+            val secondary = async { attempt(ProbeDestination.SECONDARY, SECONDARY_TEST_URL) }
+            try {
+                select {
+                    primary.onAwait { result ->
+                        if (result.verdict == ProbeVerdict.SUCCESS) result
+                        else combineProbes(result, secondary.await())
+                    }
+                    secondary.onAwait { result ->
+                        if (result.verdict == ProbeVerdict.SUCCESS) result
+                        else combineProbes(primary.await(), result)
+                    }
+                }
+            } finally {
+                primary.cancel()
+                secondary.cancel()
+            }
         }
+
+        val finishedElapsedMs = nowElapsedMs().coerceAtLeast(startedElapsedMs)
+        return ProbeRoundResult(
+            probe = finalProbe,
+            primary = primaryOutcome.get(),
+            secondary = secondaryOutcome.get(),
+            startedElapsedMs = startedElapsedMs,
+            finishedElapsedMs = finishedElapsedMs,
+            cancelled = false,
+        )
     }
 
     private fun combineProbes(primary: ActiveProbe, secondary: ActiveProbe): ActiveProbe = when {

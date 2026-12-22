@@ -1096,8 +1096,10 @@ class CoreVpnService : VpnService() {
     private suspend fun probeTunnel(
         id: Long,
         onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)?,
-    ): ActiveProbe {
+        onOutcome: ((com.mirage.vpn.core.ProbeAttemptOutcome) -> Unit)? = null,
+    ): com.mirage.vpn.core.ProbeRoundResult {
         // A successful HTTP exchange bypasses HEV. Verify local resources independently.
+        val startedMs = SystemClock.elapsedRealtime()
         val auth = stateMutex.withLock {
             if (!commands.isCurrent(id)) throw CancellationException()
             val alive = try {
@@ -1109,10 +1111,28 @@ class CoreVpnService : VpnService() {
             } catch (_: Exception) {
                 false
             }
-            if (!alive) return ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
+            if (!alive) {
+                val failure = ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
+                val outcome = failure.toAttemptOutcome(ProbeDestination.PRIMARY)
+                onOutcome?.invoke(outcome)
+                val finishedMs = SystemClock.elapsedRealtime().coerceAtLeast(startedMs)
+                return com.mirage.vpn.core.ProbeRoundResult(
+                    probe = failure,
+                    primary = outcome,
+                    secondary = null,
+                    startedElapsedMs = startedMs,
+                    finishedElapsedMs = finishedMs,
+                )
+            }
             activeSocksAuth
         }
-        return LatencyTester.probeActive(auth, POST_RELOAD_VERIFY_TIMEOUT_MS, onAttempt)
+        return LatencyTester.probeRound(
+            creds = auth,
+            timeoutMs = POST_RELOAD_VERIFY_TIMEOUT_MS,
+            nowElapsedMs = SystemClock::elapsedRealtime,
+            onAttempt = onAttempt,
+            onOutcome = onOutcome,
+        )
     }
 
     // One consumer owns diagnosis and repair. Only a cancellable probe (never a teardown)
@@ -1236,17 +1256,29 @@ class CoreVpnService : VpnService() {
                 }
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
+                val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
+                    roundId = roundId,
+                    operationId = id,
+                    revision = ticket.revision,
+                    startedElapsedMs = SystemClock.elapsedRealtime(),
+                    debugAttemptHook = if (BuildConfig.DEBUG) {
+                        { destination, event ->
+                            VpnTiming.markProbeAttempt(id, ticket.revision, roundId, destination, event)
+                        }
+                    } else null,
+                )
                 val task = async(start = CoroutineStart.LAZY) {
                     VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision, roundId = roundId)
-                    val onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)? =
-                        if (BuildConfig.DEBUG) {
-                            { destination, event ->
-                                VpnTiming.markProbeAttempt(id, ticket.revision, roundId, destination, event)
-                            }
-                        } else null
                     try {
-                        probeTunnel(id, onAttempt)
+                        val roundResult = probeTunnel(
+                            id = id,
+                            onAttempt = evidenceCollector::onAttemptEvent,
+                            onOutcome = evidenceCollector::recordOutcome,
+                        )
+                        evidenceCollector.finish(roundResult)
+                        roundResult.probe
                     } catch (e: CancellationException) {
+                        evidenceCollector.finishCancelled(SystemClock.elapsedRealtime())
                         VpnTiming.mark(id, TimingStage.PROBE_ROUND_CANCELLED, ticket.revision, roundId = roundId)
                         throw e
                     }

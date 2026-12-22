@@ -322,4 +322,84 @@ class ActiveProbeTest {
     fun cancellationIsNotAFailedProbe() {
         runBlocking<Unit> { LatencyTester.probeEndpoints { throw CancellationException() } }
     }
+
+    @Test fun probeEndpointsRoundRetainsBothOutcomesAndTimeoutVerdictsByStage() = runBlocking {
+        val cases = listOf(
+            Triple(ProbeStage.LOCAL, ProbeVerdict.LOCAL, ProbeAttemptEvent.TIMEOUT),
+            Triple(ProbeStage.CONNECT, ProbeVerdict.TRANSPORT, ProbeAttemptEvent.TIMEOUT),
+            Triple(ProbeStage.TLS, ProbeVerdict.TRANSPORT, ProbeAttemptEvent.TIMEOUT),
+            Triple(ProbeStage.HTTP, ProbeVerdict.TARGET, ProbeAttemptEvent.TIMEOUT),
+        )
+        for ((stage, expectedVerdict, expectedEvent) in cases) {
+            val outcome = ActiveProbe.failure(stage, SocketTimeoutException("secret-host-detail"))
+                .toAttemptOutcome(ProbeDestination.PRIMARY)
+            assertEquals(expectedVerdict, outcome.verdict)
+            assertEquals(stage, outcome.stage)
+            assertTrue(outcome.timedOut)
+            assertFalse(outcome.cancelled)
+            assertEquals(expectedEvent, outcome.attemptEvent())
+        }
+
+        var now = 1000L
+        val round = LatencyTester.probeEndpointsRound(
+            secondaryDelayMs = 0,
+            nowElapsedMs = { now.also { now += 25L } },
+        ) { url ->
+            if (url == LatencyTester.TEST_URL) {
+                ActiveProbe.failure(ProbeStage.HTTP, IllegalStateException("HTTP 403"))
+            } else {
+                ActiveProbe.failure(ProbeStage.CONNECT, SocketTimeoutException())
+            }
+        }
+        assertEquals(ProbeVerdict.TARGET, round.probe.verdict)
+        assertEquals(ProbeVerdict.TARGET, round.primary?.verdict)
+        assertEquals(ProbeStage.HTTP, round.primary?.stage)
+        assertFalse(round.primary?.timedOut == true)
+        assertEquals(ProbeVerdict.TRANSPORT, round.secondary?.verdict)
+        assertEquals(ProbeStage.CONNECT, round.secondary?.stage)
+        assertTrue(round.secondary?.timedOut == true)
+        assertEquals(25L, round.durationMs)
+    }
+
+    @Test fun earlyLocalFailureSkipsSecondaryInProbeRound() = runBlocking {
+        val calls = mutableListOf<String>()
+        val round = LatencyTester.probeEndpointsRound(secondaryDelayMs = 750L) { url ->
+            calls.add(url)
+            ActiveProbe.failure(ProbeStage.LOCAL, SocketTimeoutException())
+        }
+        assertEquals(listOf(LatencyTester.TEST_URL), calls)
+        assertEquals(ProbeVerdict.LOCAL, round.probe.verdict)
+        assertEquals(ProbeVerdict.LOCAL, round.primary?.verdict)
+        assertTrue(round.primary?.timedOut == true)
+        assertNull(round.secondary)
+    }
+
+    @Test fun defaultSecondaryDelayIs750MsAndPriority204CancelsOtherTarget() = runBlocking {
+        val calls = mutableListOf<String>()
+        val fastSuccess = LatencyTester.probeEndpointsRound { url ->
+            calls.add(url)
+            ActiveProbe.success(15L)
+        }
+        assertEquals(listOf(LatencyTester.TEST_URL), calls)
+        assertEquals(ProbeVerdict.SUCCESS, fastSuccess.probe.verdict)
+        assertEquals(15L, fastSuccess.primary?.latencyMs)
+        assertNull(fastSuccess.secondary)
+
+        val secondaryStarted = CompletableDeferred<Unit>()
+        val round = LatencyTester.probeEndpointsRound(secondaryDelayMs = 0) { url ->
+            if (url == LatencyTester.TEST_URL) {
+                secondaryStarted.await()
+                awaitCancellation()
+            } else {
+                secondaryStarted.complete(Unit)
+                ActiveProbe.success(33L)
+            }
+        }
+        assertEquals(ProbeVerdict.SUCCESS, round.probe.verdict)
+        assertEquals(ProbeDestination.SECONDARY, round.probe.destination)
+        assertTrue(round.primary?.cancelled == true)
+        assertNull(round.primary?.verdict)
+        assertEquals(ProbeVerdict.SUCCESS, round.secondary?.verdict)
+        assertEquals(33L, round.secondary?.latencyMs)
+    }
 }
