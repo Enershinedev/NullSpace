@@ -144,15 +144,18 @@ class AdaptiveChainTest {
         }
         assertFalse(ChainProjection.verifyChainStructure(cyclic))
 
-        // Missing dialerProxy target tag must be rejected by libXray.
+        // Missing dialerProxy target tag: libXray testXray resolves dialerProxy lazily at dial time,
+        // so ChainProjection must reject missing/unknown target tags before config execution.
         val missingTagRoot = JSONObject(sanitized).apply {
             getJSONArray("outbounds").getJSONObject(0)
                 .getJSONObject("streamSettings")
                 .getJSONObject("sockopt")
                 .put("dialerProxy", "non-existent-entry")
         }
-        val missingRes = xray.validateConfig(missingTagRoot.toString())
-        assertFalse("libXray must reject missing dialerProxy tag", missingRes.ok)
+        assertFalse(
+            "ChainProjection must reject missing dialerProxy tag",
+            ChainProjection.verifyChainStructure(missingTagRoot),
+        )
     }
 
     @Test
