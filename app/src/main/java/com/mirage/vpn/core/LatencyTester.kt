@@ -327,57 +327,63 @@ object LatencyTester {
         onBatchResult: (Map<String, PingProbeResult>) -> Unit = {},
     ): Map<String, PingProbeResult> = profilePingMutex.withLock {
         if (profiles.isEmpty()) return@withLock emptyMap()
-        val startMs = SystemClock.elapsedRealtime()
-        fun hy2Option(profile: VpnProfile) = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
-        val allResults = PingNetworkTracker(context).use { network ->
-            runProfilePingBatch(
-                profiles = profiles,
-                nativeWorkerCount = maxConcurrency.coerceIn(1, 3),
-                isDirectNative = { it.protocol == ProfileProtocol.HYSTERIA2 && !settings.hy2ViaXray },
-                prepare = { profile ->
-                    withContext(Dispatchers.IO) { planEngine(profile, settings, null, xrayEngine::validateConfig) }
-                },
-                probeNative = { profile ->
-                    measurePing(network, PingEngine.NATIVE_HY2, hy2Option(profile)) {
-                        testHysteria2Profile(context, profile, timeoutSec * 1000)
-                    }
-                },
-                probeXray = { batch ->
-                    val before = network.observe()
-                    val targets = withContext(Dispatchers.IO) {
-                        batch.map { item ->
-                            XrayPingTarget(item.config, XrayConfigSanitizer.findPrimaryOutboundTag(item.config))
+        val admissionLease = ProbeAdmission.forContext(context).tryAcquire()
+            ?: throw DeepProbeUnavailable("Выполняется фоновая проверка резерва. Повторите попытку позже")
+        try {
+            val startMs = SystemClock.elapsedRealtime()
+            fun hy2Option(profile: VpnProfile) = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
+            val allResults = PingNetworkTracker(context).use { network ->
+                runProfilePingBatch(
+                    profiles = profiles,
+                    nativeWorkerCount = maxConcurrency.coerceIn(1, 3),
+                    isDirectNative = { it.protocol == ProfileProtocol.HYSTERIA2 && !settings.hy2ViaXray },
+                    prepare = { profile ->
+                        withContext(Dispatchers.IO) { planEngine(profile, settings, null, xrayEngine::validateConfig) }
+                    },
+                    probeNative = { profile ->
+                        measurePing(network, PingEngine.NATIVE_HY2, hy2Option(profile)) {
+                            testHysteria2Profile(context, profile, timeoutSec * 1000)
                         }
-                    }
-                    val results = pingWithAlternateTarget(targets) { candidates, url ->
-                        xrayEngine.pingBatch(candidates, timeoutSec, url, settings.dnsServer)
-                    }
-                    val atMs = System.currentTimeMillis()
-                    val type = before?.takeIf { it == network.observe() }?.type
-                    results.mapIndexed { i, result ->
-                        result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile), PingMethod.URL_TEST))
-                    }
-                },
-                failure = { profile, error ->
-                    profilePingFailure(error).copy(
-                        measurement = PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile), method = PingMethod.URL_TEST),
-                    )
-                },
-                onProfileStarting = onProfileStarting,
-                onBatchResult = onBatchResult,
-            )
-        }
+                    },
+                    probeXray = { batch ->
+                        val before = network.observe()
+                        val targets = withContext(Dispatchers.IO) {
+                            batch.map { item ->
+                                XrayPingTarget(item.config, XrayConfigSanitizer.findPrimaryOutboundTag(item.config))
+                            }
+                        }
+                        val results = pingWithAlternateTarget(targets) { candidates, url ->
+                            xrayEngine.pingBatch(candidates, timeoutSec, url, settings.dnsServer)
+                        }
+                        val atMs = System.currentTimeMillis()
+                        val type = before?.takeIf { it == network.observe() }?.type
+                        results.mapIndexed { i, result ->
+                            result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile), PingMethod.URL_TEST))
+                        }
+                    },
+                    failure = { profile, error ->
+                        profilePingFailure(error).copy(
+                            measurement = PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile), method = PingMethod.URL_TEST),
+                        )
+                    },
+                    onProfileStarting = onProfileStarting,
+                    onBatchResult = onBatchResult,
+                )
+            }
 
-        val durationMs = SystemClock.elapsedRealtime() - startMs
-        val reachable = allResults.values.count { it.delayMs != null }
-        val unreachable = allResults.size - reachable
-        NullSpaceLogger.i(
-            context,
-            TAG,
-            "URL-тест завершён",
-            mapOf("total" to allResults.size, "reachable" to reachable, "unreachable" to unreachable, "durationMs" to durationMs),
-        )
-        allResults
+            val durationMs = SystemClock.elapsedRealtime() - startMs
+            val reachable = allResults.values.count { it.delayMs != null }
+            val unreachable = allResults.size - reachable
+            NullSpaceLogger.i(
+                context,
+                TAG,
+                "URL-тест завершён",
+                mapOf("total" to allResults.size, "reachable" to reachable, "unreachable" to unreachable, "durationMs" to durationMs),
+            )
+            allResults
+        } finally {
+            admissionLease.close()
+        }
     }
 
     internal suspend fun testProfileDeep(
@@ -386,42 +392,48 @@ object LatencyTester {
         profile: VpnProfile,
         settings: AppSettings,
     ): PingProbeResult = profilePingMutex.withLock {
-        withContext(Dispatchers.IO) {
-            // The UI process shares the app UID excluded by CoreVpnService in both TUN modes.
-            check(Application.getProcessName() == context.packageName)
-            val manager = context.getSystemService(ConnectivityManager::class.java)
-                ?: throw DeepProbeUnavailable("Не удалось определить доступную сеть")
-            PingNetworkTracker(context).use { network ->
-                val before = network.observe()
-                deepProfileProbe.run(
-                    engine = engine,
-                    prepare = { auth ->
-                        engine.ensureBootstrapDnsForUiProcess(settings.dnsServer)
-                        planEngine(profile, settings, auth, engine::validateConfig)
-                    },
-                    awaitSocks = { auth ->
-                        awaitAuthenticatedSocks(
-                            timeoutMs = 4_000,
-                            nowMs = SystemClock::elapsedRealtime,
-                            checkEngine = { check(engine.isRunning()) { "Временный Xray остановился" } },
-                            authenticate = { Socks5Client.checkReady(auth) },
-                        )
-                    },
-                    probe = { auth -> probeActive(auth, 4_500) },
-                    requireDirectRoute = {
-                        // Do not infer direct access from the absence of a local VPN session.
-                        val active = manager.activeNetwork
-                        val caps = active?.let { manager.getNetworkCapabilities(it) }
-                        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true ||
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                        ) {
-                            throw DeepProbeUnavailable("Для глубокой проверки нужна сеть вне VPN")
-                        }
-                    },
-                    networkType = { before?.takeIf { it == network.observe() }?.type },
-                    hy2ViaXray = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 },
-                )
+        val admissionLease = ProbeAdmission.forContext(context).tryAcquire()
+            ?: throw DeepProbeUnavailable("Выполняется фоновая проверка резерва. Повторите попытку позже")
+        try {
+            withContext(Dispatchers.IO) {
+                // The UI process shares the app UID excluded by CoreVpnService in both TUN modes.
+                check(Application.getProcessName() == context.packageName)
+                val manager = context.getSystemService(ConnectivityManager::class.java)
+                    ?: throw DeepProbeUnavailable("Не удалось определить доступную сеть")
+                PingNetworkTracker(context).use { network ->
+                    val before = network.observe()
+                    deepProfileProbe.run(
+                        engine = engine,
+                        prepare = { auth ->
+                            engine.ensureBootstrapDnsForUiProcess(settings.dnsServer)
+                            planEngine(profile, settings, auth, engine::validateConfig)
+                        },
+                        awaitSocks = { auth ->
+                            awaitAuthenticatedSocks(
+                                timeoutMs = 4_000,
+                                nowMs = SystemClock::elapsedRealtime,
+                                checkEngine = { check(engine.isRunning()) { "Временный Xray остановился" } },
+                                authenticate = { Socks5Client.checkReady(auth) },
+                            )
+                        },
+                        probe = { auth -> probeActive(auth, 4_500) },
+                        requireDirectRoute = {
+                            // Do not infer direct access from the absence of a local VPN session.
+                            val active = manager.activeNetwork
+                            val caps = active?.let { manager.getNetworkCapabilities(it) }
+                            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true ||
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                            ) {
+                                throw DeepProbeUnavailable("Для глубокой проверки нужна сеть вне VPN")
+                            }
+                        },
+                        networkType = { before?.takeIf { it == network.observe() }?.type },
+                        hy2ViaXray = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 },
+                    )
+                }
             }
+        } finally {
+            admissionLease.close()
         }
     }
 

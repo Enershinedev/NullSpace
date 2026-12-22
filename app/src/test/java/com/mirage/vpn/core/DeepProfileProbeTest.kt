@@ -200,4 +200,119 @@ class DeepProfileProbeTest {
         assertEquals(0, engine.starts)
         assertEquals(0, engine.stops)
     }
+
+    @Test fun runTypedPreservesBothTargetsAndFinishedElapsedBeforeCleanup() = runBlocking {
+        val engine = TestEngine()
+        var now = 1_000L
+        var armed = 0
+        var disarmed = 0
+        val res = DeepProfileProbe().runTyped(
+            engine = engine,
+            engineKindForXray = com.mirage.vpn.data.EngineKind.XRAY,
+            prepare = { EnginePlan("regular connection config", false) },
+            awaitSocks = { _, _ -> now += 120L },
+            probeRound = { _, _ ->
+                now += 250L
+                LatencyTester.probeEndpointsRound(secondaryDelayMs = 0L, nowElapsedMs = { now }) { url ->
+                    if (url == LatencyTester.TEST_URL) ActiveProbe.failure(ProbeStage.HTTP, IllegalStateException("HTTP 503"))
+                    else ActiveProbe.success(95L)
+                }
+            },
+            requireDirectRoute = {},
+            nowElapsedMs = { now },
+            openPort = { it(auth) },
+            armNativeWatchdog = { armed++ },
+            disarmNativeWatchdog = { disarmed++ },
+        )
+        assertEquals(com.mirage.vpn.data.AdaptiveOutcome.VERIFIED, res.outcome)
+        assertEquals(com.mirage.vpn.data.EngineKind.XRAY, res.actualEngine)
+        assertNotNull(res.roundResult)
+        assertEquals(ProbeVerdict.SUCCESS, res.roundResult?.probe?.verdict)
+        assertEquals(1_370L, res.finishedElapsedMs)
+        assertEquals(1, engine.starts)
+        assertEquals(1, engine.stops)
+        assertEquals(armed, disarmed)
+        assertTrue(armed >= 3) // isRunning + start + stopChecked
+    }
+
+    @Test fun runTypedReturnsNeedsNativeWithoutStartingXray() = runBlocking {
+        val engine = TestEngine()
+        val res = DeepProfileProbe().runTyped(
+            engine = engine,
+            engineKindForXray = com.mirage.vpn.data.EngineKind.XRAY_HY2,
+            prepare = { EnginePlan("native-hy2", nativeHy2 = true, fallbackReason = "gecko") },
+            awaitSocks = { _, _ -> error("Should not await SOCKS") },
+            probeRound = { _, _ -> error("Should not probe HTTPS") },
+            requireDirectRoute = {},
+            openPort = { it(auth) },
+        )
+        assertEquals(com.mirage.vpn.data.AdaptiveOutcome.NEEDS_NATIVE, res.outcome)
+        assertEquals(com.mirage.vpn.data.EngineKind.NATIVE_HY2, res.actualEngine)
+        assertEquals(0, engine.starts)
+        assertEquals(0, engine.stops)
+    }
+
+    @Test fun runTypedBindConflictRetriesDifferentPortAndCleanupFailureBlocksFutureRuns() = runBlocking {
+        val portsSeen = mutableListOf<Int>()
+        var attempts = 0
+        val engine = object : ProxyCoreEngine {
+            override val name = "RetryXray"
+            var running = false
+            var failStop = false
+            override suspend fun version() = "fixture"
+            override suspend fun validateConfig(config: String) = CoreValidationResult(true, "")
+            override fun isRunning() = running
+            override suspend fun start(config: String, socksPort: Int): Result<Unit> {
+                portsSeen.add(socksPort)
+                attempts++
+                running = true
+                if (attempts == 1) return Result.failure(java.net.BindException("address already in use"))
+                return Result.success(Unit)
+            }
+            override suspend fun stop(): Result<Unit> {
+                if (failStop) return Result.failure(IllegalStateException("stuck"))
+                running = false
+                return Result.success(Unit)
+            }
+        }
+        val probe = DeepProfileProbe()
+        val first = probe.runTyped(
+            engine = engine,
+            engineKindForXray = com.mirage.vpn.data.EngineKind.XRAY,
+            prepare = { EnginePlan("cfg", false) },
+            awaitSocks = { _, _ -> },
+            probeRound = { _, _ ->
+                ProbeRoundResult(ActiveProbe.success(42L), null, null, 10L, 52L)
+            },
+            requireDirectRoute = {},
+        )
+        assertEquals(com.mirage.vpn.data.AdaptiveOutcome.VERIFIED, first.outcome)
+        assertEquals(2, portsSeen.size)
+        assertNotEquals(portsSeen[0], portsSeen[1])
+
+        // Now simulate cleanup failure -> subsequent runs must be blocked with CLEANUP_FAILED
+        engine.failStop = true
+        val second = probe.runTyped(
+            engine = engine,
+            engineKindForXray = com.mirage.vpn.data.EngineKind.XRAY,
+            prepare = { EnginePlan("cfg", false) },
+            awaitSocks = { _, _ -> },
+            probeRound = { _, _ -> ProbeRoundResult(ActiveProbe.success(10L), null, null, 10L, 20L) },
+            requireDirectRoute = {},
+        )
+        assertEquals(com.mirage.vpn.data.AdaptiveOutcome.CLEANUP_FAILED, second.outcome)
+        assertTrue(probe.isCleanupFailed)
+
+        val startsBefore = attempts
+        val third = probe.runTyped(
+            engine = engine,
+            engineKindForXray = com.mirage.vpn.data.EngineKind.XRAY,
+            prepare = { error("Must not prepare after cleanup failure") },
+            awaitSocks = { _, _ -> },
+            probeRound = { _, _ -> error("Must not probe") },
+            requireDirectRoute = {},
+        )
+        assertEquals(com.mirage.vpn.data.AdaptiveOutcome.CLEANUP_FAILED, third.outcome)
+        assertEquals(startsBefore, attempts)
+    }
 }

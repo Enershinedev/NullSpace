@@ -17,6 +17,8 @@ class NullSpaceApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
+        val proc = currentProcessName()
+        if (isAdaptiveWorkerProcess(proc)) return
         NullSpaceLogger.i(
             this,
             "SYS",
@@ -25,7 +27,7 @@ class NullSpaceApplication : Application() {
                 "version" to BuildConfig.VERSION_NAME,
                 "buildType" to BuildConfig.BUILD_TYPE,
                 "api" to Build.VERSION.SDK_INT,
-                "proc" to currentProcessName(),
+                "proc" to proc,
                 "pid" to Process.myPid(),
             ),
         )
@@ -118,4 +120,9 @@ class NullSpaceApplication : Application() {
 
     private fun currentProcessName(): String =
         runCatching { getProcessName() }.getOrDefault(packageName)
+
+    companion object {
+        internal fun isAdaptiveWorkerProcess(processName: String): Boolean =
+            processName.endsWith(":adaptive0") || processName.endsWith(":adaptive1")
+    }
 }

@@ -72,6 +72,11 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".vpn.adaptive.AdaptiveProbeService0"
+            android:exported="false"
+            android:process=":adaptive0" />
+
         <receiver
             android:name=".vpn.VpnStopReceiver"
             android:exported="false" />
