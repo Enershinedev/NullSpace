@@ -1,0 +1,36 @@
+package com.mirage.vpn.vpn.adaptive
+
+import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.data.AdaptiveFeatures
+
+/**
+ * Runtime feature switches for adaptive recovery integration in `:vpn`.
+ *
+ * User-facing adaptive mode remains closed (`AdaptiveFeatures.enabled == false`).
+ * The debug-only dry-run switch enables card 08a search-without-switch testing
+ * (`WouldSwitch`) and is unreachable in release builds (`BuildConfig.DEBUG == false`).
+ */
+internal object AdaptiveRuntimeFeatures {
+    const val MAX_PROBE_SLOTS: Int = 1
+
+    val enabled: Boolean
+        get() = AdaptiveFeatures.enabled
+
+    val automaticNativeHy2Enabled: Boolean
+        get() = AdaptiveFeatures.automaticNativeHy2Enabled
+
+    @Volatile
+    private var debugDryRunSearchOverride: Boolean = false
+
+    val isDryRunSearchEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugDryRunSearchOverride
+
+    val isAdaptiveRuntimeEnabled: Boolean
+        get() = AdaptiveFeatures.enabled || isDryRunSearchEnabled
+
+    fun setDryRunSearchForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugDryRunSearchOverride = enabled
+        }
+    }
+}

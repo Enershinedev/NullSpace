@@ -1,0 +1,242 @@
+package com.mirage.vpn.vpn.adaptive
+
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.CandidateKey
+import com.mirage.vpn.data.StrategyId
+
+/**
+ * Immutable snapshot of adaptive policy captured on manual START.
+ * Expansions never apply mid-session; narrowing applies immediately (spec 5.2).
+ */
+internal data class AdaptivePolicySnapshot(
+    val adaptiveRecovery: Boolean,
+    val autoFailoverEnabled: Boolean,
+    val adaptiveOtherGroups: Boolean,
+    val adaptiveExperiments: Boolean,
+    val hy2ViaXray: Boolean,
+    val resetGeneration: Long,
+    val effectiveSettingsDigest: String,
+) {
+    fun narrowWith(current: AppSettings): AdaptivePolicySnapshot {
+        val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
+        val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
+        val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
+        val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        val effective = current.copy(
+            adaptiveRecovery = nextRecovery,
+            autoFailoverEnabled = nextFailover,
+            adaptiveOtherGroups = nextOtherGroups,
+            adaptiveExperiments = nextExperiments,
+        )
+        return AdaptivePolicySnapshot(
+            adaptiveRecovery = nextRecovery,
+            autoFailoverEnabled = nextFailover,
+            adaptiveOtherGroups = nextOtherGroups,
+            adaptiveExperiments = nextExperiments,
+            hy2ViaXray = hy2ViaXray,
+            resetGeneration = current.adaptiveResetGeneration,
+            effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
+        )
+    }
+
+    fun toEffectiveSettings(current: AppSettings): AppSettings = current.copy(
+        adaptiveRecovery = adaptiveRecovery,
+        autoFailoverEnabled = autoFailoverEnabled,
+        adaptiveOtherGroups = adaptiveOtherGroups,
+        adaptiveExperiments = adaptiveExperiments,
+        hy2ViaXray = hy2ViaXray,
+    )
+
+    companion object {
+        fun capture(settings: AppSettings): AdaptivePolicySnapshot {
+            val effective = settings.copy(
+                adaptiveOtherGroups = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
+            )
+            return AdaptivePolicySnapshot(
+                adaptiveRecovery = effective.adaptiveRecovery,
+                autoFailoverEnabled = effective.autoFailoverEnabled,
+                adaptiveOtherGroups = effective.adaptiveOtherGroups,
+                adaptiveExperiments = effective.adaptiveExperiments,
+                hy2ViaXray = effective.hy2ViaXray,
+                resetGeneration = effective.adaptiveResetGeneration,
+                effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
+            )
+        }
+    }
+}
+
+internal data class PolicyNarrowOutcome(
+    val policy: AdaptivePolicySnapshot,
+    val narrowed: Boolean,
+    val disabledNow: Boolean,
+)
+
+internal data class WouldSwitchRecord(
+    val sessionEpoch: Long,
+    val ownerEpoch: Long,
+    val activeProfileId: String,
+    val candidate: PlannedCandidate,
+    val requestId: Long,
+    val decidedAtElapsedMs: Long,
+) {
+    override fun toString(): String =
+        "WouldSwitchRecord(session=$sessionEpoch, owner=$ownerEpoch, req=$requestId, candidate=$candidate)"
+}
+
+internal data class AdaptivePublishedStatus(
+    val active: Boolean,
+    val phase: AdaptivePhase,
+    val reason: AdaptiveReason,
+    val strategy: StrategyId,
+    val attemptCount: Int,
+    val nextRetryAtElapsedMs: Long,
+    val trafficHeld: Boolean,
+)
+
+/**
+ * Holds immutable adaptive state snapshots across internal reconnects while
+ * strictly isolating manual START / STOP boundaries and consumer ownership epochs (spec 5.1, 5.2).
+ */
+internal class AdaptiveSession {
+    private val lock = Any()
+
+    @Volatile
+    private var currentSessionEpoch: Long = 0L
+
+    @Volatile
+    private var currentOwnerEpoch: Long = 0L
+
+    @Volatile
+    private var startedAsAdaptive: Boolean = false
+
+    @Volatile
+    private var policySnapshot: AdaptivePolicySnapshot? = null
+
+    @Volatile
+    private var currentState: AdaptiveState = AdaptiveState()
+
+    @Volatile
+    private var recordedWouldSwitches: List<WouldSwitchRecord> = emptyList()
+
+    val sessionEpoch: Long
+        get() = currentSessionEpoch
+
+    val ownerEpoch: Long
+        get() = currentOwnerEpoch
+
+    /**
+     * True if the current VPN session was started in adaptive mode.
+     * Remains true even if the user later narrows `adaptiveRecovery` to false mid-session,
+     * preventing legacy failover from activating mid-incident (spec 5.2).
+     */
+    val isSessionAdaptive: Boolean
+        get() = startedAsAdaptive
+
+    val policy: AdaptivePolicySnapshot?
+        get() = policySnapshot
+
+    val state: AdaptiveState
+        get() = currentState
+
+    val wouldSwitches: List<WouldSwitchRecord>
+        get() = recordedWouldSwitches
+
+    fun startManualSession(
+        rootProfileId: String,
+        rootGroupId: String,
+        activeProfileId: String,
+        activeKey: CandidateKey,
+        settings: AppSettings,
+        linkUsable: Boolean,
+        linkValidated: Boolean,
+        linkEpoch: Long,
+        linkStableAtElapsedMs: Long,
+        screenOffOrPowerSave: Boolean = false,
+        controller: AdaptiveController = AdaptiveController(planWave = { _, _ ->
+            PlannedWave(emptyList(), 0, false, null, false)
+        }),
+        nowElapsedMs: Long = 0L,
+    ): AdaptiveState = synchronized(lock) {
+        currentSessionEpoch++
+        currentOwnerEpoch++
+        val captured = AdaptivePolicySnapshot.capture(settings)
+        startedAsAdaptive = captured.adaptiveRecovery
+        policySnapshot = captured
+        recordedWouldSwitches = emptyList()
+        val transition = controller.reduce(
+            state = AdaptiveState(),
+            event = AdaptiveEvent.StartSession(
+                sessionEpoch = currentSessionEpoch,
+                ownerEpoch = currentOwnerEpoch,
+                rootProfileId = rootProfileId,
+                rootGroupId = rootGroupId,
+                activeProfileId = activeProfileId,
+                activeKey = activeKey,
+                adaptiveAllowed = captured.adaptiveRecovery,
+                linkUsable = linkUsable,
+                linkValidated = linkValidated,
+                linkEpoch = linkEpoch,
+                linkStableAtElapsedMs = linkStableAtElapsedMs,
+                screenOffOrPowerSave = screenOffOrPowerSave,
+            ),
+            nowElapsedMs = nowElapsedMs,
+        )
+        currentState = transition.state
+        transition.state
+    }
+
+    /**
+     * Transfers consumer ownership (e.g., new `startConnectionMonitor` after internal start).
+     * Increments `ownerEpoch` so stale completions from any previous consumer are discarded.
+     */
+    fun transferOwnership(): Long = synchronized(lock) {
+        currentOwnerEpoch++
+        currentState = currentState.copy(ownerEpoch = currentOwnerEpoch)
+        currentOwnerEpoch
+    }
+
+    fun isOwnerCurrent(sessionEpoch: Long, ownerEpoch: Long): Boolean = synchronized(lock) {
+        this.currentSessionEpoch == sessionEpoch && this.currentOwnerEpoch == ownerEpoch
+    }
+
+    fun updateState(expectedSessionEpoch: Long, expectedOwnerEpoch: Long, next: AdaptiveState): Boolean =
+        synchronized(lock) {
+            if (currentSessionEpoch != expectedSessionEpoch || currentOwnerEpoch != expectedOwnerEpoch) {
+                return false
+            }
+            currentState = next
+            true
+        }
+
+    fun narrowPolicy(currentSettings: AppSettings): PolicyNarrowOutcome? = synchronized(lock) {
+        val prev = policySnapshot ?: return null
+        val next = prev.narrowWith(currentSettings)
+        val narrowed = next.adaptiveRecovery != prev.adaptiveRecovery ||
+            next.autoFailoverEnabled != prev.autoFailoverEnabled ||
+            next.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
+            next.adaptiveExperiments != prev.adaptiveExperiments ||
+            next.resetGeneration != prev.resetGeneration
+        val disabledNow = prev.adaptiveRecovery && !next.adaptiveRecovery
+        if (narrowed) {
+            policySnapshot = next
+        }
+        PolicyNarrowOutcome(policy = next, narrowed = narrowed, disabledNow = disabledNow)
+    }
+
+    fun recordWouldSwitch(record: WouldSwitchRecord): Boolean = synchronized(lock) {
+        if (currentSessionEpoch != record.sessionEpoch || currentOwnerEpoch != record.ownerEpoch) {
+            return false
+        }
+        recordedWouldSwitches = recordedWouldSwitches + record
+        true
+    }
+
+    fun terminate() = synchronized(lock) {
+        currentOwnerEpoch++
+        startedAsAdaptive = false
+        policySnapshot = null
+        currentState = AdaptiveState()
+    }
+}

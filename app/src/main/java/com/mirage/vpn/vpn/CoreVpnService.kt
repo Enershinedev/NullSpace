@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -38,6 +39,7 @@ import com.mirage.vpn.core.isXrayConfigFailure
 import com.mirage.vpn.core.withSocksPort
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.ProbeAdmission
 import com.mirage.vpn.core.ProbeAttemptEvent
 import com.mirage.vpn.core.ProbeDestination
 import com.mirage.vpn.core.ProbeStage
@@ -47,7 +49,24 @@ import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.core.stopChecked
+import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.vpn.adaptive.AdaptiveEnvironmentSnapshot
+import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
+import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
+import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
+import com.mirage.vpn.vpn.adaptive.AdaptiveSession
+import com.mirage.vpn.vpn.adaptive.CandidateProbePool
+import com.mirage.vpn.vpn.adaptive.MemoryPressure
+import com.mirage.vpn.vpn.adaptive.MessengerProbeSlotBackend
+import com.mirage.vpn.vpn.adaptive.ProbeDigest
+import com.mirage.vpn.vpn.adaptive.ProbeProtocol
+import com.mirage.vpn.vpn.adaptive.ProbeRunRequest
+import com.mirage.vpn.vpn.adaptive.RoundEvidence
+import com.mirage.vpn.vpn.adaptive.TrialExecutionResult
 import com.mirage.vpn.data.ConnectionHealth
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
@@ -147,6 +166,10 @@ class CoreVpnService : VpnService() {
     private val alerts by lazy { ConnectionAlerts(this) }
     private val outage = Outage()
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
+    private val adaptiveSession = AdaptiveSession()
+    @Volatile private var activeAdaptiveRuntime: AdaptiveRuntime? = null
+    @Volatile private var adaptiveLinkTracker: AdaptiveLinkTracker? = null
+    @Volatile private var adaptiveProbePool: CandidateProbePool? = null
     @Volatile private var stallSignal: HevTrafficSample? = null
     @Volatile private var trafficEvidence: HevActivityEvidence? = null
     @Volatile private var adaptiveMonitorOperation: Long? = null
@@ -156,6 +179,7 @@ class CoreVpnService : VpnService() {
         if (commands.isCurrent(id) && recovery.localSignal()) {
             VpnTiming.mark(id, TimingStage.LOCAL_FAULT, recovery.revision)
             activeProbe?.cancel()
+            activeAdaptiveRuntime?.invalidateAndWake()
             monitorWake.trySend(Unit)
         }
     }
@@ -247,7 +271,11 @@ class CoreVpnService : VpnService() {
             deviceIdle = idle
             if (!idle) {
                 dozeExits++
-                if (adaptiveMonitorOperation?.let(commands::isCurrent) == true) monitorWake.trySend(Unit)
+                if (adaptiveMonitorOperation?.let(commands::isCurrent) == true || adaptiveSession.isSessionAdaptive) {
+                    monitorWake.trySend(Unit)
+                }
+            } else if (adaptiveSession.isSessionAdaptive) {
+                activeAdaptiveRuntime?.invalidateAndWake()
             }
             val params = LinkedHashMap<String, Any?>(2)
             params["idle"] = idle
@@ -338,6 +366,12 @@ class CoreVpnService : VpnService() {
         runCatching { unregisterReceiver(dozeReceiver) }.onFailure { err ->
             NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", throwable = err)
         }
+        activeAdaptiveRuntime?.stopSession()
+        activeAdaptiveRuntime = null
+        adaptiveSession.terminate()
+        unregisterAdaptiveLinkTracker()
+        adaptiveProbePool?.close()
+        adaptiveProbePool = null
         commands.close()
         alerts.clear()
         serviceScope.cancel()
@@ -445,6 +479,10 @@ class CoreVpnService : VpnService() {
         commandId?.let { acceptedCommandId = it }
         cancelReloads()
         if (startId != null) {
+            activeAdaptiveRuntime?.stopSession()
+            activeAdaptiveRuntime = null
+            adaptiveSession.terminate()
+            unregisterAdaptiveLinkTracker()
             alerts.clear()
             outage.recovered()
             promoteToForeground("Подключение...")
@@ -709,6 +747,22 @@ class CoreVpnService : VpnService() {
         VpnTiming.mark(opId, TimingStage.HEV_RUNNING)
         val hevStartMs = SystemClock.elapsedRealtime() - tHev
         check(nativeCall { engine.isRunning() }) { "Ядро остановилось при запуске HEV" }
+        if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
+            !isInternalReconnect && !adaptiveSession.isSessionAdaptive
+        ) {
+            adaptiveSession.startManualSession(
+                rootProfileId = profile.id,
+                rootGroupId = profile.subscriptionId,
+                activeProfileId = profile.id,
+                activeKey = AdaptiveRuntime.buildActiveCandidateKey(profile, settings),
+                settings = settings,
+                linkUsable = false,
+                linkValidated = false,
+                linkEpoch = 0L,
+                linkStableAtElapsedMs = 0L,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+            )
+        }
         registerUnderlyingNetworkCallback()
 
         val totalMs = SystemClock.elapsedRealtime() - connectStartMs
@@ -719,16 +773,25 @@ class CoreVpnService : VpnService() {
             } else {
                 NullSpaceLogger.d(applicationContext, TAG, "Тайминги запуска", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
             }
+            val adaptiveActive = adaptiveSession.isSessionAdaptive
+            val adaptiveState = adaptiveSession.state
             publishState(
                 VpnStatusSnapshot(
                     state = VpnConnectionState.RUNNING,
                     profileId = profile.id,
                     profileName = profile.name,
                     engineName = displayEngineName,
-                    health = if (settings.runsRegularProbes(settings.autoFailoverEnabled) || outage.failure != null)
+                    health = if (settings.runsRegularProbes(settings.autoFailoverEnabled, adaptiveActive) || outage.failure != null)
                         ConnectionHealth.CHECKING else ConnectionHealth.UNVERIFIED,
                     networkNotice = plan.notice(),
                     failoverActive = settings.autoFailoverEnabled,
+                    adaptiveActive = adaptiveActive,
+                    adaptivePhase = adaptiveState.phase,
+                    adaptiveReason = adaptiveState.reason,
+                    strategy = adaptiveState.strategy,
+                    attemptCount = adaptiveState.attemptCount,
+                    nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
+                    trafficHeld = adaptiveState.trafficHeld,
                     mtu = effectiveMtu,
                     socksPort = socksPort,
                     connectedSinceMs = System.currentTimeMillis(),
@@ -740,7 +803,7 @@ class CoreVpnService : VpnService() {
             startTrafficStatsLoop(profile.name)
             startHealthLoop(sid)
             val qualityEngine = if (plan.nativeHy2) PingEngine.NATIVE_HY2 else PingEngine.XRAY
-            startConnectionMonitor(profile.id, settings, opId, qualityEngine, connectStartMs)
+            startConnectionMonitor(profile, settings, opId, qualityEngine, connectStartMs)
             NullSpaceLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
         }
         if (commands.isCurrent(opId)) NullSpaceLogger.logHealthSnapshot(applicationContext, "start", sid)
@@ -754,6 +817,10 @@ class CoreVpnService : VpnService() {
         commandId: Long? = null,
     ) = commands.submit(startId, expected, onAccepted = {
         commandId?.let { acceptedCommandId = it }
+        activeAdaptiveRuntime?.stopSession()
+        activeAdaptiveRuntime = null
+        adaptiveSession.terminate()
+        unregisterAdaptiveLinkTracker()
         cancelReloads()
         alerts.clear()
         outage.recovered()
@@ -1140,12 +1207,14 @@ class CoreVpnService : VpnService() {
     // One consumer owns diagnosis and repair. Only a cancellable probe (never a teardown)
     // is interrupted by a link callback. No delay or external request owns stateMutex.
     private fun startConnectionMonitor(
-        profileId: String,
+        profile: VpnProfile,
         initial: AppSettings,
         id: Long,
         qualityEngine: PingEngine,
         connectStartMs: Long,
     ) {
+        val profileId = profile.id
+        val adaptiveSessionActive = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && adaptiveSession.isSessionAdaptive
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             val monitor = ConnectionMonitor()
@@ -1162,9 +1231,27 @@ class CoreVpnService : VpnService() {
             var lastInterval = initial.checkIntervalSec
             var seenDozeExits = dozeExits
             val powerManager = getSystemService(PowerManager::class.java)
+            val activeKey = if (adaptiveSessionActive) {
+                AdaptiveRuntime.buildActiveCandidateKey(profile, initial)
+            } else {
+                null
+            }
+            val adaptiveRuntime = if (adaptiveSessionActive) {
+                val ownerEpoch = adaptiveSession.transferOwnership()
+                createAdaptiveRuntime(
+                    id = id,
+                    sessionEpoch = adaptiveSession.sessionEpoch,
+                    ownerEpoch = ownerEpoch,
+                    scope = this,
+                ).also { activeAdaptiveRuntime = it }
+            } else {
+                null
+            }
+            try {
             while (isActive && commands.isCurrent(id)) {
-                if (wait == Long.MAX_VALUE) monitorWake.receive()
-                else if (wait > 0) withTimeoutOrNull(wait) { monitorWake.receive() }
+                val effectiveWait = adaptiveRuntime?.nextWaitMs(SystemClock.elapsedRealtime(), wait) ?: wait
+                if (effectiveWait == Long.MAX_VALUE) monitorWake.receive()
+                else if (effectiveWait > 0) withTimeoutOrNull(effectiveWait) { monitorWake.receive() }
                 ensureActive()
                 val ticket = synchronized(networkLock) {
                     if (!commands.isCurrent(id)) return@launch
@@ -1180,8 +1267,29 @@ class CoreVpnService : VpnService() {
                 } ?: continue
                 if (!commands.isCurrent(id)) break
                 val settings = NullSpaceStorage.readSettings(applicationContext)
+                if (adaptiveRuntime != null) {
+                    val nowSync = SystemClock.elapsedRealtime()
+                    val tracker = adaptiveLinkTracker
+                    val linkSnapshot = tracker?.snapshot() ?: AdaptiveLinkSnapshot()
+                    val linkEligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
+                        ?: AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
+                    val powerSave = powerManager?.isPowerSaveMode == true || powerManager?.isInteractive == false
+                    val libStamp = NullSpaceStorage.readLibraryStamp(applicationContext)
+                    adaptiveRuntime.syncEnvironment(
+                        AdaptiveEnvironmentSnapshot(
+                            settings = settings,
+                            linkEligibility = linkEligibility,
+                            linkSnapshot = linkSnapshot,
+                            dozing = deviceIdle,
+                            screenOffOrPowerSave = powerSave,
+                            libraryStamp = libStamp,
+                        ),
+                        nowSync,
+                    )
+                    adaptiveRuntime.drainEvents(nowSync)
+                }
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
-                val regular = settings.runsRegularProbes(initial.autoFailoverEnabled)
+                val regular = settings.runsRegularProbes(initial.autoFailoverEnabled, adaptiveSessionActive)
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
                     if (!settings.monitorEnabled || !settings.notifyLoss) alerts.clear()
@@ -1194,7 +1302,10 @@ class CoreVpnService : VpnService() {
                 if (ticket.local) {
                     quality?.resetLatency()
                     lastVerifiedProbeStart = null
-                    if (repair(id, ticket, null, settings)) {
+                    adaptiveRuntime?.onLocalFault(cleanupConfirmed = true, nowMs = SystemClock.elapsedRealtime())
+                    val repaired = repair(id, ticket, null, settings)
+                    adaptiveRuntime?.onRepairFinished(repaired = repaired, nowMs = SystemClock.elapsedRealtime())
+                    if (repaired) {
                         socksSuccessRecorded = false
                         monitor.reset()
                         verify = true
@@ -1211,6 +1322,10 @@ class CoreVpnService : VpnService() {
                         }
                     }
                     wait = Long.MAX_VALUE
+                    continue
+                }
+                if (adaptiveRuntime != null && adaptiveRuntime.isSearchInFlight()) {
+                    wait = adaptiveRuntime.nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
                     continue
                 }
                 val passiveWarning = synchronized(networkLock) {
@@ -1269,6 +1384,7 @@ class CoreVpnService : VpnService() {
                         }
                     } else null,
                 )
+                var roundEvidence: RoundEvidence? = null
                 val task = async(start = CoroutineStart.LAZY) {
                     VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision, roundId = roundId)
                     try {
@@ -1277,7 +1393,7 @@ class CoreVpnService : VpnService() {
                             onAttempt = evidenceCollector::onAttemptEvent,
                             onOutcome = evidenceCollector::recordOutcome,
                         )
-                        evidenceCollector.finish(roundResult)
+                        roundEvidence = evidenceCollector.finish(roundResult)
                         roundResult.probe
                     } catch (e: CancellationException) {
                         evidenceCollector.finishCancelled(SystemClock.elapsedRealtime())
@@ -1405,7 +1521,7 @@ class CoreVpnService : VpnService() {
                                 verify = false
                                 if (!outage.canTryAlternative()) attempted = true
                                 if (regular) confirmLoss(result, settings)
-                                if (initial.autoFailoverEnabled && !attempted) {
+                                if (!adaptiveSessionActive && initial.autoFailoverEnabled && !attempted) {
                                     failover = FailoverDecision(recovery, ticket, profileId, outage.tried)
                                 }
                             }
@@ -1448,15 +1564,166 @@ class CoreVpnService : VpnService() {
                 if (fault != null) {
                     stall = false
                     verify = true
-                    if (repair(id, ticket, fault, settings)) {
+                    if (fault == Fault.SOCKS) {
+                        adaptiveRuntime?.onLocalFault(cleanupConfirmed = true, nowMs = SystemClock.elapsedRealtime())
+                    }
+                    val repaired = repair(id, ticket, fault, settings)
+                    adaptiveRuntime?.onRepairFinished(repaired = repaired, nowMs = SystemClock.elapsedRealtime())
+                    if (repaired) {
                         quality?.resetLatency()
                         socksSuccessRecorded = false
                         monitor.reset()
                         wait = POST_RELOAD_VERIFY_DELAY_MS
                     } else wait = 3_000
+                } else if (adaptiveRuntime != null && roundEvidence != null && activeKey != null) {
+                    val nowRound = SystemClock.elapsedRealtime()
+                    adaptiveRuntime.onMainRoundCompleted(roundEvidence, activeKey, nowRound)
+                    adaptiveRuntime.drainEvents(nowRound)
+                    wait = adaptiveRuntime.nextWaitMs(nowRound, wait)
+                }
+            }
+            } finally {
+                adaptiveRuntime?.closeOwner()
+                if (activeAdaptiveRuntime === adaptiveRuntime) {
+                    activeAdaptiveRuntime = null
                 }
             }
         }
+    }
+
+    private fun createAdaptiveRuntime(
+        id: Long,
+        sessionEpoch: Long,
+        ownerEpoch: Long,
+        scope: CoroutineScope,
+    ): AdaptiveRuntime = AdaptiveRuntime(
+        session = adaptiveSession,
+        sessionEpoch = sessionEpoch,
+        ownerEpoch = ownerEpoch,
+        scope = scope,
+        onWake = { monitorWake.trySend(Unit) },
+        readLibrary = { NullSpaceStorage.readLibraryWithStamp(applicationContext) },
+        runControlProbe = { requestId ->
+            val startedMs = SystemClock.elapsedRealtime()
+            val collector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
+                roundId = requestId,
+                operationId = id,
+                revision = recovery.revision,
+                startedElapsedMs = startedMs,
+            )
+            try {
+                val res = probeTunnel(
+                    id = id,
+                    onAttempt = collector::onAttemptEvent,
+                    onOutcome = collector::recordOutcome,
+                )
+                collector.finish(res)
+            } catch (e: CancellationException) {
+                collector.finishCancelled(SystemClock.elapsedRealtime())
+                throw e
+            }
+        },
+        runTrial = { candidate, trialProfile, trialSettings, requestId ->
+            val tracker = adaptiveLinkTracker
+            val ticket = synchronized(networkLock) { recovery.take() }
+            val eligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
+            if (eligibility !is AdaptiveLinkEligibility.Eligible) {
+                TrialExecutionResult(AdaptiveOutcome.STALE, SystemClock.elapsedRealtime())
+            } else {
+                val nonce = ProbeDigest.generateNonce()
+                val nowMs = SystemClock.elapsedRealtime()
+                val request = ProbeRunRequest(
+                    requestId = requestId,
+                    profileId = trialProfile.id,
+                    strategyId = candidate.key.strategyId,
+                    expectedConfigDigest = ProbeDigest.profileConfigDigest(nonce, trialProfile),
+                    settingsDigest = ProbeDigest.settingsDigest(nonce, trialSettings),
+                    nonce = nonce,
+                    networkHandle = eligibility.networkHandle,
+                    expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
+                )
+                val done = ensureAdaptiveProbePool().runSingleXrayProbe(request)
+                TrialExecutionResult(done.outcome, done.finishedElapsedMs)
+            }
+        },
+        onPublish = { status ->
+            commands.commit(id) {
+                if (currentState != VpnConnectionState.RUNNING) return@commit
+                val next = currentSnapshot.copy(
+                    adaptiveActive = status.active,
+                    adaptivePhase = status.phase,
+                    adaptiveReason = status.reason,
+                    strategy = status.strategy,
+                    attemptCount = status.attemptCount,
+                    nextRetryAtElapsedMs = status.nextRetryAtElapsedMs,
+                    trafficHeld = status.trafficHeld,
+                )
+                if (next != currentSnapshot) publishState(next)
+            }
+        },
+        onWouldSwitch = { record ->
+            NullSpaceLogger.i(
+                applicationContext,
+                TAG,
+                "Adaptive dry-run WouldSwitch",
+                mapOf("op" to id, "req" to record.requestId, "strategy" to record.candidate.key.strategyId.name),
+            )
+        },
+        onTimingEvent = { event, reqId ->
+            val stage = when (event) {
+                "SEARCH_STARTED" -> TimingStage.ADAPTIVE_SEARCH_STARTED
+                "TRIAL_STARTED" -> TimingStage.ADAPTIVE_TRIAL_STARTED
+                "TRIAL_FINISHED" -> TimingStage.ADAPTIVE_TRIAL_FINISHED
+                "WOULD_SWITCH" -> TimingStage.ADAPTIVE_WOULD_SWITCH
+                "CANCELLED" -> TimingStage.ADAPTIVE_CANCELLED
+                else -> null
+            }
+            if (stage != null) VpnTiming.mark(id, stage, recovery.revision, roundId = reqId)
+        },
+        memoryPressure = ::queryMemoryPressure,
+        nowElapsedMs = SystemClock::elapsedRealtime,
+        dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSearchEnabled || !AdaptiveRuntimeFeatures.enabled,
+    )
+
+    private fun ensureAdaptiveProbePool(): CandidateProbePool {
+        adaptiveProbePool?.let { return it }
+        val pool = CandidateProbePool(
+            admission = ProbeAdmission(noBackupFilesDir),
+            xrayBackend = MessengerProbeSlotBackend(applicationContext),
+        )
+        adaptiveProbePool = pool
+        return pool
+    }
+
+    private fun queryMemoryPressure(): MemoryPressure {
+        val am = getSystemService(ActivityManager::class.java) ?: return MemoryPressure.NORMAL
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return when {
+            info.lowMemory -> MemoryPressure.CRITICAL
+            am.isLowRamDevice -> MemoryPressure.CONSTRAINED
+            else -> MemoryPressure.NORMAL
+        }
+    }
+
+    private fun registerAdaptiveLinkTracker() {
+        if (!AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled || !adaptiveSession.isSessionAdaptive) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val existing = adaptiveLinkTracker
+        if (existing != null && existing.registeredCount > 0) return
+        val tracker = existing ?: AdaptiveLinkTracker(
+            connectivityManager = cm,
+            looper = mainLooper,
+            onLinkChanged = { _ ->
+                activeAdaptiveRuntime?.invalidateAndWake()
+                monitorWake.trySend(Unit)
+            },
+        ).also { adaptiveLinkTracker = it }
+        tracker.register()
+    }
+
+    private fun unregisterAdaptiveLinkTracker() {
+        adaptiveLinkTracker?.unregister()
     }
 
     // Called with a current network ticket under the command generation lock.
@@ -1578,6 +1845,9 @@ class CoreVpnService : VpnService() {
             cm.registerBestMatchingNetworkCallback(request, cb, android.os.Handler(mainLooper))
         } else {
             cm.registerNetworkCallback(request, cb, android.os.Handler(mainLooper))
+        }
+        if (adaptiveSession.isSessionAdaptive) {
+            registerAdaptiveLinkTracker()
         }
     }
 
@@ -1718,6 +1988,7 @@ class CoreVpnService : VpnService() {
     }
 
     private fun unregisterUnderlyingNetworkCallback() {
+        unregisterAdaptiveLinkTracker()
         val cb = synchronized(networkLock) {
             val old = networkCallback ?: return
             networkCallback = null

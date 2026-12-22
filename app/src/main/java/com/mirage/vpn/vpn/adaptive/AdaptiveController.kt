@@ -143,6 +143,7 @@ internal sealed class AdaptiveEffect {
     data class LaunchTrial(val candidate: PlannedCandidate, val requestId: Long, val delayMs: Long) : AdaptiveEffect()
     data class CancelTrial(val requestId: Long, val reason: String) : AdaptiveEffect()
     data class Admit(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
+    data class WouldSwitch(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
     data class Hold(val reason: AdaptiveReason) : AdaptiveEffect()
     data class WakeAt(val atElapsedMs: Long) : AdaptiveEffect()
     data class Publish(
@@ -167,6 +168,7 @@ internal data class AdaptiveTransition(
 internal class AdaptiveController(
     private val planWave: (AdaptiveState, Long) -> PlannedWave,
     private val jitter: () -> Double = { 0.0 },
+    private val dryRunSwitch: Boolean = false,
 ) {
     fun reduce(
         state: AdaptiveState,
@@ -857,6 +859,37 @@ internal class AdaptiveController(
             return AdaptiveTransition(
                 next,
                 prefixEffects + listOf(AdaptiveEffect.WakeAt(switchDue), publishEffect(next)),
+            )
+        }
+
+        if (dryRunSwitch) {
+            val nextLedger = state.ledger.recordEmptyWave(
+                nowElapsedMs = nowElapsedMs,
+                screenOffOrPowerSave = state.screenOffOrPowerSave,
+                jitterFraction = jitter(),
+            )
+            val eligibleAt = maxOf(
+                nextLedger.nextWaveAtElapsedMs,
+                nextLedger.nextProbeAllowedAt(nowElapsedMs, state.screenOffOrPowerSave),
+                nextLedger.nextSwitchAllowedAt(nowElapsedMs),
+            )
+            val next = state.copy(
+                phase = AdaptivePhase.BACKOFF,
+                reason = AdaptiveReason.PATH_FAILURE,
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                nextRetryAtElapsedMs = eligibleAt,
+                ledger = nextLedger,
+            )
+            return AdaptiveTransition(
+                next,
+                prefixEffects + listOf(
+                    AdaptiveEffect.WouldSwitch(winner.candidate, winner.requestId),
+                    AdaptiveEffect.WakeAt(eligibleAt),
+                    publishEffect(next),
+                ),
             )
         }
 

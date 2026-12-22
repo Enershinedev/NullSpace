@@ -7,7 +7,10 @@ import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStatusSnapshot
 
-internal fun AppSettings.runsRegularProbes(failoverActive: Boolean) = monitorEnabled || failoverActive
+internal fun AppSettings.runsRegularProbes(
+    failoverActive: Boolean,
+    adaptiveActive: Boolean = false,
+) = monitorEnabled || failoverActive || adaptiveActive
 
 // Keep the incident for the next successful HTTPS round, even when its warning is retired.
 internal fun VpnStatusSnapshot.healthWithoutRegularProbes(

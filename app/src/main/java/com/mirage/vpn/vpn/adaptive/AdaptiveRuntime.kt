@@ -1,0 +1,574 @@
+package com.mirage.vpn.vpn.adaptive
+
+import com.mirage.vpn.core.adaptive.ProfileCapabilities
+import com.mirage.vpn.data.AdaptiveHmac
+import com.mirage.vpn.data.AdaptiveLibrarySnapshot
+import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.CandidateKey
+import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.PingNetworkType
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.vpn.FailoverPingContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class MemoryPressure {
+    NORMAL,
+    CONSTRAINED,
+    CRITICAL,
+}
+
+internal data class AdaptiveEnvironmentSnapshot(
+    val settings: AppSettings,
+    val linkEligibility: AdaptiveLinkEligibility,
+    val linkSnapshot: AdaptiveLinkSnapshot,
+    val dozing: Boolean,
+    val screenOffOrPowerSave: Boolean,
+    val libraryStamp: String?,
+)
+
+internal data class TrialExecutionResult(
+    val outcome: AdaptiveOutcome,
+    val finishedElapsedMs: Long,
+)
+
+/**
+ * Effect executor and serialized event consumer for [AdaptiveController] inside `:vpn` (spec 5.1).
+ *
+ * - Owns a fixed-capacity (8) completion queue separated from conflated `monitorWake`.
+ * - Enforces single-slot execution (08a), memory pressure gating, `ownerEpoch` isolation,
+ *   and dry-run `WouldSwitch` reporting without touching TUN, HEV, or the active core.
+ */
+internal class AdaptiveRuntime(
+    private val session: AdaptiveSession,
+    private val sessionEpoch: Long,
+    private val ownerEpoch: Long,
+    private val scope: CoroutineScope,
+    private val onWake: () -> Unit,
+    private val readLibrary: () -> AdaptiveLibrarySnapshot,
+    private val runControlProbe: suspend (requestId: Long) -> RoundEvidence,
+    private val runTrial: suspend (candidate: PlannedCandidate, profile: VpnProfile, settings: AppSettings, requestId: Long) -> TrialExecutionResult,
+    private val onPublish: (AdaptivePublishedStatus) -> Unit,
+    private val onWouldSwitch: (WouldSwitchRecord) -> Unit = {},
+    private val onTimingEvent: (event: String, requestId: Long) -> Unit = { _, _ -> },
+    private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
+    private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
+    private val nowElapsedMs: () -> Long,
+    private val nowEpochSec: () -> Long = { System.currentTimeMillis() / 1000L },
+    private val jitter: () -> Double = { 0.0 },
+    private val dryRunSwitch: Boolean = true,
+) {
+    private data class QueuedAdaptiveEvent(
+        val ownerEpoch: Long,
+        val event: AdaptiveEvent,
+    )
+
+    private val eventQueue = Channel<QueuedAdaptiveEvent>(capacity = EVENT_QUEUE_CAPACITY)
+    private val trialJobs = ConcurrentHashMap<Long, Job>()
+    private val closed = AtomicBoolean(false)
+
+    @Volatile
+    private var controlProbeJob: Job? = null
+
+    @Volatile
+    private var nextWakeAtElapsedMs: Long = Long.MAX_VALUE
+
+    @Volatile
+    private var lastPingNetworkType: PingNetworkType? = null
+
+    @Volatile
+    private var lastLibraryStamp: String? = null
+
+    @Volatile
+    private var lastEnvLinkUsable: Boolean? = null
+
+    @Volatile
+    private var lastEnvLinkValidated: Boolean? = null
+
+    @Volatile
+    private var lastEnvLinkReason: AdaptiveReason? = null
+
+    @Volatile
+    private var lastEnvLinkEpoch: Long? = null
+
+    @Volatile
+    private var lastEnvDozing: Boolean? = null
+
+    @Volatile
+    private var lastEnvPowerSave: Boolean? = null
+
+    private val controller = AdaptiveController(
+        planWave = ::planNextWave,
+        jitter = jitter,
+        dryRunSwitch = dryRunSwitch,
+    )
+
+    val currentState: AdaptiveState
+        get() = session.state
+
+    fun isSearchInFlight(): Boolean {
+        val st = session.state
+        return st.phase == AdaptivePhase.SEARCH &&
+            (st.inFlight.isNotEmpty() || st.controlProbeRequestId != null)
+    }
+
+    /**
+     * Called from network / Doze / local-fault callbacks (spec 5.1).
+     * Never mutates controller state in the callback; only cancels active probe I/O and wakes the consumer.
+     */
+    fun invalidateAndWake() {
+        cancelAllActiveJobs()
+        onWake()
+    }
+
+    /**
+     * Synchronizes environment changes (policy narrowing, Doze, power state, excluded-UID link,
+     * library stamp) inside the single monitor consumer loop.
+     */
+    fun syncEnvironment(env: AdaptiveEnvironmentSnapshot, nowMs: Long = nowElapsedMs()) {
+        if (!isOwnerActive()) return
+
+        // 1. Policy narrowing (spec 5.2).
+        val narrowed = session.narrowPolicy(env.settings)
+        if (narrowed != null && narrowed.disabledNow) {
+            dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
+            return
+        }
+        if (narrowed != null && narrowed.narrowed) {
+            // Narrowed scope (e.g. autoFailover or otherGroups turned off): cancel in-flight trials.
+            cancelAllActiveJobs()
+            dispatch(AdaptiveEvent.LibraryChanged(emptySet()), nowMs)
+        }
+
+        // 2. Power save / screen off.
+        if (lastEnvPowerSave != env.screenOffOrPowerSave) {
+            lastEnvPowerSave = env.screenOffOrPowerSave
+            dispatch(AdaptiveEvent.PowerStateChanged(env.screenOffOrPowerSave), nowMs)
+        }
+
+        // 3. Doze transition.
+        if (lastEnvDozing != env.dozing) {
+            lastEnvDozing = env.dozing
+            dispatch(AdaptiveEvent.DozeChanged(env.dozing), nowMs)
+        }
+
+        // 4. Link eligibility and epoch.
+        val usable = env.linkEligibility is AdaptiveLinkEligibility.Eligible
+        val validated = (env.linkEligibility as? AdaptiveLinkEligibility.Eligible)?.validated ?: false
+        val reason = when (val e = env.linkEligibility) {
+            is AdaptiveLinkEligibility.Eligible -> e.reason
+            is AdaptiveLinkEligibility.Ineligible -> e.reason
+        }
+        lastPingNetworkType = (env.linkEligibility as? AdaptiveLinkEligibility.Eligible)?.pingNetworkType
+        val linkEpoch = env.linkSnapshot.linkEpoch
+
+        val linkChanged = lastEnvLinkUsable != usable ||
+            lastEnvLinkValidated != validated ||
+            lastEnvLinkReason != reason ||
+            lastEnvLinkEpoch != linkEpoch
+
+        if (linkChanged) {
+            lastEnvLinkUsable = usable
+            lastEnvLinkValidated = validated
+            lastEnvLinkReason = reason
+            lastEnvLinkEpoch = linkEpoch
+            dispatch(
+                AdaptiveEvent.LinkChanged(
+                    usable = usable,
+                    validated = validated,
+                    reason = reason,
+                    linkEpoch = linkEpoch,
+                    stableAtElapsedMs = env.linkSnapshot.stableAtElapsedMs,
+                ),
+                nowMs,
+            )
+        }
+
+        // 5. Library mutation stamp.
+        val prevStamp = lastLibraryStamp
+        if (env.libraryStamp != prevStamp) {
+            lastLibraryStamp = env.libraryStamp
+            if (prevStamp != null) {
+                dispatch(AdaptiveEvent.LibraryChanged(emptySet()), nowMs)
+            }
+        }
+    }
+
+    /**
+     * Drains all queued completion events from the fixed-capacity channel before computing wait time,
+     * discarding any stale `ownerEpoch` items (spec 5.1).
+     */
+    fun drainEvents(nowMs: Long = nowElapsedMs()) {
+        if (!isOwnerActive()) return
+        while (true) {
+            val item = eventQueue.tryReceive().getOrNull() ?: break
+            if (item.ownerEpoch != ownerEpoch) continue
+            dispatch(item.event, nowMs)
+        }
+        val wakeAt = nextWakeAtElapsedMs
+        if (wakeAt != Long.MAX_VALUE && nowMs >= wakeAt) {
+            nextWakeAtElapsedMs = Long.MAX_VALUE
+            dispatch(AdaptiveEvent.TimerWake, nowMs)
+        }
+    }
+
+    fun onMainRoundCompleted(
+        evidence: RoundEvidence,
+        activeKey: CandidateKey,
+        nowMs: Long = nowElapsedMs(),
+    ) {
+        if (!isOwnerActive()) return
+        dispatch(AdaptiveEvent.MainRoundCompleted(evidence, activeKey), nowMs)
+    }
+
+    fun onLocalFault(cleanupConfirmed: Boolean = true, nowMs: Long = nowElapsedMs()) {
+        if (!isOwnerActive()) return
+        dispatch(AdaptiveEvent.LocalFault(cleanupConfirmed), nowMs)
+    }
+
+    fun onRepairFinished(
+        repaired: Boolean,
+        heldWithCleanStop: Boolean = false,
+        blockedLocal: Boolean = false,
+        nowMs: Long = nowElapsedMs(),
+    ) {
+        if (!isOwnerActive()) return
+        dispatch(
+            AdaptiveEvent.RepairFinished(
+                repaired = repaired,
+                heldWithCleanStop = heldWithCleanStop,
+                blockedLocal = blockedLocal,
+            ),
+            nowMs,
+        )
+    }
+
+    /**
+     * Computes the next consumer wait deadline as the minimum of regular monitor wait
+     * and pending adaptive wake deadline. Repeated wakes never reset `nextWakeAtElapsedMs` (spec 5.1).
+     */
+    fun nextWaitMs(nowMs: Long, regularWaitMs: Long): Long {
+        if (!isOwnerActive() || session.state.phase == AdaptivePhase.OFF) {
+            return regularWaitMs
+        }
+        var result = regularWaitMs
+        val wakeAt = nextWakeAtElapsedMs
+        if (wakeAt != Long.MAX_VALUE) {
+            val delta = (wakeAt - nowMs).coerceAtLeast(0L)
+            result = minOf(result, delta)
+        }
+        if (isSearchInFlight()) {
+            // While a wave is running, wait for events in eventQueue/monitorWake with bounded fallback.
+            result = minOf(result, ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS + ProbeProtocol.CLEANUP_TIMEOUT_MS)
+        }
+        return result
+    }
+
+    fun stopSession(nowMs: Long = nowElapsedMs()) {
+        if (closed.compareAndSet(false, true)) {
+            cancelAllActiveJobs()
+            val prev = session.state
+            if (prev.phase != AdaptivePhase.OFF) {
+                val transition = controller.reduce(prev, AdaptiveEvent.StopOrManualStart, nowMs)
+                session.updateState(sessionEpoch, ownerEpoch, transition.state)
+            }
+            nextWakeAtElapsedMs = Long.MAX_VALUE
+            eventQueue.close()
+        }
+    }
+
+    fun closeOwner() {
+        if (closed.compareAndSet(false, true)) {
+            cancelAllActiveJobs()
+            nextWakeAtElapsedMs = Long.MAX_VALUE
+            eventQueue.close()
+        }
+    }
+
+    private fun isOwnerActive(): Boolean =
+        !closed.get() && session.isOwnerCurrent(sessionEpoch, ownerEpoch)
+
+    private fun dispatch(event: AdaptiveEvent, nowMs: Long) {
+        if (!isOwnerActive()) return
+        val prev = session.state
+        val transition = controller.reduce(prev, event, nowMs)
+        if (!session.updateState(sessionEpoch, ownerEpoch, transition.state)) return
+
+        if (transition.state.phase == AdaptivePhase.OFF || transition.state.phase == AdaptivePhase.WAIT_LINK) {
+            nextWakeAtElapsedMs = Long.MAX_VALUE
+        }
+        if (prev.phase != AdaptivePhase.SEARCH && transition.state.phase == AdaptivePhase.SEARCH) {
+            onTimingEvent("SEARCH_STARTED", transition.state.waveIndex.toLong())
+        }
+
+        executeEffects(transition.effects, transition.state, nowMs)
+    }
+
+    private fun executeEffects(
+        effects: List<AdaptiveEffect>,
+        state: AdaptiveState,
+        nowMs: Long,
+    ) {
+        for (effect in effects) {
+            if (!isOwnerActive()) return
+            when (effect) {
+                is AdaptiveEffect.ProbeCurrent -> launchControlProbe(effect.requestId)
+                is AdaptiveEffect.LaunchTrial -> launchCandidateTrial(effect.candidate, effect.requestId, effect.delayMs)
+                is AdaptiveEffect.CancelTrial -> cancelTrialJob(effect.requestId)
+                is AdaptiveEffect.WouldSwitch -> {
+                    val record = WouldSwitchRecord(
+                        sessionEpoch = sessionEpoch,
+                        ownerEpoch = ownerEpoch,
+                        activeProfileId = state.activeProfileId,
+                        candidate = effect.candidate,
+                        requestId = effect.requestId,
+                        decidedAtElapsedMs = nowMs,
+                    )
+                    if (session.recordWouldSwitch(record)) {
+                        onTimingEvent("WOULD_SWITCH", effect.requestId)
+                        onWouldSwitch(record)
+                    }
+                }
+                is AdaptiveEffect.Admit -> {
+                    // Card 08a never performs an automatic switch; real switch adoption is added in 08b.
+                    val record = WouldSwitchRecord(
+                        sessionEpoch = sessionEpoch,
+                        ownerEpoch = ownerEpoch,
+                        activeProfileId = state.activeProfileId,
+                        candidate = effect.candidate,
+                        requestId = effect.requestId,
+                        decidedAtElapsedMs = nowMs,
+                    )
+                    if (session.recordWouldSwitch(record)) {
+                        onTimingEvent("WOULD_SWITCH", effect.requestId)
+                        onWouldSwitch(record)
+                    }
+                }
+                is AdaptiveEffect.Hold -> Unit
+                is AdaptiveEffect.WakeAt -> {
+                    val current = nextWakeAtElapsedMs
+                    nextWakeAtElapsedMs = if (current == Long.MAX_VALUE) {
+                        effect.atElapsedMs
+                    } else {
+                        minOf(current, effect.atElapsedMs)
+                    }
+                }
+                is AdaptiveEffect.Publish -> {
+                    if (isOwnerActive()) {
+                        onPublish(
+                            AdaptivePublishedStatus(
+                                active = session.isSessionAdaptive && effect.phase != AdaptivePhase.OFF,
+                                phase = effect.phase,
+                                reason = effect.reason,
+                                strategy = effect.strategy,
+                                attemptCount = effect.attemptCount,
+                                nextRetryAtElapsedMs = effect.nextRetryAtElapsedMs,
+                                trafficHeld = effect.trafficHeld,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchControlProbe(requestId: Long) {
+        controlProbeJob?.cancel()
+        val capturedOwner = ownerEpoch
+        val job = scope.launch {
+            val evidence = try {
+                runControlProbe(requestId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                val now = nowElapsedMs()
+                RoundEvidence(
+                    roundId = requestId,
+                    operationId = sessionEpoch,
+                    revision = 0L,
+                    primary = null,
+                    secondary = null,
+                    startedElapsedMs = now,
+                    finishedElapsedMs = now,
+                    probe = null,
+                    cancelled = true,
+                )
+            }
+            enqueueTerminal(capturedOwner, AdaptiveEvent.ControlProbeCompleted(requestId, evidence))
+        }
+        controlProbeJob = job
+        job.invokeOnCompletion {
+            if (controlProbeJob === job) {
+                controlProbeJob = null
+            }
+        }
+    }
+
+    private fun launchCandidateTrial(
+        candidate: PlannedCandidate,
+        requestId: Long,
+        delayMs: Long,
+    ) {
+        val capturedOwner = ownerEpoch
+        val job = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            onTimingEvent("TRIAL_STARTED", requestId)
+            val lib = readLibrary()
+            val policy = session.policy
+            val effectiveSettings = policy?.toEffectiveSettings(lib.settings) ?: lib.settings
+            val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
+            val result = if (profile == null) {
+                TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+            } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
+                TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs())
+            } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
+                TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs())
+            } else {
+                try {
+                    val raw = runTrial(candidate, profile, effectiveSettings, requestId)
+                    if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
+                        raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                    } else {
+                        raw
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs())
+                }
+            }
+            onTimingEvent("TRIAL_FINISHED", requestId)
+            enqueueTerminal(
+                capturedOwner,
+                AdaptiveEvent.TrialCompleted(
+                    requestId = requestId,
+                    outcome = result.outcome,
+                    finishedElapsedMs = result.finishedElapsedMs,
+                ),
+            )
+        }
+        trialJobs[requestId] = job
+        job.invokeOnCompletion {
+            trialJobs.remove(requestId, job)
+            if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
+                scope.launch {
+                    enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned)
+                }
+            }
+        }
+    }
+
+    private fun cancelTrialJob(requestId: Long) {
+        val job = trialJobs.remove(requestId)
+        if (job != null) {
+            onTimingEvent("CANCELLED", requestId)
+            job.cancel()
+        }
+        if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
+            val capturedOwner = ownerEpoch
+            scope.launch {
+                enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned)
+            }
+        }
+    }
+
+    private fun cancelAllActiveJobs() {
+        controlProbeJob?.cancel()
+        controlProbeJob = null
+        val keys = trialJobs.keys.toList()
+        for (reqId in keys) {
+            trialJobs.remove(reqId)?.cancel()
+        }
+    }
+
+    private suspend fun enqueueTerminal(capturedOwner: Long, event: AdaptiveEvent) {
+        if (closed.get() || !session.isOwnerCurrent(sessionEpoch, capturedOwner)) return
+        try {
+            eventQueue.send(QueuedAdaptiveEvent(capturedOwner, event))
+            onWake()
+        } catch (_: Exception) {
+            // Queue closed during stop/owner change.
+        }
+    }
+
+    private fun planNextWave(state: AdaptiveState, nowMs: Long): PlannedWave {
+        val pressure = memoryPressure()
+        if (pressure == MemoryPressure.CRITICAL) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = nowMs + CRITICAL_MEMORY_RETRY_MS,
+                anyEligibleInScope = true,
+            )
+        }
+        val lib = readLibrary()
+        lastLibraryStamp = lib.stamp
+        val policy = session.policy ?: return PlannedWave(
+            candidates = emptyList(),
+            nextGroupIndex = state.ledger.nextGroupIndex,
+            passExhausted = false,
+            earliestUnblockAtMs = null,
+            anyEligibleInScope = false,
+        )
+        val effectiveSettings = policy.toEffectiveSettings(lib.settings)
+        val maxSlots = when {
+            pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave -> 1
+            else -> AdaptiveRuntimeFeatures.MAX_PROBE_SLOTS
+        }
+        val allowNative = nativeHy2Allowed()
+        return CandidatePlanner.nextWave(
+            input = PlannerInput(
+                profiles = lib.profiles,
+                groups = lib.subscriptions,
+                settings = effectiveSettings,
+                rootProfileId = state.rootProfileId,
+                rootGroupId = state.rootGroupId,
+                activeProfileId = state.activeProfileId,
+                pingContext = FailoverPingContext(lastPingNetworkType, effectiveSettings.hy2ViaXray),
+                nowEpochSec = nowEpochSec(),
+                nowElapsedMs = nowMs,
+                maxWaveSize = maxSlots,
+                isHeld = state.held,
+                waveIndex = state.waveIndex,
+                inFlight = state.inFlight.values.map { it.candidate },
+                allowCandidate = { profile, _ ->
+                    if (!allowNative && CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, effectiveSettings)) {
+                        false
+                    } else {
+                        true
+                    }
+                },
+            ),
+            ledger = state.ledger,
+        )
+    }
+
+    companion object {
+        const val EVENT_QUEUE_CAPACITY = 8
+        const val CRITICAL_MEMORY_RETRY_MS = 60_000L
+
+        fun buildActiveCandidateKey(profile: VpnProfile, settings: AppSettings): CandidateKey {
+            val inspection = ProfileCapabilities.inspect(profile, settings, group = null, nowEpochSec = 0L)
+            val engine = inspection.preferredEngine ?: if (CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, settings)) {
+                EngineKind.NATIVE_HY2
+            } else {
+                EngineKind.XRAY
+            }
+            return CandidateKey(
+                fingerprint = AdaptiveHmac.profileFingerprint(profile),
+                strategyId = com.mirage.vpn.data.StrategyId.BASE,
+                engineKind = engine,
+            )
+        }
+    }
+}
