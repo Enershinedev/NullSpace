@@ -122,6 +122,12 @@ internal class AdaptiveSession {
     @Volatile
     private var recordedWouldSwitches: List<WouldSwitchRecord> = emptyList()
 
+    @Volatile
+    private var currentExpectedSelectedId: String? = null
+
+    @Volatile
+    private var currentExpectedSourceFp: String = ""
+
     val sessionEpoch: Long
         get() = currentSessionEpoch
 
@@ -145,6 +151,12 @@ internal class AdaptiveSession {
     val wouldSwitches: List<WouldSwitchRecord>
         get() = recordedWouldSwitches
 
+    val expectedSelectedProfileId: String?
+        get() = currentExpectedSelectedId
+
+    val expectedSourceFingerprint: String
+        get() = currentExpectedSourceFp
+
     fun startManualSession(
         rootProfileId: String,
         rootGroupId: String,
@@ -160,6 +172,8 @@ internal class AdaptiveSession {
             PlannedWave(emptyList(), 0, false, null, false)
         }),
         nowElapsedMs: Long = 0L,
+        initialSelectedProfileId: String? = settings.selectedProfileId ?: rootProfileId,
+        initialSourceFingerprint: String = activeKey.fingerprint,
     ): AdaptiveState = synchronized(lock) {
         currentSessionEpoch++
         currentOwnerEpoch++
@@ -167,6 +181,8 @@ internal class AdaptiveSession {
         startedAsAdaptive = captured.adaptiveRecovery
         policySnapshot = captured
         recordedWouldSwitches = emptyList()
+        currentExpectedSelectedId = initialSelectedProfileId
+        currentExpectedSourceFp = initialSourceFingerprint
         val transition = controller.reduce(
             state = AdaptiveState(),
             event = AdaptiveEvent.StartSession(
@@ -455,10 +471,35 @@ internal class AdaptiveSession {
         next
     }
 
+    /**
+     * Updates the expected disk selection and source fingerprint ONLY after a confirmed
+     * own promotion (`AdaptiveProfilePromoter.promoteIfUnchanged` returned `true`),
+     * so a subsequent permitted transition B -> C is not rejected as a user selection change.
+     */
+    fun recordOwnPromotion(
+        expectedSessionEpoch: Long,
+        expectedOwnerEpoch: Long,
+        promotedProfileId: String,
+        promotedFingerprint: String,
+    ): Boolean = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch || currentOwnerEpoch != expectedOwnerEpoch) {
+            return false
+        }
+        val activePolicy = policySnapshot ?: return false
+        if (!activePolicy.adaptiveRecovery || !activePolicy.autoFailoverEnabled) {
+            return false
+        }
+        currentExpectedSelectedId = promotedProfileId
+        currentExpectedSourceFp = promotedFingerprint
+        true
+    }
+
     fun terminate() = synchronized(lock) {
         currentOwnerEpoch++
         startedAsAdaptive = false
         policySnapshot = null
+        currentExpectedSelectedId = null
+        currentExpectedSourceFp = ""
         currentState = AdaptiveState()
     }
 }

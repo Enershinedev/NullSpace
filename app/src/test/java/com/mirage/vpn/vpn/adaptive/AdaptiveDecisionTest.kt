@@ -606,4 +606,96 @@ class AdaptiveDecisionTest {
             AdaptiveRuntimeFeatures.setDryRunSearchForTest(false)
         }
     }
+
+    @Test
+    fun ownPromotionUnblocksSubsequentBToCWhileManualDAndDisableRetainAuthority() {
+        val f = createFixture()
+        val profileC = vlessProfile("C", "c.example.org")
+        val fpA = AdaptiveHmac.profileFingerprint(f.profileA)
+        val fpB = AdaptiveHmac.profileFingerprint(f.profileB)
+        val settingsA = f.settings.copy(selectedProfileId = "A", adaptiveRecovery = true, autoFailoverEnabled = true)
+
+        val session = AdaptiveSession()
+        val keyA = CandidateKey(fpA, StrategyId.BASE, EngineKind.XRAY)
+        val keyB = CandidateKey(fpB, StrategyId.BASE, EngineKind.XRAY)
+        session.startManualSession(
+            rootProfileId = "A",
+            rootGroupId = f.group.id,
+            activeProfileId = "A",
+            activeKey = keyA,
+            settings = settingsA,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 0L,
+            nowElapsedMs = 1_000L,
+            initialSelectedProfileId = "A",
+            initialSourceFingerprint = fpA,
+        )
+        assertEquals("A", session.expectedSelectedProfileId)
+
+        // Two confirmed main-path successes on B separated by >= 10 s promote A -> B.
+        val tracker = StableConfirmationTracker()
+        val stableToken = StablePathToken(session.sessionEpoch, opId = 2L, linkEpoch = 1L, candidateKey = keyB)
+        assertFalse(tracker.onSuccess(stableToken, 10_000L))
+        assertFalse(tracker.onSuccess(stableToken, 19_999L))
+        assertTrue(tracker.onSuccess(stableToken, 20_000L))
+
+        val libBeforePromote = com.mirage.vpn.data.LibraryState(
+            subscriptions = listOf(f.group),
+            profiles = listOf(f.profileA, f.profileB, profileC),
+            selectedProfileId = "A",
+        )
+        val libAfterPromote = AdaptiveProfilePromoter.applyPromotionToLibrary(
+            state = libBeforePromote,
+            settings = settingsA,
+            expectedSelectedProfileId = session.expectedSelectedProfileId,
+            expectedSourceFingerprint = session.expectedSourceFingerprint,
+            activeProfileId = "B",
+            expectedActiveFingerprint = fpB,
+            expectedResetGeneration = settingsA.adaptiveResetGeneration,
+        )
+        assertEquals("B", libAfterPromote.selectedProfileId)
+        assertTrue(session.recordOwnPromotion(session.sessionEpoch, session.ownerEpoch, "B", fpB))
+        assertEquals("B", session.expectedSelectedProfileId)
+        assertEquals(fpB, session.expectedSourceFingerprint)
+
+        // Subsequent B -> C uses updated expectedSelectedProfileId ("B") and passes pre-adopt validation.
+        val candC = plannedCandidate(profileC)
+        val tokenBC = f.decision.token.copy(
+            sourceFingerprint = fpB,
+            selectedAtPlan = session.expectedSelectedProfileId,
+            candidateKey = candC.key,
+        )
+        val decisionBC = f.decision.copy(
+            token = tokenBC,
+            candidate = candC,
+            activeProfileId = "B",
+        )
+        val snapAfterPromote = AdaptiveLibrarySnapshot(
+            subscriptions = listOf(f.group),
+            profiles = listOf(f.profileA, f.profileB, profileC),
+            settings = settingsA.copy(selectedProfileId = "B"),
+            stamp = f.preAdoptInput.library!!.stamp,
+        )
+        assertTrue(
+            decisionBC.validateBeforeNetworkLock(f.preAdoptInput.copy(library = snapAfterPromote)) is AdaptivePreAdoptResult.Valid,
+        )
+
+        // If user manually selected D instead, decision B -> C is rejected with USER_SELECTION_CHANGED.
+        val snapManualD = snapAfterPromote.copy(settings = settingsA.copy(selectedProfileId = "D"))
+        val rejectedD = decisionBC.validateBeforeNetworkLock(f.preAdoptInput.copy(library = snapManualD))
+        assertEquals(
+            AdaptiveSwitchRejection.USER_SELECTION_CHANGED,
+            (rejectedD as AdaptivePreAdoptResult.Rejected).rejection,
+        )
+
+        // Turning off adaptiveRecovery preserves startedAsAdaptive (no sudden legacy failover)
+        // while revoking recordOwnPromotion authority.
+        val narrowed = session.narrowPolicy(settingsA.copy(adaptiveRecovery = false))
+        assertTrue(narrowed!!.disabledNow)
+        assertTrue("startedAsAdaptive must stay true to block legacy failover", session.isSessionAdaptive)
+        assertFalse(session.recordOwnPromotion(session.sessionEpoch, session.ownerEpoch, "C", candC.key.fingerprint))
+        assertEquals("B", session.expectedSelectedProfileId)
+    }
 }

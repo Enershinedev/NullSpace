@@ -72,7 +72,8 @@ object NullSpaceStorage {
         context: Context,
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
-        transform: (LibraryState) -> LibraryState,
+        transformWithSettings: ((LibraryState, AppSettings) -> LibraryState)? = null,
+        transform: (LibraryState) -> LibraryState = { it },
     ): LibraryEdit {
         val result = libraryStore.editLibrary(
             filesDir = context.filesDir,
@@ -89,6 +90,7 @@ object NullSpaceStorage {
                 )
             },
             migrateLegacySubscriptions = { migrateLegacyStorageUnlocked(context) },
+            transformWithSettings = transformWithSettings,
             transform = transform,
         )
         // Clear persistent strategy history outside the library lock (spec 9.1).

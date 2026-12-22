@@ -196,7 +196,14 @@ internal object ProfileCapabilities {
     }
 
     private fun verifyReparseMatches(profile: VpnProfile): Boolean {
-        val cacheKey = AdaptiveHmac.profileFingerprint(profile)
+        val cacheKey = AdaptiveHmac.macHex(
+            "reparse-v1",
+            profile.protocol.name,
+            profile.address,
+            profile.port.toString(),
+            profile.configJson,
+            profile.rawUri,
+        )
         reparseCache[cacheKey]?.let { return it }
         val ok = runCatching {
             val reparsed = ShareLinkParsers.parseUri(profile.rawUri, 0) ?: return@runCatching false

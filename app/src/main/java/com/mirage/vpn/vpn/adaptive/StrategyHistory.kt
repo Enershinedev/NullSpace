@@ -62,6 +62,8 @@ internal class StableConfirmationTracker {
         promotedForOpId = null
     }
 
+    fun isPromoted(opId: Long): Boolean = promotedForOpId == opId
+
     fun markPromoted(opId: Long): Boolean {
         if (promotedForOpId == opId) return false
         promotedForOpId = opId
@@ -78,40 +80,92 @@ internal class StableConfirmationTracker {
  * without overwriting a newer manual user selection (spec 8.2, card 09).
  */
 internal object AdaptiveProfilePromoter {
+    /**
+     * Pure library-state promotion guard executed inside the library file lock.
+     * Verifies authorization, current adaptive/failover policy, reset generation,
+     * unchanged user selection, both source & active fingerprints, and group existence/expiry.
+     */
+    fun applyPromotionToLibrary(
+        state: com.mirage.vpn.data.LibraryState,
+        settings: AppSettings,
+        expectedSelectedProfileId: String?,
+        expectedSourceFingerprint: String,
+        activeProfileId: String,
+        expectedActiveFingerprint: String,
+        expectedResetGeneration: Long? = null,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        isAuthorized: () -> Boolean = { true },
+    ): com.mirage.vpn.data.LibraryState {
+        if (expectedSelectedProfileId == null || expectedSelectedProfileId == activeProfileId) {
+            return state
+        }
+        if (!isAuthorized()) {
+            return state
+        }
+        if (!settings.adaptiveRecovery || !settings.autoFailoverEnabled) {
+            return state
+        }
+        if (expectedResetGeneration != null && settings.adaptiveResetGeneration != expectedResetGeneration) {
+            return state
+        }
+        if (state.selectedProfileId != expectedSelectedProfileId) {
+            return state
+        }
+        val sourceProfile = state.profiles.firstOrNull { it.id == expectedSelectedProfileId }
+            ?: return state
+        if (AdaptiveHmac.profileFingerprint(sourceProfile) != expectedSourceFingerprint) {
+            return state
+        }
+        val activeProfile = state.profiles.firstOrNull { it.id == activeProfileId }
+            ?: return state
+        if (AdaptiveHmac.profileFingerprint(activeProfile) != expectedActiveFingerprint) {
+            return state
+        }
+        val isManualGroup = activeProfile.subscriptionId.isEmpty() ||
+            activeProfile.subscriptionId == com.mirage.vpn.data.SubscriptionGroup.MANUAL_GROUP_ID
+        val group = state.subscriptions.firstOrNull { it.id == activeProfile.subscriptionId }
+        if (group == null && !isManualGroup) {
+            return state
+        }
+        if (group != null && group.expireEpochSec > 0L && nowEpochSec >= group.expireEpochSec) {
+            return state
+        }
+        return state.copy(selectedProfileId = activeProfileId)
+    }
+
     fun promoteIfUnchanged(
         context: Context,
         expectedSelectedProfileId: String?,
         expectedSourceFingerprint: String,
         activeProfileId: String,
         expectedActiveFingerprint: String,
+        expectedResetGeneration: Long? = null,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        isAuthorized: () -> Boolean = { true },
     ): Boolean {
         if (expectedSelectedProfileId == null || expectedSelectedProfileId == activeProfileId) {
             return false
         }
+        if (!isAuthorized()) {
+            return false
+        }
         val edit = runCatching {
-            NullSpaceStorage.editLibrary(context) { state ->
-                if (state.selectedProfileId != expectedSelectedProfileId) {
-                    return@editLibrary state
-                }
-                val sourceProfile = state.profiles.firstOrNull { it.id == expectedSelectedProfileId }
-                if (sourceProfile != null && AdaptiveHmac.profileFingerprint(sourceProfile) != expectedSourceFingerprint) {
-                    return@editLibrary state
-                }
-                val activeProfile = state.profiles.firstOrNull { it.id == activeProfileId }
-                    ?: return@editLibrary state
-                if (AdaptiveHmac.profileFingerprint(activeProfile) != expectedActiveFingerprint) {
-                    return@editLibrary state
-                }
-                val group = state.subscriptions.firstOrNull { it.id == activeProfile.subscriptionId }
-                if (group != null && group.expireEpochSec > 0L && nowEpochSec >= group.expireEpochSec) {
-                    return@editLibrary state
-                }
-                if (group == null && activeProfile.subscriptionId != com.mirage.vpn.data.SubscriptionGroup.MANUAL_GROUP_ID) {
-                    return@editLibrary state
-                }
-                state.copy(selectedProfileId = activeProfileId)
-            }
+            NullSpaceStorage.editLibrary(
+                context = context,
+                transformWithSettings = { state, settings ->
+                    applyPromotionToLibrary(
+                        state = state,
+                        settings = settings,
+                        expectedSelectedProfileId = expectedSelectedProfileId,
+                        expectedSourceFingerprint = expectedSourceFingerprint,
+                        activeProfileId = activeProfileId,
+                        expectedActiveFingerprint = expectedActiveFingerprint,
+                        expectedResetGeneration = expectedResetGeneration,
+                        nowEpochSec = nowEpochSec,
+                        isAuthorized = isAuthorized,
+                    )
+                },
+            )
         }.getOrNull() ?: return false
 
         if (edit.changed) {
@@ -671,8 +725,9 @@ internal class StrategyHistoryStore(
         expectedResetGeneration: Long,
         readLatestResetGeneration: () -> Long,
         readRememberEnabled: () -> Boolean,
+        isAuthorized: () -> Boolean = { true },
     ): Boolean {
-        if (!settings.adaptiveRemember || !readRememberEnabled()) return false
+        if (!settings.adaptiveRemember || !readRememberEnabled() || !isAuthorized()) return false
         val latestGen = readLatestResetGeneration()
         if (latestGen != expectedResetGeneration) return false
 
@@ -684,7 +739,10 @@ internal class StrategyHistoryStore(
 
         return runCatching {
             withHistoryLock {
-                val minReset = maxOf(readMinResetUnlocked(), readLatestResetGeneration().coerceAtLeast(0L))
+                if (!readRememberEnabled() || !isAuthorized()) return@withHistoryLock false
+                val latestUnderLock = readLatestResetGeneration()
+                if (latestUnderLock != expectedResetGeneration) return@withHistoryLock false
+                val minReset = maxOf(readMinResetUnlocked(), latestUnderLock.coerceAtLeast(0L))
                 if (expectedResetGeneration < minReset) return@withHistoryLock false
                 val nowMono = nowElapsedMs()
                 if (lastWriteKey == throttleKey &&
@@ -785,6 +843,7 @@ internal class StrategyHistoryWriter(
             val strategy: StrategyId,
             val latencyMs: Long?,
             val expectedResetGeneration: Long,
+            val isAuthorized: () -> Boolean = { true },
         ) : Op()
 
         data class DoubleFailure(
@@ -815,6 +874,7 @@ internal class StrategyHistoryWriter(
                         expectedResetGeneration = op.expectedResetGeneration,
                         readLatestResetGeneration = readLatestResetGeneration,
                         readRememberEnabled = readRememberEnabled,
+                        isAuthorized = op.isAuthorized,
                     )
                     is Op.DoubleFailure -> store.recordConfirmedDoubleFailure(
                         profile = op.profile,
@@ -839,8 +899,9 @@ internal class StrategyHistoryWriter(
         strategy: StrategyId,
         latencyMs: Long?,
         expectedResetGeneration: Long,
+        isAuthorized: () -> Boolean = { true },
     ) {
-        queue.trySend(Op.Success(profile, settings, hint, engine, strategy, latencyMs, expectedResetGeneration))
+        queue.trySend(Op.Success(profile, settings, hint, engine, strategy, latencyMs, expectedResetGeneration, isAuthorized))
     }
 
     fun recordConfirmedDoubleFailure(

@@ -214,4 +214,29 @@ class ProfileCapabilitiesTest {
             assertTrue("Expected accepted: $host", GlobalAddressPolicy.isAllowedEntryHost(host))
         }
     }
+
+    @Test
+    fun reparseCacheKeyDependsOnRawUriIndependentOfCallOrder() {
+        val validUri = "vless://11111111-1111-1111-1111-111111111111@entry.example.com:443?encryption=none&security=tls&sni=entry.example.com&type=tcp#ok"
+        val conflictingUri = "vless://22222222-2222-2222-2222-222222222222@entry.example.com:443?encryption=none&security=tls&sni=entry.example.com&type=tcp#bad"
+
+        // Order 1: valid -> conflicting with identical id/subscriptionId/protocol/address/port/configJson
+        val valid1 = ShareLinkParsers.parseUri(validUri, 0)!!.copy(id = "cache-order-1", subscriptionId = "g1")
+        val conflicting1 = valid1.copy(rawUri = conflictingUri)
+        assertTrue(ProfileCapabilities.inspect(valid1, defaultSettings).eligible)
+        val afterValid = ProfileCapabilities.inspect(conflicting1, defaultSettings)
+        assertFalse("Conflicting rawUri must not reuse cached positive result", afterValid.eligible)
+        assertEquals("uri_json_mismatch", afterValid.rejectionReason)
+
+        // Order 2: conflicting -> valid with identical id/subscriptionId/protocol/address/port/configJson
+        val valid2 = ShareLinkParsers.parseUri(validUri, 0)!!.copy(id = "cache-order-2", subscriptionId = "g1")
+        val conflicting2 = valid2.copy(rawUri = conflictingUri)
+        val firstBad = ProfileCapabilities.inspect(conflicting2, defaultSettings)
+        assertFalse(firstBad.eligible)
+        assertEquals("uri_json_mismatch", firstBad.rejectionReason)
+        assertTrue(
+            "Valid rawUri must not reuse cached negative result",
+            ProfileCapabilities.inspect(valid2, defaultSettings).eligible,
+        )
+    }
 }

@@ -212,8 +212,10 @@ class CoreVpnService : VpnService() {
                     .getOrDefault(0L)
             },
             readRememberEnabled = {
-                runCatching { NullSpaceStorage.readSettings(applicationContext).adaptiveRemember }
-                    .getOrDefault(false)
+                runCatching {
+                    val s = NullSpaceStorage.readSettings(applicationContext)
+                    s.adaptiveRecovery && s.adaptiveRemember
+                }.getOrDefault(false)
             },
         )
     }
@@ -1285,6 +1287,8 @@ class CoreVpnService : VpnService() {
                 linkEpoch = 0L,
                 linkStableAtElapsedMs = 0L,
                 nowElapsedMs = SystemClock.elapsedRealtime(),
+                initialSelectedProfileId = settings.selectedProfileId ?: profile.id,
+                initialSourceFingerprint = adaptiveSessionSourceFingerprint,
             )
         }
         registerUnderlyingNetworkCallback(keepAdaptiveTracker = adaptiveAdmission != null || adaptiveSession.isSessionAdaptive)
@@ -1867,7 +1871,7 @@ class CoreVpnService : VpnService() {
                     activeProfileId = profile.id,
                     activeProfile = profile,
                     sourceFingerprint = AdaptiveHmac.profileFingerprint(profile),
-                    selectedAtPlan = initial.selectedProfileId,
+                    currentSelectedAtPlan = { adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId },
                     sessionEpoch = adaptiveSession.sessionEpoch,
                     ownerEpoch = claimedOwnerEpoch,
                     scope = this,
@@ -2283,32 +2287,78 @@ class CoreVpnService : VpnService() {
                             candidateKey = activeKey,
                         )
                         if (stableTracker.onSuccess(stableToken, nowRound)) {
-                            if (settings.adaptiveRemember) {
+                            val currentPolicy = adaptiveSession.policy
+                            val liveSettings = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
+                            val sessionAuthorized = currentPolicy != null &&
+                                currentPolicy.adaptiveRecovery &&
+                                liveSettings != null &&
+                                liveSettings.adaptiveRecovery &&
+                                liveSettings.adaptiveResetGeneration == currentPolicy.resetGeneration &&
+                                adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
+
+                            if (sessionAuthorized && liveSettings.adaptiveRemember) {
+                                val expectedGen = currentPolicy.resetGeneration
                                 val hint = NetworkHint.fromLinkSnapshot(
                                     snapshot = latestAdaptiveLinkSnapshot,
-                                    allowCarrierHint = settings.adaptiveCarrierHint,
+                                    allowCarrierHint = liveSettings.adaptiveCarrierHint,
                                     carrierSource = carrierHintSource,
                                 )
                                 if (hint != null) {
                                     strategyHistoryWriter.recordConfirmedSuccess(
                                         profile = profile,
-                                        settings = settings,
+                                        settings = liveSettings,
                                         hint = hint,
                                         engine = activeKey.engineKind,
                                         strategy = activeKey.strategyId,
                                         latencyMs = admittedEvidence.durationMs,
-                                        expectedResetGeneration = settings.adaptiveResetGeneration,
+                                        expectedResetGeneration = expectedGen,
+                                        isAuthorized = {
+                                            val p = adaptiveSession.policy
+                                            p != null &&
+                                                p.adaptiveRecovery &&
+                                                p.resetGeneration == expectedGen &&
+                                                adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
+                                        },
                                     )
                                 }
                             }
-                            if (profileId != adaptiveSession.state.rootProfileId && stableTracker.markPromoted(id)) {
-                                AdaptiveProfilePromoter.promoteIfUnchanged(
+                            if (sessionAuthorized &&
+                                currentPolicy.autoFailoverEnabled &&
+                                liveSettings.autoFailoverEnabled &&
+                                profileId != adaptiveSession.state.rootProfileId &&
+                                !stableTracker.isPromoted(id)
+                            ) {
+                                val expectedGen = currentPolicy.resetGeneration
+                                val expectedSelected = adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId
+                                val expectedSourceFp = adaptiveSession.expectedSourceFingerprint.ifEmpty { adaptiveSessionSourceFingerprint }
+                                val promoted = AdaptiveProfilePromoter.promoteIfUnchanged(
                                     context = applicationContext,
-                                    expectedSelectedProfileId = initial.selectedProfileId,
-                                    expectedSourceFingerprint = adaptiveSessionSourceFingerprint,
+                                    expectedSelectedProfileId = expectedSelected,
+                                    expectedSourceFingerprint = expectedSourceFp,
                                     activeProfileId = profileId,
                                     expectedActiveFingerprint = activeKey.fingerprint,
+                                    expectedResetGeneration = expectedGen,
+                                    isAuthorized = {
+                                        val p = adaptiveSession.policy
+                                        p != null &&
+                                            p.adaptiveRecovery &&
+                                            p.autoFailoverEnabled &&
+                                            p.resetGeneration == expectedGen &&
+                                            adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
+                                    },
                                 )
+                                if (promoted) {
+                                    stableTracker.markPromoted(id)
+                                    if (adaptiveSession.recordOwnPromotion(
+                                            expectedSessionEpoch = roundContext.sessionEpoch,
+                                            expectedOwnerEpoch = roundContext.ownerEpoch,
+                                            promotedProfileId = profileId,
+                                            promotedFingerprint = activeKey.fingerprint,
+                                        )
+                                    ) {
+                                        adaptiveSessionSourceFingerprint = activeKey.fingerprint
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -2361,7 +2411,7 @@ class CoreVpnService : VpnService() {
                 activeProfileId = sessionState.activeProfileId,
                 activeProfile = null,
                 sourceFingerprint = sessionState.activeKey?.fingerprint.orEmpty(),
-                selectedAtPlan = selectedAtPlan,
+                currentSelectedAtPlan = { adaptiveSession.expectedSelectedProfileId ?: selectedAtPlan },
                 sessionEpoch = adaptiveSession.sessionEpoch,
                 ownerEpoch = claimedOwnerEpoch,
                 scope = serviceScope,
@@ -2419,7 +2469,7 @@ class CoreVpnService : VpnService() {
         activeProfileId: String,
         activeProfile: VpnProfile?,
         sourceFingerprint: String,
-        selectedAtPlan: String?,
+        currentSelectedAtPlan: () -> String?,
         sessionEpoch: Long,
         ownerEpoch: Long,
         scope: CoroutineScope,
@@ -2536,7 +2586,7 @@ class CoreVpnService : VpnService() {
                     bridgeGeneration = bridgeGeneration,
                     settingsDigest = policySnapshot.effectiveSettingsDigest,
                     sourceFingerprint = sourceFingerprint,
-                    selectedAtPlan = selectedAtPlan,
+                    selectedAtPlan = currentSelectedAtPlan(),
                     candidateKey = candidate.key,
                     requestId = requestId,
                 )

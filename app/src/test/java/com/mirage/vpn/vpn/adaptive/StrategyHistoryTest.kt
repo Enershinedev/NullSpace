@@ -501,4 +501,192 @@ class StrategyHistoryTest {
         assertEquals("pC", wave.candidates.single().profileId)
         assertNotEquals("pB", wave.candidates.single().profileId)
     }
+
+    @Test
+    fun promotionGuardsEnforceBothFingerprintsGroupManualChoiceResetAndDisable() {
+        val group = SubscriptionGroup(id = "sub1", name = "Main", url = "https://example.com/sub")
+        fun validProfile(id: String, address: String, groupId: String = group.id): VpnProfile {
+            val uri = "vless://11111111-1111-1111-1111-111111111111@$address:443?security=tls&sni=example.com&type=tcp#$id"
+            val parsed = com.mirage.vpn.parser.ShareLinkParsers.parseUri(uri, 0)!!
+            return parsed.copy(id = id, subscriptionId = groupId)
+        }
+        val pA = validProfile("pA", "93.184.216.34")
+        val pB = validProfile("pB", "93.184.216.35")
+        val pD = validProfile("pD", "93.184.216.37")
+        val settings = AppSettings(
+            selectedProfileId = pA.id,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveResetGeneration = 2L,
+        )
+        val baseState = com.mirage.vpn.data.LibraryState(
+            subscriptions = listOf(group),
+            profiles = listOf(pA, pB, pD),
+            selectedProfileId = pA.id,
+        )
+        val fpA = AdaptiveHmac.profileFingerprint(pA)
+        val fpB = AdaptiveHmac.profileFingerprint(pB)
+
+        // 1. Valid promotion A -> B succeeds.
+        val promoted = AdaptiveProfilePromoter.applyPromotionToLibrary(
+            state = baseState,
+            settings = settings,
+            expectedSelectedProfileId = pA.id,
+            expectedSourceFingerprint = fpA,
+            activeProfileId = pB.id,
+            expectedActiveFingerprint = fpB,
+            expectedResetGeneration = 2L,
+            nowEpochSec = 1_790_000_000L,
+        )
+        assertEquals(pB.id, promoted.selectedProfileId)
+
+        // 2. Manual selection D in between blocks promotion (D has priority).
+        val withManualD = baseState.copy(selectedProfileId = pD.id)
+        assertEquals(
+            pD.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = withManualD,
+                settings = settings,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+
+        // 3. Missing or modified source profile A blocks promotion.
+        val missingA = baseState.copy(profiles = listOf(pB, pD))
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = missingA,
+                settings = settings,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+        val modifiedA = baseState.copy(profiles = listOf(pA.copy(port = 8443), pB, pD))
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = modifiedA,
+                settings = settings,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+
+        // 4. Missing/expired group of B blocks promotion.
+        val missingGroup = baseState.copy(subscriptions = emptyList())
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = missingGroup,
+                settings = settings,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+
+        // 5. Reset generation change, disabled mode, or revoked authorization blocks promotion.
+        val afterReset = settings.copy(adaptiveResetGeneration = 3L)
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = baseState,
+                settings = afterReset,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+        val afterDisable = settings.copy(adaptiveRecovery = false)
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = baseState,
+                settings = afterDisable,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+            ).selectedProfileId,
+        )
+        assertEquals(
+            pA.id,
+            AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = baseState,
+                settings = settings,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+                expectedResetGeneration = 2L,
+                isAuthorized = { false },
+            ).selectedProfileId,
+        )
+    }
+
+    @Test
+    fun historyStoreRejectsLateSuccessWhenAuthorizationRevokedOrResetBetweenRounds() {
+        val dir = tempFolder.newFolder("auth_revoke_history")
+        val keyProvider = InMemoryHistoryKeyProvider(ByteArray(32) { 11 })
+        val store = StrategyHistoryStore(
+            noBackupDir = dir,
+            keyProvider = keyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 1_000L },
+        )
+        val settings = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = 1L)
+        val hint = NetworkHint.fromLinkSnapshot(wifiLinkSnapshot(), allowCarrierHint = false)!!
+        val profile = sampleProfile()
+
+        // Revoked authorization (e.g. adaptiveRecovery turned off or owner changed) rejects write.
+        assertFalse(
+            store.recordConfirmedSuccess(
+                profile = profile,
+                settings = settings,
+                hint = hint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 150L,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = { 1L },
+                readRememberEnabled = { true },
+                isAuthorized = { false },
+            ),
+        )
+        assertTrue(store.readRawEntriesForTest().isEmpty())
+
+        // Reset generation advanced (e.g. backup restore) rejects late success even if file not cleared yet.
+        assertFalse(
+            store.recordConfirmedSuccess(
+                profile = profile,
+                settings = settings,
+                hint = hint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 150L,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = { 2L },
+                readRememberEnabled = { true },
+                isAuthorized = { true },
+            ),
+        )
+        assertTrue(store.readRawEntriesForTest().isEmpty())
+    }
 }

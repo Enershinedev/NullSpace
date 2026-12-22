@@ -319,7 +319,8 @@ internal class LibraryFileStore(
         onWarning: (String, Throwable?) -> Unit = { _, _ -> },
         onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
         migrateLegacySubscriptions: (() -> List<SubscriptionGroup>)? = null,
-        transform: (LibraryState) -> LibraryState,
+        transformWithSettings: ((LibraryState, AppSettings) -> LibraryState)? = null,
+        transform: (LibraryState) -> LibraryState = { it },
     ): LibraryEdit = withFileLock(filesDir, noBackupDir, "library") {
         val settings = if (replacementSettings != null) {
             val previousGen = runCatching {
@@ -348,7 +349,7 @@ internal class LibraryFileStore(
             LibraryState(emptyList(), emptyList(), null)
         }
 
-        val next = transform(current)
+        val next = transformWithSettings?.invoke(current, settings) ?: transform(current)
         val finalSettings = settings.copy(selectedProfileId = next.selectedProfileId)
         val baseEdit = LibraryEdit(current, next, committedSettings = finalSettings)
         if (replacementSettings == null && !baseEdit.changed) return@withFileLock baseEdit
