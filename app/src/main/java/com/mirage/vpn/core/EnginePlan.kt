@@ -44,6 +44,7 @@ internal suspend fun planEngine(
     auth: SocksCredentials?,
     isolateControlTargets: Boolean,
     allowGeckoInXray: Boolean = false,
+    disableChromeParrotInXray: Boolean = false,
     validate: suspend (String) -> CoreValidationResult,
 ): EnginePlan {
     val hy2 = profile.protocol == ProfileProtocol.HYSTERIA2
@@ -56,6 +57,7 @@ internal suspend fun planEngine(
     val source = if (hy2) Hysteria2XrayConverter.toXrayOutboundConfig(
         hy2ConfigJson = raw,
         allowGecko = allowGeckoInXray,
+        disableChromeParrot = disableChromeParrotInXray,
     ).getOrElse {
         return EnginePlan(raw, true, it.message ?: "Ошибка конвертации Hy2")
     } else raw

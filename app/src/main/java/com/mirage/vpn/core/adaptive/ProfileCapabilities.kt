@@ -273,6 +273,11 @@ internal object ProfileCapabilities {
             ) {
                 add(StrategyId.GECKO_XRAY)
             }
+            if (AdaptiveRuntimeFeatures.isHy2NoParrotEnabled &&
+                Hysteria2XrayConverter.isEligibleForHy2NoParrot(copy)
+            ) {
+                add(StrategyId.HY2_NO_PARROT)
+            }
         }
         return ProfileInspection(
             eligible = true,

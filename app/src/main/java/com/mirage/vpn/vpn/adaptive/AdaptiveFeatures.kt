@@ -62,6 +62,13 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugGeckoXrayEnabled: Boolean = false
 
+    /**
+     * E5b: isolated DEBUG switch for disabling Chrome QUIC parroting (`disableChromeParrot = true`)
+     * separately for native Hy2 (`quic.disableChromeParrot`) and Xray Hy2 (`quicParams.disableChromeParrot`).
+     */
+    @Volatile
+    private var debugHy2NoParrotEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -80,6 +87,9 @@ internal object AdaptiveRuntimeFeatures {
     val isGeckoXrayEnabled: Boolean
         get() = BuildConfig.DEBUG && debugGeckoXrayEnabled
 
+    val isHy2NoParrotEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugHy2NoParrotEnabled
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
@@ -90,6 +100,7 @@ internal object AdaptiveRuntimeFeatures {
                 add(StrategyId.DNS_V6)
             }
             if (isGeckoXrayEnabled) add(StrategyId.GECKO_XRAY)
+            if (isHy2NoParrotEnabled) add(StrategyId.HY2_NO_PARROT)
         }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
@@ -170,6 +181,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setGeckoXrayForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugGeckoXrayEnabled = enabled
+        }
+    }
+
+    fun setHy2NoParrotForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugHy2NoParrotEnabled = enabled
         }
     }
 }

@@ -45,9 +45,28 @@ object Hysteria2XrayConverter {
         return true
     }
 
+    /**
+     * Checks whether a native Hy2 JSON config is eligible for E5b (`HY2_NO_PARROT`):
+     * no obfs or Salamander only (no Gecko, no ECH), and `quic.disableChromeParrot` is not already set.
+     */
+    internal fun isEligibleForHy2NoParrot(root: JSONObject): Boolean {
+        val copy = runCatching { JSONObject(root.toString()) }.getOrNull() ?: return false
+        runCatching { Hy2Config.normalize(copy) }.getOrNull() ?: return false
+        val tlsIn = copy.optJSONObject("tls")
+        if (tlsIn?.optString("ech").orEmpty().isNotEmpty()) return false
+        val obfs = copy.optJSONObject("obfs")
+        if (obfs != null && !obfs.optString("type").equals("salamander", ignoreCase = true)) {
+            return false
+        }
+        val quic = copy.optJSONObject("quic")
+        if (quic != null && quic.has("disableChromeParrot")) return false
+        return true
+    }
+
     fun toXrayOutboundConfig(
         hy2ConfigJson: String,
         allowGecko: Boolean = false,
+        disableChromeParrot: Boolean = false,
     ): Result<String> = runCatching {
         val root = JSONObject(hy2ConfigJson)
         val endpoint = Hy2Config.normalize(root)
@@ -152,6 +171,9 @@ object Hysteria2XrayConverter {
             put("maxIdleTimeout", 60)
             put("keepAlivePeriod", 10)
             put("disablePathMTUDiscovery", true)
+            if (disableChromeParrot) {
+                put("disableChromeParrot", true)
+            }
         }
 
         val streamSettings = JSONObject()

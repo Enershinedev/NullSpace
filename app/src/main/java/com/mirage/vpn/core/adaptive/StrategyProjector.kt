@@ -48,8 +48,51 @@ internal object StrategyProjector {
                 }
             }
             StrategyId.GECKO_XRAY -> applyGeckoXray(profile, settings)
+            StrategyId.HY2_NO_PARROT -> applyHy2NoParrot(profile, settings)
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
+    }
+
+    private fun applyHy2NoParrot(profile: VpnProfile, settings: AppSettings): ProjectionResult {
+        if (profile.protocol != ProfileProtocol.HYSTERIA2) {
+            return ProjectionResult.Rejected("profile_ineligible_for_hy2_no_parrot")
+        }
+        val originalRoot = runCatching { JSONObject(profile.configJson) }.getOrNull()
+            ?: return ProjectionResult.Rejected("invalid_json")
+        if (!Hysteria2XrayConverter.isEligibleForHy2NoParrot(originalRoot)) {
+            return ProjectionResult.Rejected("profile_ineligible_for_hy2_no_parrot")
+        }
+        if (settings.hy2ViaXray) {
+            // Spec 6.3: for XH mode, pass typed option to converter instead of mutating native JSON.
+            return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.HY2_NO_PARROT)
+        }
+        val updatedRoot = JSONObject(profile.configJson)
+        val hadQuic = updatedRoot.has("quic")
+        val quicObj = if (hadQuic) {
+            updatedRoot.optJSONObject("quic") ?: return ProjectionResult.Rejected("profile_ineligible_for_hy2_no_parrot")
+        } else {
+            JSONObject().also { updatedRoot.put("quic", it) }
+        }
+        quicObj.put("disableChromeParrot", true)
+
+        val stripped = JSONObject(updatedRoot.toString())
+        val strippedQuic = stripped.optJSONObject("quic")
+            ?: return ProjectionResult.Rejected("structural_diff_mismatch")
+        if (!strippedQuic.optBoolean("disableChromeParrot", false)) {
+            return ProjectionResult.Rejected("structural_diff_mismatch")
+        }
+        if (hadQuic) {
+            strippedQuic.remove("disableChromeParrot")
+        } else {
+            stripped.remove("quic")
+        }
+        if (!ProfileCapabilities.jsonStructurallyEquals(originalRoot, stripped)) {
+            return ProjectionResult.Rejected("structural_diff_mismatch")
+        }
+        return ProjectionResult.Accepted(
+            profile = profile.copy(configJson = updatedRoot.toString()),
+            strategyId = StrategyId.HY2_NO_PARROT,
+        )
     }
 
     private fun applyGeckoXray(profile: VpnProfile, settings: AppSettings): ProjectionResult {

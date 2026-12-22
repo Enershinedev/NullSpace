@@ -64,6 +64,7 @@ internal object AdaptivePlan {
                 auth = auth,
                 isolateControlTargets = isolateControlTargets,
                 allowGeckoInXray = strategy == StrategyId.GECKO_XRAY,
+                disableChromeParrotInXray = strategy == StrategyId.HY2_NO_PARROT && settings.hy2ViaXray,
                 validate = validate,
             )
         } catch (e: ProfileConfigException) {
@@ -72,6 +73,9 @@ internal object AdaptivePlan {
 
         if (strategy == StrategyId.GECKO_XRAY && plan.nativeHy2) {
             return AdaptivePlanResult.Rejected("gecko_xray_fallback_rejected")
+        }
+        if (strategy == StrategyId.HY2_NO_PARROT && settings.hy2ViaXray && plan.nativeHy2) {
+            return AdaptivePlanResult.Rejected("hy2_no_parrot_xh_fallback_rejected")
         }
 
         val actualEngine = when {
@@ -86,6 +90,13 @@ internal object AdaptivePlan {
                 ?: return AdaptivePlanResult.Rejected("missing_primary_outbound")
             if (!verifyXrayPostConditions(plan.config, primaryTag, isolateControlTargets, strategy)) {
                 return AdaptivePlanResult.Rejected("xray_post_condition_failed")
+            }
+        } else if (strategy == StrategyId.HY2_NO_PARROT) {
+            val nativeDisable = runCatching {
+                JSONObject(plan.config).optJSONObject("quic")?.optBoolean("disableChromeParrot", false) == true
+            }.getOrDefault(false)
+            if (!nativeDisable) {
+                return AdaptivePlanResult.Rejected("native_hy2_post_condition_failed")
             }
         }
 
@@ -136,6 +147,14 @@ internal object AdaptivePlan {
             if (maskSettings.optString("password").isEmpty()) return false
             if (maskSettings.optString("packetSize") != Hysteria2XrayConverter.GECKO_DEFAULT_PACKET_SIZE) return false
             if (finalmask.optJSONObject("quicParams") == null) return false
+        }
+        if (strategy == StrategyId.HY2_NO_PARROT) {
+            val quicParams = outbounds.optJSONObject(0)
+                ?.optJSONObject("streamSettings")
+                ?.optJSONObject("finalmask")
+                ?.optJSONObject("quicParams")
+                ?: return false
+            if (!quicParams.optBoolean("disableChromeParrot", false)) return false
         }
 
         val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: return false

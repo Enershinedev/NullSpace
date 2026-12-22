@@ -16,6 +16,7 @@ class Hy2PlanTest {
     @After
     fun resetFlags() {
         AdaptiveRuntimeFeatures.setGeckoXrayForTest(false)
+        AdaptiveRuntimeFeatures.setHy2NoParrotForTest(false)
     }
 
     private fun profile(server: String) = SubscriptionParser.parse("hy2://p%40ss@$server").single()
@@ -260,5 +261,67 @@ class Hy2PlanTest {
             CoreValidationResult(false, "unsupported")
         }
         assertTrue(fallbackRejected is AdaptivePlanResult.Rejected)
+    }
+
+    @Test fun hy2NoParrotSeparatesNativeAndXrayWithoutMutatingOtherQuicParams() = runBlocking {
+        val plain = profile("entry.example:443?sni=entry.example")
+        val salamander = profile("entry.example:443?sni=entry.example&obfs=salamander&obfs-password=sal-secret")
+        val gecko = profile("entry.example:443?sni=entry.example&obfs=gecko&obfs-password=gecko-secret")
+        val viaXray = AppSettings(hy2ViaXray = true, bypassLan = true)
+        val nativeOnly = AppSettings(hy2ViaXray = false)
+        val auth = SocksCredentials.generate(14326)
+
+        assertFalse(AdaptiveRuntimeFeatures.isHy2NoParrotEnabled)
+        assertTrue(
+            AdaptivePlan.build(plain, viaXray, auth, StrategyId.HY2_NO_PARROT) { CoreValidationResult(true, "ok") }
+                is AdaptivePlanResult.Rejected,
+        )
+
+        AdaptiveRuntimeFeatures.setHy2NoParrotForTest(true)
+        assertEquals(
+            setOf(StrategyId.BASE, StrategyId.HY2_NO_PARROT),
+            ProfileCapabilities.inspect(plain, viaXray).allowedStrategies,
+        )
+        assertEquals(
+            setOf(StrategyId.BASE, StrategyId.HY2_NO_PARROT),
+            ProfileCapabilities.inspect(salamander, nativeOnly).allowedStrategies,
+        )
+        assertEquals(
+            setOf(StrategyId.BASE),
+            ProfileCapabilities.inspect(gecko, viaXray).allowedStrategies,
+        )
+
+        // XH mode: sets quicParams.disableChromeParrot=true, leaves congestion/windows/MTU/obfs unchanged.
+        val xhReady = AdaptivePlan.build(salamander, viaXray, auth, StrategyId.HY2_NO_PARROT) {
+            CoreValidationResult(true, "ok")
+        }
+        assertTrue("Expected XH Ready, got $xhReady", xhReady is AdaptivePlanResult.Ready)
+        xhReady as AdaptivePlanResult.Ready
+        assertEquals(EngineKind.XRAY_HY2, xhReady.engineKind)
+        val xhFinalmask = JSONObject(xhReady.config).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("finalmask")
+        val xhQuic = xhFinalmask.getJSONObject("quicParams")
+        assertTrue(xhQuic.getBoolean("disableChromeParrot"))
+        assertEquals("bbr", xhQuic.getString("congestion"))
+        assertTrue(xhQuic.getBoolean("disablePathMTUDiscovery"))
+        assertEquals("salamander", xhFinalmask.getJSONArray("udp").getJSONObject(0).getString("type"))
+
+        // XH mode must reject fallback to native if validation fails.
+        val xhFallbackRejected = AdaptivePlan.build(plain, viaXray, auth, StrategyId.HY2_NO_PARROT) {
+            CoreValidationResult(false, "invalid")
+        }
+        assertTrue(xhFallbackRejected is AdaptivePlanResult.Rejected)
+
+        // Native mode: sets quic.disableChromeParrot=true and preserves it through prepareConfig.
+        val nativeReady = AdaptivePlan.build(plain, nativeOnly, auth, StrategyId.HY2_NO_PARROT) {
+            error("native mode must not call Xray validator")
+        }
+        assertTrue("Expected Native Ready, got $nativeReady", nativeReady is AdaptivePlanResult.Ready)
+        nativeReady as AdaptivePlanResult.Ready
+        assertEquals(EngineKind.NATIVE_HY2, nativeReady.engineKind)
+        assertTrue(JSONObject(nativeReady.config).getJSONObject("quic").getBoolean("disableChromeParrot"))
+        val prepared = JSONObject(Hysteria2ConfigHelper.prepareConfig(nativeReady.config, auth.port, auth))
+        assertTrue(prepared.getJSONObject("quic").getBoolean("disableChromeParrot"))
+        assertFalse("Source profile JSON must remain untouched", JSONObject(plain.configJson).has("quic"))
     }
 }
