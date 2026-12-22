@@ -22,6 +22,12 @@ internal fun hy2Directory(cache: File, probe: Boolean): File {
     return dir
 }
 
+internal fun createHy2ProbeConfigFile(cache: File, ownerPrefix: String): File {
+    val safePrefix = ownerPrefix.replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "probe" }.take(24)
+    val dir = hy2Directory(cache, probe = true)
+    return File(dir, "${safePrefix}_${java.util.UUID.randomUUID()}.json")
+}
+
 internal fun readHy2Version(proc: Process, timeoutMs: Long = 3000): String {
     val output = FutureTask {
         val bytes = ByteArray(4096)

@@ -7,6 +7,12 @@ import javax.crypto.spec.SecretKeySpec
 
 internal object AdaptiveFeatures {
     const val enabled: Boolean = false
+
+    /**
+     * Automatic background native Hysteria 2 probes stay disabled until orphan-child
+     * termination on parent death is verified on the target arm64 device stand (spec 8.1, 14).
+     */
+    const val automaticNativeHy2Enabled: Boolean = false
 }
 
 enum class StrategyId {

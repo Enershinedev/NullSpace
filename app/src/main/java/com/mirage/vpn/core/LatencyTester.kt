@@ -47,14 +47,7 @@ object LatencyTester {
     private const val TAG = "Ping"
     private val profilePingMutex = Mutex()
     private val deepProfileProbe = DeepProfileProbe()
-    private val pendingProbeStops = mutableSetOf<Process>()
-
-    private fun retryProbeStops(): Boolean = synchronized(pendingProbeStops) {
-        pendingProbeStops.removeAll { process ->
-            runCatching { terminateProcess(process, gracefulMs = 0) }.isSuccess
-        }
-        pendingProbeStops.isEmpty()
-    }
+    private val uiNativeProbe = NativeCandidateProbe(ownerPrefix = "ui")
 
     internal suspend fun testActiveSocks5(
         context: Context,
@@ -248,72 +241,17 @@ object LatencyTester {
         context: Context,
         profile: VpnProfile,
         timeoutMs: Int = 4_500,
-    ): PingProbeResult = withContext(Dispatchers.IO) {
+    ): PingProbeResult {
         val bin = File(context.applicationInfo.nativeLibraryDir, "libhysteria2.so")
-        if (!bin.exists()) {
-            return@withContext PingProbeResult(null, "Бинарник Hysteria 2 не найден")
-        }
-        val validation = Hysteria2ConfigHelper.validate(profile.configJson)
-        if (!validation.ok) {
-            return@withContext PingProbeResult(null, validation.message, failure = PingFailure.CONFIG_ERROR)
-        }
-
-        if (!retryProbeStops()) {
-            return@withContext PingProbeResult(null, "Предыдущий процесс проверки Hy2 ещё активен")
-        }
-        try {
-            withTimeoutOrNull(timeoutMs + SECONDARY_DELAY_MS + 2_000L) {
-                withSocksPort { auth ->
-                    val dir = hy2Directory(context.cacheDir, probe = true)
-                    val file = File(dir, "probe_${UUID.randomUUID()}.json")
-                    var proc: Process? = null
-                    try {
-                        file.writeText(Hysteria2ConfigHelper.prepareConfig(profile.configJson, auth.port, auth))
-                        val child = ProcessBuilder(bin.absolutePath, "-c", file.absolutePath, "--disable-update-check", "client")
-                            .redirectErrorStream(true).start()
-                        proc = child
-                        val conflict = java.util.concurrent.atomic.AtomicBoolean()
-                        val reader = kotlin.concurrent.thread(isDaemon = true) {
-                            runCatching {
-                                child.inputStream.bufferedReader().useLines { lines ->
-                                    lines.forEach { if (isBindConflict(it)) conflict.set(true) }
-                                }
-                            }
-                        }
-                        val until = SystemClock.elapsedRealtime() + 1_500L
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            if (!child.isAlive) {
-                                reader.join(250)
-                                error(if (conflict.get()) "SOCKS5: EADDRINUSE" else "Процесс Hysteria 2 завершился")
-                            }
-                            if (runCatching { Socks5Client.checkReady(auth) }.isSuccess) break
-                            check(SystemClock.elapsedRealtime() < until) { "SOCKS5 не подтвердил авторизацию" }
-                            delay(60)
-                        }
-                        probeActive(auth, timeoutMs).result.fold(
-                            onSuccess = { PingProbeResult(it) },
-                            onFailure = { PingProbeResult(null, it.message ?: "Не удалось проверить HTTPS-цели") },
-                        )
-                    } finally {
-                        withContext(NonCancellable) {
-                            file.delete()
-                            proc?.let { p ->
-                                try {
-                                    terminateProcess(p, gracefulMs = 300)
-                                } catch (err: Exception) {
-                                    synchronized(pendingProbeStops) { pendingProbeStops.add(p) }
-                                    throw IllegalStateException("Не подтверждена остановка проверки Hy2", err)
-                                }
-                            }
-                        }
-                    }
-                }
-            } ?: PingProbeResult(null, "Таймаут проверки Hysteria 2")
-        } catch (err: Exception) {
-            if (err is CancellationException) throw err
-            PingProbeResult(null, err.message ?: "Ошибка проверки Hysteria 2")
-        }
+        return uiNativeProbe.runTyped(
+            binaryFile = bin,
+            cacheDir = context.cacheDir,
+            rawConfigJson = profile.configJson,
+            totalTimeoutMs = timeoutMs + SECONDARY_DELAY_MS + 2_000L,
+            socksTimeoutMs = 1_500L,
+            httpTimeoutMs = timeoutMs.toLong(),
+            nowElapsedMs = SystemClock::elapsedRealtime,
+        ).toPingProbeResult()
     }
 
     suspend fun testProfiles(

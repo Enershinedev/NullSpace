@@ -11,8 +11,16 @@ import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
 import android.os.SystemClock
+import com.mirage.vpn.core.Hysteria2XrayConverter
+import com.mirage.vpn.core.NativeCandidateProbe
 import com.mirage.vpn.core.ProbeAdmission
+import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.VpnProfile
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -269,11 +277,14 @@ internal class MessengerProbeSlotBackend(
 }
 
 /**
- * Coordinates temporary candidate probes in `:vpn` using [ProbeAdmission] and a single slot (slot 0).
+ * Coordinates temporary candidate probes in `:vpn` using [ProbeAdmission] and a single slot (slot 0)
+ * for Xray (`:adaptive0`) plus an isolated [NativeCandidateProbe] for native Hysteria 2.
  */
 internal class CandidateProbePool(
     private val admission: ProbeAdmission,
     private val xrayBackend: ProbeSlotBackend,
+    private val nativeProbe: NativeCandidateProbe? = null,
+    private val nativeHy2Allowed: () -> Boolean = { AdaptiveFeatures.automaticNativeHy2Enabled },
     private val nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val slotMutex = Mutex()
@@ -288,6 +299,27 @@ internal class CandidateProbePool(
             return executeOnSlot0(request)
         }
 
+        suspend fun runNativeHy2(
+            requestId: Long,
+            binaryFile: File,
+            cacheDir: File,
+            rawConfigJson: String,
+            expiresElapsedMs: Long,
+            requireDirectRoute: () -> Unit = {},
+            runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)? = null,
+        ): ProbeDoneResponse {
+            check(!closed.get()) { "WaveSession already closed" }
+            return executeNativeHy2(
+                requestId = requestId,
+                binaryFile = binaryFile,
+                cacheDir = cacheDir,
+                rawConfigJson = rawConfigJson,
+                expiresElapsedMs = expiresElapsedMs,
+                requireDirectRoute = requireDirectRoute,
+                runner = runner,
+            )
+        }
+
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 lease.close()
@@ -295,16 +327,17 @@ internal class CandidateProbePool(
         }
     }
 
-    fun isAllSlotsClean(): Boolean = !xrayBackend.hasUnconfirmedCleanup()
+    fun isAllSlotsClean(): Boolean =
+        !xrayBackend.hasUnconfirmedCleanup() && !(nativeProbe?.hasPendingStops() ?: false)
 
     fun openWave(): WaveSession? {
-        if (xrayBackend.hasUnconfirmedCleanup()) return null
+        if (!isAllSlotsClean()) return null
         val lease = admission.tryAcquire() ?: return null
         return WaveSession(lease)
     }
 
     suspend fun runSingleXrayProbe(request: ProbeRunRequest): ProbeDoneResponse {
-        if (xrayBackend.hasUnconfirmedCleanup()) {
+        if (!isAllSlotsClean()) {
             return ProbeDoneResponse(
                 requestId = request.requestId,
                 outcome = AdaptiveOutcome.CLEANUP_FAILED,
@@ -327,8 +360,57 @@ internal class CandidateProbePool(
         }
     }
 
+    suspend fun runSingleNativeHy2Probe(
+        requestId: Long,
+        binaryFile: File,
+        cacheDir: File,
+        rawConfigJson: String,
+        expiresElapsedMs: Long,
+        requireDirectRoute: () -> Unit = {},
+        runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)? = null,
+    ): ProbeDoneResponse {
+        if (!nativeHy2Allowed()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.REJECTED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+            )
+        }
+        if (!isAllSlotsClean()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+            )
+        }
+        val lease = admission.tryAcquire() ?: return ProbeDoneResponse(
+            requestId = requestId,
+            outcome = AdaptiveOutcome.BUSY,
+            actualEngine = EngineKind.NATIVE_HY2,
+            elapsedBucket = 0,
+            finishedElapsedMs = nowElapsedMs(),
+        )
+        return try {
+            executeNativeHy2(
+                requestId = requestId,
+                binaryFile = binaryFile,
+                cacheDir = cacheDir,
+                rawConfigJson = rawConfigJson,
+                expiresElapsedMs = expiresElapsedMs,
+                requireDirectRoute = requireDirectRoute,
+                runner = runner,
+            )
+        } finally {
+            lease.close()
+        }
+    }
+
     private suspend fun executeOnSlot0(request: ProbeRunRequest): ProbeDoneResponse {
-        if (xrayBackend.hasUnconfirmedCleanup()) {
+        if (!isAllSlotsClean()) {
             return ProbeDoneResponse(
                 requestId = request.requestId,
                 outcome = AdaptiveOutcome.CLEANUP_FAILED,
@@ -353,7 +435,91 @@ internal class CandidateProbePool(
         }
     }
 
+    private suspend fun executeNativeHy2(
+        requestId: Long,
+        binaryFile: File,
+        cacheDir: File,
+        rawConfigJson: String,
+        expiresElapsedMs: Long,
+        requireDirectRoute: () -> Unit,
+        runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)?,
+    ): ProbeDoneResponse {
+        if (!nativeHy2Allowed()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.REJECTED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+            )
+        }
+        val probe = nativeProbe ?: return ProbeDoneResponse(
+            requestId = requestId,
+            outcome = AdaptiveOutcome.REJECTED,
+            actualEngine = EngineKind.NATIVE_HY2,
+            elapsedBucket = 0,
+            finishedElapsedMs = nowElapsedMs(),
+        )
+        if (!isAllSlotsClean()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+            )
+        }
+        if (!slotMutex.tryLock()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.BUSY,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+            )
+        }
+        return try {
+            val remainingMs = (expiresElapsedMs - nowElapsedMs())
+                .coerceAtMost(ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS)
+            val typed = if (runner != null) {
+                runner(probe, remainingMs)
+            } else {
+                probe.runTyped(
+                    binaryFile = binaryFile,
+                    cacheDir = cacheDir,
+                    rawConfigJson = rawConfigJson,
+                    totalTimeoutMs = remainingMs,
+                    socksTimeoutMs = ProbeProtocol.SOCKS_TIMEOUT_MS,
+                    httpTimeoutMs = ProbeProtocol.HTTP_TARGET_TIMEOUT_MS,
+                    nowElapsedMs = nowElapsedMs,
+                    requireDirectRoute = requireDirectRoute,
+                )
+            }
+            ProbeDoneResponse(
+                requestId = requestId,
+                outcome = typed.outcome,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = ProbeProtocol.elapsedBucketOf(typed.elapsedMs),
+                finishedElapsedMs = typed.finishedElapsedMs,
+            )
+        } finally {
+            slotMutex.unlock()
+        }
+    }
+
     fun close() {
         xrayBackend.close()
+    }
+
+    companion object {
+        /**
+         * Determines whether a BASE candidate must route directly to native Hysteria 2
+         * without invoking an Xray (`:adaptive0`) probe (e.g., `hy2ViaXray=false`, Gecko, or ECH).
+         */
+        fun shouldRouteDirectlyToNativeHy2(profile: VpnProfile, settings: AppSettings): Boolean {
+            if (profile.protocol != ProfileProtocol.HYSTERIA2) return false
+            if (!settings.hy2ViaXray) return true
+            return Hysteria2XrayConverter.toXrayOutboundConfig(profile.configJson).isFailure
+        }
     }
 }
