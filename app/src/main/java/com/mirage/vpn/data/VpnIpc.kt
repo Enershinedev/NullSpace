@@ -287,6 +287,100 @@ object VpnIpc {
         val requiresRefresh: Boolean,
     )
 
+    internal data class RawVpnSnapshotFields(
+        val stateName: String?,
+        val profileId: String? = null,
+        val profileName: String? = null,
+        val engineName: String? = null,
+        val mtu: Int = 1240,
+        val socksPort: Int = 0,
+        val errorMessage: String? = null,
+        val connectedSinceMs: Long = 0L,
+        val servicePid: Int = 0,
+        val updatedAtMs: Long = 0L,
+        val operationId: Long = 0L,
+        val commandId: Long = 0L,
+        val alwaysOn: Boolean = false,
+        val lockdown: Boolean = false,
+        val networkNotice: String? = null,
+        val healthName: String? = null,
+        val failoverActive: Boolean = false,
+        val adaptiveActive: Boolean = false,
+        val adaptivePhaseName: String? = null,
+        val adaptiveReasonName: String? = null,
+        val adaptiveStrategyName: String? = null,
+        val attemptCount: Int = 0,
+        val nextRetryAtElapsedMs: Long = 0L,
+        val trafficHeld: Boolean = false,
+    )
+
+    internal fun parseSnapshotFields(raw: RawVpnSnapshotFields): ParsedVpnSnapshot? {
+        val stateName = raw.stateName ?: return null
+        val state = runCatching { VpnConnectionState.valueOf(stateName) }.getOrNull() ?: return null
+
+        val parsedPhase = if (raw.adaptivePhaseName != null) {
+            AdaptivePhase.parseOrNull(raw.adaptivePhaseName)
+        } else {
+            AdaptivePhase.OFF
+        }
+        val parsedStrategy = if (raw.adaptiveStrategyName != null) {
+            StrategyId.parseOrNull(raw.adaptiveStrategyName)
+        } else {
+            StrategyId.BASE
+        }
+        val parsedReason = if (raw.adaptiveReasonName != null) {
+            AdaptiveReason.parseOrNull(raw.adaptiveReasonName)
+        } else {
+            AdaptiveReason.NONE
+        }
+
+        val unknownCritical = parsedPhase == null || parsedStrategy == null
+        val requiresRefresh = unknownCritical || parsedReason == null
+        val effectivePhase = if (unknownCritical) AdaptivePhase.OFF else parsedPhase
+        val effectiveStrategy = if (unknownCritical) StrategyId.BASE else parsedStrategy
+        val effectiveReason = parsedReason ?: AdaptiveReason.NONE
+        val effectiveActive = if (unknownCritical) false else raw.adaptiveActive
+        val effectiveAttempts = if (unknownCritical) 0 else raw.attemptCount.coerceAtLeast(0)
+        val effectiveNextRetry = if (unknownCritical) 0L else raw.nextRetryAtElapsedMs.coerceAtLeast(0L)
+        val effectiveTrafficHeld = if (unknownCritical) false else raw.trafficHeld
+        val parsedHealth = ConnectionHealth.parse(raw.healthName)
+        val effectiveHealth = if (unknownCritical &&
+            (parsedHealth == ConnectionHealth.HEALTHY || parsedHealth == ConnectionHealth.RESTORED)
+        ) {
+            ConnectionHealth.CHECKING
+        } else {
+            parsedHealth
+        }
+
+        val snapshot = VpnStatusSnapshot(
+            state = state,
+            profileId = raw.profileId?.ifBlank { null },
+            profileName = raw.profileName.orEmpty(),
+            engineName = raw.engineName.orEmpty(),
+            mtu = raw.mtu,
+            socksPort = raw.socksPort,
+            errorMessage = raw.errorMessage?.ifBlank { null },
+            connectedSinceMs = raw.connectedSinceMs,
+            servicePid = raw.servicePid,
+            updatedAtMs = raw.updatedAtMs,
+            operationId = raw.operationId,
+            commandId = raw.commandId,
+            alwaysOn = raw.alwaysOn,
+            lockdown = raw.lockdown,
+            networkNotice = raw.networkNotice.orEmpty(),
+            health = effectiveHealth,
+            failoverActive = raw.failoverActive,
+            adaptiveActive = effectiveActive,
+            adaptivePhase = effectivePhase,
+            adaptiveReason = effectiveReason,
+            strategy = effectiveStrategy,
+            attemptCount = effectiveAttempts,
+            nextRetryAtElapsedMs = effectiveNextRetry,
+            trafficHeld = effectiveTrafficHeld,
+        )
+        return ParsedVpnSnapshot(snapshot, requiresRefresh)
+    }
+
     internal fun buildStateChangedIntent(packageName: String, snapshot: VpnStatusSnapshot): Intent =
         Intent(ACTION_STATE_CHANGED).setPackage(packageName).apply {
             putExtra(EXTRA_STATE, snapshot.state.name)
@@ -321,53 +415,34 @@ object VpnIpc {
 
     internal fun parseSnapshotWithMeta(intent: Intent?): ParsedVpnSnapshot? {
         if (intent == null || !intent.hasExtra(EXTRA_STATE)) return null
-        val stateName = intent.getStringExtra(EXTRA_STATE) ?: return null
-        val state = runCatching { VpnConnectionState.valueOf(stateName) }.getOrNull() ?: return null
-
-        val rawPhase = intent.getStringExtra(EXTRA_ADAPTIVE_PHASE)
-        val parsedPhase = if (rawPhase != null) AdaptivePhase.parseOrNull(rawPhase) else AdaptivePhase.OFF
-        val rawStrategy = intent.getStringExtra(EXTRA_ADAPTIVE_STRATEGY)
-        val parsedStrategy = if (rawStrategy != null) StrategyId.parseOrNull(rawStrategy) else StrategyId.BASE
-        val rawReason = intent.getStringExtra(EXTRA_ADAPTIVE_REASON)
-        val parsedReason = if (rawReason != null) AdaptiveReason.parseOrNull(rawReason) else AdaptiveReason.NONE
-
-        val unknownCritical = parsedPhase == null || parsedStrategy == null
-        val requiresRefresh = unknownCritical || parsedReason == null
-        val effectivePhase = if (unknownCritical) AdaptivePhase.OFF else parsedPhase
-        val effectiveStrategy = if (unknownCritical) StrategyId.BASE else parsedStrategy
-        val effectiveReason = parsedReason ?: AdaptiveReason.NONE
-        val effectiveActive = if (unknownCritical) false else intent.getBooleanExtra(EXTRA_ADAPTIVE_ACTIVE, false)
-        val effectiveAttempts = if (unknownCritical) 0 else intent.getIntExtra(EXTRA_ADAPTIVE_ATTEMPTS, 0).coerceAtLeast(0)
-        val effectiveNextRetry = if (unknownCritical) 0L else intent.getLongExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, 0L).coerceAtLeast(0L)
-        val effectiveTrafficHeld = if (unknownCritical) false else intent.getBooleanExtra(EXTRA_TRAFFIC_HELD, false)
-
-        val snapshot = VpnStatusSnapshot(
-            state = state,
-            profileId = intent.getStringExtra(EXTRA_PROFILE_ID)?.ifBlank { null },
-            profileName = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty(),
-            engineName = intent.getStringExtra(EXTRA_ENGINE_NAME).orEmpty(),
-            mtu = intent.getIntExtra(EXTRA_MTU, 1240),
-            socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 0),
-            errorMessage = intent.getStringExtra(EXTRA_ERROR_MESSAGE)?.ifBlank { null },
-            connectedSinceMs = intent.getLongExtra(EXTRA_CONNECTED_SINCE_MS, 0L),
-            servicePid = intent.getIntExtra(EXTRA_SERVICE_PID, 0),
-            updatedAtMs = intent.getLongExtra(EXTRA_UPDATED_AT_MS, 0L),
-            operationId = intent.getLongExtra(EXTRA_OPERATION_ID, 0L),
-            commandId = intent.getLongExtra(EXTRA_COMMAND_ID, 0L),
-            alwaysOn = intent.getBooleanExtra(EXTRA_ALWAYS_ON, false),
-            lockdown = intent.getBooleanExtra(EXTRA_LOCKDOWN, false),
-            networkNotice = intent.getStringExtra(EXTRA_NOTICE).orEmpty(),
-            health = ConnectionHealth.parse(intent.getStringExtra(EXTRA_HEALTH)),
-            failoverActive = intent.getBooleanExtra(EXTRA_FAILOVER, false),
-            adaptiveActive = effectiveActive,
-            adaptivePhase = effectivePhase,
-            adaptiveReason = effectiveReason,
-            strategy = effectiveStrategy,
-            attemptCount = effectiveAttempts,
-            nextRetryAtElapsedMs = effectiveNextRetry,
-            trafficHeld = effectiveTrafficHeld,
+        return parseSnapshotFields(
+            RawVpnSnapshotFields(
+                stateName = intent.getStringExtra(EXTRA_STATE),
+                profileId = intent.getStringExtra(EXTRA_PROFILE_ID),
+                profileName = intent.getStringExtra(EXTRA_PROFILE_NAME),
+                engineName = intent.getStringExtra(EXTRA_ENGINE_NAME),
+                mtu = intent.getIntExtra(EXTRA_MTU, 1240),
+                socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 0),
+                errorMessage = intent.getStringExtra(EXTRA_ERROR_MESSAGE),
+                connectedSinceMs = intent.getLongExtra(EXTRA_CONNECTED_SINCE_MS, 0L),
+                servicePid = intent.getIntExtra(EXTRA_SERVICE_PID, 0),
+                updatedAtMs = intent.getLongExtra(EXTRA_UPDATED_AT_MS, 0L),
+                operationId = intent.getLongExtra(EXTRA_OPERATION_ID, 0L),
+                commandId = intent.getLongExtra(EXTRA_COMMAND_ID, 0L),
+                alwaysOn = intent.getBooleanExtra(EXTRA_ALWAYS_ON, false),
+                lockdown = intent.getBooleanExtra(EXTRA_LOCKDOWN, false),
+                networkNotice = intent.getStringExtra(EXTRA_NOTICE),
+                healthName = intent.getStringExtra(EXTRA_HEALTH),
+                failoverActive = intent.getBooleanExtra(EXTRA_FAILOVER, false),
+                adaptiveActive = intent.getBooleanExtra(EXTRA_ADAPTIVE_ACTIVE, false),
+                adaptivePhaseName = intent.getStringExtra(EXTRA_ADAPTIVE_PHASE),
+                adaptiveReasonName = intent.getStringExtra(EXTRA_ADAPTIVE_REASON),
+                adaptiveStrategyName = intent.getStringExtra(EXTRA_ADAPTIVE_STRATEGY),
+                attemptCount = intent.getIntExtra(EXTRA_ADAPTIVE_ATTEMPTS, 0),
+                nextRetryAtElapsedMs = intent.getLongExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, 0L),
+                trafficHeld = intent.getBooleanExtra(EXTRA_TRAFFIC_HELD, false),
+            ),
         )
-        return ParsedVpnSnapshot(snapshot, requiresRefresh)
     }
 
     fun parseSnapshotFromIntent(intent: Intent?): VpnStatusSnapshot? =

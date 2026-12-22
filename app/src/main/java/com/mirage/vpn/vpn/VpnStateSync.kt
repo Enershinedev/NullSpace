@@ -12,6 +12,7 @@ import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnStatusSnapshot
 
 data class ReconcileResult(
@@ -19,6 +20,136 @@ data class ReconcileResult(
     val corrected: Boolean,
     val reason: String? = null,
 )
+
+internal data class VpnStateConsumeOutcome(
+    val snapshot: VpnStatusSnapshot,
+    val changed: Boolean,
+    val shouldRequestSync: Boolean,
+)
+
+internal class VpnStateConsumer(
+    initial: VpnStatusSnapshot = VpnStatusSnapshot(),
+) {
+    private data class UnknownEnumRefreshKey(
+        val servicePid: Int,
+        val operationId: Long,
+    )
+
+    private data class OptimisticStopGuard(
+        val servicePid: Int,
+        val operationId: Long,
+        val stoppedAtMs: Long,
+    )
+
+    var snapshot: VpnStatusSnapshot = initial
+        private set
+    var revision: Long = 0L
+        private set
+    var hasAuthoritativeState: Boolean = false
+        private set
+
+    private var lastUnknownEnumRefreshKey: UnknownEnumRefreshKey? = null
+    private var nullPayloadRefreshPending: Boolean = false
+    private var optimisticStopGuard: OptimisticStopGuard? = null
+
+    private fun isBlockedByOptimisticStop(incoming: VpnStatusSnapshot): Boolean {
+        val guard = optimisticStopGuard ?: return false
+        if (incoming.state != VpnConnectionState.RUNNING && incoming.state != VpnConnectionState.STARTING) {
+            return false
+        }
+        if (guard.servicePid != 0 && incoming.servicePid == guard.servicePid && incoming.operationId <= guard.operationId) {
+            return true
+        }
+        if (guard.servicePid == 0 && incoming.servicePid == 0 &&
+            incoming.operationId <= guard.operationId && incoming.updatedAtMs <= guard.stoppedAtMs
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun onBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?): VpnStateConsumeOutcome {
+        if (parsed == null) {
+            val shouldRequest = !nullPayloadRefreshPending
+            nullPayloadRefreshPending = true
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = shouldRequest)
+        }
+        nullPayloadRefreshPending = false
+        val incoming = parsed.snapshot
+        if (isBlockedByOptimisticStop(incoming)) {
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = false)
+        }
+        if (hasAuthoritativeState && !VpnStateSync.accepts(snapshot, incoming)) {
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = false)
+        }
+        optimisticStopGuard = null
+        snapshot = incoming
+        revision++
+        hasAuthoritativeState = true
+        val shouldRequest = if (parsed.requiresRefresh) {
+            val key = UnknownEnumRefreshKey(incoming.servicePid, incoming.operationId)
+            if (lastUnknownEnumRefreshKey == key) {
+                false
+            } else {
+                lastUnknownEnumRefreshKey = key
+                true
+            }
+        } else {
+            lastUnknownEnumRefreshKey = null
+            false
+        }
+        return VpnStateConsumeOutcome(snapshot, changed = true, shouldRequestSync = shouldRequest)
+    }
+
+    fun onReconcileResult(startedRevision: Long, reconciled: VpnStatusSnapshot): VpnStateConsumeOutcome {
+        if (startedRevision != revision) {
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = false)
+        }
+        if (isBlockedByOptimisticStop(reconciled)) {
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = false)
+        }
+        if (hasAuthoritativeState && !VpnStateSync.accepts(snapshot, reconciled)) {
+            return VpnStateConsumeOutcome(snapshot, changed = false, shouldRequestSync = false)
+        }
+        optimisticStopGuard = null
+        snapshot = reconciled
+        revision++
+        hasAuthoritativeState = true
+        return VpnStateConsumeOutcome(snapshot, changed = true, shouldRequestSync = false)
+    }
+
+    fun applyOptimisticStop(current: VpnStatusSnapshot): VpnStatusSnapshot {
+        optimisticStopGuard = OptimisticStopGuard(
+            servicePid = current.servicePid,
+            operationId = current.operationId,
+            stoppedAtMs = current.updatedAtMs,
+        )
+        snapshot = VpnStatusSnapshot(
+            state = VpnConnectionState.STOPPING,
+            profileId = current.profileId,
+            profileName = current.profileName,
+            servicePid = current.servicePid,
+            operationId = current.operationId,
+            updatedAtMs = current.updatedAtMs,
+        )
+        revision++
+        hasAuthoritativeState = true
+        return snapshot
+    }
+
+    fun applyOptimisticState(state: VpnConnectionState): VpnStatusSnapshot {
+        optimisticStopGuard = null
+        snapshot = VpnStatusSnapshot(
+            state = state,
+            servicePid = snapshot.servicePid,
+            operationId = snapshot.operationId,
+            updatedAtMs = snapshot.updatedAtMs,
+        )
+        revision++
+        hasAuthoritativeState = true
+        return snapshot
+    }
+}
 
 object VpnStateSync {
 

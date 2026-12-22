@@ -358,7 +358,7 @@ class MainActivity : ComponentActivity() {
                         override fun onReceive(context: Context?, intent: Intent?) {
                             when (intent?.action) {
                                 VpnIpc.ACTION_STATE_CHANGED -> {
-                                    viewModel.onStateChangedBroadcast(VpnIpc.parseSnapshotFromIntent(intent))
+                                    viewModel.onStateChangedBroadcast(VpnIpc.parseSnapshotWithMeta(intent))
                                 }
 
                                 VpnIpc.ACTION_TRAFFIC_STATS -> {

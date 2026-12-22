@@ -58,7 +58,7 @@ class ConnectionLabelTest {
     @Test fun heldTunTakesPriorityAndCanBeStoppedFromQuickSettings() {
         for (health in ConnectionHealth.entries) {
             val blocked = up.copy(socksPort = 0, health = health, errorMessage = "Локальный туннель недоступен")
-            assertSharedPresentation(blocked, 101, ConnectionPresentation.BLOCKED, Tile.STATE_ACTIVE)
+            assertSharedPresentation(blocked, 101, ConnectionPresentation.BLOCKED, Tile.STATE_INACTIVE)
             assertTrue(blocked.state.canStopFromTile())
         }
     }

@@ -136,7 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastCatchupCheckMs = 0L
 
     private val writes = Mutex()
-    private var stateRevision = 0L
+    private val vpnStateConsumer = com.mirage.vpn.vpn.VpnStateConsumer()
     private var observingTraffic = false
     private var lastStateRequestMs = 0L
     private val errors = CoroutineExceptionHandler { _, error ->
@@ -299,11 +299,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshVpnState() {
-        val revision = stateRevision
+        val revision = vpnStateConsumer.revision
         requestLiveState()
         viewModelScope.launch(errors) {
             val snapshot = withContext(Dispatchers.IO) { VpnStateSync.reconcile(appCtx).snapshot }
-            if (revision == stateRevision && VpnStateSync.accepts(vpnState, snapshot)) applyVpnState(snapshot)
+            val outcome = vpnStateConsumer.onReconcileResult(revision, snapshot)
+            if (outcome.changed) applyVpnState(outcome.snapshot)
         }
     }
 
@@ -353,13 +354,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
     }
 
-    fun onStateChangedBroadcast(parsed: VpnStatusSnapshot?) {
-        if (parsed == null) {
-            refreshVpnState()
-            return
+    internal fun onStateChangedBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?) {
+        val outcome = vpnStateConsumer.onBroadcast(parsed)
+        if (outcome.changed) {
+            applyVpnState(outcome.snapshot)
         }
-        if (!VpnStateSync.accepts(vpnState, parsed)) return
-        applyVpnState(parsed)
+        if (outcome.shouldRequestSync) {
+            if (parsed == null) {
+                refreshVpnState()
+            } else {
+                requestLiveState()
+            }
+        }
     }
 
     internal fun onTrafficStatsBroadcast(update: TrafficStatsUpdate?) {
@@ -455,7 +461,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val previous = vpnState
         val newSession = previous.servicePid != snapshot.servicePid || previous.operationId != snapshot.operationId
         val hasTunnel = snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0
-        stateRevision++
         vpnState = snapshot
         cancelAutoSelectionIfStopped()
         if (!hasTunnel || newSession) {

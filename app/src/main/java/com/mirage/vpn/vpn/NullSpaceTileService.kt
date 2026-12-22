@@ -15,8 +15,12 @@ import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnStartDispatchResult
+import com.mirage.vpn.data.VpnStartStamp
 import com.mirage.vpn.data.VpnStatusSnapshot
+import com.mirage.vpn.data.isTrafficBlocked
 import com.mirage.vpn.data.labelAt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,24 +35,287 @@ internal fun VpnConnectionState.canStopFromTile() =
     this == VpnConnectionState.RUNNING || this == VpnConnectionState.STARTING
 
 internal fun VpnStatusSnapshot.quickSettingsAt(now: Long) = QuickSettingsPresentation(
-    state = if (state.canStopFromTile() && !trafficHeld) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
+    state = if (state.canStopFromTile() && !isTrafficBlocked()) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
     subtitle = labelAt(now).title,
 )
+
+internal class NullSpaceTileController(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val reconcile: () -> VpnStatusSnapshot,
+    private val readStartProfileId: () -> Result<String?>,
+    private val needsVpnPrepare: () -> Boolean,
+    private val captureStartStamp: () -> VpnStartStamp,
+    private val isStartStampCurrent: (VpnStartStamp) -> Boolean,
+    private val startVpnIfCurrent: (profileId: String, stamp: VpnStartStamp, canCommit: () -> Boolean) -> VpnStartDispatchResult,
+    private val stopVpn: () -> Unit,
+    private val requestStateSync: () -> Unit,
+    private val openMainActivity: () -> Unit,
+    private val renderTile: (QuickSettingsPresentation) -> Unit,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val onStartReadError: (Throwable) -> Unit = {},
+    private val onStartDispatchFailure: (String, Throwable) -> Unit = { _, _ -> },
+    private val onClickObserved: (VpnConnectionState) -> Unit = {},
+) {
+    private val consumer = VpnStateConsumer()
+    private var listening = false
+    private var destroyed = false
+    private var reconcileJob: Job? = null
+    private var actionJob: Job? = null
+    @Volatile
+    private var startGeneration: Long = 0L
+
+    internal val currentSnapshot: VpnStatusSnapshot
+        get() = consumer.snapshot
+
+    fun onStartListening() {
+        if (destroyed) return
+        listening = true
+        if (consumer.hasAuthoritativeState) {
+            renderCurrentIfListening()
+        }
+        requestStateSync()
+        launchReconcile()
+    }
+
+    fun onStopListening() {
+        listening = false
+        reconcileJob?.cancel()
+        reconcileJob = null
+    }
+
+    fun onDestroy() {
+        destroyed = true
+        listening = false
+        startGeneration++
+        reconcileJob?.cancel()
+        reconcileJob = null
+        actionJob?.cancel()
+        actionJob = null
+    }
+
+    fun onExternalStop() {
+        startGeneration++
+        actionJob?.takeIf { !destroyed }?.let {
+            // Only cancel in-flight start; never cancel an active stop dispatch.
+            if (activeActionIsStart) {
+                it.cancel()
+                actionJob = null
+                activeActionIsStart = false
+            }
+        }
+    }
+
+    private var activeActionIsStart = false
+
+    fun onStateChangedBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?) {
+        if (destroyed) return
+        val outcome = consumer.onBroadcast(parsed)
+        if (outcome.changed) {
+            renderCurrentIfListening()
+        }
+        if (outcome.shouldRequestSync && listening) {
+            requestStateSync()
+        }
+    }
+
+    fun onClick() {
+        if (destroyed) return
+        if (consumer.hasAuthoritativeState) {
+            handleClickWithSnapshot(consumer.snapshot)
+            return
+        }
+        val stamp = captureStartStamp()
+        val generation = ++startGeneration
+        val startedRevision = consumer.revision
+        actionJob?.cancel()
+        activeActionIsStart = true
+        actionJob = scope.launch {
+            try {
+                val reconciled = withContext(ioDispatcher) { reconcile() }
+                if (destroyed) return@launch
+                consumer.onReconcileResult(startedRevision, reconciled)
+                renderCurrentIfListening()
+                val status = consumer.snapshot
+                onClickObserved(status.state)
+                if (status.state.canStopFromTile()) {
+                    if (generation != startGeneration) return@launch
+                    dispatchStopFromClick(status)
+                    return@launch
+                }
+                if (status.state == VpnConnectionState.STOPPING) return@launch
+                if (generation != startGeneration || !isStartStampCurrent(stamp)) return@launch
+                if (needsVpnPrepare()) {
+                    openMainActivity()
+                    return@launch
+                }
+                runStartAfterPrepare(generation, stamp)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (generation == startGeneration) {
+                    activeActionIsStart = false
+                }
+            }
+        }
+    }
+
+    private fun handleClickWithSnapshot(status: VpnStatusSnapshot) {
+        onClickObserved(status.state)
+        if (status.state.canStopFromTile()) {
+            startGeneration++
+            actionJob?.cancel()
+            activeActionIsStart = false
+            val stopping = consumer.applyOptimisticStop(status)
+            if (listening && !destroyed) {
+                renderTile(stopping.quickSettingsAt(nowMs()))
+            }
+            actionJob = scope.launch {
+                withContext(ioDispatcher) { stopVpn() }
+            }
+            return
+        }
+        if (status.state == VpnConnectionState.STOPPING) return
+
+        val stamp = captureStartStamp()
+        val generation = ++startGeneration
+        actionJob?.cancel()
+        if (needsVpnPrepare()) {
+            activeActionIsStart = false
+            openMainActivity()
+            return
+        }
+        activeActionIsStart = true
+        actionJob = scope.launch {
+            try {
+                runStartAfterPrepare(generation, stamp)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (generation == startGeneration) {
+                    activeActionIsStart = false
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchStopFromClick(status: VpnStatusSnapshot) {
+        activeActionIsStart = false
+        val stopping = consumer.applyOptimisticStop(status)
+        if (listening && !destroyed) {
+            renderTile(stopping.quickSettingsAt(nowMs()))
+        }
+        withContext(ioDispatcher) { stopVpn() }
+    }
+
+    private suspend fun runStartAfterPrepare(generation: Long, stamp: VpnStartStamp) {
+        val profileResult = withContext(ioDispatcher) { readStartProfileId() }
+        if (destroyed || generation != startGeneration || !isStartStampCurrent(stamp)) return
+        if (consumer.snapshot.state != VpnConnectionState.STOPPED) return
+        val profileId = profileResult.getOrElse { err ->
+            onStartReadError(err)
+            openMainActivity()
+            return
+        }
+        if (profileId == null) {
+            openMainActivity()
+            return
+        }
+        val dispatch = withContext(ioDispatcher) {
+            startVpnIfCurrent(profileId, stamp) {
+                !destroyed && generation == startGeneration && isStartStampCurrent(stamp)
+            }
+        }
+        if (destroyed || generation != startGeneration) return
+        when (dispatch) {
+            is VpnStartDispatchResult.Dispatched -> {
+                val starting = consumer.applyOptimisticState(VpnConnectionState.STARTING)
+                if (listening) {
+                    renderTile(starting.quickSettingsAt(nowMs()))
+                }
+            }
+
+            VpnStartDispatchResult.Superseded -> {
+                if (listening) {
+                    launchReconcile()
+                }
+            }
+
+            is VpnStartDispatchResult.Failed -> {
+                onStartDispatchFailure(profileId, dispatch.error)
+                val stopped = consumer.applyOptimisticState(VpnConnectionState.STOPPED)
+                if (listening) {
+                    renderTile(stopped.quickSettingsAt(nowMs()))
+                }
+            }
+        }
+    }
+
+    private fun launchReconcile() {
+        reconcileJob?.cancel()
+        val startedRevision = consumer.revision
+        reconcileJob = scope.launch {
+            val reconciled = withContext(ioDispatcher) { reconcile() }
+            if (destroyed) return@launch
+            val outcome = consumer.onReconcileResult(startedRevision, reconciled)
+            if (outcome.changed) {
+                renderCurrentIfListening()
+            }
+        }
+    }
+
+    private fun renderCurrentIfListening() {
+        if (!listening || destroyed) return
+        renderTile(consumer.snapshot.quickSettingsAt(nowMs()))
+    }
+}
 
 class NullSpaceTileService : TileService() {
 
     private var receiverRegistered = false
+    private var removeStopListener: (() -> Unit)? = null
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var startJob: Job? = null
-    @Volatile
-    private var startGeneration: Long = 0L
+
+    private val controller by lazy {
+        NullSpaceTileController(
+            scope = tileScope,
+            ioDispatcher = Dispatchers.IO,
+            reconcile = { VpnStateSync.reconcile(applicationContext).snapshot },
+            readStartProfileId = { runCatching { NullSpaceStorage.readStartProfileId(applicationContext) } },
+            needsVpnPrepare = { VpnService.prepare(applicationContext) != null },
+            captureStartStamp = { VpnIpc.captureStartStamp() },
+            isStartStampCurrent = { VpnIpc.isStartStampCurrent(it) },
+            startVpnIfCurrent = { profileId, stamp, canCommit ->
+                VpnIpc.startVpnIfCurrent(applicationContext, profileId, stamp, canCommit = canCommit)
+            },
+            stopVpn = { VpnIpc.stopVpn(applicationContext) },
+            requestStateSync = { VpnIpc.requestStateSync(applicationContext) },
+            openMainActivity = { openMainActivity() },
+            renderTile = { presentation -> applyTilePresentation(presentation) },
+            onStartReadError = { err ->
+                NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = err)
+            },
+            onStartDispatchFailure = { profileId, err ->
+                NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profileId), err)
+            },
+            onClickObserved = { state ->
+                NullSpaceLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to state.name))
+            },
+        )
+    }
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == VpnIpc.ACTION_STATE_CHANGED) {
-                val snap = VpnIpc.parseSnapshotFromIntent(intent)
-                refreshTile(overrideSnapshot = snap)
+                controller.onStateChangedBroadcast(VpnIpc.parseSnapshotWithMeta(intent))
             }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        removeStopListener = VpnIpc.addStopListener {
+            tileScope.launch { controller.onExternalStop() }
         }
     }
 
@@ -62,9 +329,7 @@ class NullSpaceTileService : TileService() {
             )
             receiverRegistered = true
         }
-        val reconciled = VpnStateSync.reconcile(applicationContext)
-        refreshTile(overrideSnapshot = reconciled.snapshot)
-        VpnIpc.requestStateSync(applicationContext)
+        controller.onStartListening()
     }
 
     override fun onStopListening() {
@@ -74,90 +339,32 @@ class NullSpaceTileService : TileService() {
             }
             receiverRegistered = false
         }
+        controller.onStopListening()
         super.onStopListening()
     }
 
     override fun onDestroy() {
-        startJob?.cancel()
+        removeStopListener?.invoke()
+        removeStopListener = null
+        if (receiverRegistered) {
+            runCatching { applicationContext.unregisterReceiver(stateReceiver) }
+            receiverRegistered = false
+        }
+        controller.onDestroy()
         tileScope.cancel()
         super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        val status = VpnStateSync.reconcile(applicationContext).snapshot
-        NullSpaceLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to status.state.name))
-        if (status.state.canStopFromTile()) {
-            startGeneration++
-            startJob?.cancel()
-            startJob = null
-            VpnIpc.stopVpn(applicationContext)
-            refreshTile(forceState = VpnConnectionState.STOPPING, overrideSnapshot = status)
-            return
-        }
-        if (status.state == VpnConnectionState.STOPPING) return
-
-        val stamp = VpnIpc.captureStartStamp()
-        val generation = ++startGeneration
-        startJob?.cancel()
-        val prepareIntent = VpnService.prepare(applicationContext)
-        if (prepareIntent != null) {
-            NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to true))
-            openMainActivity()
-            return
-        }
-
-        startJob = tileScope.launch {
-            val libraryResult = withContext(Dispatchers.IO) {
-                runCatching { NullSpaceStorage.readLibrary(applicationContext) }
-            }
-            if (generation != startGeneration || !VpnIpc.isStartStampCurrent(stamp)) return@launch
-            val (_, profiles, settings) = libraryResult.getOrElse {
-                NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = it)
-                openMainActivity()
-                return@launch
-            }
-            val profile = if (settings.selectedProfileId == null) profiles.firstOrNull()
-                else profiles.firstOrNull { it.id == settings.selectedProfileId }
-
-            if (profile == null) {
-                NullSpaceLogger.d(applicationContext, "Tile", "Открытие MainActivity с плитки", mapOf("needsPrepare" to false, "hasProfile" to false))
-                openMainActivity()
-                return@launch
-            }
-
-            val dispatch = withContext(Dispatchers.IO) {
-                VpnIpc.startVpnIfCurrent(applicationContext, profile.id, stamp) {
-                    generation == startGeneration && VpnIpc.isStartStampCurrent(stamp)
-                }
-            }
-            if (generation != startGeneration) return@launch
-            when (dispatch) {
-                is VpnStartDispatchResult.Dispatched -> {
-                    refreshTile(forceState = VpnConnectionState.STARTING, overrideSnapshot = status)
-                }
-                VpnStartDispatchResult.Superseded -> {
-                    refreshTile()
-                }
-                is VpnStartDispatchResult.Failed -> {
-                    NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profile.id), dispatch.error)
-                    refreshTile(forceState = VpnConnectionState.STOPPED, overrideSnapshot = status)
-                }
-            }
-        }
+        controller.onClick()
     }
 
-    private fun refreshTile(
-        forceState: VpnConnectionState? = null,
-        overrideSnapshot: VpnStatusSnapshot? = null,
-    ) {
+    private fun applyTilePresentation(presentation: QuickSettingsPresentation) {
         val tile = qsTile ?: return
-        val status = overrideSnapshot ?: VpnStateSync.reconcile(applicationContext).snapshot
-        val effective = if (forceState == null) status else VpnStatusSnapshot(state = forceState)
-        val (state, subtitle) = effective.quickSettingsAt(System.currentTimeMillis())
-        if (tile.state == state && tile.subtitle?.toString() == subtitle) return
-        tile.state = state
-        tile.subtitle = subtitle
+        if (tile.state == presentation.state && tile.subtitle?.toString() == presentation.subtitle) return
+        tile.state = presentation.state
+        tile.subtitle = presentation.subtitle
         tile.updateTile()
     }
 

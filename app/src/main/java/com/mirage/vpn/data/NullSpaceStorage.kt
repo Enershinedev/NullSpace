@@ -48,6 +48,14 @@ object NullSpaceStorage {
             readSettingsUnlocked(context, strict = true))
     }
 
+    internal fun readStartProfileId(context: Context): String? = withFileLock(context, "library") {
+        val settings = readSettingsUnlocked(context, strict = true)
+        val profiles = readProfilesUnlocked(context, strict = true)
+        val selected = settings.selectedProfileId
+        if (selected == null) profiles.firstOrNull()?.id
+        else profiles.firstOrNull { it.id == selected }?.id
+    }
+
     internal fun readLibraryWithStamp(context: Context): AdaptiveLibrarySnapshot = withFileLock(context, "library") {
         val subs = readSubscriptions(context, strict = true)
         val profiles = readProfilesUnlocked(context, strict = true)

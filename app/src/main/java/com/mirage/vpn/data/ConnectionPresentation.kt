@@ -63,6 +63,9 @@ internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(nowElapsedMs: Long): Strin
     }
 }
 
+internal fun VpnStatusSnapshot.isTrafficBlocked(): Boolean =
+    state == VpnConnectionState.RUNNING && (trafficHeld || socksPort <= 0)
+
 internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionPresentation {
     val hasError = !errorMessage.isNullOrBlank()
     return when (state) {
@@ -74,14 +77,13 @@ internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionPresentation {
             else -> ConnectionPresentation.STARTING
         }
         VpnConnectionState.RUNNING -> when {
-            trafficHeld -> {
-                if (adaptiveActive && adaptivePhase != AdaptivePhase.BLOCKED_LOCAL) {
+            isTrafficBlocked() -> {
+                if (trafficHeld && adaptiveActive && adaptivePhase != AdaptivePhase.BLOCKED_LOCAL) {
                     ConnectionPresentation.ADAPTIVE_HELD
                 } else {
                     ConnectionPresentation.BLOCKED
                 }
             }
-            socksPort == 0 -> ConnectionPresentation.BLOCKED
             adaptiveActive && adaptiveReason == AdaptiveReason.PORTAL -> ConnectionPresentation.ADAPTIVE_PORTAL
             adaptiveActive && adaptivePhase == AdaptivePhase.SEARCH -> ConnectionPresentation.ADAPTIVE_SEARCHING
             adaptiveActive && (adaptivePhase == AdaptivePhase.SWITCH || adaptivePhase == AdaptivePhase.VERIFY) ->
