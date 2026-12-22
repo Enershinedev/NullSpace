@@ -1,13 +1,23 @@
 package com.mirage.vpn.core
 
+import com.mirage.vpn.core.adaptive.AdaptivePlan
+import com.mirage.vpn.core.adaptive.AdaptivePlanResult
+import com.mirage.vpn.core.adaptive.ProfileCapabilities
 import com.mirage.vpn.data.*
 import com.mirage.vpn.parser.*
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
 class Hy2PlanTest {
+    @After
+    fun resetFlags() {
+        AdaptiveRuntimeFeatures.setGeckoXrayForTest(false)
+    }
+
     private fun profile(server: String) = SubscriptionParser.parse("hy2://p%40ss@$server").single()
 
     @Test fun onlyExplicitConfigErrorsPermitStartupFallback() {
@@ -172,5 +182,83 @@ class Hy2PlanTest {
         val isolatedRules = JSONObject(isolatedPlan.config).getJSONObject("routing").getJSONArray("rules")
         assertEquals("proxy", isolatedRules.getJSONObject(0).getString("outboundTag"))
         assertEquals("full:www.gstatic.com", isolatedRules.getJSONObject(0).getJSONArray("domain").getString(0))
+    }
+
+    @Test fun geckoXrayConversionRequiresExplicitOptInAndStrictEligibility() = runBlocking {
+        val gecko = profile("entry.example:443?sni=entry.example&obfs=gecko&obfs-password=gecko-secret")
+        assertTrue(Hysteria2XrayConverter.toXrayOutboundConfig(gecko.configJson).isFailure)
+
+        val converted = Hysteria2XrayConverter.toXrayOutboundConfig(gecko.configJson, allowGecko = true).getOrThrow()
+        val outbound = JSONObject(converted).getJSONArray("outbounds").getJSONObject(0)
+        val finalmask = outbound.getJSONObject("streamSettings").getJSONObject("finalmask")
+        val udpMask = finalmask.getJSONArray("udp").getJSONObject(0)
+        assertEquals("salamander", udpMask.getString("type"))
+        val settingsObj = udpMask.getJSONObject("settings")
+        assertEquals("gecko-secret", settingsObj.getString("password"))
+        assertEquals("512-1200", settingsObj.getString("packetSize"))
+        assertEquals("bbr", finalmask.getJSONObject("quicParams").getString("congestion"))
+        assertTrue(finalmask.getJSONObject("quicParams").getBoolean("disablePathMTUDiscovery"))
+
+        // Reject mport, pin, insecure, ech, custom alpn, custom quic, custom gecko packet sizes, short password.
+        val pin = "ab".repeat(32)
+        val rejectedCases = listOf(
+            profile("entry.example:443?sni=entry.example&mport=8443&obfs=gecko&obfs-password=gecko-secret").configJson,
+            profile("entry.example:443?sni=entry.example&pinSHA256=$pin&obfs=gecko&obfs-password=gecko-secret").configJson,
+            profile("entry.example:443?sni=entry.example&insecure=1&obfs=gecko&obfs-password=gecko-secret").configJson,
+            profile("entry.example:443?sni=entry.example&ech=AA==&obfs=gecko&obfs-password=gecko-secret").configJson,
+            """{"server":"entry.example:443","auth":"pw","tls":{"sni":"entry.example","alpn":["h3","http/1.1"]},"obfs":{"type":"gecko","gecko":{"password":"gecko-secret"}}}""",
+            """{"server":"entry.example:443","auth":"pw","tls":{"sni":"entry.example"},"quic":{"maxIdleTimeout":"30s"},"obfs":{"type":"gecko","gecko":{"password":"gecko-secret"}}}""",
+            """{"server":"entry.example:443","auth":"pw","tls":{"sni":"entry.example"},"obfs":{"type":"gecko","gecko":{"password":"gecko-secret","minPacketSize":400,"maxPacketSize":1200}}}""",
+            """{"server":"entry.example:443","auth":"pw","tls":{"sni":"entry.example"},"obfs":{"type":"gecko","gecko":{"password":"abc"}}}""",
+        )
+        for (raw in rejectedCases) {
+            assertTrue("Expected E5 rejection for: $raw", Hysteria2XrayConverter.toXrayOutboundConfig(raw, allowGecko = true).isFailure)
+        }
+
+        // Standard Salamander remains unaffected and has no packetSize.
+        val salamander = profile("entry.example:443?sni=entry.example&obfs=salamander&obfs-password=sal-secret")
+        val salConverted = Hysteria2XrayConverter.toXrayOutboundConfig(salamander.configJson, allowGecko = true).getOrThrow()
+        val salMask = JSONObject(salConverted).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("finalmask").getJSONArray("udp").getJSONObject(0)
+        assertEquals("salamander", salMask.getString("type"))
+        assertFalse(salMask.getJSONObject("settings").has("packetSize"))
+    }
+
+    @Test fun adaptivePlanGeckoXrayIsDebugGatedAndRejectsFallback() = runBlocking {
+        val gecko = profile("entry.example:443?sni=entry.example&obfs=gecko&obfs-password=gecko-secret")
+        val viaXray = AppSettings(hy2ViaXray = true, bypassLan = true)
+        val nativeOnly = AppSettings(hy2ViaXray = false)
+        val auth = SocksCredentials.generate(14325)
+
+        assertFalse(AdaptiveRuntimeFeatures.isGeckoXrayEnabled)
+        assertEquals(setOf(StrategyId.BASE), ProfileCapabilities.inspect(gecko, viaXray).allowedStrategies)
+        val disabled = AdaptivePlan.build(gecko, viaXray, auth, StrategyId.GECKO_XRAY) { CoreValidationResult(true, "ok") }
+        assertTrue(disabled is AdaptivePlanResult.Rejected)
+
+        AdaptiveRuntimeFeatures.setGeckoXrayForTest(true)
+        assertEquals(
+            setOf(StrategyId.BASE, StrategyId.GECKO_XRAY),
+            ProfileCapabilities.inspect(gecko, viaXray).allowedStrategies,
+        )
+        assertEquals(
+            setOf(StrategyId.BASE),
+            ProfileCapabilities.inspect(gecko, nativeOnly).allowedStrategies,
+        )
+
+        val ready = AdaptivePlan.build(gecko, viaXray, auth, StrategyId.GECKO_XRAY) { CoreValidationResult(true, "ok") }
+        assertTrue("Expected Ready, got $ready", ready is AdaptivePlanResult.Ready)
+        ready as AdaptivePlanResult.Ready
+        assertEquals(EngineKind.XRAY_HY2, ready.engineKind)
+        assertEquals(StrategyId.GECKO_XRAY, ready.candidateKey.strategyId)
+        val udpMask = JSONObject(ready.config).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("finalmask").getJSONArray("udp").getJSONObject(0)
+        assertEquals("salamander", udpMask.getString("type"))
+        assertEquals("512-1200", udpMask.getJSONObject("settings").getString("packetSize"))
+
+        // If Xray validation fails during E5, fallback to native must be REJECTED (spec 6.3).
+        val fallbackRejected = AdaptivePlan.build(gecko, viaXray, auth, StrategyId.GECKO_XRAY) {
+            CoreValidationResult(false, "unsupported")
+        }
+        assertTrue(fallbackRejected is AdaptivePlanResult.Rejected)
     }
 }

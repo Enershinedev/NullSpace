@@ -130,3 +130,4 @@
   - `E3` (`TLS_FP_FIREFOX`): `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveFingerprintTest`.
   - `E4` (`DNS_V4`/`DNS_V6`): `core/adaptive/EndpointProjection.kt`, `vpn/adaptive/EndpointResolver.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `AdaptiveAddressTest` (флаг `allowEndpointDns = false` по умолчанию).
   - `E4b` (Xray Happy Eyeballs): только лабораторный `AdaptiveHappyEyeballsTest` за отдельным `DEBUG`-флагом `isHappyEyeballsLabEnabled` (не входит в общий список стратегий и не смешивается с `E4`).
+  - `E5` (`GECKO_XRAY`): `core/Hysteria2XrayConverter.kt` (`allowGecko = false` по умолчанию, `packetSize = "512-1200"`), `core/EnginePlan.kt`, `ProfileCapabilities.kt`, `StrategyProjector.kt`, `AdaptivePlan.kt`, `Hy2PlanTest`, `AdaptiveGeckoTest` (за отдельным `DEBUG`-флагом `isGeckoXrayEnabled = false`, без влияния на Salamander, `mport` и штатный native fallback).

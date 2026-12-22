@@ -1,5 +1,6 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.data.AdaptiveHmac
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EngineKind
@@ -265,6 +266,12 @@ internal object ProfileCapabilities {
             ) {
                 add(StrategyId.DNS_V4)
                 if (settings.ipv6Enabled) add(StrategyId.DNS_V6)
+            }
+            if (AdaptiveRuntimeFeatures.isGeckoXrayEnabled &&
+                settings.hy2ViaXray &&
+                Hysteria2XrayConverter.isEligibleForGeckoXray(copy)
+            ) {
+                add(StrategyId.GECKO_XRAY)
             }
         }
         return ProfileInspection(

@@ -1,6 +1,7 @@
 package com.mirage.vpn.core.adaptive
 
 import com.mirage.vpn.core.CoreValidationResult
+import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.planEngine
 import com.mirage.vpn.data.AdaptiveHmac
@@ -62,10 +63,15 @@ internal object AdaptivePlan {
                 settings = settings,
                 auth = auth,
                 isolateControlTargets = isolateControlTargets,
+                allowGeckoInXray = strategy == StrategyId.GECKO_XRAY,
                 validate = validate,
             )
         } catch (e: ProfileConfigException) {
             return AdaptivePlanResult.Rejected("config_error")
+        }
+
+        if (strategy == StrategyId.GECKO_XRAY && plan.nativeHy2) {
+            return AdaptivePlanResult.Rejected("gecko_xray_fallback_rejected")
         }
 
         val actualEngine = when {
@@ -118,6 +124,18 @@ internal object AdaptivePlan {
                 ?.optJSONObject("tlsSettings")
                 ?.optString("fingerprint")
             if (fp != StrategyProjector.FIREFOX_FINGERPRINT) return false
+        }
+        if (strategy == StrategyId.GECKO_XRAY) {
+            val stream = outbounds.optJSONObject(0)?.optJSONObject("streamSettings") ?: return false
+            val finalmask = stream.optJSONObject("finalmask") ?: return false
+            val udp = finalmask.optJSONArray("udp") ?: return false
+            if (udp.length() != 1) return false
+            val mask = udp.optJSONObject(0) ?: return false
+            if (mask.optString("type") != "salamander") return false
+            val maskSettings = mask.optJSONObject("settings") ?: return false
+            if (maskSettings.optString("password").isEmpty()) return false
+            if (maskSettings.optString("packetSize") != Hysteria2XrayConverter.GECKO_DEFAULT_PACKET_SIZE) return false
+            if (finalmask.optJSONObject("quicParams") == null) return false
         }
 
         val rules = root.optJSONObject("routing")?.optJSONArray("rules") ?: return false

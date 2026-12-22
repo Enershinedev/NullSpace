@@ -3,10 +3,52 @@ package com.mirage.vpn.core
 import com.mirage.vpn.parser.Hy2Config
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.charset.StandardCharsets
 
 object Hysteria2XrayConverter {
+    internal const val GECKO_DEFAULT_MIN_PACKET_SIZE = 512
+    internal const val GECKO_DEFAULT_MAX_PACKET_SIZE = 1200
+    internal const val GECKO_DEFAULT_PACKET_SIZE = "512-1200"
 
-    fun toXrayOutboundConfig(hy2ConfigJson: String): Result<String> = runCatching {
+    /**
+     * Checks whether a native Hy2 JSON config satisfies strict E5 constraints for Xray Hy2 Gecko:
+     * single port, obfs.type == "gecko" with >= 4 UTF-8 byte password and default packet sizes (512/1200),
+     * no insecure, no pinSHA256, no ECH, no custom ALPN, and no custom QUIC parameters.
+     */
+    internal fun isEligibleForGeckoXray(root: JSONObject): Boolean {
+        val copy = runCatching { JSONObject(root.toString()) }.getOrNull() ?: return false
+        val endpoint = runCatching { Hy2Config.normalize(copy) }.getOrNull() ?: return false
+        if (endpoint.hopping) return false
+        if (copy.has("quic")) return false
+
+        val tlsIn = copy.optJSONObject("tls")
+        if (tlsIn != null) {
+            if (tlsIn.optBoolean("insecure", false)) return false
+            if (tlsIn.optString("pinSHA256").trim().isNotEmpty()) return false
+            if (tlsIn.optString("ech").isNotEmpty()) return false
+            val alpn = tlsIn.optJSONArray("alpn")
+            if (alpn != null && alpn.length() > 0) return false
+        }
+
+        val obfs = copy.optJSONObject("obfs") ?: return false
+        if (!obfs.optString("type").equals("gecko", ignoreCase = true)) return false
+        val gecko = obfs.optJSONObject("gecko") ?: return false
+        val password = gecko.optString("password")
+        if (password.toByteArray(StandardCharsets.UTF_8).size < 4) return false
+
+        if (gecko.has("minPacketSize") && gecko.optInt("minPacketSize", -1) != GECKO_DEFAULT_MIN_PACKET_SIZE) {
+            return false
+        }
+        if (gecko.has("maxPacketSize") && gecko.optInt("maxPacketSize", -1) != GECKO_DEFAULT_MAX_PACKET_SIZE) {
+            return false
+        }
+        return true
+    }
+
+    fun toXrayOutboundConfig(
+        hy2ConfigJson: String,
+        allowGecko: Boolean = false,
+    ): Result<String> = runCatching {
         val root = JSONObject(hy2ConfigJson)
         val endpoint = Hy2Config.normalize(root)
 
@@ -45,16 +87,37 @@ object Hysteria2XrayConverter {
         val udpMasks = JSONArray()
         val obfs = root.optJSONObject("obfs")
         if (obfs != null) {
-            require(obfs.optString("type").equals("salamander", ignoreCase = true)) {
-                "Этот obfs требует нативную Hysteria 2"
-            }
-            val salamanderPw = obfs.optJSONObject("salamander")?.optString("password").orEmpty()
-            if (salamanderPw.isNotEmpty()) {
-                udpMasks.put(
-                    JSONObject()
-                        .put("type", "salamander")
-                        .put("settings", JSONObject().put("password", salamanderPw)),
-                )
+            val obfsType = obfs.optString("type")
+            when {
+                obfsType.equals("salamander", ignoreCase = true) -> {
+                    val salamanderPw = obfs.optJSONObject("salamander")?.optString("password").orEmpty()
+                    if (salamanderPw.isNotEmpty()) {
+                        udpMasks.put(
+                            JSONObject()
+                                .put("type", "salamander")
+                                .put("settings", JSONObject().put("password", salamanderPw)),
+                        )
+                    }
+                }
+                obfsType.equals("gecko", ignoreCase = true) && allowGecko -> {
+                    require(isEligibleForGeckoXray(root)) {
+                        "Профиль Gecko не соответствует ограничениям Xray Hy2 (E5)"
+                    }
+                    val geckoPw = obfs.optJSONObject("gecko")?.optString("password").orEmpty()
+                    udpMasks.put(
+                        JSONObject()
+                            .put("type", "salamander")
+                            .put(
+                                "settings",
+                                JSONObject()
+                                    .put("password", geckoPw)
+                                    .put("packetSize", GECKO_DEFAULT_PACKET_SIZE),
+                            ),
+                    )
+                }
+                else -> {
+                    throw IllegalArgumentException("Этот obfs требует нативную Hysteria 2")
+                }
             }
         }
         if (endpoint.hopping) {

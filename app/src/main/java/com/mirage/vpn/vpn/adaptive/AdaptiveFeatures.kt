@@ -56,6 +56,12 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugHappyEyeballsLabEnabled: Boolean = false
 
+    /**
+     * E5: isolated DEBUG switch for Gecko obfuscation over Xray Hy2 (salamander with packetSize 512-1200).
+     */
+    @Volatile
+    private var debugGeckoXrayEnabled: Boolean = false
+
     val isTlsRecordEnabled: Boolean
         get() = BuildConfig.DEBUG && debugTlsRecordEnabled
 
@@ -71,6 +77,9 @@ internal object AdaptiveRuntimeFeatures {
     val isHappyEyeballsLabEnabled: Boolean
         get() = BuildConfig.DEBUG && debugHappyEyeballsLabEnabled
 
+    val isGeckoXrayEnabled: Boolean
+        get() = BuildConfig.DEBUG && debugGeckoXrayEnabled
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
@@ -80,6 +89,7 @@ internal object AdaptiveRuntimeFeatures {
                 add(StrategyId.DNS_V4)
                 add(StrategyId.DNS_V6)
             }
+            if (isGeckoXrayEnabled) add(StrategyId.GECKO_XRAY)
         }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
@@ -154,6 +164,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setHappyEyeballsLabForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugHappyEyeballsLabEnabled = enabled
+        }
+    }
+
+    fun setGeckoXrayForTest(enabled: Boolean) {
+        if (BuildConfig.DEBUG) {
+            debugGeckoXrayEnabled = enabled
         }
     }
 }

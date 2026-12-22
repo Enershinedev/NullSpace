@@ -1,6 +1,8 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
@@ -45,8 +47,22 @@ internal object StrategyProjector {
                     EndpointProjection.applyEphemeralAddress(profile, strategy, ephemeralAddress, settings)
                 }
             }
+            StrategyId.GECKO_XRAY -> applyGeckoXray(profile, settings)
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
+    }
+
+    private fun applyGeckoXray(profile: VpnProfile, settings: AppSettings): ProjectionResult {
+        if (profile.protocol != ProfileProtocol.HYSTERIA2 || !settings.hy2ViaXray) {
+            return ProjectionResult.Rejected("profile_ineligible_for_gecko_xray")
+        }
+        val originalRoot = runCatching { JSONObject(profile.configJson) }.getOrNull()
+            ?: return ProjectionResult.Rejected("invalid_json")
+        if (!Hysteria2XrayConverter.isEligibleForGeckoXray(originalRoot)) {
+            return ProjectionResult.Rejected("profile_ineligible_for_gecko_xray")
+        }
+        // Spec 6.3: do not inject Xray fields into native Hy2 JSON; pass typed option to converter instead.
+        return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.GECKO_XRAY)
     }
 
     private fun applyFirefoxFingerprint(profile: VpnProfile): ProjectionResult {
