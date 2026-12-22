@@ -1,16 +1,53 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.PingRouteSnapshot
+import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.PingStatus
+import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 
 /**
- * Единая проверяемая граница контекста сети для автовыбора и будущих уточнений различения сети.
+ * Единая проверяемая граница контекста сети для автовыбора и различения стабильной/сменившейся сети.
  */
 internal data class NetworkMeasurementBoundary(
     val pingContext: FailoverPingContext,
     val networkToken: String? = null,
-)
+    val routeSnapshot: PingRouteSnapshot? = null,
+) {
+    fun isSameRouteAs(other: NetworkMeasurementBoundary): Boolean {
+        if (pingContext.hy2ViaXray != other.pingContext.hy2ViaXray) return false
+        if (pingContext.networkType != other.pingContext.networkType) return false
+        if (networkToken != other.networkToken) return false
+        if (routeSnapshot != null || other.routeSnapshot != null) {
+            if (routeSnapshot == null || other.routeSnapshot == null) return false
+            if (!routeSnapshot.isSameRouteAs(other.routeSnapshot)) return false
+        }
+        return true
+    }
+
+    companion object {
+        fun fromSnapshot(
+            snapshot: PingRouteSnapshot,
+            hy2ViaXray: Boolean?,
+            nowMs: Long = System.currentTimeMillis(),
+            routeStability: PingRouteStability? = if (snapshot.type != null && snapshot.validated) {
+                PingRouteStability.STABLE_KNOWN
+            } else {
+                PingRouteStability.STABLE_UNKNOWN
+            },
+        ): NetworkMeasurementBoundary = NetworkMeasurementBoundary(
+            pingContext = FailoverPingContext(
+                networkType = snapshot.type,
+                hy2ViaXray = hy2ViaXray,
+                nowMs = nowMs,
+                routeStability = routeStability,
+            ),
+            networkToken = snapshot.ephemeralToken,
+            routeSnapshot = snapshot,
+        )
+    }
+}
 
 internal data class AutomaticCandidate(
     val profile: VpnProfile,
@@ -63,8 +100,9 @@ internal object AutomaticStartVerification {
         if (settings.hy2ViaXray != candidate.boundary.pingContext.hy2ViaXray) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.HY2_MODE_CHANGED)
         }
-        if (currentBoundary.pingContext.networkType != candidate.boundary.pingContext.networkType ||
-            currentBoundary.networkToken != candidate.boundary.networkToken
+        if (!currentBoundary.isSameRouteAs(candidate.boundary) ||
+            currentBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED ||
+            candidate.boundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED
         ) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
         }
@@ -78,9 +116,12 @@ internal object AutomaticStartVerification {
                 return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
             }
         } else {
+            val hy2Compatible = current.protocol != ProfileProtocol.HYSTERIA2 ||
+                current.pingMeasurement?.hy2ViaXray == settings.hy2ViaXray
             val reachable = current.pingStatus == PingStatus.REACHABLE &&
                 current.latencyMs != null &&
-                current.latencyMs >= 0L
+                current.latencyMs >= 0L &&
+                hy2Compatible
             if (!reachable) {
                 return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
             }

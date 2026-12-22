@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
@@ -13,6 +14,13 @@ import com.mirage.vpn.vpn.FailoverSelector
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+
+internal sealed interface AutomaticFindResult {
+    data class Selected(val candidate: AutomaticCandidate) : AutomaticFindResult
+    data object NetworkChanged : AutomaticFindResult
+    data object NoReachable : AutomaticFindResult
+    data object Cancelled : AutomaticFindResult
+}
 
 // Confined to the main thread, including selection and dispatch of a claimed request.
 internal class AutomaticConnection {
@@ -79,37 +87,69 @@ internal class AutomaticConnection {
         boundary: () -> NetworkMeasurementBoundary,
         test: suspend (List<VpnProfile>) -> Map<String, PingProbeResult>,
         apply: suspend (Map<String, PingProbeResult>, Map<String, VpnProfile>) -> List<VpnProfile>,
-    ): AutomaticCandidate? {
+    ): AutomaticCandidate? = (findFastestResult(id, profiles, boundary, test, apply) as? AutomaticFindResult.Selected)?.candidate
+
+    suspend fun findFastestResult(
+        id: Long,
+        profiles: List<VpnProfile>,
+        boundary: () -> NetworkMeasurementBoundary,
+        test: suspend (List<VpnProfile>) -> Map<String, PingProbeResult>,
+        apply: suspend (Map<String, PingProbeResult>, Map<String, VpnProfile>) -> List<VpnProfile>,
+    ): AutomaticFindResult {
         val initialBoundary = boundary()
+        if (initialBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED) {
+            return AutomaticFindResult.NetworkChanged
+        }
         FailoverSelector.pickFastestReachable(profiles, initialBoundary.pingContext)?.let { cached ->
-            return AutomaticCandidate(cached, fromCurrentRun = false, boundary = initialBoundary)
+            return AutomaticFindResult.Selected(
+                AutomaticCandidate(cached, fromCurrentRun = false, boundary = initialBoundary),
+            )
         }
         val candidates = profiles.filter { it.pingStatus != PingStatus.CONFIG_ERROR }
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) return AutomaticFindResult.NoReachable
         startPing(id)
         val tested = candidates.associateBy { it.id }
         val results = test(candidates)
         currentCoroutineContext().ensureActive()
-        if (!isCurrent(id)) return null
+        if (!isCurrent(id)) return AutomaticFindResult.Cancelled
+        val afterTestBoundary = boundary()
         val updated = apply(results, tested)
         currentCoroutineContext().ensureActive()
-        if (!isCurrent(id)) return null
+        if (!isCurrent(id)) return AutomaticFindResult.Cancelled
         val afterBoundary = boundary()
-        if (afterBoundary.pingContext.hy2ViaXray != initialBoundary.pingContext.hy2ViaXray ||
-            afterBoundary.pingContext.networkType != initialBoundary.pingContext.networkType ||
-            afterBoundary.networkToken != initialBoundary.networkToken
+        if (!initialBoundary.isSameRouteAs(afterTestBoundary) ||
+            !initialBoundary.isSameRouteAs(afterBoundary) ||
+            afterTestBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED ||
+            afterBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED
         ) {
-            return null
+            return AutomaticFindResult.NetworkChanged
         }
-        // Only measurements accepted by the library from this run can qualify.
+        val hadRouteChangeInResults = results.values.any { it.routeStability == PingRouteStability.ROUTE_CHANGED }
+        // Only measurements accepted by the library from this run on the same route can qualify.
         val accepted = updated.filter { profile ->
-            val result = results[profile.id]
-            result?.measurement != null && profile.pingMeasurement == result.measurement &&
+            val result = results[profile.id] ?: return@filter false
+            if (result.routeStability == PingRouteStability.ROUTE_CHANGED) return@filter false
+            val resultSnap = result.routeSnapshot
+            val boundarySnap = afterBoundary.routeSnapshot
+            if (resultSnap != null && boundarySnap != null && !resultSnap.isSameRouteAs(boundarySnap)) {
+                return@filter false
+            }
+            result.measurement != null && profile.pingMeasurement == result.measurement &&
                 profile.latencyMs == result.delayMs && tested[profile.id]?.hasSameConnectionConfig(profile) == true
         }
-        val chosen = FailoverSelector.pickFastestReachable(accepted, afterBoundary.pingContext, fromCurrentRun = true)
-            ?: return null
-        return AutomaticCandidate(chosen, fromCurrentRun = true, boundary = afterBoundary)
+        val selectionContext = afterBoundary.pingContext.copy(
+            routeStability = when {
+                afterBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED ->
+                    PingRouteStability.ROUTE_CHANGED
+                afterBoundary.pingContext.networkType != null -> PingRouteStability.STABLE_KNOWN
+                else -> PingRouteStability.STABLE_UNKNOWN
+            },
+        )
+        val chosen = FailoverSelector.pickFastestReachable(accepted, selectionContext, fromCurrentRun = true)
+            ?: return if (hadRouteChangeInResults) AutomaticFindResult.NetworkChanged else AutomaticFindResult.NoReachable
+        return AutomaticFindResult.Selected(
+            AutomaticCandidate(chosen, fromCurrentRun = true, boundary = afterBoundary),
+        )
     }
 
     fun startPing(id: Long) {

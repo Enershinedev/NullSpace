@@ -794,7 +794,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         manualTestingProfileIds = manualTestingProfileIds + ids
                     },
                 )
-                editLibrary { SubscriptionManager.applyPingResults(it, results, testedProfiles) }
+                editLibrary {
+                    SubscriptionManager.applyPingResults(
+                        state = it,
+                        results = results,
+                        testedProfiles = testedProfiles,
+                        expectedHy2ViaXray = settings.hy2ViaXray,
+                    )
+                }
             } catch (error: CancellationException) {
                 NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("count" to targets.size))
                 throw error
@@ -832,7 +839,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val probeContext = coroutineContext
                 editLibrary {
                     probeContext.ensureActive()
-                    SubscriptionManager.applyPingResults(it, mapOf(current.id to result), mapOf(current.id to current))
+                    SubscriptionManager.applyPingResults(
+                        state = it,
+                        results = mapOf(current.id to result),
+                        testedProfiles = mapOf(current.id to current),
+                        expectedHy2ViaXray = settings.hy2ViaXray,
+                    )
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -942,43 +954,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                val chosen = automaticConnection.findFastestCandidate(
-                    id = generation,
-                    profiles = currentProfiles,
-                    boundary = {
-                        NetworkMeasurementBoundary(
-                            pingContext = FailoverPingContext(currentPingNetworkType(appCtx), settings.hy2ViaXray),
+                com.mirage.vpn.core.PingNetworkTracker(appCtx).use { routeTracker ->
+                    val currentBoundary: () -> NetworkMeasurementBoundary = {
+                        NetworkMeasurementBoundary.fromSnapshot(
+                            snapshot = routeTracker.observe(),
+                            hy2ViaXray = settings.hy2ViaXray,
                         )
-                    },
-                    test = { candidates ->
-                        LatencyTester.testProfiles(
-                            context = appCtx,
-                            xrayEngine = xrayEngine,
-                            profiles = candidates,
-                            settings = settings,
-                            maxConcurrency = 5,
-                            timeoutSec = 4,
-                            onProfileStarting = { ids ->
-                                automaticConnection.updateTestingProfiles(generation, started = ids)
-                            },
-                        )
-                    },
-                    apply = { results, tested ->
-                        cancelAutoSelectionIfStopped()
-                        coroutineContext.ensureActive()
-                        editLibrary { SubscriptionManager.applyPingResults(it, results, tested) }.after.profiles
-                    },
-                )
-                coroutineContext.ensureActive()
-                cancelAutoSelectionIfStopped()
-                if (!automaticConnection.isCurrent(generation)) return@launch
-                if (chosen != null) {
-                    val outcome = automaticSelectionPersister.commitAndPublish(generation, chosen)
-                    if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
-                        showMessage("Выбранный сервер изменился, повторите автовыбор")
                     }
-                } else {
-                    showMessage("Доступность серверов не подтверждена")
+                    val findResult = automaticConnection.findFastestResult(
+                        id = generation,
+                        profiles = currentProfiles,
+                        boundary = currentBoundary,
+                        test = { candidates ->
+                            LatencyTester.testProfilesInternal(
+                                context = appCtx,
+                                xrayEngine = xrayEngine,
+                                profiles = candidates,
+                                settings = settings,
+                                maxConcurrency = 5,
+                                timeoutSec = 4,
+                                onProfileStarting = { ids ->
+                                    automaticConnection.updateTestingProfiles(generation, started = ids)
+                                },
+                                routeObserver = routeTracker,
+                            )
+                        },
+                        apply = { results, tested ->
+                            cancelAutoSelectionIfStopped()
+                            coroutineContext.ensureActive()
+                            editLibrary {
+                                SubscriptionManager.applyPingResults(
+                                    state = it,
+                                    results = results,
+                                    testedProfiles = tested,
+                                    expectedHy2ViaXray = settings.hy2ViaXray,
+                                )
+                            }.after.profiles
+                        },
+                    )
+                    coroutineContext.ensureActive()
+                    cancelAutoSelectionIfStopped()
+                    if (!automaticConnection.isCurrent(generation)) return@launch
+                    when (findResult) {
+                        is AutomaticFindResult.Selected -> {
+                            val outcome = automaticSelectionPersister.commitAndPublish(
+                                generation = generation,
+                                candidate = findResult.candidate,
+                                readCurrentBoundary = currentBoundary,
+                            )
+                            if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
+                                val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
+                                    "Сеть изменилась во время проверки, повторите автовыбор"
+                                } else {
+                                    "Выбранный сервер изменился, повторите автовыбор"
+                                }
+                                showMessage(msg)
+                            }
+                        }
+                        AutomaticFindResult.NetworkChanged -> {
+                            showMessage("Сеть изменилась во время проверки, повторите автовыбор")
+                        }
+                        AutomaticFindResult.NoReachable -> {
+                            showMessage("Доступность серверов не подтверждена")
+                        }
+                        AutomaticFindResult.Cancelled -> Unit
+                    }
                 }
             } finally {
                 automaticConnection.finishSelection(generation)

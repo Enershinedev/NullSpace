@@ -107,6 +107,8 @@ data class PingProbeResult(
     val error: String? = null,
     val measurement: com.mirage.vpn.data.PingMeasurement? = null,
     val failure: PingFailure = PingFailure.INCONCLUSIVE,
+    val routeStability: PingRouteStability? = null,
+    val routeSnapshot: PingRouteSnapshot? = null,
 )
 
 internal data class XrayPingTarget(val config: String, val outboundTag: String)

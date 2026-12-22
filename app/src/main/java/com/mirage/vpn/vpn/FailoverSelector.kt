@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
@@ -9,6 +10,7 @@ internal data class FailoverPingContext(
     val networkType: PingNetworkType? = null,
     val hy2ViaXray: Boolean? = null,
     val nowMs: Long = System.currentTimeMillis(),
+    val routeStability: PingRouteStability? = null,
 )
 
 object FailoverSelector {
@@ -19,17 +21,20 @@ object FailoverSelector {
         context: FailoverPingContext,
         fromCurrentRun: Boolean = false,
         excludeIds: Set<String> = emptySet(),
-    ): VpnProfile? = profiles
-        .asSequence()
-        .filter { it.id !in excludeIds }
-        .filter { profile ->
-            val rank = rank(profile, context)
-            val compatible = profile.protocol != ProfileProtocol.HYSTERIA2 ||
-                (context.hy2ViaXray != null && profile.pingMeasurement?.hy2ViaXray == context.hy2ViaXray)
-            compatible && (rank == Rank.CURRENT_NETWORK ||
-                (fromCurrentRun && context.networkType == null && rank == Rank.UNKNOWN_NETWORK))
-        }
-        .minByOrNull { it.latencyMs!! }
+    ): VpnProfile? {
+        if (context.routeStability == PingRouteStability.ROUTE_CHANGED) return null
+        return profiles
+            .asSequence()
+            .filter { it.id !in excludeIds }
+            .filter { profile ->
+                val rank = rank(profile, context)
+                val compatible = profile.protocol != ProfileProtocol.HYSTERIA2 ||
+                    (context.hy2ViaXray != null && profile.pingMeasurement?.hy2ViaXray == context.hy2ViaXray)
+                compatible && (rank == Rank.CURRENT_NETWORK ||
+                    (fromCurrentRun && context.networkType == null && rank == Rank.UNKNOWN_NETWORK))
+            }
+            .minByOrNull { it.latencyMs!! }
+    }
 
     internal fun orderedForFailover(
         profiles: List<VpnProfile>,
@@ -67,13 +72,16 @@ object FailoverSelector {
         if (profile.protocol == ProfileProtocol.HYSTERIA2 && context.hy2ViaXray != null &&
             measurement?.hy2ViaXray != null && measurement.hy2ViaXray != context.hy2ViaXray
         ) return Rank.UNTESTED
-        val fresh = measurement != null && measurement.measuredAtMs in 1..context.nowMs &&
+        val invalidTimestamp = measurement != null &&
+            (measurement.measuredAtMs <= 0L || measurement.measuredAtMs > context.nowMs)
+        val fresh = measurement != null && !invalidTimestamp &&
             context.nowMs - measurement.measuredAtMs < PING_FRESH_MS
         val measuredNetwork = measurement?.networkType
         return when (profile.pingStatus) {
             PingStatus.UNTESTED -> Rank.UNTESTED
             PingStatus.REACHABLE -> when {
                 profile.latencyMs == null || profile.latencyMs < 0 -> Rank.UNTESTED
+                invalidTimestamp -> Rank.UNTESTED
                 !fresh -> Rank.OLD_SUCCESS
                 measuredNetwork == null -> Rank.UNKNOWN_NETWORK
                 measuredNetwork == context.networkType -> Rank.CURRENT_NETWORK

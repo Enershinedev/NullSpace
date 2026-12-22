@@ -1,12 +1,22 @@
 package com.mirage.vpn.ui
 
 import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.core.PingRouteMonitor
+import com.mirage.vpn.core.PingRouteStability
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.LibraryState
 import com.mirage.vpn.data.PingMeasurement
+import com.mirage.vpn.data.PingMethod
+import com.mirage.vpn.data.PingNetworkType
+import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SubscriptionManager
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.vpn.AutomaticStartVerification
+import com.mirage.vpn.vpn.CandidateRejectionReason
+import com.mirage.vpn.vpn.CandidateVerificationResult
 import com.mirage.vpn.vpn.FailoverPingContext
+import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -197,5 +207,133 @@ class AutomaticConnectionTest {
         assertFalse(connection.isPinging)
         assertTrue(connection.testingProfileIds.isEmpty())
         assertFalse(deliver(old, "fastest"))
+    }
+
+    @Test fun wifiToUnvalidatedCellularInsideProbeIsRejectedAsNetworkChanged() = runBlocking {
+        var active = PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        val monitor = PingRouteMonitor(readActive = { active })
+        val id = connection.begin(STOPPED, 0)
+        val candidateProfile = server.copy(id = "p1", latencyMs = null, pingStatus = PingStatus.UNTESTED, pingMeasurement = null)
+
+        val result = connection.findFastestResult(
+            id = id,
+            profiles = listOf(candidateProfile),
+            boundary = { NetworkMeasurementBoundary.fromSnapshot(monitor.observe(), hy2ViaXray = false, nowMs = 5_000L) },
+            test = {
+                val before = monitor.observe()
+                monitor.onNetworkLost("wifi-a")
+                active = PingRouteMonitor.RawRouteState("cell-unval", null, validated = false)
+                monitor.onNetworkAvailable("cell-unval")
+                val after = monitor.observe()
+                val stability = before.compareWith(after)
+                mapOf(
+                    candidateProfile.id to PingProbeResult(
+                        delayMs = 25L,
+                        measurement = PingMeasurement(5_000L, networkType = null, method = PingMethod.URL_TEST),
+                        routeStability = stability,
+                        routeSnapshot = after,
+                    ),
+                )
+            },
+            apply = { results, tested ->
+                SubscriptionManager.applyPingResults(
+                    LibraryState(emptyList(), listOf(candidateProfile), null),
+                    results,
+                    tested,
+                    expectedHy2ViaXray = false,
+                    nowMs = 5_000L,
+                ).profiles
+            },
+        )
+        assertEquals(AutomaticFindResult.NetworkChanged, result)
+        assertNull(connection.pending)
+    }
+
+    @Test fun wifiAToWifiBExcludesPreviousBatchAndRouteChangeAfterLastSampleBlocksFinalAdmission() = runBlocking {
+        var active = PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        val monitor = PingRouteMonitor(readActive = { active })
+        val p1 = server.copy(id = "p1", latencyMs = null, pingStatus = PingStatus.UNTESTED, pingMeasurement = null)
+        val p2 = server.copy(id = "p2", port = 8443, latencyMs = null, pingStatus = PingStatus.UNTESTED, pingMeasurement = null)
+
+        // Смена Wi-Fi A -> Wi-Fi B между пакетами исключает пакет 1 из выбора.
+        val id1 = connection.begin(STOPPED, 0)
+        val res1 = connection.findFastestResult(
+            id = id1,
+            profiles = listOf(p1, p2),
+            boundary = { NetworkMeasurementBoundary.fromSnapshot(monitor.observe(), hy2ViaXray = false, nowMs = 5_000L) },
+            test = {
+                val snapA = monitor.observe()
+                val batch1 = PingProbeResult(
+                    delayMs = 15L,
+                    measurement = PingMeasurement(4_900L, PingNetworkType.WIFI, method = PingMethod.URL_TEST),
+                    routeStability = PingRouteStability.STABLE_KNOWN,
+                    routeSnapshot = snapA,
+                )
+                monitor.onNetworkLost("wifi-a")
+                active = PingRouteMonitor.RawRouteState("wifi-b", PingNetworkType.WIFI, validated = true)
+                monitor.onNetworkAvailable("wifi-b")
+                monitor.onCapabilitiesChanged("wifi-b", PingNetworkType.WIFI, validated = true)
+                val snapB = monitor.observe()
+                val batch2 = PingProbeResult(
+                    delayMs = 90L,
+                    measurement = PingMeasurement(5_000L, PingNetworkType.WIFI, method = PingMethod.SOCKS_HTTPS),
+                    routeStability = PingRouteStability.STABLE_KNOWN,
+                    routeSnapshot = snapB,
+                )
+                mapOf(p1.id to batch1, p2.id to batch2)
+            },
+            apply = { results, tested ->
+                SubscriptionManager.applyPingResults(
+                    LibraryState(emptyList(), listOf(p1, p2), null),
+                    results,
+                    tested,
+                    expectedHy2ViaXray = false,
+                    nowMs = 5_000L,
+                ).profiles
+            },
+        )
+        assertEquals(AutomaticFindResult.NetworkChanged, res1)
+
+        // Стабильная проба на Wi-Fi B, но смена сети после последнего замера (перед финальным допуском).
+        val id2 = connection.begin(STOPPED, 0)
+        val res2 = connection.findFastestResult(
+            id = id2,
+            profiles = listOf(p2),
+            boundary = { NetworkMeasurementBoundary.fromSnapshot(monitor.observe(), hy2ViaXray = false, nowMs = 6_000L) },
+            test = {
+                val snapB = monitor.observe()
+                mapOf(
+                    p2.id to PingProbeResult(
+                        delayMs = 60L,
+                        measurement = PingMeasurement(6_000L, PingNetworkType.WIFI, method = PingMethod.SOCKS_HTTPS),
+                        routeStability = PingRouteStability.STABLE_KNOWN,
+                        routeSnapshot = snapB,
+                    ),
+                )
+            },
+            apply = { results, tested ->
+                SubscriptionManager.applyPingResults(
+                    LibraryState(emptyList(), listOf(p2), null),
+                    results,
+                    tested,
+                    expectedHy2ViaXray = false,
+                    nowMs = 6_000L,
+                ).profiles
+            },
+        )
+        val selected = res2 as AutomaticFindResult.Selected
+        // После выбора сеть сменилась на Wi-Fi A (или cell) до финального допуска
+        monitor.onNetworkLost("wifi-b")
+        active = PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        monitor.onNetworkAvailable("wifi-a")
+        monitor.onCapabilitiesChanged("wifi-a", PingNetworkType.WIFI, validated = true)
+        val finalBoundary = NetworkMeasurementBoundary.fromSnapshot(monitor.observe(), hy2ViaXray = false, nowMs = 6_100L)
+        val verified = AutomaticStartVerification.verifyForSelection(
+            profiles = listOf(selected.candidate.profile),
+            settings = AppSettings(hy2ViaXray = false),
+            candidate = selected.candidate,
+            currentBoundary = finalBoundary,
+        )
+        assertEquals(CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED), verified)
     }
 }

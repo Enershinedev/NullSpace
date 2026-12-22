@@ -244,23 +244,35 @@ object SubscriptionManager {
         state: LibraryState,
         results: Map<String, PingProbeResult>,
         testedProfiles: Map<String, VpnProfile>,
+        expectedHy2ViaXray: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis(),
     ): LibraryState {
         if (results.isEmpty()) return state
-        val nowMs = System.currentTimeMillis()
         return state.copy(
             profiles = state.profiles.map { p ->
                 val res = results[p.id] ?: return@map p
                 val tested = testedProfiles[p.id] ?: return@map p
-                if (!p.hasSameConnectionConfig(tested)) return@map p
+                if (tested.id != p.id || !p.hasSameConnectionConfig(tested)) return@map p
+                if (res.routeStability == com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED) return@map p
+                if (res.delayMs != null && res.delayMs < 0L) return@map p
+                val measurement = res.measurement
+                if (measurement != null && measurement.measuredAtMs !in 1..nowMs) return@map p
+                if (p.protocol == ProfileProtocol.HYSTERIA2 &&
+                    expectedHy2ViaXray != null &&
+                    measurement != null &&
+                    measurement.hy2ViaXray != expectedHy2ViaXray
+                ) {
+                    return@map p
+                }
                 val previousTime = p.pingMeasurement?.measuredAtMs?.takeIf { it in 1..nowMs }
-                val resultTime = res.measurement?.measuredAtMs
-                if (previousTime != null && (resultTime == null || resultTime < previousTime)) return@map p
-                if (res.delayMs != null && res.delayMs >= 0L) {
+                val resultTime = measurement?.measuredAtMs
+                if (previousTime != null && (resultTime == null || resultTime <= previousTime)) return@map p
+                if (res.delayMs != null) {
                     p.copy(
                         latencyMs = res.delayMs,
                         pingStatus = PingStatus.REACHABLE,
                         lastPingError = null,
-                        pingMeasurement = res.measurement,
+                        pingMeasurement = measurement,
                     )
                 } else {
                     p.copy(
@@ -270,7 +282,7 @@ object SubscriptionManager {
                             PingFailure.INCONCLUSIVE -> PingStatus.INCONCLUSIVE
                         },
                         lastPingError = res.error ?: "Доступ не подтверждён",
-                        pingMeasurement = res.measurement,
+                        pingMeasurement = measurement,
                     )
                 }
             },

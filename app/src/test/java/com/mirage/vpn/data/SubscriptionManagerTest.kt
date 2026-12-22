@@ -153,6 +153,72 @@ class SubscriptionManagerTest {
         assertEquals(changed, SubscriptionManager.applyPingResults(changed, ping, tested))
     }
 
+    @Test fun applyPingResultsRejectsFutureTimestampAndEqualTimestampOverwrite() {
+        val p = makeProfile("hy2://pass@example.org:443", 0)
+        val tested = mapOf(p.id to p)
+        val baseMeasurement = PingMeasurement(10_000L, PingNetworkType.WIFI, PingEngine.NATIVE_HY2, false)
+        val state = LibraryState(emptyList(), listOf(p), p.id)
+        val measured = SubscriptionManager.applyPingResults(
+            state,
+            mapOf(p.id to PingProbeResult(90L, measurement = baseMeasurement)),
+            tested,
+        )
+        // Будущая метка времени не должна перезаписывать статус, задержку или ошибку.
+        val futureIncoming = mapOf(
+            p.id to PingProbeResult(
+                delayMs = 5L,
+                measurement = baseMeasurement.copy(measuredAtMs = System.currentTimeMillis() + 60_000L),
+            ),
+        )
+        assertEquals(measured, SubscriptionManager.applyPingResults(measured, futureIncoming, tested))
+
+        // При равном времени устаревшая операция не должна перетирать более новую.
+        val sameTimeStale = mapOf(
+            p.id to PingProbeResult(
+                delayMs = null,
+                error = "stale timeout",
+                measurement = baseMeasurement,
+            ),
+        )
+        assertEquals(measured, SubscriptionManager.applyPingResults(measured, sameTimeStale, tested))
+
+        // Недостоверный результат со сменившегося маршрута отвергается.
+        val routeChanged = mapOf(
+            p.id to PingProbeResult(
+                delayMs = 12L,
+                measurement = baseMeasurement.copy(measuredAtMs = 20_000L, networkType = null),
+                routeStability = com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED,
+            ),
+        )
+        assertEquals(measured, SubscriptionManager.applyPingResults(measured, routeChanged, tested, nowMs = 30_000L))
+
+        // Несовместимый режим Hy2 отвергается при проверке expectedHy2ViaXray.
+        val wrongHy2Mode = mapOf(
+            p.id to PingProbeResult(
+                delayMs = 15L,
+                measurement = baseMeasurement.copy(measuredAtMs = 25_000L, hy2ViaXray = true),
+            ),
+        )
+        assertEquals(
+            measured,
+            SubscriptionManager.applyPingResults(measured, wrongHy2Mode, tested, expectedHy2ViaXray = false, nowMs = 30_000L),
+        )
+
+        // Старая ошибочная метка из будущего НЕ блокирует исправление корректным замером.
+        val corruptedOld = state.copy(
+            profiles = listOf(p.copy(pingMeasurement = baseMeasurement.copy(measuredAtMs = Long.MAX_VALUE))),
+        )
+        val validFix = mapOf(
+            p.id to PingProbeResult(
+                delayMs = 70L,
+                measurement = baseMeasurement.copy(measuredAtMs = 28_000L, hy2ViaXray = false),
+            ),
+        )
+        val fixed = SubscriptionManager.applyPingResults(corruptedOld, validFix, tested, expectedHy2ViaXray = false, nowMs = 30_000L)
+        assertEquals(70L, fixed.profiles.single().latencyMs)
+        assertEquals(28_000L, fixed.profiles.single().pingMeasurement?.measuredAtMs)
+    }
+
     @Test fun subscriptionRefreshRetainsPingOnlyForUnchangedConfiguration() {
         val empty = LibraryState(emptyList(), emptyList(), null)
         val fetched = FetchedSubscription("", SubscriptionInfo(url = "https://example.org/sub"))

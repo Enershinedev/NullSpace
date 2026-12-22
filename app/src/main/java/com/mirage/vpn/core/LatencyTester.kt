@@ -263,6 +263,28 @@ object LatencyTester {
         timeoutSec: Int = 4,
         onProfileStarting: (Set<String>) -> Unit = {},
         onBatchResult: (Map<String, PingProbeResult>) -> Unit = {},
+    ): Map<String, PingProbeResult> = testProfilesInternal(
+        context = context,
+        xrayEngine = xrayEngine,
+        profiles = profiles,
+        settings = settings,
+        maxConcurrency = maxConcurrency,
+        timeoutSec = timeoutSec,
+        onProfileStarting = onProfileStarting,
+        onBatchResult = onBatchResult,
+        routeObserver = null,
+    )
+
+    internal suspend fun testProfilesInternal(
+        context: Context,
+        xrayEngine: XrayCoreEngine,
+        profiles: List<VpnProfile>,
+        settings: AppSettings,
+        maxConcurrency: Int = 5,
+        timeoutSec: Int = 4,
+        onProfileStarting: (Set<String>) -> Unit = {},
+        onBatchResult: (Map<String, PingProbeResult>) -> Unit = {},
+        routeObserver: PingRouteObserver? = null,
     ): Map<String, PingProbeResult> = profilePingMutex.withLock {
         if (profiles.isEmpty()) return@withLock emptyMap()
         val admissionLease = ProbeAdmission.forContext(context).tryAcquire()
@@ -270,7 +292,9 @@ object LatencyTester {
         try {
             val startMs = SystemClock.elapsedRealtime()
             fun hy2Option(profile: VpnProfile) = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
-            val allResults = PingNetworkTracker(context).use { network ->
+            val ownedTracker = if (routeObserver == null) PingNetworkTracker(context) else null
+            val network = routeObserver ?: ownedTracker!!
+            val allResults = try {
                 runProfilePingBatch(
                     profiles = profiles,
                     nativeWorkerCount = maxConcurrency.coerceIn(1, 3),
@@ -294,19 +318,36 @@ object LatencyTester {
                             xrayEngine.pingBatch(candidates, timeoutSec, url, settings.dnsServer)
                         }
                         val atMs = System.currentTimeMillis()
-                        val type = before?.takeIf { it == network.observe() }?.type
+                        val after = network.observe()
+                        val stability = before.compareWith(after)
+                        val type = if (stability == PingRouteStability.STABLE_KNOWN) after.type else null
                         results.mapIndexed { i, result ->
-                            result.copy(measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile), PingMethod.URL_TEST))
+                            result.copy(
+                                measurement = PingMeasurement(atMs, type, PingEngine.XRAY, hy2Option(batch[i].profile), PingMethod.URL_TEST),
+                                routeStability = stability,
+                                routeSnapshot = after,
+                            )
                         }
                     },
                     failure = { profile, error ->
-                        profilePingFailure(error).copy(
-                            measurement = PingMeasurement(System.currentTimeMillis(), hy2ViaXray = hy2Option(profile), method = PingMethod.URL_TEST),
+                        val base = profilePingFailure(error)
+                        val snapshot = network.observe()
+                        base.copy(
+                            measurement = PingMeasurement(
+                                measuredAtMs = System.currentTimeMillis(),
+                                networkType = snapshot.type.takeIf { base.failure != PingFailure.CONFIG_ERROR && snapshot.validated },
+                                hy2ViaXray = hy2Option(profile),
+                                method = PingMethod.URL_TEST,
+                            ),
+                            routeStability = if (base.failure == PingFailure.CONFIG_ERROR) null else null,
+                            routeSnapshot = snapshot,
                         )
                     },
                     onProfileStarting = onProfileStarting,
                     onBatchResult = onBatchResult,
                 )
+            } finally {
+                ownedTracker?.close()
             }
 
             val durationMs = SystemClock.elapsedRealtime() - startMs
@@ -340,7 +381,9 @@ object LatencyTester {
                     ?: throw DeepProbeUnavailable("Не удалось определить доступную сеть")
                 PingNetworkTracker(context).use { network ->
                     val before = network.observe()
-                    deepProfileProbe.run(
+                    var finalSnapshot = before
+                    var finalStability = PingRouteStability.STABLE_UNKNOWN
+                    val probeResult = deepProfileProbe.run(
                         engine = engine,
                         prepare = { auth ->
                             engine.ensureBootstrapDnsForUiProcess(settings.dnsServer)
@@ -365,8 +408,25 @@ object LatencyTester {
                                 throw DeepProbeUnavailable("Для глубокой проверки нужна сеть вне VPN")
                             }
                         },
-                        networkType = { before?.takeIf { it == network.observe() }?.type },
+                        networkType = {
+                            val after = network.observe()
+                            finalSnapshot = after
+                            finalStability = before.compareWith(after)
+                            if (finalStability == PingRouteStability.STABLE_KNOWN) after.type else null
+                        },
                         hy2ViaXray = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 },
+                    )
+                    val after = network.observe()
+                    val stability = if (finalStability == PingRouteStability.ROUTE_CHANGED) {
+                        PingRouteStability.ROUTE_CHANGED
+                    } else {
+                        before.compareWith(after)
+                    }
+                    val type = if (stability == PingRouteStability.STABLE_KNOWN) after.type else null
+                    probeResult.copy(
+                        measurement = probeResult.measurement?.copy(networkType = type),
+                        routeStability = stability,
+                        routeSnapshot = after,
                     )
                 }
             }
@@ -396,16 +456,23 @@ object LatencyTester {
         return results
     }
 
-    private suspend fun measurePing(
-        network: PingNetworkTracker,
+    internal suspend fun measurePing(
+        network: PingRouteObserver,
         engine: PingEngine,
         hy2ViaXray: Boolean?,
+        nowMs: () -> Long = System::currentTimeMillis,
         probe: suspend () -> PingProbeResult,
     ): PingProbeResult {
         val before = network.observe()
         val result = probe()
-        val type = before?.takeIf { it == network.observe() }?.type
-        return result.copy(measurement = PingMeasurement(System.currentTimeMillis(), type, engine, hy2ViaXray, PingMethod.SOCKS_HTTPS))
+        val after = network.observe()
+        val stability = before.compareWith(after)
+        val type = if (stability == PingRouteStability.STABLE_KNOWN) after.type else null
+        return result.copy(
+            measurement = PingMeasurement(nowMs(), type, engine, hy2ViaXray, PingMethod.SOCKS_HTTPS),
+            routeStability = stability,
+            routeSnapshot = after,
+        )
     }
 }
 

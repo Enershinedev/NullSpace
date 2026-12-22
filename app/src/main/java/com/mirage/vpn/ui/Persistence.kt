@@ -139,11 +139,12 @@ internal class AutomaticSelectionPersister(
     suspend fun commitAndPublish(
         generation: Long,
         candidate: AutomaticCandidate,
+        readCurrentBoundary: (() -> NetworkMeasurementBoundary)? = null,
     ): AutomaticSelectOutcome {
         if (!isStillCurrentOnMain(generation)) return AutomaticSelectOutcome.Cancelled
         return writes.withLock {
             if (!isStillCurrentOnMain(generation)) return@withLock AutomaticSelectOutcome.Cancelled
-            val currentBoundary = readCurrentBoundaryOnMain()
+            val currentBoundary = (readCurrentBoundary ?: readCurrentBoundaryOnMain)()
             val outcome = try {
                 withContext(ioDispatcher) {
                     persistOnIo(candidate, currentBoundary) { isStillCurrentOnIo(generation) }

@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.PingMeasurement
 import com.mirage.vpn.data.PingMethod
 import com.mirage.vpn.data.PingNetworkType
@@ -155,5 +156,60 @@ class FailoverSelectorTest {
         val ordered = FailoverSelector.orderedForFailover(list)
         assertEquals(listOf("fast", "fav_second", "fav_first", "b_untested", "a_untested"), ordered.map { it.id })
         assertEquals(ordered.first(), FailoverSelector.pickNextFailoverCandidate(list, emptySet()))
+    }
+
+    @Test fun freshnessBoundariesFutureAndRouteStabilityAreEnforcedForBothMethods() {
+        val now = 10_000_000L
+        val thirtyMin = 30L * 60L * 1000L
+        for (method in PingMethod.values()) {
+            val baseContext = FailoverPingContext(PingNetworkType.WIFI, hy2ViaXray = true, nowMs = now)
+            // 30 минут минус 1 мс -> свежий
+            val justFresh = profile("fresh", PingStatus.REACHABLE, 50L).copy(
+                pingMeasurement = PingMeasurement(now - thirtyMin + 1L, PingNetworkType.WIFI, method = method),
+            )
+            // ровно 30 минут -> устаревший
+            val exactly30m = profile("exact30m", PingStatus.REACHABLE, 10L).copy(
+                pingMeasurement = PingMeasurement(now - thirtyMin, PingNetworkType.WIFI, method = method),
+            )
+            // будущее -> недостоверный (отклонён и не обгоняет UNTESTED в failover)
+            val future = profile("future", PingStatus.REACHABLE, 5L).copy(
+                pingMeasurement = PingMeasurement(now + 1L, PingNetworkType.WIFI, method = method),
+            )
+            val configErr = profile("cfgErr", PingStatus.CONFIG_ERROR, 1L).copy(
+                pingMeasurement = PingMeasurement(now - 1L, PingNetworkType.WIFI, method = method),
+            )
+            val wrongHy2 = profile("wrongHy2", PingStatus.REACHABLE, 2L).copy(
+                protocol = ProfileProtocol.HYSTERIA2,
+                pingMeasurement = PingMeasurement(now - 1L, PingNetworkType.WIFI, hy2ViaXray = false, method = method),
+            )
+            assertEquals(
+                "fresh",
+                FailoverSelector.pickFastestReachable(
+                    listOf(exactly30m, future, configErr, wrongHy2, justFresh),
+                    baseContext,
+                )?.id,
+            )
+            assertNull(FailoverSelector.pickFastestReachable(listOf(exactly30m, future, configErr, wrongHy2), baseContext))
+
+            // В обычном failover будущий замер не обгоняет старый валидный и исключает CONFIG_ERROR
+            val ordered = FailoverSelector.orderedForFailover(listOf(future, configErr, exactly30m), pingContext = baseContext)
+            assertEquals(listOf("exact30m", "future"), ordered.map { it.id })
+
+            // Неизвестный тип: стабильно неизвестный допускается только с fromCurrentRun=true, а ROUTE_CHANGED всегда отклонён
+            val unknownMeasured = profile("unk", PingStatus.REACHABLE, 40L).copy(
+                pingMeasurement = PingMeasurement(now - 10L, networkType = null, method = method),
+            )
+            val stableUnknownCtx = FailoverPingContext(
+                networkType = null,
+                hy2ViaXray = true,
+                nowMs = now,
+                routeStability = PingRouteStability.STABLE_UNKNOWN,
+            )
+            assertNull(FailoverSelector.pickFastestReachable(listOf(unknownMeasured), stableUnknownCtx, fromCurrentRun = false))
+            assertEquals("unk", FailoverSelector.pickFastestReachable(listOf(unknownMeasured), stableUnknownCtx, fromCurrentRun = true)?.id)
+
+            val changedCtx = stableUnknownCtx.copy(routeStability = PingRouteStability.ROUTE_CHANGED)
+            assertNull(FailoverSelector.pickFastestReachable(listOf(unknownMeasured), changedCtx, fromCurrentRun = true))
+        }
     }
 }
