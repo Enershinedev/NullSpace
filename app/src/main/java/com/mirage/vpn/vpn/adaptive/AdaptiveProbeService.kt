@@ -106,6 +106,14 @@ internal class NativeWatchdog(
     }
 }
 
+internal fun shutdownWatchdogAfterJob(job: Job?, shutdown: () -> Unit) {
+    if (job == null || job.isCompleted) {
+        shutdown()
+    } else {
+        job.invokeOnCompletion { shutdown() }
+    }
+}
+
 /**
  * Bound service running temporary Xray candidate probes in an isolated `:adaptiveN` process.
  * Holds exactly one [XrayCoreEngine] and allows at most one active `RUN` request at a time.
@@ -149,10 +157,16 @@ open class AdaptiveProbeService : Service() {
     }
 
     override fun onDestroy() {
-        cancelActiveRun()
-        scope.cancel()
-        if (::watchdog.isInitialized) watchdog.shutdown()
         if (::ipcThread.isInitialized) ipcThread.quitSafely()
+        val jobToWatch = synchronized(stateLock) {
+            val job = activeJob
+            job?.cancel(CancellationException("Service destroyed"))
+            job
+        }
+        scope.cancel()
+        if (::watchdog.isInitialized) {
+            shutdownWatchdogAfterJob(jobToWatch) { watchdog.shutdown() }
+        }
         super.onDestroy()
     }
 
@@ -190,7 +204,7 @@ open class AdaptiveProbeService : Service() {
         }
 
         synchronized(stateLock) {
-            if (activeJob?.isActive == true) {
+            if (activeRequestId != null || activeJob?.isCompleted == false) {
                 sendDone(
                     replyTo = replyTo,
                     response = ProbeDoneResponse(

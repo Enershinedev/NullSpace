@@ -123,7 +123,9 @@ internal sealed class AdaptiveEvent {
         val finishedElapsedMs: Long,
     ) : AdaptiveEvent()
 
-    data object AllTrialsCleaned : AdaptiveEvent()
+    data class AllTrialsCleaned(val waveIndex: Int? = null) : AdaptiveEvent()
+
+    data class CleanupFailed(val waveIndex: Int? = null) : AdaptiveEvent()
 
     data class SwitchResult(
         val succeeded: Boolean,
@@ -286,7 +288,8 @@ internal class AdaptiveController(
             is AdaptiveEvent.MainRoundCompleted -> handleMainRound(state, event, nowElapsedMs)
             is AdaptiveEvent.ControlProbeCompleted -> handleControlProbe(state, event, nowElapsedMs)
             is AdaptiveEvent.TrialCompleted -> handleTrialCompleted(state, event, nowElapsedMs)
-            is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, nowElapsedMs)
+            is AdaptiveEvent.AllTrialsCleaned -> handleAllTrialsCleaned(state, event, nowElapsedMs)
+            is AdaptiveEvent.CleanupFailed -> handleCleanupFailed(state, event)
             is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
             is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event, nowElapsedMs)
             is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
@@ -738,11 +741,14 @@ internal class AdaptiveController(
         if (event.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
             val cancels = cancelAllTrials(next, "cleanup_failed")
             val blocked = next.copy(
-                phase = AdaptivePhase.BACKOFF,
+                phase = AdaptivePhase.BLOCKED_LOCAL,
                 reason = AdaptiveReason.CLEANUP,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
             )
             return AdaptiveTransition(blocked, cancels + publishEffect(blocked))
         }
@@ -752,13 +758,38 @@ internal class AdaptiveController(
 
     private fun handleAllTrialsCleaned(
         state: AdaptiveState,
+        event: AdaptiveEvent.AllTrialsCleaned,
         nowElapsedMs: Long,
     ): AdaptiveTransition {
         if (!state.awaitingCleanupForAdmit || state.phase != AdaptivePhase.SEARCH) {
             return AdaptiveTransition(state, emptyList())
         }
+        if (event.waveIndex != null && event.waveIndex != state.waveIndex) {
+            return AdaptiveTransition(state, emptyList())
+        }
         val cleaned = state.copy(inFlight = emptyMap(), awaitingCleanupForAdmit = false)
         return tryAdmitPendingWinner(cleaned, nowElapsedMs, emptyList())
+    }
+
+    private fun handleCleanupFailed(
+        state: AdaptiveState,
+        event: AdaptiveEvent.CleanupFailed,
+    ): AdaptiveTransition {
+        if (event.waveIndex != null && event.waveIndex != state.waveIndex) {
+            return AdaptiveTransition(state, emptyList())
+        }
+        val cancels = cancelAllTrials(state, "cleanup_failed")
+        val blocked = state.copy(
+            phase = AdaptivePhase.BLOCKED_LOCAL,
+            reason = AdaptiveReason.CLEANUP,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = 0L,
+        )
+        return AdaptiveTransition(blocked, cancels + publishEffect(blocked))
     }
 
     private fun handleSwitchResult(

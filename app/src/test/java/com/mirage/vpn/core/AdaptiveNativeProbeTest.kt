@@ -318,4 +318,47 @@ class AdaptiveNativeProbeTest {
         assertEquals(EngineKind.NATIVE_HY2, res.actualEngine)
         assertEquals(0, xrayCalls)
     }
+
+    @Test
+    fun poolIsAllSlotsCleanReflectsActiveNativeProbeAndPendingStops() = runBlocking {
+        assertFalse("Automatic native Hy2 must remain disabled", AdaptiveFeatures.automaticNativeHy2Enabled)
+        val dir = tempFolder.newFolder("native-clean-check")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), Mutex())
+        val nativeProbe = NativeCandidateProbe(ownerPrefix = "adaptive-test")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val dummyBackend = object : ProbeSlotBackend {
+            override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = error("unused")
+            override fun hasUnconfirmedCleanup(): Boolean = false
+            override fun close() {}
+        }
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackend = dummyBackend,
+            nativeProbe = nativeProbe,
+            nativeHy2Allowed = { true },
+            nowElapsedMs = { 1_000L },
+        )
+        assertTrue(pool.isAllSlotsClean())
+        val job = async {
+            pool.runSingleNativeHy2Probe(
+                requestId = 1L,
+                binaryFile = fakeBinary(),
+                cacheDir = dir,
+                rawConfigJson = validHy2Config(),
+                expiresElapsedMs = 60_000L,
+                runner = { _, _ ->
+                    entered.complete(Unit)
+                    release.await()
+                    NativeProbeTypedResult(AdaptiveOutcome.VERIFIED, elapsedMs = 50L, finishedElapsedMs = 1_050L)
+                },
+            )
+        }
+        entered.await()
+        assertFalse("Active native slot must make isAllSlotsClean() false", pool.isAllSlotsClean())
+        release.complete(Unit)
+        assertEquals(AdaptiveOutcome.VERIFIED, job.await().outcome)
+        assertTrue(pool.isAllSlotsClean())
+        pool.close()
+    }
 }

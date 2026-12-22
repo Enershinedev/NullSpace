@@ -228,4 +228,54 @@ class AdaptiveWorkerTest {
             wave.close()
         }
     }
+
+    @Test
+    fun watchdogShutdownWaitsForActiveJobCompletionWithoutBlocking() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val shutdownCalled = AtomicBoolean(false)
+        val activeJob = async { gate.await() }
+
+        shutdownWatchdogAfterJob(activeJob) { shutdownCalled.set(true) }
+        assertFalse("Watchdog must remain armed while active job is still running", shutdownCalled.get())
+
+        gate.complete(Unit)
+        activeJob.await()
+        assertTrue("Watchdog must shut down once active job completes", shutdownCalled.get())
+
+        val immediateShutdown = AtomicBoolean(false)
+        shutdownWatchdogAfterJob(null) { immediateShutdown.set(true) }
+        assertTrue(immediateShutdown.get())
+    }
+
+    @Test
+    fun concurrentProbePoolHolderCreatesSingleSharedInstance() = runBlocking {
+        val dir = tempFolder.newFolder("concurrent-pool-holder")
+        val creations = AtomicInteger(0)
+        val holder = ProbePoolHolder {
+            creations.incrementAndGet()
+            CandidateProbePool(
+                admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), Mutex()),
+                xrayBackend = object : ProbeSlotBackend {
+                    override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = error("unused")
+                    override fun hasUnconfirmedCleanup(): Boolean = false
+                    override fun close() {}
+                },
+                nowElapsedMs = { 100L },
+            )
+        }
+        val barrier = CompletableDeferred<Unit>()
+        val jobs = (1..8).map {
+            async(kotlinx.coroutines.Dispatchers.Default) {
+                barrier.await()
+                holder.getOrCreate()
+            }
+        }
+        barrier.complete(Unit)
+        val instances = jobs.map { it.await() }
+        assertEquals(1, creations.get())
+        val first = instances.first()
+        assertTrue(instances.all { it === first })
+        holder.closeAndClear()
+        assertNull(holder.getOrNull())
+    }
 }

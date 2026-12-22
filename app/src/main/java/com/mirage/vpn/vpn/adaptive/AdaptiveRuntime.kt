@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class MemoryPressure {
     NORMAL,
@@ -67,6 +68,7 @@ internal class AdaptiveRuntime(
     private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
     private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
     private val maxProbeSlots: () -> Int = { AdaptiveRuntimeFeatures.maxProbeSlots },
+    private val probeCleanupState: () -> ProbeCleanupState = { ProbeCleanupState.CLEAN },
     private val nowElapsedMs: () -> Long,
     private val nowEpochSec: () -> Long = { System.currentTimeMillis() / 1000L },
     private val jitter: () -> Double = { 0.0 },
@@ -80,6 +82,7 @@ internal class AdaptiveRuntime(
     private val eventQueue = Channel<QueuedAdaptiveEvent>(capacity = EVENT_QUEUE_CAPACITY)
     private val trialJobs = ConcurrentHashMap<Long, Job>()
     private val closed = AtomicBoolean(false)
+    private val lastCleanupSignalledWave = AtomicInteger(-1)
 
     @Volatile
     private var waveStaggerWake: CompletableDeferred<Unit>? = null
@@ -232,16 +235,26 @@ internal class AdaptiveRuntime(
      */
     fun drainEvents(nowMs: Long = nowElapsedMs()) {
         if (!isOwnerActive()) return
+        maybeNotifyCleanupForAdmit(ownerEpoch)
         while (true) {
             val item = eventQueue.tryReceive().getOrNull() ?: break
             if (item.ownerEpoch != ownerEpoch) continue
             dispatch(item.event, nowMs)
         }
+        maybeNotifyCleanupForAdmit(ownerEpoch)
         val wakeAt = nextWakeAtElapsedMs
         if (wakeAt != Long.MAX_VALUE && nowMs >= wakeAt) {
             nextWakeAtElapsedMs = Long.MAX_VALUE
             dispatch(AdaptiveEvent.TimerWake, nowMs)
         }
+    }
+
+    /**
+     * Called when a physical slot in [CandidateProbePool] finishes releasing.
+     * Re-evaluates pending cleanup completion without taking controller locks.
+     */
+    fun onProbePoolStateChanged() {
+        maybeNotifyCleanupForAdmit(ownerEpoch)
     }
 
     fun onMainRoundCompleted(
@@ -384,6 +397,17 @@ internal class AdaptiveRuntime(
                 is AdaptiveEffect.LaunchTrial -> launchCandidateTrial(effect.candidate, effect.requestId, effect.delayMs)
                 is AdaptiveEffect.CancelTrial -> cancelTrialJob(effect.requestId)
                 is AdaptiveEffect.WouldSwitch -> {
+                    val cleanup = probeCleanupState()
+                    if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                        val capturedOwner = ownerEpoch
+                        scope.launch {
+                            enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(state.waveIndex))
+                        }
+                        return
+                    }
+                    if (trialJobs.isNotEmpty() || cleanup != ProbeCleanupState.CLEAN) {
+                        return
+                    }
                     val record = WouldSwitchRecord(
                         sessionEpoch = sessionEpoch,
                         ownerEpoch = ownerEpoch,
@@ -398,6 +422,20 @@ internal class AdaptiveRuntime(
                     }
                 }
                 is AdaptiveEffect.Admit -> {
+                    val cleanup = probeCleanupState()
+                    if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                        val capturedOwner = ownerEpoch
+                        scope.launch {
+                            enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(state.waveIndex))
+                        }
+                        return
+                    }
+                    if (trialJobs.isNotEmpty() || cleanup != ProbeCleanupState.CLEAN) {
+                        if (!dryRunSwitch) {
+                            notifyAdmitRejected(AdaptiveReason.CLEANUP)
+                        }
+                        return
+                    }
                     if (dryRunSwitch) {
                         val record = WouldSwitchRecord(
                             sessionEpoch = sessionEpoch,
@@ -546,11 +584,7 @@ internal class AdaptiveRuntime(
         trialJobs[requestId] = job
         job.invokeOnCompletion {
             trialJobs.remove(requestId, job)
-            if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
-                scope.launch {
-                    enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned)
-                }
-            }
+            maybeNotifyCleanupForAdmit(capturedOwner)
         }
     }
 
@@ -559,11 +593,41 @@ internal class AdaptiveRuntime(
         if (job != null) {
             onTimingEvent("CANCELLED", requestId)
             job.cancel()
-        } else if (trialJobs.isEmpty() && session.state.awaitingCleanupForAdmit && isOwnerActive()) {
-            val capturedOwner = ownerEpoch
-            scope.launch {
-                enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned)
+        } else {
+            maybeNotifyCleanupForAdmit(ownerEpoch)
+        }
+    }
+
+    private fun maybeNotifyCleanupForAdmit(capturedOwner: Long) {
+        if (!isOwnerActive() || capturedOwner != ownerEpoch) return
+        val state = session.state
+        if (state.phase != AdaptivePhase.SEARCH || !state.awaitingCleanupForAdmit) return
+        if (trialJobs.isNotEmpty()) return
+        val wave = state.waveIndex
+        when (probeCleanupState()) {
+            ProbeCleanupState.BUSY -> return
+            ProbeCleanupState.UNCONFIRMED_CLEANUP -> {
+                if (markCleanupWaveSignalled(wave)) {
+                    scope.launch {
+                        enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(wave))
+                    }
+                }
             }
+            ProbeCleanupState.CLEAN -> {
+                if (markCleanupWaveSignalled(wave)) {
+                    scope.launch {
+                        enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned(wave))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun markCleanupWaveSignalled(wave: Int): Boolean {
+        while (true) {
+            val prev = lastCleanupSignalledWave.get()
+            if (prev == wave) return false
+            if (lastCleanupSignalledWave.compareAndSet(prev, wave)) return true
         }
     }
 

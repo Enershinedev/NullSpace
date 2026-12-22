@@ -791,4 +791,382 @@ class ParallelWaveTest {
         val idx = ((sorted.size * 0.95).toInt() - 1).coerceIn(0, sorted.lastIndex)
         return sorted[idx]
     }
+
+    @Test
+    fun isAllSlotsCleanIsFalseWhileSlotIsActiveAndTrueOnlyAfterPhysicalRelease() = runBlocking {
+        val dir = tempFolder.newFolder("pool-clean-active")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), kotlinx.coroutines.sync.Mutex())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val backend = FakeSlotBackend(onExecute = { req ->
+            entered.complete(Unit)
+            release.await()
+            doneResponse(req.requestId, AdaptiveOutcome.VERIFIED)
+        })
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackends = listOf(backend),
+            maxConcurrentSlots = { 1 },
+            nowElapsedMs = { 1_000L },
+        )
+        assertTrue(pool.isAllSlotsClean())
+        val job = async(Dispatchers.Default) { pool.runSingleXrayProbe(sampleRequest(1L)) }
+        entered.await()
+        assertEquals(1, pool.activeSlotCount())
+        assertFalse("Active slot must make isAllSlotsClean() false", pool.isAllSlotsClean())
+        release.complete(Unit)
+        assertEquals(AdaptiveOutcome.VERIFIED, job.await().outcome)
+        assertEquals(0, pool.activeSlotCount())
+        assertTrue(pool.isAllSlotsClean())
+        pool.close()
+    }
+
+    @Test
+    fun delayedFinallyAndPhysicalSlotBusyBlockAdmitUntilCleanAndEmitSingleEvent() = runBlocking {
+        val dir = tempFolder.newFolder("delayed-finally-admit")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), kotlinx.coroutines.sync.Mutex())
+        val slot1Started = CompletableDeferred<Unit>()
+        val slot1ReleaseFinally = CompletableDeferred<Unit>()
+        val controlGate = CompletableDeferred<Unit>()
+        val backend0 = FakeSlotBackend(onExecute = { req ->
+            slot1Started.await()
+            doneResponse(req.requestId, AdaptiveOutcome.VERIFIED, finishedMs = 10_500L)
+        })
+        val backend1 = FakeSlotBackend(onExecute = { req ->
+            slot1Started.complete(Unit)
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    slot1ReleaseFinally.await()
+                }
+            }
+        })
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackends = listOf(backend0, backend1),
+            maxConcurrentSlots = { 2 },
+            nowElapsedMs = { 10_500L },
+        )
+
+        val pActive = vlessProfile("p0", "a.example")
+        val p1 = vlessProfile("p1", "b.example")
+        val p2 = vlessProfile("p2", "c.example")
+        val settings = AppSettings(
+            autoFailoverEnabled = true,
+            adaptiveRecovery = true,
+            adaptiveOtherGroups = false,
+            adaptiveExperiments = false,
+            adaptiveRemember = false,
+        )
+        val group = SubscriptionGroup(id = "g1", name = "G1")
+        val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
+        val session = AdaptiveSession()
+        val now = AtomicLong(10_000L)
+        val admitted = CopyOnWriteArrayList<Long>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        try {
+            val activeKey = com.mirage.vpn.data.CandidateKey(
+                fingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pActive),
+                engineKind = EngineKind.XRAY,
+                strategyId = StrategyId.BASE,
+            )
+            val started = session.startManualSession(
+                rootProfileId = pActive.id,
+                rootGroupId = group.id,
+                activeProfileId = pActive.id,
+                activeKey = activeKey,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+                screenOffOrPowerSave = false,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = started.sessionEpoch,
+                ownerEpoch = started.ownerEpoch,
+                scope = scope,
+                onWake = {},
+                readLibrary = { lib },
+                runControlProbe = { reqId ->
+                    controlGate.await()
+                    transportEvidence(reqId, now.get())
+                },
+                runTrial = { _, profile, _, reqId ->
+                    val done = pool.runSingleXrayProbe(sampleRequest(reqId).copy(profileId = profile.id))
+                    TrialExecutionResult(done.outcome, done.finishedElapsedMs)
+                },
+                onPublish = {},
+                onAdmitSwitch = { _, reqId, _ -> admitted.add(reqId) },
+                maxProbeSlots = { 2 },
+                probeCleanupState = { pool.cleanupState() },
+                nowElapsedMs = { now.get() },
+                dryRunSwitch = false,
+            )
+            pool.addOnSlotReleasedListener { runtime.onProbePoolStateChanged() }
+
+            // Trigger 2 consecutive transport failures to enter SEARCH with 2 slots
+            runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
+            now.set(13_500L)
+            runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+
+            // Wait until slot 1 enters backend1 (slot 0 already returns VERIFIED fast)
+            slot1Started.await()
+            // Complete control probe -> winner ready, CancelTrial(slot1), awaitingCleanupForAdmit = true
+            controlGate.complete(Unit)
+            var waited = 0
+            while (!runtime.currentState.awaitingCleanupForAdmit && waited < 100) {
+                runtime.drainEvents(now.get())
+                Thread.sleep(10)
+                waited++
+            }
+            assertTrue("Should await cleanup of slot 1", runtime.currentState.awaitingCleanupForAdmit)
+            assertTrue("Admit must be forbidden while slot 1 finally is pending", admitted.isEmpty())
+            assertFalse("Pool must report not clean while slot 1 is busy", pool.isAllSlotsClean())
+
+            // Repeated drainEvents / pool notifications while still busy must not admit
+            runtime.onProbePoolStateChanged()
+            runtime.drainEvents(now.get())
+            assertTrue(admitted.isEmpty())
+
+            // Release slot 1 finally -> physical slot released -> exactly one AllTrialsCleaned -> Admit
+            slot1ReleaseFinally.complete(Unit)
+            waited = 0
+            while (admitted.isEmpty() && waited < 100) {
+                runtime.drainEvents(now.get())
+                Thread.sleep(10)
+                waited++
+            }
+            // Extra notifications must not duplicate Admit
+            runtime.onProbePoolStateChanged()
+            runtime.drainEvents(now.get())
+            assertEquals("Exactly one Admit must fire after confirmed cleanup", 1, admitted.size)
+            assertTrue(pool.isAllSlotsClean())
+            runtime.closeOwner()
+        } finally {
+            scope.cancel()
+            pool.close()
+        }
+    }
+
+    @Test
+    fun unconfirmedCleanupAfterCancelBlocksAdmitAndEntersBlockedLocal() = runBlocking {
+        val dir = tempFolder.newFolder("unconfirmed-cleanup-cancel")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), kotlinx.coroutines.sync.Mutex())
+        val slot1Failed = AtomicBoolean(false)
+        val slot1Started = CompletableDeferred<Unit>()
+        val controlGate = CompletableDeferred<Unit>()
+        val backend0 = FakeSlotBackend(onExecute = { req ->
+            slot1Started.await()
+            doneResponse(req.requestId, AdaptiveOutcome.VERIFIED, finishedMs = 13_600L)
+        })
+        val backend1 = FakeSlotBackend(
+            onExecute = {
+                slot1Started.complete(Unit)
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    // Simulate backend losing cleanup confirmation during cancellation
+                    slot1Failed.set(true)
+                }
+            },
+            cleanupFailed = slot1Failed,
+        )
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackends = listOf(backend0, backend1),
+            maxConcurrentSlots = { 2 },
+            nowElapsedMs = { 13_600L },
+        )
+        val pActive = vlessProfile("p0", "a.example")
+        val p1 = vlessProfile("p1", "b.example")
+        val p2 = vlessProfile("p2", "c.example")
+        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val group = SubscriptionGroup(id = "g1", name = "G1")
+        val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
+        val session = AdaptiveSession()
+        val now = AtomicLong(10_000L)
+        val admitted = CopyOnWriteArrayList<Long>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        try {
+            val activeKey = com.mirage.vpn.data.CandidateKey(
+                fingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pActive),
+                engineKind = EngineKind.XRAY,
+                strategyId = StrategyId.BASE,
+            )
+            val started = session.startManualSession(
+                rootProfileId = pActive.id,
+                rootGroupId = group.id,
+                activeProfileId = pActive.id,
+                activeKey = activeKey,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+                screenOffOrPowerSave = false,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = started.sessionEpoch,
+                ownerEpoch = started.ownerEpoch,
+                scope = scope,
+                onWake = {},
+                readLibrary = { lib },
+                runControlProbe = { reqId ->
+                    controlGate.await()
+                    transportEvidence(reqId, now.get())
+                },
+                runTrial = { _, profile, _, reqId ->
+                    val done = pool.runSingleXrayProbe(sampleRequest(reqId).copy(profileId = profile.id))
+                    TrialExecutionResult(done.outcome, done.finishedElapsedMs)
+                },
+                onPublish = {},
+                onAdmitSwitch = { _, reqId, _ -> admitted.add(reqId) },
+                maxProbeSlots = { 2 },
+                probeCleanupState = { pool.cleanupState() },
+                nowElapsedMs = { now.get() },
+                dryRunSwitch = false,
+            )
+            pool.addOnSlotReleasedListener { runtime.onProbePoolStateChanged() }
+
+            runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
+            now.set(13_500L)
+            runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            slot1Started.await()
+            controlGate.complete(Unit)
+
+            var waited = 0
+            while (runtime.currentState.phase != AdaptivePhase.BLOCKED_LOCAL && waited < 100) {
+                runtime.drainEvents(now.get())
+                Thread.sleep(10)
+                waited++
+            }
+            assertEquals(AdaptivePhase.BLOCKED_LOCAL, runtime.currentState.phase)
+            assertEquals(AdaptiveReason.CLEANUP, runtime.currentState.reason)
+            assertTrue("Admit must be forbidden on unconfirmed cleanup", admitted.isEmpty())
+            runtime.closeOwner()
+        } finally {
+            scope.cancel()
+            pool.close()
+        }
+    }
+
+    @Test
+    fun stopAndOwnerChangeDuringDelayedCleanupPreventAdmit() = runBlocking {
+        val pActive = vlessProfile("p0", "a.example")
+        val p1 = vlessProfile("p1", "b.example")
+        val p2 = vlessProfile("p2", "c.example")
+        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val group = SubscriptionGroup(id = "g1", name = "G1")
+        val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
+        val activeKey = com.mirage.vpn.data.CandidateKey(
+            fingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pActive),
+            engineKind = EngineKind.XRAY,
+            strategyId = StrategyId.BASE,
+        )
+
+        // 1. STOP during delayed cleanup must keep OFF and never admit
+        val sessionStop = AdaptiveSession()
+        val startedStop = sessionStop.startManualSession(
+            pActive.id, group.id, pActive.id, activeKey, settings, true, true, 1L, 0L, false,
+        )
+        val releaseStop = CompletableDeferred<Unit>()
+        val slot1EnteredStop = CompletableDeferred<Unit>()
+        val admittedStop = CopyOnWriteArrayList<Long>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val rt = AdaptiveRuntime(
+                session = sessionStop,
+                sessionEpoch = startedStop.sessionEpoch,
+                ownerEpoch = startedStop.ownerEpoch,
+                scope = scope,
+                onWake = {},
+                readLibrary = { lib },
+                runControlProbe = { reqId -> transportEvidence(reqId, 13_600L) },
+                runTrial = { cand, _, _, _ ->
+                    if (cand.ordinal == 0) {
+                        slot1EnteredStop.await()
+                        TrialExecutionResult(AdaptiveOutcome.VERIFIED, 13_600L)
+                    } else {
+                        slot1EnteredStop.complete(Unit)
+                        try {
+                            kotlinx.coroutines.awaitCancellation()
+                        } finally {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                releaseStop.await()
+                            }
+                        }
+                    }
+                },
+                onPublish = {},
+                onAdmitSwitch = { _, reqId, _ -> admittedStop.add(reqId) },
+                maxProbeSlots = { 2 },
+                nowElapsedMs = { 13_600L },
+                dryRunSwitch = false,
+            )
+            rt.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
+            rt.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            slot1EnteredStop.await()
+            rt.stopSession(13_700L)
+            releaseStop.complete(Unit)
+            rt.drainEvents(13_800L)
+            assertEquals(AdaptivePhase.OFF, sessionStop.state.phase)
+            assertTrue(admittedStop.isEmpty())
+
+            // 2. Owner change during delayed cleanup ignores stale AllTrialsCleaned
+            val sessionOwner = AdaptiveSession()
+            val startedOwner = sessionOwner.startManualSession(
+                pActive.id, group.id, pActive.id, activeKey, settings, true, true, 1L, 0L, false,
+            )
+            val releaseOwner = CompletableDeferred<Unit>()
+            val slot1EnteredOwner = CompletableDeferred<Unit>()
+            val admittedOwner = CopyOnWriteArrayList<Long>()
+            val rtOwner = AdaptiveRuntime(
+                session = sessionOwner,
+                sessionEpoch = startedOwner.sessionEpoch,
+                ownerEpoch = startedOwner.ownerEpoch,
+                scope = scope,
+                onWake = {},
+                readLibrary = { lib },
+                runControlProbe = { reqId -> transportEvidence(reqId, 13_600L) },
+                runTrial = { cand, _, _, _ ->
+                    if (cand.ordinal == 0) {
+                        slot1EnteredOwner.await()
+                        TrialExecutionResult(AdaptiveOutcome.VERIFIED, 13_600L)
+                    } else {
+                        slot1EnteredOwner.complete(Unit)
+                        try {
+                            kotlinx.coroutines.awaitCancellation()
+                        } finally {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                releaseOwner.await()
+                            }
+                        }
+                    }
+                },
+                onPublish = {},
+                onAdmitSwitch = { _, reqId, _ -> admittedOwner.add(reqId) },
+                maxProbeSlots = { 2 },
+                nowElapsedMs = { 13_600L },
+                dryRunSwitch = false,
+            )
+            rtOwner.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
+            rtOwner.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            slot1EnteredOwner.await()
+            // Transfer ownership before slot 1 finishes cleanup
+            sessionOwner.transferOwnership()
+            releaseOwner.complete(Unit)
+            rtOwner.drainEvents(13_800L)
+            assertTrue(admittedOwner.isEmpty())
+            rtOwner.closeOwner()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

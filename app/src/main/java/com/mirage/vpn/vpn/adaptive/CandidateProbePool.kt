@@ -27,7 +27,43 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class ProbeCleanupState {
+    CLEAN,
+    BUSY,
+    UNCONFIRMED_CLEANUP,
+}
+
+/**
+ * Thread-safe lazy holder for a single shared [CandidateProbePool] instance.
+ */
+internal class ProbePoolHolder(
+    private val factory: () -> CandidateProbePool,
+) {
+    private val lock = Any()
+
+    @Volatile
+    private var instance: CandidateProbePool? = null
+
+    fun getOrNull(): CandidateProbePool? = instance
+
+    fun getOrCreate(): CandidateProbePool {
+        instance?.let { return it }
+        return synchronized(lock) {
+            instance?.let { return@synchronized it }
+            factory().also { instance = it }
+        }
+    }
+
+    fun closeAndClear() {
+        val pool = synchronized(lock) {
+            instance.also { instance = null }
+        }
+        pool?.close()
+    }
+}
 
 internal interface ProbeSlotBackend {
     suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse
@@ -313,10 +349,26 @@ internal class CandidateProbePool(
 
     private val poolLock = Any()
     private val xraySlotBusy = BooleanArray(xrayBackends.size)
+    private val xraySlotTokens = LongArray(xrayBackends.size)
     private var nativeSlotBusy = false
+    private var nativeSlotToken = 0L
+    private var nextSlotToken = 1L
     private var activeCount = 0
     private var waveSessionCount = 0
     private var sharedLease: ProbeAdmission.ProbeLease? = null
+    private var closed = false
+    private val onSlotReleasedListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addOnSlotReleasedListener(listener: () -> Unit): AutoCloseable {
+        onSlotReleasedListeners.add(listener)
+        return AutoCloseable { onSlotReleasedListeners.remove(listener) }
+    }
+
+    private fun notifySlotReleased() {
+        for (listener in onSlotReleasedListeners) {
+            runCatching { listener() }
+        }
+    }
 
     internal inner class WaveSession internal constructor() : AutoCloseable {
         private val closed = AtomicBoolean(false)
@@ -355,14 +407,26 @@ internal class CandidateProbePool(
         }
     }
 
-    fun isAllSlotsClean(): Boolean =
-        xrayBackends.none { it.hasUnconfirmedCleanup() } && !(nativeProbe?.hasPendingStops() ?: false)
+    fun hasUnconfirmedCleanup(): Boolean =
+        xrayBackends.any { it.hasUnconfirmedCleanup() } || (nativeProbe?.hasPendingStops() == true)
+
+    fun isAllSlotsClean(): Boolean = synchronized(poolLock) {
+        activeCount == 0 && xraySlotBusy.none { it } && !nativeSlotBusy && !hasUnconfirmedCleanup()
+    }
+
+    fun cleanupState(): ProbeCleanupState = synchronized(poolLock) {
+        when {
+            hasUnconfirmedCleanup() -> ProbeCleanupState.UNCONFIRMED_CLEANUP
+            activeCount > 0 || xraySlotBusy.any { it } || nativeSlotBusy -> ProbeCleanupState.BUSY
+            else -> ProbeCleanupState.CLEAN
+        }
+    }
 
     fun activeSlotCount(): Int = synchronized(poolLock) { activeCount }
 
     fun openWave(): WaveSession? {
         synchronized(poolLock) {
-            if (!isAllSlotsClean()) return null
+            if (closed || hasUnconfirmedCleanup()) return null
             if (sharedLease == null) {
                 val lease = admission.tryAcquire() ?: return null
                 sharedLease = lease
@@ -409,12 +473,18 @@ internal class CandidateProbePool(
     )
 
     private sealed class SlotAcquireResult {
-        data class Acquired(val slotIndex: Int) : SlotAcquireResult()
+        data class Acquired(val slotIndex: Int, val token: Long) : SlotAcquireResult()
         data class Failed(val outcome: AdaptiveOutcome) : SlotAcquireResult()
     }
 
+    private sealed class NativeAcquireResult {
+        data class Acquired(val token: Long) : NativeAcquireResult()
+        data class Failed(val outcome: AdaptiveOutcome) : NativeAcquireResult()
+    }
+
     private fun tryAcquireXraySlot(requireLease: Boolean): SlotAcquireResult = synchronized(poolLock) {
-        if (!isAllSlotsClean()) return SlotAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
+        if (closed) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        if (hasUnconfirmedCleanup()) return SlotAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
         val limit = maxConcurrentSlots().coerceIn(1, xrayBackends.size.coerceAtMost(2))
         if (activeCount >= limit) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
         val freeIdx = (0 until minOf(limit, xrayBackends.size)).firstOrNull { !xraySlotBusy[it] }
@@ -423,16 +493,21 @@ internal class CandidateProbePool(
             val lease = admission.tryAcquire() ?: return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
             sharedLease = lease
         }
+        val token = nextSlotToken++
         xraySlotBusy[freeIdx] = true
+        xraySlotTokens[freeIdx] = token
         activeCount++
-        SlotAcquireResult.Acquired(freeIdx)
+        SlotAcquireResult.Acquired(freeIdx, token)
     }
 
-    private fun releaseXraySlot(slotIndex: Int) {
+    private fun releaseXraySlot(slotIndex: Int, token: Long) {
+        var released = false
         val leaseToClose = synchronized(poolLock) {
-            if (slotIndex in xraySlotBusy.indices && xraySlotBusy[slotIndex]) {
+            if (slotIndex in xraySlotBusy.indices && xraySlotBusy[slotIndex] && xraySlotTokens[slotIndex] == token) {
                 xraySlotBusy[slotIndex] = false
+                xraySlotTokens[slotIndex] = 0L
                 if (activeCount > 0) activeCount--
+                released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
                 val l = sharedLease
@@ -443,26 +518,35 @@ internal class CandidateProbePool(
             }
         }
         leaseToClose?.close()
+        if (released) {
+            notifySlotReleased()
+        }
     }
 
-    private fun tryAcquireNativeSlot(requireLease: Boolean): AdaptiveOutcome? = synchronized(poolLock) {
-        if (!isAllSlotsClean()) return AdaptiveOutcome.CLEANUP_FAILED
+    private fun tryAcquireNativeSlot(requireLease: Boolean): NativeAcquireResult = synchronized(poolLock) {
+        if (closed) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        if (hasUnconfirmedCleanup()) return NativeAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
         val limit = maxConcurrentSlots().coerceIn(1, 2)
-        if (activeCount >= limit || nativeSlotBusy) return AdaptiveOutcome.BUSY
+        if (activeCount >= limit || nativeSlotBusy) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
         if (requireLease && sharedLease == null) {
-            val lease = admission.tryAcquire() ?: return AdaptiveOutcome.BUSY
+            val lease = admission.tryAcquire() ?: return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
             sharedLease = lease
         }
+        val token = nextSlotToken++
         nativeSlotBusy = true
+        nativeSlotToken = token
         activeCount++
-        null
+        NativeAcquireResult.Acquired(token)
     }
 
-    private fun releaseNativeSlot() {
+    private fun releaseNativeSlot(token: Long) {
+        var released = false
         val leaseToClose = synchronized(poolLock) {
-            if (nativeSlotBusy) {
+            if (nativeSlotBusy && nativeSlotToken == token) {
                 nativeSlotBusy = false
+                nativeSlotToken = 0L
                 if (activeCount > 0) activeCount--
+                released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
                 val l = sharedLease
@@ -473,6 +557,9 @@ internal class CandidateProbePool(
             }
         }
         leaseToClose?.close()
+        if (released) {
+            notifySlotReleased()
+        }
     }
 
     private suspend fun executeOnXraySlot(
@@ -489,11 +576,11 @@ internal class CandidateProbePool(
                 finishedElapsedMs = nowElapsedMs(),
             )
         }
-        val slotIndex = (acquired as SlotAcquireResult.Acquired).slotIndex
+        val slot = acquired as SlotAcquireResult.Acquired
         return try {
-            xrayBackends[slotIndex].executeXray(request)
+            xrayBackends[slot.slotIndex].executeXray(request)
         } finally {
-            releaseXraySlot(slotIndex)
+            releaseXraySlot(slot.slotIndex, slot.token)
         }
     }
 
@@ -523,16 +610,17 @@ internal class CandidateProbePool(
             elapsedBucket = 0,
             finishedElapsedMs = nowElapsedMs(),
         )
-        val failureOutcome = tryAcquireNativeSlot(requireLease)
-        if (failureOutcome != null) {
+        val acquired = tryAcquireNativeSlot(requireLease)
+        if (acquired is NativeAcquireResult.Failed) {
             return ProbeDoneResponse(
                 requestId = requestId,
-                outcome = failureOutcome,
+                outcome = acquired.outcome,
                 actualEngine = EngineKind.NATIVE_HY2,
                 elapsedBucket = 0,
                 finishedElapsedMs = nowElapsedMs(),
             )
         }
+        val token = (acquired as NativeAcquireResult.Acquired).token
         return try {
             val remainingMs = (expiresElapsedMs - nowElapsedMs())
                 .coerceAtMost(ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS)
@@ -558,16 +646,18 @@ internal class CandidateProbePool(
                 finishedElapsedMs = typed.finishedElapsedMs,
             )
         } finally {
-            releaseNativeSlot()
+            releaseNativeSlot(token)
         }
     }
 
     fun close() {
         val leaseToClose = synchronized(poolLock) {
+            closed = true
             val l = sharedLease
             sharedLease = null
             l
         }
+        onSlotReleasedListeners.clear()
         leaseToClose?.close()
         xrayBackends.forEach { it.close() }
     }

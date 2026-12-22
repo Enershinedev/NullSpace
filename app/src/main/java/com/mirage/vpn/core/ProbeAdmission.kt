@@ -24,6 +24,7 @@ internal class ProbeAdmission(
         private val raf: RandomAccessFile,
         private val fileLock: FileLock,
         private val localMutex: Mutex,
+        private val lockOwner: Any,
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
 
@@ -33,13 +34,14 @@ internal class ProbeAdmission(
                 runCatching { fileLock.release() }
                 runCatching { raf.close() }
             } finally {
-                runCatching { localMutex.unlock() }
+                runCatching { localMutex.unlock(lockOwner) }
             }
         }
     }
 
     fun tryAcquire(): ProbeLease? {
-        if (!localMutex.tryLock()) return null
+        val lockOwner = Any()
+        if (!localMutex.tryLock(lockOwner)) return null
         var raf: RandomAccessFile? = null
         try {
             lockFile.parentFile?.let { parent ->
@@ -50,21 +52,21 @@ internal class ProbeAdmission(
             val lock = opened.channel.tryLock(0L, 1L, false)
             if (lock == null) {
                 runCatching { opened.close() }
-                localMutex.unlock()
+                localMutex.unlock(lockOwner)
                 return null
             }
-            return ProbeLease(opened, lock, localMutex)
+            return ProbeLease(opened, lock, localMutex, lockOwner)
         } catch (_: OverlappingFileLockException) {
             runCatching { raf?.close() }
-            localMutex.unlock()
+            localMutex.unlock(lockOwner)
             return null
         } catch (_: IOException) {
             runCatching { raf?.close() }
-            localMutex.unlock()
+            localMutex.unlock(lockOwner)
             return null
         } catch (t: Throwable) {
             runCatching { raf?.close() }
-            localMutex.unlock()
+            localMutex.unlock(lockOwner)
             throw t
         }
     }

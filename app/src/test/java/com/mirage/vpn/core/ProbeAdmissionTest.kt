@@ -64,4 +64,26 @@ class ProbeAdmissionTest {
             lease!!.close()
         }
     }
+
+    @Test
+    fun doubleCloseOfPreviousLeaseDoesNotUnlockSubsequentOwner() {
+        val lockFile = File(tempFolder.root, ProbeAdmission.LOCK_FILE_NAME)
+        val admission = ProbeAdmission(lockFile, Mutex())
+
+        val lease1 = admission.tryAcquire()
+        assertNotNull(lease1)
+        lease1!!.close()
+
+        val lease2 = admission.tryAcquire()
+        assertNotNull(lease2)
+
+        // Second close on stale lease1 must be a no-op and keep lease2 locked
+        lease1.close()
+        assertNull(admission.tryAcquire())
+
+        lease2!!.close()
+        val lease3 = admission.tryAcquire()
+        assertNotNull(lease3)
+        lease3!!.close()
+    }
 }

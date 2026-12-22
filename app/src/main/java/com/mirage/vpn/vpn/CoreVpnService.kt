@@ -85,7 +85,9 @@ import com.mirage.vpn.vpn.adaptive.HeldSearch
 import com.mirage.vpn.vpn.adaptive.MemoryPressure
 import com.mirage.vpn.vpn.adaptive.MessengerProbeSlotBackend
 import com.mirage.vpn.vpn.adaptive.NetworkHint
+import com.mirage.vpn.vpn.adaptive.ProbeCleanupState
 import com.mirage.vpn.vpn.adaptive.ProbeDigest
+import com.mirage.vpn.vpn.adaptive.ProbePoolHolder
 import com.mirage.vpn.vpn.adaptive.ProbeProtocol
 import com.mirage.vpn.vpn.adaptive.ProbeRunRequest
 import com.mirage.vpn.vpn.adaptive.RecoveryOwnerGate
@@ -217,7 +219,21 @@ class CoreVpnService : VpnService() {
     }
     @Volatile private var activeAdaptiveRuntime: AdaptiveRuntime? = null
     @Volatile private var adaptiveLinkTracker: AdaptiveLinkTracker? = null
-    @Volatile private var adaptiveProbePool: CandidateProbePool? = null
+    private val adaptiveProbePoolHolder = ProbePoolHolder {
+        CandidateProbePool(
+            admission = ProbeAdmission.forContext(applicationContext),
+            xrayBackends = listOf(
+                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService0::class.java),
+                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService1::class.java),
+            ),
+            maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
+        ).also { pool ->
+            pool.addOnSlotReleasedListener {
+                activeAdaptiveRuntime?.onProbePoolStateChanged()
+                monitorWake.trySend(Unit)
+            }
+        }
+    }
     @Volatile private var stallSignal: HevTrafficSample? = null
     @Volatile private var trafficEvidence: HevActivityEvidence? = null
     @Volatile private var adaptiveMonitorOperation: Long? = null
@@ -434,8 +450,7 @@ class CoreVpnService : VpnService() {
         activeAdaptiveRuntime = null
         adaptiveSession.terminate()
         unregisterAdaptiveLinkTracker()
-        adaptiveProbePool?.close()
-        adaptiveProbePool = null
+        adaptiveProbePoolHolder.closeAndClear()
         commands.close()
         alerts.clear()
         serviceScope.cancel()
@@ -1023,7 +1038,7 @@ class CoreVpnService : VpnService() {
         decision: AdaptiveDecision,
         nowElapsedMs: Long,
     ): AdaptivePreAdoptInput {
-        val allClean = adaptiveProbePool?.isAllSlotsClean() ?: true
+        val allClean = adaptiveProbePoolHolder.getOrNull()?.isAllSlotsClean() ?: true
         val pendingStopId = runCatching { VpnIpc.pendingStop(applicationContext) }.getOrElse { -1L }
         val lastStartId = try {
             VpnIpc.lastStartId(applicationContext)
@@ -2608,23 +2623,12 @@ class CoreVpnService : VpnService() {
             }
         },
         memoryPressure = ::queryMemoryPressure,
+        probeCleanupState = { adaptiveProbePoolHolder.getOrNull()?.cleanupState() ?: ProbeCleanupState.CLEAN },
         nowElapsedMs = SystemClock::elapsedRealtime,
         dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSwitch,
     )
 
-    private fun ensureAdaptiveProbePool(): CandidateProbePool {
-        adaptiveProbePool?.let { return it }
-        val pool = CandidateProbePool(
-            admission = ProbeAdmission.forContext(applicationContext),
-            xrayBackends = listOf(
-                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService0::class.java),
-                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService1::class.java),
-            ),
-            maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
-        )
-        adaptiveProbePool = pool
-        return pool
-    }
+    private fun ensureAdaptiveProbePool(): CandidateProbePool = adaptiveProbePoolHolder.getOrCreate()
 
     private fun queryMemoryPressure(): MemoryPressure {
         val am = getSystemService(ActivityManager::class.java) ?: return MemoryPressure.NORMAL
