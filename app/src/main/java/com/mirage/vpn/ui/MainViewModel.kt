@@ -104,7 +104,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     private var configChanged by mutableStateOf(false)
     val needsVpnReconnect: Boolean
-        get() = configChanged || VpnStateSync.needsFailoverReconnect(vpnState, settings.autoFailoverEnabled)
+        get() = configChanged ||
+            VpnStateSync.needsFailoverReconnect(vpnState, settings.autoFailoverEnabled) ||
+            VpnStateSync.needsAdaptiveReconnect(vpnState, settings)
+    val needsBaseReturn: Boolean
+        get() = VpnStateSync.needsBaseReturnAction(vpnState, settings)
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
         private set
     var uiNotice by mutableStateOf<String?>(null)
@@ -353,7 +357,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     favoritesCollapsed = latest.favoritesCollapsed,
                     lastAutoUpdateMs = latest.lastAutoUpdateMs,
                     nextAutoUpdateMs = latest.nextAutoUpdateMs,
+                    adaptiveResetGeneration = latest.adaptiveResetGeneration,
                 )
+            }
+        }
+    }
+
+    fun resetAdaptiveHistory() {
+        viewModelScope.launch {
+            writes.withLock {
+                operationResult {
+                    withContext(Dispatchers.IO) {
+                        NullSpaceStorage.resetAdaptiveHistory(appCtx)
+                    }
+                }.onSuccess { updated ->
+                    settingsEdits.confirm(updated)
+                    appCtx.sendBroadcast(
+                        android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),
+                    )
+                    showMessage("История стратегий сброшена")
+                }.onFailure {
+                    NullSpaceLogger.w(appCtx, "UI", "Не удалось сбросить историю стратегий")
+                    showMessage("Не удалось сбросить историю")
+                }
             }
         }
     }
@@ -371,7 +397,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.checkIntervalSec != prev.checkIntervalSec ||
                 updated.adaptiveMonitoring != prev.adaptiveMonitoring ||
                 updated.notifyLoss != prev.notifyLoss ||
-                updated.notifyRecovery != prev.notifyRecovery
+                updated.notifyRecovery != prev.notifyRecovery ||
+                updated.autoFailoverEnabled != prev.autoFailoverEnabled ||
+                updated.adaptiveRecovery != prev.adaptiveRecovery ||
+                updated.adaptiveRemember != prev.adaptiveRemember ||
+                updated.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
+                updated.adaptiveCarrierHint != prev.adaptiveCarrierHint ||
+                updated.adaptiveExperiments != prev.adaptiveExperiments ||
+                updated.adaptiveResetGeneration != prev.adaptiveResetGeneration
 
         val tunnelConfigChanged =
             updated.mtu != prev.mtu ||

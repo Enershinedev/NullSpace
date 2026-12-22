@@ -24,8 +24,16 @@ internal fun ConnectionHealth.allowsAlertAction(action: String?): Boolean = when
     else -> false
 }
 
-internal fun VpnStatusSnapshot.acceptsAlertAction(action: String?, session: String?, active: String?) =
-    state == VpnConnectionState.RUNNING && session != null && session == active && health.allowsAlertAction(action)
+internal fun VpnStatusSnapshot.acceptsAlertAction(action: String?, session: String?, active: String?): Boolean {
+    if (state != VpnConnectionState.RUNNING || session == null || session != active) return false
+    if (trafficHeld && action == ConnectionAlerts.RECONNECT) return true
+    return health.allowsAlertAction(action)
+}
+
+internal fun shouldShowConnectionAlert(health: ConnectionHealth, settings: AppSettings): Boolean {
+    val restored = health == ConnectionHealth.RESTORED
+    return settings.monitorEnabled && if (restored) settings.notifyRecovery else settings.notifyLoss
+}
 
 internal class ConnectionAlerts(private val context: Context) {
     companion object {

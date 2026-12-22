@@ -36,11 +36,11 @@ internal object AdaptiveRuntimeFeatures {
 
     /**
      * When true, `AdaptiveController` emits `WouldSwitch` instead of `Admit`.
-     * Card 08b enables real switching only in test sessions (`isTestSwitchEnabled`)
-     * or when the user-facing flag is explicitly opened (card 10+).
+     * Explicit dry-run override always forces `WouldSwitch` for 08a tests; otherwise real
+     * switching is permitted when user-facing `AdaptiveFeatures.enabled` or `isTestSwitchEnabled` is true.
      */
     val isDryRunSwitch: Boolean
-        get() = !AdaptiveFeatures.enabled && !isTestSwitchEnabled
+        get() = isDryRunSearchEnabled || (!AdaptiveFeatures.enabled && !isTestSwitchEnabled)
 
     fun setDryRunSearchForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {

@@ -76,7 +76,7 @@ class AdaptiveHeldTest {
     @Test
     fun heldSearch_recoversOnUnvalidatedLink_clearsAuth_blocksDirectSub_andPreservesTunFd() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertFalse(AdaptiveFeatures.enabled)
+        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveFeatures.enabled)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
 
         AdaptiveRuntimeFeatures.setTestSwitchForTest(true)

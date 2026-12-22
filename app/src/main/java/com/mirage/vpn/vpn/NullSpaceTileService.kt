@@ -23,7 +23,7 @@ internal fun VpnConnectionState.canStopFromTile() =
     this == VpnConnectionState.RUNNING || this == VpnConnectionState.STARTING
 
 internal fun VpnStatusSnapshot.quickSettingsAt(now: Long) = QuickSettingsPresentation(
-    state = if (state.canStopFromTile()) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
+    state = if (state.canStopFromTile() && !trafficHeld) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
     subtitle = labelAt(now).title,
 )
 

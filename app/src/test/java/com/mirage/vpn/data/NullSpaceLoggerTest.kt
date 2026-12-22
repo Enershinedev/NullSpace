@@ -97,4 +97,15 @@ class NullSpaceLoggerTest {
         assertTrue(entry.contains("sid=a1b2c3"))
         assertEquals("sid=***", LogSanitizer.redact("sid=deadbeef1234"))
     }
+
+    @Test
+    fun sanitizerRedactsSyntheticSniUsernameProfileNameAnd64HexHashes() {
+        val hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val raw = """{"sni":"SYN_SNI_01","username":"SYN_USER_02","profileName":"SYN_PROF_03","fingerprint":"$hash"} """ +
+            "server=SYN_SRV_04 address=SYN_ADDR_05 host=SYN_HOST_06 networkKey=$hash"
+        val clean = LogSanitizer.redact(raw)
+        for (secret in listOf("SYN_SNI_01", "SYN_USER_02", "SYN_PROF_03", "SYN_SRV_04", "SYN_ADDR_05", "SYN_HOST_06", hash)) {
+            assertFalse("Secret leaked into logger: $secret", clean.contains(secret))
+        }
+    }
 }

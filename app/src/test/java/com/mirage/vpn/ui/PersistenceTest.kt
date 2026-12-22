@@ -140,6 +140,18 @@ class PersistenceTest {
         assertEquals(draft, settings.value)
     }
 
+    @Test fun failedAdaptiveFlagSaveRevertsToPreviousValue() = runBlocking {
+        val settings = SettingsEdits()
+        val initial = AppSettings(adaptiveRecovery = false, adaptiveRemember = true)
+        settings.confirm(initial)
+
+        val toggled = initial.copy(adaptiveRecovery = true)
+        assertTrue(settings.save(settings.stage(toggled)) { throw IOException("storage error") }.isFailure)
+        assertTrue(settings.saveFailed)
+        assertFalse(settings.value.adaptiveRecovery)
+        assertEquals(initial, settings.confirmed)
+    }
+
     @Test fun deletionDoesNotOverrideNewSelectionWaitingForItsWrite() = runBlocking {
         val settings = SettingsEdits()
         settings.confirm(AppSettings(selectedProfileId = active.id))

@@ -469,6 +469,7 @@ class MainActivity : ComponentActivity() {
                                 trafficStats = viewModel.trafficStats,
                                 dns = settings.dnsServer,
                                 needsReconnect = viewModel.needsVpnReconnect,
+                                needsBaseReturn = viewModel.needsBaseReturn,
                                 subscriptions = subscriptions,
                                 profiles = profiles,
                                 selectedProfileId = settings.selectedProfileId,
@@ -558,6 +559,7 @@ class MainActivity : ComponentActivity() {
                                 settings = settings,
                                 failoverChecking = vpnState.state == VpnConnectionState.RUNNING &&
                                     vpnState.socksPort > 0 && vpnState.failoverActive,
+                                adaptiveActive = vpnState.state == VpnConnectionState.RUNNING && vpnState.adaptiveActive,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 onReconnectNow = {
                                     val targetId = vpnState.profileId ?: settings.selectedProfileId
@@ -566,6 +568,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onUpdateSettings = viewModel::updateSettings,
+                                onResetAdaptiveHistory = viewModel::resetAdaptiveHistory,
                                 backupInProgress = viewModel.backupInProgress,
                                 onExportBackup = {
                                     exportBackupLauncher.launch(BackupManager.defaultBackupFileName())

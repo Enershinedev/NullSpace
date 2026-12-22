@@ -56,6 +56,7 @@ fun HomeScreen(
     dns: String,
     trafficStats: TrafficStatsSnapshot,
     needsReconnect: Boolean,
+    needsBaseReturn: Boolean = false,
     subscriptions: List<SubscriptionGroup>,
     profiles: List<VpnProfile>,
     selectedProfileId: String?,
@@ -199,7 +200,7 @@ fun HomeScreen(
         if (home) item("connection") {
             ConnectionPanel(
                 vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
-                trafficStats, dns, needsReconnect, tunnelLatencyText,
+                trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
                 onServers, onPingSingleProfile, testingProfileIds,
             )

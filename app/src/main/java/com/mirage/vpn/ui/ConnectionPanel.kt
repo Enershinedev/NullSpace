@@ -1,5 +1,6 @@
 package com.mirage.vpn.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -20,6 +21,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun Disclosure(
@@ -53,6 +55,7 @@ internal fun ConnectionPanel(
     traffic: TrafficStatsSnapshot,
     dns: String,
     needsReconnect: Boolean,
+    needsBaseReturn: Boolean = false,
     latency: String?,
     toggle: () -> Unit,
     reconnect: () -> Unit,
@@ -65,6 +68,15 @@ internal fun ConnectionPanel(
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(vpnState.nextRetryAtElapsedMs, isConnected) {
+        nowElapsedMs = SystemClock.elapsedRealtime()
+        while (isConnected && vpnState.nextRetryAtElapsedMs > nowElapsedMs) {
+            delay(1_000L)
+            nowElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+    val adaptiveSubtitle = vpnState.adaptiveStatusSubtitle(nowElapsedMs)
     val sessionDurationText = if (isConnected && vpnState.connectedSinceMs > 0L) {
         TrafficStatsFormatter.formatDuration(sessionNowMs - vpnState.connectedSinceMs)
     } else {
@@ -147,9 +159,14 @@ internal fun ConnectionPanel(
             Text("Проверьте доступ через URL-тест в деталях подключения",
                 style = MaterialTheme.typography.bodyMedium)
         }
+        if (isConnected && adaptiveSubtitle != null) {
+            Text(adaptiveSubtitle, style = MaterialTheme.typography.bodyMedium, color = NullSpacePalette.TextSecondary)
+        }
         if (isConnected && label.tone == Tone.FAILURE) {
             Text(when (label) {
-                ConnectionPresentation.BLOCKED -> "Переподключите или отключите VPN"
+                ConnectionPresentation.BLOCKED, ConnectionPresentation.ADAPTIVE_HELD -> "Переподключите или отключите VPN"
+                ConnectionPresentation.ADAPTIVE_PORTAL -> "Откройте страницу входа в сеть Wi-Fi"
+                ConnectionPresentation.ADAPTIVE_BACKOFF -> "Поиск резерва продолжится автоматически"
                 ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
                 ConnectionPresentation.LOCAL_ERROR -> "Повторите подключение к VPN"
                 ConnectionPresentation.PROBE_ERROR -> "Дождитесь проверки или запустите URL-тест в деталях подключения"
@@ -157,10 +174,17 @@ internal fun ConnectionPanel(
             },
                 style = MaterialTheme.typography.bodyMedium)
         }
-        if (needsReconnect) Text("Изменения вступят в силу после переподключения",
-            Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
-        if (isConnected && (needsReconnect || label.tone == Tone.FAILURE)) {
-            TextButton(reconnect) { Text("Переподключить") }
+        if (needsBaseReturn) {
+            Text("Обычные параметры вступят в силу после переподключения",
+                Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+        } else if (needsReconnect) {
+            Text("Для новых настроек переподключите VPN",
+                Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+        }
+        if (isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)) {
+            TextButton(reconnect) {
+                Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
+            }
         }
         if (isConnected) {
             Disclosure("Детали подключения", details, { details = !details })

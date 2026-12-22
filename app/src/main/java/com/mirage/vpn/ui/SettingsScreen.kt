@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
@@ -124,9 +125,11 @@ fun SettingsScreen(
     onLogs: () -> Unit,
     settings: AppSettings,
     failoverChecking: Boolean = false,
+    adaptiveActive: Boolean = false,
     needsReconnect: Boolean = false,
     onReconnectNow: () -> Unit = {},
     onUpdateSettings: (AppSettings) -> Unit,
+    onResetAdaptiveHistory: () -> Unit = {},
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     backupInProgress: Boolean = false,
@@ -319,6 +322,65 @@ fun SettingsScreen(
                 checked = settings.autoFailoverEnabled,
                 onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
             )
+            if (AdaptiveFeatures.enabled) {
+                val adaptiveStateNote = when {
+                    adaptiveActive && settings.adaptiveRecovery -> "Активно в текущем подключении."
+                    adaptiveActive && !settings.adaptiveRecovery -> "Активно до переподключения, поиск остановлен."
+                    !adaptiveActive && settings.adaptiveRecovery && needsReconnect -> "Вступит в силу после переподключения."
+                    else -> null
+                }
+                SwitchRow(
+                    title = "Адаптивное восстановление",
+                    subtitle = listOfNotNull(
+                        "Проверяет резервные подключения при сбое. Дополнительные проверки расходуют трафик и могут занять ещё одну сессию подписки",
+                        adaptiveStateNote,
+                    ).joinToString(" "),
+                    checked = settings.adaptiveRecovery,
+                    onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRecovery = it)) },
+                )
+                SwitchRow(
+                    title = "Запоминать удачные настройки",
+                    subtitle = "Локально ускорять повторный выбор после двух подтверждений основного пути",
+                    checked = settings.adaptiveRemember,
+                    onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRemember = it)) },
+                )
+                SwitchRow(
+                    title = "Учитывать код мобильной сети",
+                    subtitle = if (settings.adaptiveRemember) {
+                        "Различать сотовые сети по коду оператора при одной активной SIM"
+                    } else {
+                        "Требует включённого запоминания удачных настроек"
+                    },
+                    checked = settings.adaptiveRemember && settings.adaptiveCarrierHint,
+                    enabled = settings.adaptiveRemember,
+                    onCheckedChange = { onUpdateSettings(settings.copy(adaptiveCarrierHint = it)) },
+                )
+                SwitchRow(
+                    title = "Разрешить другие подписки",
+                    subtitle = if (settings.autoFailoverEnabled) {
+                        "Искать резервные подключения также в других группах подписок"
+                    } else {
+                        "Требует включённого автопереключения серверов"
+                    },
+                    checked = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
+                    enabled = settings.autoFailoverEnabled,
+                    onCheckedChange = { onUpdateSettings(settings.copy(adaptiveOtherGroups = it)) },
+                )
+                if (AdaptiveFeatures.showExperimentsSetting) {
+                    SwitchRow(
+                        title = "Экспериментальные стратегии",
+                        subtitle = "Только утверждённые варианты для отладки",
+                        checked = settings.adaptiveExperiments,
+                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveExperiments = it)) },
+                    )
+                }
+                OutlinedButton(
+                    onClick = onResetAdaptiveHistory,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Сбросить историю")
+                }
+            }
             SwitchRow(
                 title = "Уведомлять о потере соединения",
                 subtitle = "Сообщать о подтверждённом сбое",
@@ -1018,11 +1080,12 @@ private fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .toggleable(checked, role = Role.Switch, onValueChange = onCheckedChange),
+            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1039,7 +1102,7 @@ private fun SwitchRow(
                 softWrap = true,
             )
         }
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 

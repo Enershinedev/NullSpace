@@ -106,7 +106,8 @@ class HeldSearchTest {
 
     @Test
     fun userFacingFlagAndAutomaticNativeHy2RemainClosed() {
-        assertFalse(AdaptiveFeatures.enabled)
+        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertFalse(AppSettings().adaptiveRecovery)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
     }
 

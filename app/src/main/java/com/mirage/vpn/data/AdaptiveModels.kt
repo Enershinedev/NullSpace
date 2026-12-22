@@ -1,12 +1,30 @@
 package com.mirage.vpn.data
 
+import com.mirage.vpn.BuildConfig
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 internal object AdaptiveFeatures {
-    const val enabled: Boolean = false
+    /**
+     * Card 10: user-facing access is gated to DEBUG builds until device (D) and stand/field (P)
+     * measurements are completed. Default setting `AppSettings.adaptiveRecovery` stays false.
+     */
+    val enabled: Boolean
+        get() = BuildConfig.DEBUG
+
+    /** Single probe slot allowed in card 10. */
+    const val maxProbeSlots: Int = 1
+
+    /** Only BASE strategy is allowed in card 10. */
+    val allowedStrategies: Set<StrategyId> = setOf(StrategyId.BASE)
+
+    /** Approved experiments list for release builds (empty until E-stages pass). */
+    val approvedExperiments: Set<StrategyId> = emptySet()
+
+    val showExperimentsSetting: Boolean
+        get() = BuildConfig.DEBUG || approvedExperiments.isNotEmpty()
 
     /**
      * Automatic background native Hysteria 2 probes stay disabled until orphan-child

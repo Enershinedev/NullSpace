@@ -20,12 +20,47 @@ internal enum class ConnectionPresentation(val title: String, val tone: Tone) {
     RECONNECTING(ConnectionHealth.RECONNECTING.title, Tone.WAIT),
     SWITCHING(ConnectionHealth.SWITCHING.title, Tone.WAIT),
     BLOCKED("Трафик заблокирован", Tone.FAILURE),
+    ADAPTIVE_HELD("Трафик заблокирован, ищем подключение", Tone.FAILURE),
+    ADAPTIVE_SEARCHING("Проверяем резерв", Tone.WAIT),
+    ADAPTIVE_UNVALIDATED("Android не подтвердил сеть, проверяем VPN", Tone.WAIT),
+    ADAPTIVE_VERIFYING("Проверяем новое подключение", Tone.WAIT),
+    ADAPTIVE_BACKOFF("Нет доступного резерва", Tone.FAILURE),
+    ADAPTIVE_PORTAL("Войдите в сеть Wi-Fi", Tone.FAILURE),
     STOPPING("Отключение…", Tone.WAIT),
     START_ERROR("Ошибка подключения", Tone.FAILURE),
     CONNECTION_ERROR("Сбой соединения", Tone.FAILURE);
 
     val activeProfileCaption: String
         get() = if (tone == Tone.CONNECTED) "В туннеле" else title
+}
+
+internal fun formatAdaptiveRetryCountdown(nextRetryAtElapsedMs: Long, nowElapsedMs: Long): String? {
+    if (nextRetryAtElapsedMs <= 0L || nowElapsedMs < 0L) return null
+    val remainingSec = ((nextRetryAtElapsedMs - nowElapsedMs + 999L) / 1_000L).coerceAtLeast(0L)
+    if (remainingSec <= 0L) return null
+    return if (remainingSec >= 60L) {
+        val min = remainingSec / 60L
+        val sec = remainingSec % 60L
+        if (sec == 0L) "${min} мин" else "${min} мин ${sec} с"
+    } else {
+        "${remainingSec} с"
+    }
+}
+
+internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(nowElapsedMs: Long): String? {
+    if (state != VpnConnectionState.RUNNING || !adaptiveActive) return null
+    return when {
+        adaptivePhase == AdaptivePhase.BACKOFF -> {
+            val countdown = formatAdaptiveRetryCountdown(nextRetryAtElapsedMs, nowElapsedMs)
+            if (countdown != null) "Нет доступного резерва. Повтор через $countdown"
+            else "Нет доступного резерва"
+        }
+        adaptivePhase == AdaptivePhase.HELD && trafficHeld -> {
+            val countdown = formatAdaptiveRetryCountdown(nextRetryAtElapsedMs, nowElapsedMs)
+            if (countdown != null) "Повторная проверка через $countdown" else null
+        }
+        else -> null
+    }
 }
 
 internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionPresentation {
@@ -38,22 +73,40 @@ internal fun VpnStatusSnapshot.labelAt(now: Long): ConnectionPresentation {
             ConnectionHealth.SWITCHING -> ConnectionPresentation.SWITCHING
             else -> ConnectionPresentation.STARTING
         }
-        VpnConnectionState.RUNNING -> if (socksPort == 0) ConnectionPresentation.BLOCKED else when (health) {
-            ConnectionHealth.CHECKING -> ConnectionPresentation.CHECKING
-            ConnectionHealth.LOCAL_ERROR -> ConnectionPresentation.LOCAL_ERROR
-            ConnectionHealth.PROBE_ERROR -> ConnectionPresentation.PROBE_ERROR
-            ConnectionHealth.PATH_UNAVAILABLE -> ConnectionPresentation.PATH_UNAVAILABLE
-            ConnectionHealth.SERVER_DOWN -> ConnectionPresentation.SERVER_DOWN
-            ConnectionHealth.OFFLINE -> ConnectionPresentation.OFFLINE
-            ConnectionHealth.RECONNECTING -> ConnectionPresentation.RECONNECTING
-            ConnectionHealth.SWITCHING -> ConnectionPresentation.SWITCHING
-            ConnectionHealth.EXHAUSTED -> ConnectionPresentation.EXHAUSTED
-            ConnectionHealth.HEALTHY, ConnectionHealth.RESTORED, ConnectionHealth.UNVERIFIED -> when {
-                hasError -> ConnectionPresentation.CONNECTION_ERROR
-                now - updatedAtMs > LIVE_STATE_FRESH_MS -> ConnectionPresentation.CHECKING
-                health == ConnectionHealth.RESTORED -> ConnectionPresentation.RESTORED
-                health == ConnectionHealth.UNVERIFIED -> ConnectionPresentation.UNVERIFIED
-                else -> ConnectionPresentation.CONNECTED
+        VpnConnectionState.RUNNING -> when {
+            trafficHeld -> {
+                if (adaptiveActive && adaptivePhase != AdaptivePhase.BLOCKED_LOCAL) {
+                    ConnectionPresentation.ADAPTIVE_HELD
+                } else {
+                    ConnectionPresentation.BLOCKED
+                }
+            }
+            socksPort == 0 -> ConnectionPresentation.BLOCKED
+            adaptiveActive && adaptiveReason == AdaptiveReason.PORTAL -> ConnectionPresentation.ADAPTIVE_PORTAL
+            adaptiveActive && adaptivePhase == AdaptivePhase.SEARCH -> ConnectionPresentation.ADAPTIVE_SEARCHING
+            adaptiveActive && (adaptivePhase == AdaptivePhase.SWITCH || adaptivePhase == AdaptivePhase.VERIFY) ->
+                ConnectionPresentation.ADAPTIVE_VERIFYING
+            adaptiveActive && adaptivePhase == AdaptivePhase.BACKOFF -> ConnectionPresentation.ADAPTIVE_BACKOFF
+            adaptiveActive && adaptiveReason == AdaptiveReason.UNVALIDATED &&
+                health != ConnectionHealth.HEALTHY && health != ConnectionHealth.RESTORED ->
+                ConnectionPresentation.ADAPTIVE_UNVALIDATED
+            else -> when (health) {
+                ConnectionHealth.CHECKING -> ConnectionPresentation.CHECKING
+                ConnectionHealth.LOCAL_ERROR -> ConnectionPresentation.LOCAL_ERROR
+                ConnectionHealth.PROBE_ERROR -> ConnectionPresentation.PROBE_ERROR
+                ConnectionHealth.PATH_UNAVAILABLE -> ConnectionPresentation.PATH_UNAVAILABLE
+                ConnectionHealth.SERVER_DOWN -> ConnectionPresentation.SERVER_DOWN
+                ConnectionHealth.OFFLINE -> ConnectionPresentation.OFFLINE
+                ConnectionHealth.RECONNECTING -> ConnectionPresentation.RECONNECTING
+                ConnectionHealth.SWITCHING -> ConnectionPresentation.SWITCHING
+                ConnectionHealth.EXHAUSTED -> ConnectionPresentation.EXHAUSTED
+                ConnectionHealth.HEALTHY, ConnectionHealth.RESTORED, ConnectionHealth.UNVERIFIED -> when {
+                    hasError -> ConnectionPresentation.CONNECTION_ERROR
+                    now - updatedAtMs > LIVE_STATE_FRESH_MS -> ConnectionPresentation.CHECKING
+                    health == ConnectionHealth.RESTORED -> ConnectionPresentation.RESTORED
+                    health == ConnectionHealth.UNVERIFIED -> ConnectionPresentation.UNVERIFIED
+                    else -> ConnectionPresentation.CONNECTED
+                }
             }
         }
     }

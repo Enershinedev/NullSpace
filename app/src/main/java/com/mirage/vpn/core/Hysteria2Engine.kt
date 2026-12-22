@@ -133,17 +133,20 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                         runCatching {
                             proc.inputStream.bufferedReader().useLines { lines ->
                                 lines.forEach { line ->
-                                    if (isBindConflict(line)) conflict.set(true)
-                                    if (line.contains("error", ignoreCase = true) || line.contains("fatal", ignoreCase = true)) {
-                                        NullSpaceLogger.w(appContext, "Hy2", line)
-                                    } else {
-                                        NullSpaceLogger.d(appContext, "Hy2", line)
+                                    if (isBindConflict(line)) {
+                                        conflict.set(true)
+                                        NullSpaceLogger.w(appContext, "Hy2", "Конфликт локального порта SOCKS5 Hysteria 2")
+                                    } else if (line.contains("fatal", ignoreCase = true) ||
+                                        line.contains("error", ignoreCase = true)
+                                    ) {
+                                        // Never forward raw process stdout lines that may contain server/SNI/auth strings (spec 9.2).
+                                        NullSpaceLogger.w(appContext, "Hy2", "Ошибка процесса Hysteria 2")
                                     }
                                 }
                             }
-                        }.onFailure { err ->
+                        }.onFailure {
                             if (!stopping.get()) {
-                                NullSpaceLogger.w(appContext, "Hy2", "Прервано чтение stdout Hysteria 2", throwable = err)
+                                NullSpaceLogger.w(appContext, "Hy2", "Прервано чтение stdout Hysteria 2")
                             }
                         }
                     }

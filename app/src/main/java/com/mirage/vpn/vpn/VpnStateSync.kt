@@ -4,8 +4,10 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.StrategyId
@@ -52,6 +54,29 @@ object VpnStateSync {
 
     internal fun needsFailoverReconnect(snapshot: VpnStatusSnapshot, enabled: Boolean) =
         snapshot.state == VpnConnectionState.RUNNING && snapshot.failoverActive != enabled
+
+    /**
+     * Separate reconnect check for adaptive recovery policy changes (spec 5.2, 9.2).
+     * Enabling adaptive mode or returning to BASE after an applied strategy takes effect
+     * on the next reconnect without dropping the live tunnel automatically.
+     */
+    internal fun needsAdaptiveReconnect(
+        snapshot: VpnStatusSnapshot,
+        settings: AppSettings,
+        featureEnabled: Boolean = AdaptiveFeatures.enabled,
+    ): Boolean {
+        if (!featureEnabled || snapshot.state != VpnConnectionState.RUNNING) return false
+        if (settings.adaptiveRecovery != snapshot.adaptiveActive) return true
+        if (!settings.adaptiveRecovery && snapshot.strategy != StrategyId.BASE) return true
+        return false
+    }
+
+    internal fun needsBaseReturnAction(
+        snapshot: VpnStatusSnapshot,
+        settings: AppSettings,
+    ): Boolean = snapshot.state == VpnConnectionState.RUNNING &&
+        snapshot.strategy != StrategyId.BASE &&
+        (!settings.adaptiveRecovery || !settings.adaptiveExperiments)
 
     internal fun accepts(current: VpnStatusSnapshot, incoming: VpnStatusSnapshot): Boolean {
         if (incoming.updatedAtMs != current.updatedAtMs) return incoming.updatedAtMs > current.updatedAtMs

@@ -36,13 +36,14 @@ object LogSanitizer {
         """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
     )
     private val jsonSecretRegex = Regex(
-        """("(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|id)"\s*:\s*")([^"]*)(")""",
+        """("(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|id|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*")([^"]*)(")""",
         RegexOption.IGNORE_CASE,
     )
     private val kvSecretRegex = Regex(
-        """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs)\s*[=:]\s*)([^\s,;'"&]+)""",
+        """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)\s*[=:]\s*)([^\s,;'"&]+)""",
         RegexOption.IGNORE_CASE,
     )
+    private val hex64Regex = Regex("""\b[0-9a-fA-F]{64}\b""")
 
     fun redact(input: String): String {
         if (input.isEmpty()) return input
@@ -57,6 +58,7 @@ object LogSanitizer {
         out = uuidRegex.replace(out, "<uuid>")
         out = jsonSecretRegex.replace(out) { m -> "${m.groupValues[1]}***${m.groupValues[3]}" }
         out = kvSecretRegex.replace(out) { m -> "${m.groupValues[1]}***" }
+        out = hex64Regex.replace(out, "<hash>")
         return out
     }
 }

@@ -541,7 +541,8 @@ class AdaptiveRuntimeTest {
         assertFalse(monitorOff.runsRegularProbes(failoverActive = false))
         assertTrue(monitorOff.runsRegularProbes(failoverActive = true))
         assertTrue(monitorOff.runsRegularProbes(failoverActive = false, adaptiveActive = true))
-        assertFalse(AdaptiveRuntimeFeatures.enabled)
+        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
+        assertFalse(AppSettings().adaptiveRecovery)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
     }
 }

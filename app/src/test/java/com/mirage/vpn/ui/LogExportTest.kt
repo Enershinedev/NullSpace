@@ -27,4 +27,21 @@ class LogExportTest {
         }
         assertTrue(result.contains("Сбой"))
     }
+
+    @Test fun syntheticSecretsNeverLeakIntoExport() {
+        val hash64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        val lines = listOf(
+            """[2026-12-22 12:00:00.000] [WARN ] [VPN] [t] {"password":"SYN_PASS_91","sni":"syn-sni-92.example","username":"SYN_USER_93","profileName":"SYN_NAME_94"} | extra=SYN_PARAM_95""",
+            """[2026-12-22 12:00:01.000] [ERROR] [Hy2] [t] sni=syn-sni-96.net user=SYN_USER_97 url=https://syn-host-98.net/SYN_PATH_99 networkKey=$hash64""",
+            """[2026-12-22 12:00:02.000] [WARN ] [VPN] [t] hy2://SYN_PASS_100@syn-server-101.org:443?sni=syn-sni-102.org""",
+        )
+        val exported = logExportText(lines)
+        for (marker in listOf(
+            "SYN_PASS_91", "syn-sni-92", "SYN_USER_93", "SYN_NAME_94", "SYN_PARAM_95",
+            "syn-sni-96", "SYN_USER_97", "syn-host-98", "SYN_PATH_99", hash64,
+            "SYN_PASS_100", "syn-server-101", "syn-sni-102",
+        )) {
+            assertFalse("Synthetic secret leaked: $marker", exported.contains(marker))
+        }
+    }
 }

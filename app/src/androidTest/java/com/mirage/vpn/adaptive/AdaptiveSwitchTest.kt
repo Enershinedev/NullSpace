@@ -69,7 +69,7 @@ class AdaptiveSwitchTest {
     @Test
     fun testSwitchSession_adoptsBWithSameTunFd_andVerifiesThroughMainSocks() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertFalse(AdaptiveRuntimeFeatures.enabled)
+        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
 
         AdaptiveRuntimeFeatures.setTestSwitchForTest(true)
@@ -286,6 +286,6 @@ class AdaptiveSwitchTest {
         } finally {
             AdaptiveRuntimeFeatures.setTestSwitchForTest(false)
         }
-        assertTrue(AdaptiveRuntimeFeatures.isDryRunSwitch)
+        assertFalse(AdaptiveRuntimeFeatures.isTestSwitchEnabled)
     }
 }

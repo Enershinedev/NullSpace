@@ -3,11 +3,15 @@ package com.mirage.vpn.ui
 import android.service.quicksettings.Tile
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeStage
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.ConnectionPresentation
 import com.mirage.vpn.data.Tone
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
+import com.mirage.vpn.data.adaptiveStatusSubtitle
+import com.mirage.vpn.data.formatAdaptiveRetryCountdown
 import com.mirage.vpn.data.labelAt
 import com.mirage.vpn.vpn.canStopFromTile
 import com.mirage.vpn.vpn.quickSettingsAt
@@ -85,6 +89,62 @@ class ConnectionLabelTest {
             ActiveProbe.failure(ProbeStage.CONNECT, IOException()).tunnelTestFailureLabel())
         assertEquals("Не получен ожидаемый HTTPS-ответ",
             ActiveProbe.failure(ProbeStage.HTTP, IOException()).tunnelTestFailureLabel())
+    }
+
+    @Test fun adaptiveStatesAndHeldTilePresentation() {
+        val searching = up.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.SEARCH)
+        assertEquals(ConnectionPresentation.ADAPTIVE_SEARCHING, searching.labelAt(101))
+        assertEquals("Проверяем резерв", searching.labelAt(101).title)
+
+        val unvalidated = up.copy(
+            health = ConnectionHealth.CHECKING,
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.WATCH,
+            adaptiveReason = AdaptiveReason.UNVALIDATED,
+        )
+        assertEquals(ConnectionPresentation.ADAPTIVE_UNVALIDATED, unvalidated.labelAt(101))
+        assertEquals("Android не подтвердил сеть, проверяем VPN", unvalidated.labelAt(101).title)
+
+        val verifying = up.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.VERIFY)
+        assertEquals(ConnectionPresentation.ADAPTIVE_VERIFYING, verifying.labelAt(101))
+        assertEquals("Проверяем новое подключение", verifying.labelAt(101).title)
+
+        val backoff = up.copy(
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.BACKOFF,
+            nextRetryAtElapsedMs = 45_000L,
+        )
+        assertEquals(ConnectionPresentation.ADAPTIVE_BACKOFF, backoff.labelAt(101))
+        assertEquals("Нет доступного резерва. Повтор через 35 с", backoff.adaptiveStatusSubtitle(10_000L))
+        assertEquals("2 мин 5 с", formatAdaptiveRetryCountdown(135_000L, 10_000L))
+
+        val portal = up.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.WAIT_LINK, adaptiveReason = AdaptiveReason.PORTAL)
+        assertEquals(ConnectionPresentation.ADAPTIVE_PORTAL, portal.labelAt(101))
+        assertEquals("Войдите в сеть Wi-Fi", portal.labelAt(101).title)
+
+        // trafficHeld takes priority over RUNNING and tile must NOT show success (Tile.STATE_INACTIVE), while STOP stays allowed.
+        val held = up.copy(
+            health = ConnectionHealth.HEALTHY,
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.HELD,
+            trafficHeld = true,
+            socksPort = 0,
+        )
+        assertSharedPresentation(held, 101, ConnectionPresentation.ADAPTIVE_HELD, Tile.STATE_INACTIVE)
+        assertEquals("Трафик заблокирован, ищем подключение", held.labelAt(101).title)
+        assertTrue(held.state.canStopFromTile())
+
+        // Live bridge with failed 204 must NOT show traffic blocked.
+        val liveBridgeFailedProbe = up.copy(
+            health = ConnectionHealth.PROBE_ERROR,
+            socksPort = 10808,
+            trafficHeld = false,
+        )
+        assertEquals(ConnectionPresentation.PROBE_ERROR, liveBridgeFailedProbe.labelAt(101))
+
+        // Stopped VPN with stale trafficHeld must NOT show protection/blocked.
+        val stopped = held.copy(state = VpnConnectionState.STOPPED)
+        assertEquals(ConnectionPresentation.DISCONNECTED, stopped.labelAt(101))
     }
 
     private fun assertSharedPresentation(
