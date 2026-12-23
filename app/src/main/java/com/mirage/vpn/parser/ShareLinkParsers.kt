@@ -97,15 +97,27 @@ object ShareLinkParsers {
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    private fun parseQuery(rawQuery: String?): Map<String, String> {
-        if (rawQuery.isNullOrBlank()) return emptyMap()
-        val map = LinkedHashMap<String, String>()
+    private fun parseQueryEntries(rawQuery: String?): List<Pair<String, String>> {
+        if (rawQuery.isNullOrBlank()) return emptyList()
+        val entries = ArrayList<Pair<String, String>>()
         for (pair in rawQuery.split("&")) {
             if (pair.isBlank()) continue
             val idx = pair.indexOf('=')
             val key = if (idx >= 0) percentDecode(pair.substring(0, idx)) else percentDecode(pair)
             val value = if (idx >= 0) percentDecode(pair.substring(idx + 1)) else ""
             if (key.isNotEmpty()) {
+                entries.add(key to value)
+            }
+        }
+        return entries
+    }
+
+    private fun parseQuery(rawQuery: String?): Map<String, String> {
+        val entries = parseQueryEntries(rawQuery)
+        if (entries.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>(entries.size)
+        for ((key, value) in entries) {
+            if (value.isNotEmpty() || map[key].isNullOrEmpty()) {
                 map[key] = value
             }
         }
@@ -456,9 +468,10 @@ object ShareLinkParsers {
                 onError("Некорректные параметры ссылки Shadowsocks")
                 return null
             }
-            val query = parseQuery(rawQuery)
-            val plugin = query.entries.firstOrNull { it.key.equals("plugin", ignoreCase = true) }?.value?.trim().orEmpty()
-            if (plugin.isNotEmpty()) {
+            val hasPlugin = parseQueryEntries(rawQuery).any { (key, value) ->
+                key.equals("plugin", ignoreCase = true) && value.trim().isNotEmpty()
+            }
+            if (hasPlugin) {
                 onError(UNSUPPORTED_SS_PLUGIN_REASON)
                 return null
             }

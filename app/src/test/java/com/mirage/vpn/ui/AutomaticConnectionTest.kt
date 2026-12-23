@@ -336,4 +336,54 @@ class AutomaticConnectionTest {
         )
         assertEquals(CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED), verified)
     }
+
+    @Test fun d16_automaticStartVerificationAllowsRemarksOnlyChangeAndRejectsRealConfigChange() {
+        val baseJson = """{"remarks":"Old","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.70","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+        val remarksOnlyJson = """{"remarks":"New","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.70","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+        val dialerChangedJson = """{"remarks":"New","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.70","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]},"streamSettings":{"sockopt":{"dialerProxy":"direct"}}}]}"""
+
+        val baseProfile = VpnProfile(
+            id = "p-xray",
+            name = "Old",
+            protocol = ProfileProtocol.XRAY_JSON,
+            address = "198.51.100.70",
+            port = 443,
+            rawUri = "",
+            configJson = baseJson,
+            latencyMs = 25L,
+            pingStatus = PingStatus.REACHABLE,
+            pingMeasurement = PingMeasurement(1_000L, PingNetworkType.WIFI),
+        )
+        val boundary = NetworkMeasurementBoundary(
+            pingContext = FailoverPingContext(
+                networkType = PingNetworkType.WIFI,
+                hy2ViaXray = true,
+                nowMs = 2_000L,
+            ),
+            networkToken = "wifi-1",
+        )
+        val candidate = com.mirage.vpn.vpn.AutomaticCandidate(
+            profile = baseProfile,
+            fromCurrentRun = true,
+            boundary = boundary,
+        )
+
+        val remarksUpdated = baseProfile.copy(name = "New", configJson = remarksOnlyJson)
+        val okRes = AutomaticStartVerification.verifyForSelection(
+            profiles = listOf(remarksUpdated),
+            settings = AppSettings(hy2ViaXray = true),
+            candidate = candidate,
+            currentBoundary = boundary,
+        )
+        assertTrue("Expected Valid on remarks-only change, got $okRes", okRes is CandidateVerificationResult.Valid)
+
+        val realChanged = baseProfile.copy(name = "New", configJson = dialerChangedJson)
+        val rejRes = AutomaticStartVerification.verifyForSelection(
+            profiles = listOf(realChanged),
+            settings = AppSettings(hy2ViaXray = true),
+            candidate = candidate,
+            currentBoundary = boundary,
+        )
+        assertEquals(CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED), rejRes)
+    }
 }

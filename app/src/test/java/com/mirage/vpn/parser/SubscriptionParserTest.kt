@@ -437,4 +437,43 @@ class SubscriptionParserTest {
         assertNotNull(mixedReport.firstReason)
         assertFalse(mixedReport.firstReason.orEmpty().contains("secret-token"))
     }
+
+    @Test
+    fun d05_shadowsocksPluginCannotBeBypassedByDuplicateEmptyQueryParamAndQueryPreservesMeaningfulValues() {
+        val ssCreds = Base64.getEncoder().withoutPadding()
+            .encodeToString("aes-256-gcm:synthetic-pass".toByteArray(StandardCharsets.UTF_8))
+
+        val rejectedUris = listOf(
+            "ss://$ssCreds@198.51.100.5:8388?plugin=obfs-local%3Bobfs%3Dhttp&plugin=#Bypass1",
+            "ss://$ssCreds@198.51.100.5:8388?plugin=&plugin=obfs-local%3Bobfs%3Dhttp#Bypass2",
+            "ss://$ssCreds@198.51.100.5:8388?PLUGIN=obfs-local%3Bobfs%3Dhttp&plugin=#Bypass3",
+            "ss://$ssCreds@198.51.100.5:8388?plugin=&PLUGIN=obfs-local%3Bobfs%3Dhttp#Bypass4",
+        )
+        for (uri in rejectedUris) {
+            var reason: String? = null
+            val parsed = ShareLinkParsers.parseUri(uri, 0) { reason = it }
+            assertEquals("D05: SS with plugin must be rejected: $uri", null, parsed)
+            assertEquals(ShareLinkParsers.UNSUPPORTED_SS_PLUGIN_REASON, reason)
+        }
+
+        // Поддерживаемые формы без плагина сохраняются.
+        val acceptedUris = listOf(
+            "ss://$ssCreds@198.51.100.5:8388#Plain",
+            "ss://$ssCreds@198.51.100.5:8388?plugin=#EmptyPlugin",
+            "ss://$ssCreds@198.51.100.5:8388?plugin=&other=1#EmptyPluginWithOther",
+        )
+        for (uri in acceptedUris) {
+            assertNotNull("Expected plain/empty-plugin SS to be accepted: $uri", ShareLinkParsers.parseUri(uri, 0))
+        }
+
+        // Повтор параметра с пустым значением не затирает значимый sni в VLESS.
+        val vlessDup = "vless://11111111-1111-1111-1111-111111111111@198.51.100.6:443?security=tls&sni=keep.example.test&sni=#DupSni"
+        val vless = ShareLinkParsers.parseUri(vlessDup, 0)
+        assertNotNull(vless)
+        val sni = JSONObject(vless!!.configJson)
+            .getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+            .getString("serverName")
+        assertEquals("keep.example.test", sni)
+    }
 }

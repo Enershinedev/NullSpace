@@ -467,4 +467,58 @@ class SubscriptionManagerTest {
         )
         assertEquals("New", ok?.profiles?.single()?.name)
     }
+
+    @Test
+    fun d16_remarksOnlyChangePreservesCompatiblePingAndDigestWhileRealConfigChangeInvalidatesIt() {
+        val subUrl = "https://xray-json.example/sub"
+        val jsonV1 = """{"remarks":"Provider-V1","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.50","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}"""
+        val jsonV2RemarksOnly = """{"remarks":"Provider-V2-Renamed","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.50","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}"""
+        val jsonV3RealChange = """{"remarks":"Provider-V2-Renamed","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.50","port":8443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}"""
+
+        val p1 = com.mirage.vpn.parser.SubscriptionParser.parse(jsonV1).single()
+        var state = SubscriptionManager.upsertUrlSubscription(
+            LibraryState(emptyList(), emptyList(), null),
+            FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Xray", lastUpdatedMs = 100L)),
+            listOf(p1),
+        ).first
+
+        val orig = state.profiles.single()
+        val measurement = PingMeasurement(10_000L, PingNetworkType.WIFI, PingEngine.XRAY, null, PingMethod.URL_TEST)
+        state = state.copy(
+            profiles = listOf(orig.copy(latencyMs = 42L, pingStatus = PingStatus.REACHABLE, pingMeasurement = measurement, isFavorite = true)),
+        )
+        state = SubscriptionManager.renameProfile(state, orig.id, "My Xray Custom")
+        val digestBefore = state.profiles.single().connectionConfigDigest(hy2ViaXray = true)
+
+        // 1. Изменение только декоративного поля remarks сохраняет ID, customName, favorite, пинг и digest.
+        val p2 = com.mirage.vpn.parser.SubscriptionParser.parse(jsonV2RemarksOnly).single()
+        val afterRemarks = SubscriptionManager.upsertUrlSubscription(
+            state,
+            FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Xray", lastUpdatedMs = 200L)),
+            listOf(p2),
+        ).first
+        val pAfterRemarks = afterRemarks.profiles.single()
+        assertEquals(orig.id, pAfterRemarks.id)
+        assertEquals("My Xray Custom", pAfterRemarks.name)
+        assertTrue(pAfterRemarks.customName)
+        assertTrue(pAfterRemarks.isFavorite)
+        assertEquals("D16: remarks-only change must preserve latencyMs", 42L, pAfterRemarks.latencyMs)
+        assertEquals(PingStatus.REACHABLE, pAfterRemarks.pingStatus)
+        assertEquals(measurement, pAfterRemarks.pingMeasurement)
+        assertEquals(digestBefore, pAfterRemarks.connectionConfigDigest(hy2ViaXray = true))
+
+        // 2. Существенное изменение конфигурации с тем же ID сбрасывает старый пинг и меняет digest.
+        val p3SameDedup = com.mirage.vpn.parser.SubscriptionParser.parse(jsonV3RealChange).single().copy(dedupKey = orig.dedupKey)
+        val afterRealChange = SubscriptionManager.upsertUrlSubscription(
+            afterRemarks,
+            FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Xray", lastUpdatedMs = 300L)),
+            listOf(p3SameDedup),
+        ).first
+        val pAfterRealChange = afterRealChange.profiles.single()
+        assertEquals(orig.id, pAfterRealChange.id)
+        assertNull(pAfterRealChange.latencyMs)
+        assertEquals(PingStatus.UNTESTED, pAfterRealChange.pingStatus)
+        assertNull(pAfterRealChange.pingMeasurement)
+        assertFalse(digestBefore == pAfterRealChange.connectionConfigDigest(hy2ViaXray = true))
+    }
 }

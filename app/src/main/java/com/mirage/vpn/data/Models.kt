@@ -61,8 +61,18 @@ data class VpnProfile(
     val pingMeasurement: PingMeasurement? = null,
     val customName: Boolean = false,
 ) {
+    internal fun canonicalConnectionConfigJson(): String {
+        if (protocol == ProfileProtocol.HYSTERIA2) return configJson
+        if (!configJson.contains("\"remarks\"")) return configJson
+        val json = runCatching { org.json.JSONObject(configJson) }.getOrNull() ?: return configJson
+        if (!json.has("remarks")) return configJson
+        json.remove("remarks")
+        return json.toString()
+    }
+
     internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =
-        protocol == other.protocol && address == other.address && port == other.port && configJson == other.configJson
+        protocol == other.protocol && address == other.address && port == other.port &&
+            canonicalConnectionConfigJson() == other.canonicalConnectionConfigJson()
 
     internal fun connectionConfigDigest(hy2ViaXray: Boolean): String {
         val md = MessageDigest.getInstance("SHA-256")
@@ -78,7 +88,7 @@ data class VpnProfile(
         feed(protocol.name)
         feed(address)
         feed(port.toString())
-        feed(configJson)
+        feed(canonicalConnectionConfigJson())
         feed(if (hy2ViaXray) "1" else "0")
         return md.digest().joinToString("") { "%02x".format(it) }
     }

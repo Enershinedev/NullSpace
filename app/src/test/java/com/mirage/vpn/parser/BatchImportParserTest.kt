@@ -98,4 +98,24 @@ class BatchImportParserTest {
         org.junit.Assert.assertFalse(reason.contains("198.51.100.42"))
         org.junit.Assert.assertFalse(reason.contains("super-secret-hy2-token"))
     }
+
+    @Test
+    fun d05_mixedImportRejectsDuplicateEmptyPluginAndCountsSafely() {
+        val ssCreds = Base64.getEncoder().withoutPadding()
+            .encodeToString("aes-256-gcm:secret-ss-03b".toByteArray(StandardCharsets.UTF_8))
+        val raw = """
+            ss://$ssCreds@198.51.100.1:8388?plugin=obfs-local%3Bobfs%3Dhttp&plugin=#BypassOrder1
+            ss://$ssCreds@198.51.100.2:8388?plugin=&plugin=obfs-local%3Bobfs%3Dhttp#BypassOrder2
+            ss://$ssCreds@198.51.100.3:8388?plugin=#AllowedEmpty
+            ss://$ssCreds@198.51.100.4:8388#AllowedPlain
+        """.trimIndent()
+
+        val parsed = BatchImportParser.parse(raw)
+        assertEquals(2, parsed.manualProfiles.size)
+        assertEquals(2, parsed.unsupportedLines)
+        assertEquals(0, parsed.invalidLines)
+        val reason = parsed.firstError.orEmpty()
+        org.junit.Assert.assertTrue(reason.contains("plugin", ignoreCase = true))
+        org.junit.Assert.assertFalse(reason.contains("secret-ss-03b"))
+    }
 }
