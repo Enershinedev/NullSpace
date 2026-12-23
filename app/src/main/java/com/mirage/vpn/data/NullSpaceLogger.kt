@@ -24,6 +24,8 @@ enum class LogLevel(val label: String) {
 
 object LogSanitizer {
 
+    const val REDACTED_FALLBACK_LINE = "[строка скрыта: чувствительные данные]"
+
     private val shareLinkRegex = Regex(
         """\b(vless|vmess|trojan|ss|hy2|hysteria2)://[^\s"']+""",
         RegexOption.IGNORE_CASE,
@@ -39,18 +41,30 @@ object LogSanitizer {
         """("(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|id|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*")([^"]*)(")""",
         RegexOption.IGNORE_CASE,
     )
-    private val authHeaderRegex = Regex(
-        """(?i)\b((?:proxy-)?authorization\s*[=:]\s*)([^\r\n,;"'}\]&|]+)""",
-    )
-    private val authSchemeRegex = Regex(
-        """(?i)\b(Bearer|Basic)\s+[^\s,;"'}\]&|]+""",
-    )
     private val kvSecretRegex = Regex(
         """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)\s*[=:]\s*)([^\s,;'"&|]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""")
     private val hex64Regex = Regex("""\b[0-9a-fA-F]{64}\b""")
+
+    private val logHeaderRegex = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
+    private val tagPrefixRegex = Regex("""^\[[^]]+] """)
+    private val safeStackFrameRegex = Regex("""^[ \t]+(?:at\s+[A-Za-z0-9_$.<>]+\([^)\r\n]*\)|\.\.\.\s+\d+\s+more)$""")
+    private val suppressedPrefixRegex = Regex("""^[ \t]*Suppressed:\s+""")
+    private val unclosedJsonSecretRegex = Regex(
+        """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"[^"]*$""",
+    )
+    private val residualAuthRegex = Regex("""(?i)\b(?:proxy-)?authorization\s*[=:]\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""")
+    private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2)://(?!<redacted>)""")
+    private val residualDigestParamRegex = Regex(
+        """(?i)\b(?:nonce|cnonce|opaque)\s*=\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""",
+    )
+
+    private val digestParamNames = setOf(
+        "username", "realm", "nonce", "uri", "qop", "nc", "cnonce",
+        "response", "opaque", "algorithm", "stale", "domain", "userhash", "charset",
+    )
 
     fun redact(input: String): String {
         if (input.isEmpty()) return input
@@ -64,17 +78,533 @@ object LogSanitizer {
         }
         out = uuidRegex.replace(out, "<uuid>")
         out = jsonSecretRegex.replace(out) { m -> "${m.groupValues[1]}***${m.groupValues[3]}" }
-        out = authHeaderRegex.replace(out) { m ->
-            val rawValue = m.groupValues[2]
-            val trimmed = rawValue.trimEnd(' ', '\t')
-            val trailingWs = rawValue.substring(trimmed.length)
-            "${m.groupValues[1]}***$trailingWs"
-        }
-        out = authSchemeRegex.replace(out) { m -> "${m.groupValues[1]} ***" }
+        out = redactAuthorizationHeaders(out)
+        out = redactStandaloneAuthSchemes(out)
         out = kvSecretRegex.replace(out) { m -> "${m.groupValues[1]}***" }
         out = jwtRegex.replace(out, "<jwt>")
         out = hex64Regex.replace(out, "<hash>")
         return out
+    }
+
+    internal fun hasSuspiciousResidualSecret(text: String): Boolean =
+        unclosedJsonSecretRegex.containsMatchIn(text) ||
+            residualAuthRegex.containsMatchIn(text) ||
+            residualShareUriRegex.containsMatchIn(text) ||
+            residualDigestParamRegex.containsMatchIn(text)
+
+    internal fun sanitizeReadLines(lines: List<String>): List<String> {
+        if (lines.isEmpty()) return emptyList()
+        val flat = ArrayList<String>(lines.size)
+        for (raw in lines) {
+            if (raw.isEmpty()) continue
+            var start = 0
+            while (start <= raw.length) {
+                val nl = raw.indexOf('\n', start)
+                val end = if (nl < 0) raw.length else nl
+                val piece = raw.substring(start, end).trimEnd('\r')
+                if (piece.isNotBlank()) {
+                    flat.add(piece)
+                }
+                if (nl < 0) break
+                start = nl + 1
+            }
+        }
+        if (flat.isEmpty()) return emptyList()
+
+        val hasAnyLogHeader = flat.any { logHeaderRegex.containsMatchIn(it) }
+        val result = ArrayList<String>(flat.size)
+        var idx = 0
+
+        if (hasAnyLogHeader) {
+            while (idx < flat.size && !logHeaderRegex.containsMatchIn(flat[idx])) {
+                val orphan = flat[idx]
+                if (safeStackFrameRegex.matches(orphan)) {
+                    result.add(redact(orphan))
+                } else {
+                    result.add(REDACTED_FALLBACK_LINE)
+                }
+                idx++
+            }
+        }
+
+        while (idx < flat.size) {
+            val block = StringBuilder(flat[idx])
+            idx++
+            if (hasAnyLogHeader) {
+                while (idx < flat.size && !logHeaderRegex.containsMatchIn(flat[idx])) {
+                    block.append('\n').append(flat[idx])
+                    idx++
+                }
+            } else {
+                while (idx < flat.size && isLikelyRawContinuationLine(flat[idx])) {
+                    block.append('\n').append(flat[idx])
+                    idx++
+                }
+            }
+            val cleanedBlock = redact(block.toString())
+            for (line in cleanedBlock.split('\n')) {
+                if (line.isBlank()) continue
+                val stamp = logHeaderRegex.find(line)?.value.orEmpty()
+                val body = line.drop(stamp.length)
+                if (stamp.isEmpty() && isSuspiciousIndentedLine(line)) {
+                    result.add(REDACTED_FALLBACK_LINE)
+                } else if (hasSuspiciousResidualSecret(body)) {
+                    val tagPrefix = tagPrefixRegex.find(body)?.value.orEmpty()
+                    result.add("$stamp$tagPrefix$REDACTED_FALLBACK_LINE")
+                } else {
+                    result.add(line)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun isLikelyRawContinuationLine(line: String): Boolean {
+        if (line.isEmpty()) return false
+        if (safeStackFrameRegex.matches(line) || suppressedPrefixRegex.containsMatchIn(line)) return false
+        return line[0] == ' ' || line[0] == '\t'
+    }
+
+    private fun isSuspiciousIndentedLine(line: String): Boolean {
+        if (line.isEmpty() || (line[0] != ' ' && line[0] != '\t')) return false
+        if (safeStackFrameRegex.matches(line)) return false
+        if (suppressedPrefixRegex.containsMatchIn(line)) return false
+        return true
+    }
+
+    private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit() || c == '_'
+
+    private fun isHorizontalWs(c: Char): Boolean = c == ' ' || c == '\t'
+
+    private fun startsWithNewEventOrStackBoundary(s: String, pos: Int): Boolean {
+        if (pos >= s.length) return true
+        // New timestamped log line: [YYYY-
+        if (s[pos] == '[' && pos + 5 < s.length &&
+            s[pos + 1].isDigit() && s[pos + 2].isDigit() && s[pos + 3].isDigit() && s[pos + 4].isDigit() &&
+            s[pos + 5] == '-'
+        ) {
+            return true
+        }
+        if (s.regionMatches(pos, "Caused by:", 0, 10, ignoreCase = false)) return true
+        var p = pos
+        while (p < s.length && isHorizontalWs(s[p])) p++
+        if (p < s.length) {
+            if (s.regionMatches(p, "at ", 0, 3, ignoreCase = false)) return true
+            if (s.regionMatches(p, "Suppressed:", 0, 11, ignoreCase = false)) return true
+            if (s.regionMatches(p, "... ", 0, 4, ignoreCase = false)) return true
+            if (s.regionMatches(p, "Caused by:", 0, 10, ignoreCase = false)) return true
+        }
+        return false
+    }
+
+    private fun skipLineBreak(s: String, pos: Int): Int {
+        if (pos >= s.length) return pos
+        return when {
+            s[pos] == '\r' && pos + 1 < s.length && s[pos + 1] == '\n' -> pos + 2
+            s[pos] == '\r' || s[pos] == '\n' -> pos + 1
+            else -> pos
+        }
+    }
+
+    private fun matchesDigestParamAt(s: String, pos: Int): Boolean {
+        var p = pos
+        while (p < s.length && (isHorizontalWs(s[p]) || s[p] == '\r' || s[p] == '\n')) p++
+        val start = p
+        while (p < s.length && (s[p].isLetter() || s[p] == '-')) p++
+        if (p == start || p >= s.length) return false
+        val name = s.substring(start, p).lowercase(Locale.US)
+        if (name !in digestParamNames) return false
+        while (p < s.length && isHorizontalWs(s[p])) p++
+        return p < s.length && s[p] == '='
+    }
+
+    private fun matchAuthHeaderName(s: String, pos: Int): Int {
+        if (pos > 0 && (isWordChar(s[pos - 1]) || s[pos - 1] == '-')) return -1
+        if (s.regionMatches(pos, "proxy-authorization", 0, 19, ignoreCase = true)) {
+            val end = pos + 19
+            if (end >= s.length || !isWordChar(s[end])) return end
+        }
+        if (s.regionMatches(pos, "authorization", 0, 13, ignoreCase = true)) {
+            val end = pos + 13
+            if (end >= s.length || !isWordChar(s[end])) return end
+        }
+        return -1
+    }
+
+    private fun redactAuthorizationHeaders(input: String): String {
+        val len = input.length
+        var i = 0
+        var out: StringBuilder? = null
+        var lastCopied = 0
+
+        while (i < len) {
+            val c = input[i]
+            if (c != 'a' && c != 'A' && c != 'p' && c != 'P') {
+                i++
+                continue
+            }
+            val nameEnd = matchAuthHeaderName(input, i)
+            if (nameEnd < 0) {
+                i++
+                continue
+            }
+
+            // Handle JSON key form (including unclosed quote): "authorization": "secret...
+            if (i > 0 && input[i - 1] == '"' && nameEnd < len && input[nameEnd] == '"') {
+                var p = nameEnd + 1
+                while (p < len && isHorizontalWs(input[p])) p++
+                if (p < len && input[p] == ':') {
+                    p++
+                    while (p < len && isHorizontalWs(input[p])) p++
+                    if (p < len && input[p] == '"') {
+                        val valStart = p + 1
+                        var q = valStart
+                        while (q < len && input[q] != '\r' && input[q] != '\n') {
+                            if (input[q] == '\\' && q + 1 < len) {
+                                q += 2
+                                continue
+                            }
+                            if (input[q] == '"') break
+                            q++
+                        }
+                        val sb = out ?: StringBuilder(len).also { out = it }
+                        sb.append(input, lastCopied, valStart)
+                        sb.append("***")
+                        if (q < len && input[q] == '"') {
+                            sb.append('"')
+                            q++
+                        }
+                        lastCopied = q
+                        i = q
+                        continue
+                    }
+                }
+            }
+
+            var p = nameEnd
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p >= len || (input[p] != ':' && input[p] != '=')) {
+                i = nameEnd
+                continue
+            }
+            val sep = input[p]
+            val sepPos = p
+            p++
+
+            val afterSep = p
+            while (p < len && isHorizontalWs(input[p])) p++
+
+            val prefix = if (sep == ':') {
+                input.substring(i, sepPos + 1) + " "
+            } else {
+                input.substring(i, sepPos + 1)
+            }
+
+            // Allow newline right after Authorization:/= if followed by continuation or value
+            var consumedValue = false
+            if (p < len && (input[p] == '\r' || input[p] == '\n')) {
+                val nextLine = skipLineBreak(input, p)
+                if (nextLine < len && input[nextLine] != '\r' && input[nextLine] != '\n' &&
+                    !startsWithNewEventOrStackBoundary(input, nextLine)
+                ) {
+                    p = nextLine
+                    while (p < len && isHorizontalWs(input[p])) p++
+                }
+            }
+
+            // Detect scheme (Digest / Bearer / Basic / Token / ***)
+            var isDigest = false
+            var sawOnlyScheme = false
+            val schemeStart = p
+            if (p < len && input[p] != '"' && input[p] != '\'') {
+                if (input.regionMatches(p, "digest", 0, 6, ignoreCase = true) &&
+                    (p + 6 >= len || input[p + 6].isWhitespace() || input[p + 6] == '"' || input[p + 6] == '\'')
+                ) {
+                    isDigest = true
+                    sawOnlyScheme = true
+                    p += 6
+                } else if (input.regionMatches(p, "bearer", 0, 6, ignoreCase = true) &&
+                    (p + 6 >= len || input[p + 6].isWhitespace() || input[p + 6] == '"' || input[p + 6] == '\'')
+                ) {
+                    sawOnlyScheme = true
+                    p += 6
+                } else if (input.regionMatches(p, "basic", 0, 5, ignoreCase = true) &&
+                    (p + 5 >= len || input[p + 5].isWhitespace() || input[p + 5] == '"' || input[p + 5] == '\'')
+                ) {
+                    sawOnlyScheme = true
+                    p += 5
+                } else if (input.regionMatches(p, "***", 0, 3, ignoreCase = false) &&
+                    (p + 3 >= len || input[p + 3].isWhitespace() || input[p + 3] in ",;|}])&")
+                ) {
+                    sawOnlyScheme = true
+                    p += 3
+                }
+            }
+            if (p > schemeStart) {
+                consumedValue = true
+            }
+
+            var inQuote: Char = '\u0000'
+            var lastNonWs = p
+            var sawCommaInDigest = false
+
+            while (p < len) {
+                val ch = input[p]
+                if (inQuote != '\u0000') {
+                    if (ch == '\\' && p + 1 < len && input[p + 1] != '\r' && input[p + 1] != '\n') {
+                        p += 2
+                        lastNonWs = p
+                        consumedValue = true
+                        sawOnlyScheme = false
+                        continue
+                    }
+                    if (ch == inQuote) {
+                        inQuote = '\u0000'
+                        p++
+                        lastNonWs = p
+                        consumedValue = true
+                        sawOnlyScheme = false
+                        continue
+                    }
+                    if (ch == '\r' || ch == '\n') {
+                        val nextLine = skipLineBreak(input, p)
+                        if (nextLine < len && !startsWithNewEventOrStackBoundary(input, nextLine) &&
+                            input[nextLine] != '\r' && input[nextLine] != '\n'
+                        ) {
+                            p = nextLine
+                            continue
+                        }
+                        break
+                    }
+                    p++
+                    lastNonWs = p
+                    consumedValue = true
+                    sawOnlyScheme = false
+                    continue
+                }
+
+                when (ch) {
+                    '"', '\'' -> {
+                        inQuote = ch
+                        p++
+                        lastNonWs = p
+                        consumedValue = true
+                        sawOnlyScheme = false
+                    }
+                    ';', '|', '}', ']', '&' -> break
+                    ',' -> {
+                        if (isDigest || matchesDigestParamAt(input, p + 1)) {
+                            isDigest = true
+                            sawCommaInDigest = true
+                            p++
+                            lastNonWs = p
+                        } else {
+                            break
+                        }
+                    }
+                    '\r', '\n' -> {
+                        val nextLine = skipLineBreak(input, p)
+                        if (nextLine >= len || input[nextLine] == '\r' || input[nextLine] == '\n' ||
+                            startsWithNewEventOrStackBoundary(input, nextLine)
+                        ) {
+                            break
+                        }
+                        val indented = isHorizontalWs(input[nextLine])
+                        val digestCont = isDigest && (sawCommaInDigest || matchesDigestParamAt(input, nextLine))
+                        val afterSchemeOnly = sawOnlyScheme && !isNewHeaderLine(input, nextLine)
+                        if (indented || digestCont || afterSchemeOnly) {
+                            p = nextLine
+                            while (p < len && isHorizontalWs(input[p])) p++
+                            sawCommaInDigest = false
+                        } else {
+                            break
+                        }
+                    }
+                    ' ', '\t' -> {
+                        p++
+                    }
+                    else -> {
+                        // Stop before a repeated Authorization header on the same line if unquoted
+                        if ((ch == 'a' || ch == 'A' || ch == 'p' || ch == 'P') &&
+                            consumedValue && !sawOnlyScheme && !isDigest &&
+                            matchAuthHeaderName(input, p) >= 0
+                        ) {
+                            break
+                        }
+                        p++
+                        lastNonWs = p
+                        consumedValue = true
+                        sawOnlyScheme = false
+                        sawCommaInDigest = false
+                    }
+                }
+            }
+
+            val endPos = if (consumedValue) lastNonWs else afterSep
+            val sb = out ?: StringBuilder(len).also { out = it }
+            sb.append(input, lastCopied, i)
+            sb.append(prefix).append("***")
+            lastCopied = endPos
+            i = maxOf(endPos, nameEnd)
+        }
+
+        val sb = out ?: return input
+        sb.append(input, lastCopied, len)
+        return sb.toString()
+    }
+
+    private fun isNewHeaderLine(s: String, pos: Int): Boolean {
+        var p = pos
+        while (p < s.length && isHorizontalWs(s[p])) p++
+        return matchAuthHeaderName(s, p) >= 0
+    }
+
+    private fun redactStandaloneAuthSchemes(input: String): String {
+        val len = input.length
+        var i = 0
+        var out: StringBuilder? = null
+        var lastCopied = 0
+
+        while (i < len) {
+            val c = input[i]
+            if (c != 'b' && c != 'B' && c != 'd' && c != 'D') {
+                i++
+                continue
+            }
+            if (i > 0 && isWordChar(input[i - 1])) {
+                i++
+                continue
+            }
+            val (schemeLen, isDigest) = when {
+                input.regionMatches(i, "bearer", 0, 6, ignoreCase = true) -> 6 to false
+                input.regionMatches(i, "basic", 0, 5, ignoreCase = true) -> 5 to false
+                input.regionMatches(i, "digest", 0, 6, ignoreCase = true) -> 6 to true
+                else -> {
+                    i++
+                    continue
+                }
+            }
+            val afterScheme = i + schemeLen
+            if (afterScheme >= len || !input[afterScheme].isWhitespace()) {
+                i = afterScheme
+                continue
+            }
+            var p = afterScheme
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p < len && (input[p] == '\r' || input[p] == '\n')) {
+                val nextLine = skipLineBreak(input, p)
+                if (nextLine >= len || startsWithNewEventOrStackBoundary(input, nextLine) ||
+                    input[nextLine] == '\r' || input[nextLine] == '\n'
+                ) {
+                    i = afterScheme
+                    continue
+                }
+                p = nextLine
+                while (p < len && isHorizontalWs(input[p])) p++
+            }
+            if (p >= len) {
+                i = afterScheme
+                continue
+            }
+            // For standalone Digest, require a digest parameter (key=) so prose like "digest of..." is untouched
+            if (isDigest && !matchesDigestParamAt(input, p)) {
+                i = afterScheme
+                continue
+            }
+            // Already masked
+            if (input.regionMatches(p, "***", 0, 3, ignoreCase = false) &&
+                (p + 3 >= len || input[p + 3].isWhitespace() || input[p + 3] in ",;|}])&")
+            ) {
+                i = p + 3
+                continue
+            }
+
+            val valStart = p
+            var inQuote: Char = '\u0000'
+            var lastNonWs = p
+            if (isDigest) {
+                while (p < len) {
+                    val ch = input[p]
+                    if (inQuote != '\u0000') {
+                        if (ch == '\\' && p + 1 < len && input[p + 1] != '\r' && input[p + 1] != '\n') {
+                            p += 2
+                            lastNonWs = p
+                            continue
+                        }
+                        if (ch == inQuote) {
+                            inQuote = '\u0000'
+                            p++
+                            lastNonWs = p
+                            continue
+                        }
+                        if (ch == '\r' || ch == '\n') break
+                        p++
+                        lastNonWs = p
+                        continue
+                    }
+                    when (ch) {
+                        '"', '\'' -> {
+                            inQuote = ch
+                            p++
+                            lastNonWs = p
+                        }
+                        ';', '|', '}', ']', '&' -> break
+                        '\r', '\n' -> {
+                            val nextLine = skipLineBreak(input, p)
+                            if (nextLine < len && !startsWithNewEventOrStackBoundary(input, nextLine) &&
+                                (isHorizontalWs(input[nextLine]) || matchesDigestParamAt(input, nextLine))
+                            ) {
+                                p = nextLine
+                                while (p < len && isHorizontalWs(input[p])) p++
+                            } else {
+                                break
+                            }
+                        }
+                        ' ', '\t' -> p++
+                        else -> {
+                            p++
+                            lastNonWs = p
+                        }
+                    }
+                }
+            } else {
+                if (input[p] == '"' || input[p] == '\'') {
+                    val q = input[p]
+                    p++
+                    while (p < len && input[p] != '\r' && input[p] != '\n') {
+                        if (input[p] == '\\' && p + 1 < len) {
+                            p += 2
+                            continue
+                        }
+                        if (input[p] == q) {
+                            p++
+                            break
+                        }
+                        p++
+                    }
+                    lastNonWs = p
+                } else {
+                    while (p < len && !input[p].isWhitespace() && input[p] !in ",;\"'}]&|") {
+                        p++
+                    }
+                    lastNonWs = p
+                }
+            }
+
+            if (lastNonWs > valStart) {
+                val sb = out ?: StringBuilder(len).also { out = it }
+                sb.append(input, lastCopied, afterScheme)
+                sb.append(" ***")
+                lastCopied = lastNonWs
+                i = lastNonWs
+            } else {
+                i = afterScheme
+            }
+        }
+
+        val sb = out ?: return input
+        sb.append(input, lastCopied, len)
+        return sb.toString()
     }
 
     fun classifyFailureCode(throwable: Throwable?): String {
@@ -206,11 +736,12 @@ class RotatingFileLogWriter(
         for (i in chunksNewestFirst.size - 1 downTo 0) {
             result.addAll(chunksNewestFirst[i])
         }
-        if (result.size > maxLines) {
+        val bounded = if (result.size > maxLines) {
             result.subList(result.size - maxLines, result.size).toList()
         } else {
             result
         }
+        LogSanitizer.sanitizeReadLines(bounded)
     }
 
     fun clear() = withFileLock {
@@ -261,14 +792,15 @@ object NullSpaceLogger {
         threadName: String = Thread.currentThread().name,
     ): String {
         val ts = timestampFormat.get()?.format(Date(nowMs)) ?: "1970-01-01 00:00:00.000"
-        val cleanMsg = LogSanitizer.redact(message.replace('\r', ' ').replace('\n', ' ').trim())
+        val cleanMsg = LogSanitizer.redact(message).replace('\r', ' ').replace('\n', ' ').trim()
         val paramSuffix = if (params.isNotEmpty()) {
             val joined = params.entries.joinToString(" ") { (k, v) ->
-                val rawVal = (v?.toString() ?: "null").replace('\r', ' ').replace('\n', ' ').trim()
-                if (k == "sid" && safeSessionIdRegex.matches(rawVal)) {
-                    "sid=$rawVal"
+                val rawStr = v?.toString() ?: "null"
+                val singleLineRaw = rawStr.replace('\r', ' ').replace('\n', ' ').trim()
+                if (k == "sid" && safeSessionIdRegex.matches(singleLineRaw)) {
+                    "sid=$singleLineRaw"
                 } else {
-                    LogSanitizer.redact("$k=$rawVal")
+                    LogSanitizer.redact("$k=$rawStr").replace('\r', ' ').replace('\n', ' ').trim()
                 }
             }
             " | $joined"

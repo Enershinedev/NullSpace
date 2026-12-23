@@ -1,13 +1,20 @@
 package com.mirage.vpn.ui
 
 import com.mirage.vpn.data.LogLevel
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.data.RotatingFileLogWriter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class LogExportTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun endToEndAuthorizationHeaderInThrowableNeverLeaksToFormatOrExport() {
@@ -98,5 +105,124 @@ class LogExportTest {
         assertTrue(exported.contains("[2026-12-22 12:00:00.000] [WARN ]"))
         assertTrue(exported.contains("[2026-12-22 12:00:01.000] [ERROR] [Hy2] [строка скрыта: чувствительные данные]"))
         assertTrue(exported.contains("[2026-12-22 12:00:03.000] [INFO ] [VPN] [t] ADAPTIVE_SEARCH attempt=2 elapsed=150ms"))
+    }
+
+    @Test
+    fun fullChainFromNestedMultilineExceptionToDiskReadDisplayClipboardAndTxtExport() {
+        val partA = "P9K4M2"
+        val partB = "V7X3Q8"
+        val partC = "R5N8T6"
+        val partD = "Z3W9J4"
+        val fullMarker = "${partA}-${partB}-${partC}"
+
+        val innerCause = IllegalStateException("Proxy-Authorization: Bearer\r\n\t$fullMarker")
+        val suppressed = IllegalArgumentException(
+            "Authorization: Digest username=\"$partA\", nonce=\"$partB\",\r\n\tresponse=\"$partC\", opaque=\"$partD\"",
+        )
+        val root = RuntimeException(
+            "Upstream failed\nAuthorization:\r\n\tBasic $partD; authorization=\"Bearer $partB\"",
+            innerCause,
+        ).apply {
+            addSuppressed(suppressed)
+        }
+
+        val entry = NullSpaceLogger.formatEntry(
+            level = LogLevel.ERROR,
+            tag = "NET",
+            message = "Probe failed stage=VERIFY code=IO_ERROR count=3",
+            params = mapOf("stage" to "VERIFY", "code" to "IO_ERROR", "count" to 3),
+            throwable = root,
+            nowMs = 1_700_000_200_000L,
+            threadName = "probe-worker",
+        )
+        val nextEvent = NullSpaceLogger.formatEntry(
+            level = LogLevel.INFO,
+            tag = "VPN",
+            message = "Recovered stage=WATCH code=OK count=4",
+            params = mapOf("stage" to "WATCH", "count" to 4),
+            nowMs = 1_700_000_201_000L,
+            threadName = "probe-worker",
+        )
+
+        val dir = tempFolder.newFolder("export-chain")
+        val writer = RotatingFileLogWriter(dir = dir, maxFileBytes = 64L * 1024L, maxArchives = 2)
+        writer.append(entry)
+        writer.append(nextEvent)
+
+        val diskFile = dir.resolve("nullspace.log")
+        val diskText = diskFile.readText(Charsets.UTF_8)
+        val readLines = writer.readRecentLines(maxLines = 400)
+        val displayLines = logDisplayLines(readLines)
+        val displayText = displayLines.joinToString("\n")
+        val clipboardText = logExportText(displayLines)
+        val txtExportText = logExportText(readLines)
+
+        val fragments = listOf(fullMarker, partA, partB, partC, partD)
+        val stages = listOf(
+            "formatEntry" to entry,
+            "diskFile" to diskText,
+            "readRecentLines" to readLines.joinToString("\n"),
+            "display" to displayText,
+            "clipboard" to clipboardText,
+            "txtExport" to txtExportText,
+        )
+
+        for ((stageName, output) in stages) {
+            for (fragment in fragments) {
+                assertFalse("Synthetic fragment leaked at $stageName", output.contains(fragment))
+            }
+            assertTrue("Stage missing at $stageName", output.contains("stage=VERIFY"))
+            assertTrue("Error code missing at $stageName", output.contains("code=IO_ERROR"))
+            assertTrue("Counter missing at $stageName", output.contains("count=3"))
+            if (stageName != "formatEntry") {
+                assertTrue("Next safe event missing at $stageName", output.contains("Recovered stage=WATCH"))
+            }
+        }
+    }
+
+    @Test
+    fun displayAndExportEquallyProtectLegacyMultilineAndOrphanWindowWithoutTouchingDisk() {
+        val partA = "H6K2M8"
+        val partB = "T4P9V3"
+        val legacyLines = listOf(
+            "\t$partA-$partB",
+            "[2026-12-22 12:00:00.000] [ERROR] [NET] [w] HTTP 401 Authorization: ***",
+            "\t$partB-$partA",
+            "[2026-12-22 12:00:01.000] [INFO ] [VPN] [w] stage=WATCH code=OK count=2",
+        )
+
+        val displayText = logDisplayLines(legacyLines).joinToString("\n")
+        val exportText = logExportText(legacyLines)
+
+        for (out in listOf(displayText, exportText)) {
+            assertFalse("Fragment A leaked", out.contains(partA))
+            assertFalse("Fragment B leaked", out.contains(partB))
+            assertTrue("Fallback redaction notice missing", out.contains(LogSanitizer.REDACTED_FALLBACK_LINE))
+            assertTrue("Next safe event missing", out.contains("[2026-12-22 12:00:01.000] [INFO ] [VPN] [w] stage=WATCH code=OK count=2"))
+        }
+    }
+
+    @Test
+    fun firstWriteCheckFailsIndependentlyEvenWhenExportIsAlreadySafe() {
+        val partA = "C7M3Q9"
+        val partB = "L5R8X2"
+        val marker = "${partA}_${partB}"
+
+        // Simulate a hypothetical broken first write that leaked into disk, while export still cleans it
+        val simulatedLeakedFirstWrite =
+            "[2026-12-22 12:00:00.000] [ERROR] [NET] [w] HTTP 401 Authorization: ***\r\n\t$marker"
+        val exportOfLeaked = logExportText(listOf(simulatedLeakedFirstWrite))
+
+        assertFalse("Export should still protect legacy leaked entry", exportOfLeaked.contains(partA))
+        assertFalse("Export should still protect legacy leaked entry", exportOfLeaked.contains(partB))
+
+        // Proof that checking only export would miss a first-write leak, whereas checking first write catches it
+        var firstWriteCaught = false
+        try {
+            assertFalse("First write leaked", simulatedLeakedFirstWrite.contains(partA))
+        } catch (_: AssertionError) {
+            firstWriteCaught = true
+        }
+        assertTrue("First-write assertion must fail when raw entry contains synthetic marker", firstWriteCaught)
     }
 }

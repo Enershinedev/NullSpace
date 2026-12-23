@@ -34,16 +34,11 @@ private val tagPrefixRegex = Regex("""^\[[^]]+] """)
 
 private val address = Regex("""(?i)\b(?:[a-z][\w+.-]*://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\b""")
 private val ipv6 = Regex("""(?i)(?<!\w)(?:[a-f0-9]{0,4}:){2,}[a-f0-9:]*""")
-private val unclosedJsonSecretRegex = Regex(
-    """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"[^"]*$""",
-)
-private val residualAuthRegex = Regex("""(?i)\b(?:proxy-)?authorization\s*[=:]\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""")
-private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2)://(?!<redacted>)""")
 
-private const val REDACTED_FALLBACK_LINE = "[строка скрыта: чувствительные данные]"
+internal fun logDisplayLines(lines: List<String>): List<String> =
+    LogSanitizer.sanitizeReadLines(lines)
 
-internal fun logExportText(lines: List<String>): String = lines
-    .flatMap { it.lines() }
+internal fun logExportText(lines: List<String>): String = LogSanitizer.sanitizeReadLines(lines)
     .joinToString("\n") { line ->
         val stamp = header.find(line)?.value.orEmpty()
         val body = line.drop(stamp.length).substringBefore(" | ")
@@ -51,12 +46,8 @@ internal fun logExportText(lines: List<String>): String = lines
         val cleaned = LogSanitizer.redact(body)
             .replace(address, "<адрес>")
             .replace(ipv6, "<адрес>")
-        val safeBody = if (
-            unclosedJsonSecretRegex.containsMatchIn(cleaned) ||
-            residualAuthRegex.containsMatchIn(cleaned) ||
-            residualShareUriRegex.containsMatchIn(cleaned)
-        ) {
-            "$tagPrefix$REDACTED_FALLBACK_LINE"
+        val safeBody = if (LogSanitizer.hasSuspiciousResidualSecret(cleaned)) {
+            "$tagPrefix${LogSanitizer.REDACTED_FALLBACK_LINE}"
         } else {
             cleaned
         }
@@ -75,11 +66,12 @@ fun LogsScreen(
     var export by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
-    val filtered = remember(logs, filter) {
+    val displayLogs = remember(logs) { logDisplayLines(logs) }
+    val filtered = remember(displayLogs, filter) {
         when (filter) {
-            LogFilter.ALL -> logs
-            LogFilter.WARN_PLUS -> logs.filter { it.contains("[WARN") || it.contains("[ERROR]") }
-            LogFilter.ERROR_ONLY -> logs.filter { it.contains("[ERROR]") }
+            LogFilter.ALL -> displayLogs
+            LogFilter.WARN_PLUS -> displayLogs.filter { it.contains("[WARN") || it.contains("[ERROR]") }
+            LogFilter.ERROR_ONLY -> displayLogs.filter { it.contains("[ERROR]") }
         }
     }
     if (confirmClear) AlertDialog(
@@ -106,8 +98,8 @@ fun LogsScreen(
                 }, enabled = filtered.isNotEmpty()) { Text("По фильтру · ${filtered.size}") }
                 TextButton({
                     export = false
-                    onExport(logs)
-                }) { Text("Все записи · ${logs.size}") }
+                    onExport(displayLogs)
+                }) { Text("Все записи · ${displayLogs.size}") }
             }
         },
         confirmButton = { TextButton({ export = false }) { Text("Отмена") } },
