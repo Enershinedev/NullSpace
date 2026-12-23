@@ -775,113 +775,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             isBusy = true
             try {
-                val parsedBatch = withContext(Dispatchers.IO) {
-                    BatchImportParser.parse(rawInput)
-                }
-                if (parsedBatch.subscriptionUrls.isEmpty() && parsedBatch.manualProfiles.isEmpty()) {
-                    NullSpaceLogger.w(
-                        appCtx,
-                        "Sub",
-                        "Импорт не распознан",
-                        mapOf("invalidLines" to parsedBatch.invalidLines, "unsupportedLines" to parsedBatch.unsupportedLines),
-                    )
-                    val msg = if (parsedBatch.unsupportedLines > 0 || parsedBatch.invalidLines > 0 || parsedBatch.firstError != null) {
-                        BatchImportSummary.format(
-                            unsupportedCount = parsedBatch.unsupportedLines,
-                            invalidCount = parsedBatch.invalidLines,
-                            reason = parsedBatch.firstError
-                                ?: "Проверьте ссылку или ключ и вставьте по одной записи на строку",
-                        )
-                    } else {
-                        "Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку."
-                    }
-                    showMessage(msg)
-                    return@launch
-                }
-
-                val downloads = mutableListOf<FetchedSubscriptionProfiles>()
-                var addedSubs = 0
-                var updatedSubs = 0
-                var failedUrls = 0
-                var firstFailureReason: String? = parsedBatch.firstError
-
-                for (url in parsedBatch.subscriptionUrls) {
-                    val fetchResult = operationResult {
+                val result = com.mirage.vpn.data.SubscriptionBatchImporter.run(
+                    rawInput = rawInput,
+                    parseInput = { input -> withContext(Dispatchers.IO) { BatchImportParser.parse(input) } },
+                    readSettings = { NullSpaceStorage.readSettings(appCtx) },
+                    readSubscriptions = { NullSpaceStorage.readSubscriptions(appCtx) },
+                    fetchUrl = { url ->
                         withContext(Dispatchers.IO) {
                             SubscriptionFetcher.fetchAndParseCancellable(
                                 url = url,
                                 context = appCtx,
                             )
                         }
-                    }
-                    fetchResult.onSuccess { result ->
-                        if (result.profiles.isNotEmpty()) {
-                            downloads += result.copy(fetched = result.fetched.copy(body = ""))
-                        } else {
-                            failedUrls++
-                            if (firstFailureReason == null) {
-                                firstFailureReason = "В подписке не найдено поддерживаемых профилей"
-                            }
-                        }
-                    }.onFailure { err ->
-                        failedUrls++
-                        if (firstFailureReason == null) {
-                            firstFailureReason = SubscriptionFetcher.safeUserMessage(err)
-                        }
+                    },
+                    editLibrary = { transform -> editLibrary(transform = transform) },
+                    onUnrecognized = { parsedBatch ->
+                        NullSpaceLogger.w(
+                            appCtx,
+                            "Sub",
+                            "Импорт не распознан",
+                            mapOf("invalidLines" to parsedBatch.invalidLines, "unsupportedLines" to parsedBatch.unsupportedLines),
+                        )
+                    },
+                    onUrlFetchFailed = { err ->
                         NullSpaceLogger.e(
                             appCtx,
                             "Sub",
                             "Ошибка загрузки подписки",
                             mapOf("code" to LogSanitizer.classifyFailureCode(err)),
                         )
-                    }
-                }
-
-                var addedManual = 0
-                var skippedManual = 0
-                if (downloads.isNotEmpty() || parsedBatch.manualProfiles.isNotEmpty()) {
-                    var pendingAddedSubs = 0
-                    var pendingUpdatedSubs = 0
-                    var pendingAddedManual = 0
-                    var pendingSkippedManual = 0
-                    editLibrary { current ->
-                        var state = current
-                        var localAddedSubs = 0
-                        var localUpdatedSubs = 0
-                        for (result in downloads) {
-                            val (next, updated) = SubscriptionManager.upsertUrlSubscription(
-                                state, result.fetched, result.profiles,
-                            )
-                            if (next !== state) {
-                                state = next
-                                if (updated) localUpdatedSubs++ else localAddedSubs++
-                            }
-                        }
-                        val (next, added, skipped) = SubscriptionManager.addManualKeys(state, parsedBatch.manualProfiles)
-                        pendingAddedSubs = localAddedSubs
-                        pendingUpdatedSubs = localUpdatedSubs
-                        pendingAddedManual = added
-                        pendingSkippedManual = skipped
-                        next
-                    }
-                    addedSubs = pendingAddedSubs
-                    updatedSubs = pendingUpdatedSubs
-                    addedManual = pendingAddedManual
-                    skippedManual = pendingSkippedManual
-                }
-
-                showMessage(
-                    BatchImportSummary.format(
-                        addedSubs = addedSubs,
-                        updatedSubs = updatedSubs,
-                        addedManual = addedManual,
-                        skippedManual = skippedManual,
-                        unsupportedCount = parsedBatch.unsupportedLines,
-                        invalidCount = parsedBatch.invalidLines,
-                        failedUrls = failedUrls,
-                        reason = firstFailureReason,
-                    ),
+                    },
                 )
+                showMessage(result.summary)
             } catch (error: CancellationException) {
                 throw error
             } catch (t: Throwable) {
@@ -899,6 +824,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             isBusy = true
             try {
+                val ctx = kotlinx.coroutines.currentCoroutineContext()
                 val (fetched, parsed) = withContext(Dispatchers.IO) {
                     val res = SubscriptionFetcher.fetchAndParseCancellable(
                         url = group.url,
@@ -907,6 +833,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     res.fetched to res.profiles
                 }
                 editLibrary { current ->
+                    ctx.ensureActive()
                     val currentResetGeneration = NullSpaceStorage.readSettings(appCtx).adaptiveResetGeneration
                     SubscriptionManager.refreshExisting(
                         state = current,

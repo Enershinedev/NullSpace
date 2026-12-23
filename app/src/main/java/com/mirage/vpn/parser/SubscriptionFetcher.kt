@@ -11,9 +11,14 @@ import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.VpnStateSync
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -22,8 +27,54 @@ import java.net.URL
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+
+internal class RequestCancelHandle {
+    private val lock = Any()
+    private val cancelledFlag = AtomicBoolean(false)
+    private val closers = LinkedHashSet<() -> Unit>()
+
+    val isCancelled: Boolean get() = cancelledFlag.get()
+
+    fun checkCancelled() {
+        if (cancelledFlag.get()) {
+            throw CancellationException("Загрузка подписки отменена")
+        }
+    }
+
+    fun register(close: () -> Unit): AutoCloseable {
+        val alreadyCancelled = synchronized(lock) {
+            if (cancelledFlag.get()) {
+                true
+            } else {
+                closers.add(close)
+                false
+            }
+        }
+        if (alreadyCancelled) {
+            runCatching(close)
+            throw CancellationException("Загрузка подписки отменена")
+        }
+        return AutoCloseable {
+            synchronized(lock) {
+                closers.remove(close)
+            }
+        }
+    }
+
+    fun cancel() {
+        val toClose = synchronized(lock) {
+            cancelledFlag.set(true)
+            val copy = closers.toList()
+            closers.clear()
+            copy
+        }
+        for (close in toClose) {
+            runCatching(close)
+        }
+    }
+}
 
 internal class SafeSubscriptionException(
     message: String,
@@ -94,12 +145,14 @@ object SubscriptionFetcher {
         else String(bytes, StandardCharsets.UTF_8)
     }
 
-    private fun fetch(
+    internal fun fetchDirect(
         url: String,
         userAgent: String = DEFAULT_USER_AGENT,
+        cancelHandle: RequestCancelHandle? = null,
         onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
         checkCancelled: () -> Unit = {},
     ): FetchedSubscription {
+        cancelHandle?.checkCancelled()
         checkCancelled()
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -110,9 +163,12 @@ object SubscriptionFetcher {
             setRequestProperty("Accept", "*/*")
         }
         onConnectionOpen?.invoke(conn)
+        val connReg = cancelHandle?.register { conn.disconnect() }
         try {
+            cancelHandle?.checkCancelled()
             checkCancelled()
             val code = conn.responseCode
+            cancelHandle?.checkCancelled()
             checkCancelled()
             if (code !in 200..299) {
                 throw SafeSubscriptionException("HTTP $code при загрузке подписки")
@@ -120,7 +176,18 @@ object SubscriptionFetcher {
             if (conn.contentLengthLong > MAX_SUBSCRIPTION_BYTES) {
                 throw SafeSubscriptionException("Размер подписки превышает лимит (${MAX_SUBSCRIPTION_BYTES / (1024 * 1024)} МБ)")
             }
-            val body = conn.inputStream.use { readBoundedUtf8(it, MAX_SUBSCRIPTION_BYTES, checkCancelled = checkCancelled) }
+            val body = conn.inputStream.use { stream ->
+                val streamReg = cancelHandle?.register { stream.close() }
+                try {
+                    readBoundedUtf8(stream, MAX_SUBSCRIPTION_BYTES) {
+                        cancelHandle?.checkCancelled()
+                        checkCancelled()
+                    }
+                } finally {
+                    streamReg?.close()
+                }
+            }
+            cancelHandle?.checkCancelled()
             checkCancelled()
             val info = parseHeaders(
                 url = url,
@@ -130,27 +197,43 @@ object SubscriptionFetcher {
             )
             return FetchedSubscription(body = body, info = info)
         } finally {
-            conn.disconnect()
+            connReg?.close()
+            runCatching { conn.disconnect() }
         }
     }
 
-    private fun fetchViaSocks(
+    internal fun fetchViaSocks(
         url: String,
         creds: SocksCredentials,
         userAgent: String = DEFAULT_USER_AGENT,
+        cancelHandle: RequestCancelHandle? = null,
         checkCancelled: () -> Unit = {},
     ): FetchedSubscription {
+        cancelHandle?.checkCancelled()
         checkCancelled()
-        val resp = Socks5Client.httpGet(
-            rawUrl = url,
-            creds = creds,
-            headers = mapOf(
-                "User-Agent" to userAgent.ifBlank { DEFAULT_USER_AGENT },
-                "Accept" to "*/*",
-            ),
-            timeoutMs = 15_000,
-            maxBodyBytes = MAX_SUBSCRIPTION_BYTES,
-        )
+        val socketRegs = ArrayList<AutoCloseable>(2)
+        val resp = try {
+            Socks5Client.httpGet(
+                rawUrl = url,
+                creds = creds,
+                headers = mapOf(
+                    "User-Agent" to userAgent.ifBlank { DEFAULT_USER_AGENT },
+                    "Accept" to "*/*",
+                ),
+                timeoutMs = 15_000,
+                maxBodyBytes = MAX_SUBSCRIPTION_BYTES,
+                onSocket = { sock ->
+                    cancelHandle?.let { handle ->
+                        socketRegs.add(handle.register { sock.close() })
+                    }
+                },
+            )
+        } finally {
+            for (reg in socketRegs) {
+                runCatching { reg.close() }
+            }
+        }
+        cancelHandle?.checkCancelled()
         checkCancelled()
         if (resp.statusCode !in 200..299) {
             throw SafeSubscriptionException("HTTP ${resp.statusCode} при загрузке подписки через туннель")
@@ -169,9 +252,11 @@ object SubscriptionFetcher {
         url: String,
         userAgent: String,
         context: Context,
+        cancelHandle: RequestCancelHandle? = null,
         onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
         checkCancelled: () -> Unit = {},
     ): FetchedSubscription {
+        cancelHandle?.checkCancelled()
         checkCancelled()
         if (url.trim().startsWith("http://", ignoreCase = true)) {
             NullSpaceLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
@@ -180,8 +265,8 @@ object SubscriptionFetcher {
         return fetch(
             snapshot, VpnStateSync.findVpnProcessPid(context), NullSpaceStorage.readActiveSocksAuth(context),
             startPending = VpnIpc.lastStartId(context)?.let { it != snapshot.commandId } == true,
-            direct = { SubscriptionFetcher.fetch(url, userAgent, onConnectionOpen, checkCancelled) },
-            viaTunnel = { fetchViaSocks(url, it, userAgent, checkCancelled) },
+            direct = { SubscriptionFetcher.fetchDirect(url, userAgent, cancelHandle, onConnectionOpen, checkCancelled) },
+            viaTunnel = { SubscriptionFetcher.fetchViaSocks(url, it, userAgent, cancelHandle, checkCancelled) },
         )
     }
 
@@ -191,31 +276,54 @@ object SubscriptionFetcher {
         primaryUserAgent: String = DEFAULT_USER_AGENT,
         fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
         fetcher: ((String, String) -> FetchedSubscription)? = null,
-    ): FetchedSubscriptionProfiles {
+    ): FetchedSubscriptionProfiles = fetchAndParseCancellableInternal(
+        url = url,
+        context = context,
+        primaryUserAgent = primaryUserAgent,
+        fallbackUserAgents = fallbackUserAgents,
+        fetcher = fetcher,
+        cancellableFetcher = null,
+    )
+
+    internal suspend fun fetchAndParseCancellableInternal(
+        url: String,
+        context: Context? = null,
+        primaryUserAgent: String = DEFAULT_USER_AGENT,
+        fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
+        fetcher: ((String, String) -> FetchedSubscription)? = null,
+        cancellableFetcher: ((String, String, RequestCancelHandle) -> FetchedSubscription)? = null,
+    ): FetchedSubscriptionProfiles = coroutineScope {
         val ctx = currentCoroutineContext()
         ctx.ensureActive()
-        val activeConn = AtomicReference<HttpURLConnection?>(null)
-        val handle = ctx.job.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
-                runCatching { activeConn.getAndSet(null)?.disconnect() }
+        val cancelHandle = RequestCancelHandle()
+        val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelHandle.cancel()
             }
         }
         try {
-            return fetchAndParse(
+            fetchAndParse(
                 url = url,
                 context = context,
                 primaryUserAgent = primaryUserAgent,
                 fallbackUserAgents = fallbackUserAgents,
                 fetcher = fetcher,
-                onConnectionOpen = { conn -> activeConn.set(conn) },
-                checkCancelled = { ctx.ensureActive() },
+                cancellableFetcher = cancellableFetcher,
+                cancelHandle = cancelHandle,
+                checkCancelled = {
+                    cancelHandle.checkCancelled()
+                    ctx.ensureActive()
+                },
             )
         } catch (err: Throwable) {
-            ctx.ensureActive()
+            if (cancelHandle.isCancelled || !ctx.isActive) {
+                throw (err as? CancellationException) ?: CancellationException("Загрузка подписки отменена", err)
+            }
             throw err
         } finally {
-            activeConn.set(null)
-            handle.dispose()
+            watcher.cancel()
         }
     }
 
@@ -227,11 +335,40 @@ object SubscriptionFetcher {
         fetcher: ((String, String) -> FetchedSubscription)? = null,
         onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
         checkCancelled: () -> Unit = {},
+    ): FetchedSubscriptionProfiles = fetchAndParse(
+        url = url,
+        context = context,
+        primaryUserAgent = primaryUserAgent,
+        fallbackUserAgents = fallbackUserAgents,
+        fetcher = fetcher,
+        cancellableFetcher = null,
+        cancelHandle = null,
+        onConnectionOpen = onConnectionOpen,
+        checkCancelled = checkCancelled,
+    )
+
+    internal fun fetchAndParse(
+        url: String,
+        context: Context? = null,
+        primaryUserAgent: String = DEFAULT_USER_AGENT,
+        fallbackUserAgents: List<String> = FALLBACK_USER_AGENTS,
+        fetcher: ((String, String) -> FetchedSubscription)? = null,
+        cancellableFetcher: ((String, String, RequestCancelHandle) -> FetchedSubscription)? = null,
+        cancelHandle: RequestCancelHandle? = null,
+        onConnectionOpen: ((HttpURLConnection) -> Unit)? = null,
+        checkCancelled: () -> Unit = {},
     ): FetchedSubscriptionProfiles {
+        cancelHandle?.checkCancelled()
         checkCancelled()
         val route = SubscriptionRoute()
-        val request = fetcher ?: { u: String, ua: String ->
-            route.fetchSmart(u, ua, requireNotNull(context), onConnectionOpen, checkCancelled)
+        val request: (String, String) -> FetchedSubscription = when {
+            cancellableFetcher != null -> { u, ua ->
+                cancellableFetcher(u, ua, cancelHandle ?: RequestCancelHandle())
+            }
+            fetcher != null -> fetcher
+            else -> { u, ua ->
+                route.fetchSmart(u, ua, requireNotNull(context), cancelHandle, onConnectionOpen, checkCancelled)
+            }
         }
         val primary = request(url, primaryUserAgent)
         checkCancelled()

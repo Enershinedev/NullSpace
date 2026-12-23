@@ -203,6 +203,7 @@ object Socks5Client {
                     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                     val sslSock = factory.createSocket(rawSock, host, port, true) as SSLSocket
                     activeSock = sslSock
+                    onSocket(sslSock)
                     sslSock.soTimeout = timeoutMs
                     val cleanHost = host.removePrefix("[").removeSuffix("]")
                     if (!NetworkValidators.isValidIpv4(cleanHost) && !cleanHost.contains(':')) {

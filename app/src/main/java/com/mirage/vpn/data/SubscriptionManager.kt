@@ -94,6 +94,12 @@ object SubscriptionManager {
             else -> SubscriptionGroup.deriveNameFromUrl(normalizedUrl)
         }
 
+        val effectiveLastUpdatedMs = if (existing != null && fetched.info.lastUpdatedMs <= existing.lastUpdatedMs) {
+            existing.lastUpdatedMs + 1L
+        } else {
+            fetched.info.lastUpdatedMs
+        }
+
         val updatedGroup = SubscriptionGroup(
             id = subId,
             name = resolvedName,
@@ -104,7 +110,7 @@ object SubscriptionManager {
             totalBytes = fetched.info.totalBytes,
             expireEpochSec = fetched.info.expireEpochSec,
             updateIntervalHours = fetched.info.updateIntervalHours,
-            lastUpdatedMs = fetched.info.lastUpdatedMs,
+            lastUpdatedMs = effectiveLastUpdatedMs,
             isCollapsed = existing?.isCollapsed ?: false,
             isFavorite = existing?.isFavorite ?: false,
             sortMode = existing?.sortMode ?: ServerSortMode.DEFAULT,
