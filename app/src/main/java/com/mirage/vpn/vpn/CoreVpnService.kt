@@ -419,7 +419,7 @@ class CoreVpnService : VpnService() {
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }.onFailure { err ->
-            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(dozeReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(dozeReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
         NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService создан", mapOf("pid" to Process.myPid()))
     }
@@ -459,10 +459,10 @@ class CoreVpnService : VpnService() {
     override fun onDestroy() {
         NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService уничтожается (onDestroy)", mapOf("state" to currentState.name))
         runCatching { unregisterReceiver(commandReceiver) }.onFailure { err ->
-            NullSpaceLogger.w(applicationContext, TAG, "Ошибка unregisterReceiver(commandReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, TAG, "Ошибка unregisterReceiver(commandReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
         runCatching { unregisterReceiver(dozeReceiver) }.onFailure { err ->
-            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", throwable = err)
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
         recoveryOwner.release()
         heldSearchJob?.cancel()
@@ -491,7 +491,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                     }.onFailure { err ->
-                        NullSpaceLogger.e(applicationContext, TAG, "Не завершена очистка VPN", throwable = err)
+                        NullSpaceLogger.e(applicationContext, TAG, "Не завершена очистка VPN", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
                         if (hevSession != null || activeEngine != null || hysteriaEngine.isRunning()) {
                             resetStalledVpnProcess()
                         }
@@ -670,7 +670,7 @@ class CoreVpnService : VpnService() {
                 }
             },
             onStopSessionReadError = { error ->
-                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
+                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
             },
         )
     }
@@ -1064,8 +1064,8 @@ class CoreVpnService : VpnService() {
             if (admitted) VpnTiming.mark(opId, TimingStage.START_CANCELLED)
             throw cancelled
         } catch (err: Throwable) {
-            val msg = err.message ?: err.javaClass.simpleName
             val failureCode = LogSanitizer.classifyFailureCode(err)
+            val msg = LogSanitizer.safeVpnUserErrorMessage(err)
             if (adaptiveDecision != null) {
                 val elapsedBucket = ProbeProtocol.elapsedBucketOf(
                     (SystemClock.elapsedRealtime() - adaptiveDecision.trialFinishedElapsedMs).coerceAtLeast(0L),
@@ -1849,7 +1849,7 @@ class CoreVpnService : VpnService() {
                         runCatching {
                             registerUnderlyingNetworkCallback(keepAdaptiveTracker = false)
                         }.onFailure { error ->
-                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось наблюдать сеть в режиме удержания", throwable = error)
+                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось наблюдать сеть в режиме удержания", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
                         }
                         startHeldSearch(op, settings.selectedProfileId)
                     }
@@ -1866,7 +1866,7 @@ class CoreVpnService : VpnService() {
                             }
                         }
                     }.onFailure { error ->
-                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось дождаться возврата сети", throwable = error)
+                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось дождаться возврата сети", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
                     }
                 }
             }
@@ -2337,7 +2337,7 @@ class CoreVpnService : VpnService() {
                             }
                             VpnIpc.notifyLibraryUpdated(applicationContext)
                         }.onFailure { error ->
-                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", throwable = error)
+                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
                         }
                     }
                 }
@@ -2994,7 +2994,7 @@ class CoreVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить состояние туннеля", throwable = e)
+                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить состояние туннеля", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                 return@withLock RepairResult.NONE
             }
             val cause = local ?: hint?.takeIf { it == Fault.STALL || it == Fault.ROAMING }
@@ -3181,7 +3181,7 @@ class CoreVpnService : VpnService() {
         }
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         runCatching { cm.unregisterNetworkCallback(cb) }.onFailure { err ->
-            NullSpaceLogger.w(applicationContext, "NET", "Ошибка unregisterNetworkCallback", throwable = err)
+            NullSpaceLogger.w(applicationContext, "NET", "Ошибка unregisterNetworkCallback", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
     }
 
@@ -3212,7 +3212,7 @@ class CoreVpnService : VpnService() {
         runCatching {
             statePersistence.saveIfChanged(normalized) { NullSpaceStorage.saveVpnState(applicationContext, it) }
         }
-            .onFailure { NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", throwable = it) }
+            .onFailure { NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", mapOf("code" to LogSanitizer.classifyFailureCode(it))) }
         VpnIpc.notifyStateChanged(applicationContext, normalized)
     }
 

@@ -7,18 +7,17 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.Build
 import android.os.Process
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import java.util.concurrent.atomic.AtomicBoolean
 
 class NullSpaceApplication : Application() {
 
-    private val crashHandling = AtomicBoolean(false)
-
     override fun onCreate() {
         super.onCreate()
         val proc = currentProcessName()
         if (!shouldInstallAppCrashHandler(proc)) return
-        installCrashHandler()
+        installCrashHandler(proc)
         NullSpaceLogger.i(
             this,
             "SYS",
@@ -51,23 +50,21 @@ class NullSpaceApplication : Application() {
         )
     }
 
-    private fun installCrashHandler() {
+    private fun installCrashHandler(processName: String) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            try {
-                if (crashHandling.compareAndSet(false, true)) {
-                    NullSpaceLogger.eSync(
-                        applicationContext,
-                        "Crash",
-                        "Необработанное исключение",
-                        mapOf("thread" to thread.name, "proc" to currentProcessName()),
-                        throwable,
-                    )
-                }
-            } finally {
-                previous?.uncaughtException(thread, throwable)
-            }
-        }
+        val handler = createAppCrashHandler(
+            processName = processName,
+            previous = previous,
+            onSafeCrash = { params ->
+                NullSpaceLogger.eSync(
+                    applicationContext,
+                    "Crash",
+                    "Необработанное исключение",
+                    params,
+                )
+            },
+        ) ?: return
+        Thread.setDefaultUncaughtExceptionHandler(handler)
     }
 
     private fun logLastProcessExitReason() {
@@ -82,12 +79,10 @@ class NullSpaceApplication : Application() {
 
             val reasonName = exitReasonName(info.reason)
             val pssMb = info.pss / 1024L
-            val desc = info.description?.replace('\n', ' ')?.trim()?.take(200).orEmpty()
             val params = linkedMapOf<String, Any?>(
                 "reason" to reasonName,
                 "status" to info.status,
                 "pssMb" to pssMb,
-                "description" to desc,
                 "proc" to info.processName,
             )
             val isNormal = info.reason == ApplicationExitInfo.REASON_EXIT_SELF ||
@@ -130,5 +125,48 @@ class NullSpaceApplication : Application() {
 
         internal fun shouldInstallAppCrashHandler(processName: String): Boolean =
             !isAdaptiveWorkerProcess(processName)
+
+        internal fun buildSafeCrashParams(
+            threadName: String,
+            processName: String,
+            throwable: Throwable,
+        ): Map<String, Any?> = linkedMapOf<String, Any?>(
+            "stage" to "UNCAUGHT_CRASH",
+            "code" to LogSanitizer.classifyFailureCode(throwable),
+            "exception" to throwable.javaClass.simpleName,
+            "thread" to threadName,
+            "proc" to processName,
+        ).apply {
+            throwable.cause?.let { put("causeCode", LogSanitizer.classifyFailureCode(it)) }
+        }
+
+        internal fun createAppCrashHandler(
+            processName: String,
+            previous: Thread.UncaughtExceptionHandler?,
+            onSafeCrash: (Map<String, Any?>) -> Unit,
+        ): Thread.UncaughtExceptionHandler? {
+            if (!shouldInstallAppCrashHandler(processName)) return null
+            val crashRecorded = AtomicBoolean(false)
+            val inHandler = ThreadLocal<Boolean>()
+            return Thread.UncaughtExceptionHandler { thread, throwable ->
+                if (inHandler.get() == true) return@UncaughtExceptionHandler
+                inHandler.set(true)
+                try {
+                    if (crashRecorded.compareAndSet(false, true)) {
+                        try {
+                            onSafeCrash(buildSafeCrashParams(thread.name, processName, throwable))
+                        } catch (_: Throwable) {
+                            // Never suppress original crash delivery when diagnostic writer fails.
+                        }
+                    }
+                } finally {
+                    try {
+                        previous?.uncaughtException(thread, throwable)
+                    } finally {
+                        inHandler.remove()
+                    }
+                }
+            }
+        }
     }
 }

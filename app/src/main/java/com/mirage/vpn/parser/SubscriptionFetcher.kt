@@ -61,7 +61,7 @@ object SubscriptionFetcher {
                     msg.startsWith("Обновление подписки отложено") -> msg
                     msg.startsWith("Подписка удалена") -> msg
                     msg.startsWith("Размер ") -> msg
-                    msg.startsWith("HTTP ") -> msg
+                    msg.startsWith("HTTP ") -> "Ошибка HTTP при загрузке подписки"
                     msg.startsWith("В подписке не найдено") -> msg
                     else -> fallback
                 }

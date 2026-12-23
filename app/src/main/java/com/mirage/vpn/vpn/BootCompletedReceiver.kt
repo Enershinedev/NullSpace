@@ -4,9 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnStartDispatchResult
 
 class BootCompletedReceiver : BroadcastReceiver() {
 
@@ -14,33 +18,70 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (context == null || intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val appCtx = context.applicationContext
         val stamp = VpnIpc.captureStartStamp()
-        val (_, profiles, settings) = runCatching { NullSpaceStorage.readLibrary(appCtx) }.getOrElse {
-            NullSpaceLogger.e(appCtx, "Boot", "Ошибка чтения библиотеки", throwable = it)
-            return
-        }
-        if (!settings.autoConnectOnBoot) return
+        handleBoot(
+            readLibrary = {
+                val (_, profiles, settings) = NullSpaceStorage.readLibrary(appCtx)
+                profiles to settings
+            },
+            hasVpnPermission = { runCatching { VpnService.prepare(appCtx) }.getOrNull() == null },
+            dispatchStart = { profileId -> VpnIpc.startVpnIfCurrent(appCtx, profileId, stamp = stamp) },
+            logInfo = { msg, params -> NullSpaceLogger.i(appCtx, "Boot", msg, params) },
+            logWarn = { msg, params -> NullSpaceLogger.w(appCtx, "Boot", msg, params) },
+            logError = { msg, params -> NullSpaceLogger.e(appCtx, "Boot", msg, params) },
+        )
+    }
 
-        val prepareIntent = runCatching { VpnService.prepare(appCtx) }.getOrNull()
-        if (prepareIntent != null) {
-            NullSpaceLogger.w(appCtx, "Boot", "Автозапуск после перезагрузки пропущен: нет системного разрешения VPN")
-            return
-        }
-
-        val target = if (settings.selectedProfileId == null) profiles.firstOrNull()
-            else profiles.firstOrNull { it.id == settings.selectedProfileId }
-        if (target == null) {
-            NullSpaceLogger.w(appCtx, "Boot", "Автозапуск после перезагрузки пропущен: нет профилей")
-            return
-        }
-
-        NullSpaceLogger.i(appCtx, "Boot", "Автозапуск VPN после загрузки системы", mapOf("profile" to target.name))
-        when (val dispatch = VpnIpc.startVpnIfCurrent(appCtx, target.id, stamp = stamp)) {
-            is com.mirage.vpn.data.VpnStartDispatchResult.Dispatched -> Unit
-            com.mirage.vpn.data.VpnStartDispatchResult.Superseded -> {
-                NullSpaceLogger.i(appCtx, "Boot", "Автозапуск VPN отменён более новой командой")
+    companion object {
+        internal fun handleBoot(
+            readLibrary: () -> Pair<List<VpnProfile>, AppSettings>,
+            hasVpnPermission: () -> Boolean,
+            dispatchStart: (profileId: String) -> VpnStartDispatchResult,
+            logInfo: (String, Map<String, Any?>) -> Unit,
+            logWarn: (String, Map<String, Any?>) -> Unit,
+            logError: (String, Map<String, Any?>) -> Unit,
+        ) {
+            val (profiles, settings) = runCatching { readLibrary() }.getOrElse { err ->
+                logError(
+                    "Ошибка чтения библиотеки",
+                    mapOf("stage" to "BOOT_READ", "code" to LogSanitizer.classifyFailureCode(err)),
+                )
+                return
             }
-            is com.mirage.vpn.data.VpnStartDispatchResult.Failed -> {
-                NullSpaceLogger.e(appCtx, "Boot", "Ошибка автозапуска VPN", mapOf("profileId" to target.id), dispatch.error)
+            if (!settings.autoConnectOnBoot) return
+
+            if (!hasVpnPermission()) {
+                logWarn(
+                    "Автозапуск после перезагрузки пропущен: нет системного разрешения VPN",
+                    mapOf("stage" to "BOOT_PERMISSION"),
+                )
+                return
+            }
+
+            val target = if (settings.selectedProfileId == null) profiles.firstOrNull()
+            else profiles.firstOrNull { it.id == settings.selectedProfileId }
+            if (target == null) {
+                logWarn(
+                    "Автозапуск после перезагрузки пропущен: нет профилей",
+                    mapOf("stage" to "BOOT_TARGET"),
+                )
+                return
+            }
+
+            logInfo(
+                "Автозапуск VPN после загрузки системы",
+                mapOf("stage" to "BOOT_START", "hasTarget" to true),
+            )
+            when (val dispatch = dispatchStart(target.id)) {
+                is VpnStartDispatchResult.Dispatched -> Unit
+                VpnStartDispatchResult.Superseded -> {
+                    logInfo("Автозапуск VPN отменён более новой командой", mapOf("stage" to "BOOT_SUPERSEDED"))
+                }
+                is VpnStartDispatchResult.Failed -> {
+                    logError(
+                        "Ошибка автозапуска VPN",
+                        mapOf("stage" to "BOOT_DISPATCH", "code" to LogSanitizer.classifyFailureCode(dispatch.error)),
+                    )
+                }
             }
         }
     }

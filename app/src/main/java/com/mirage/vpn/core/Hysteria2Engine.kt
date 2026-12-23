@@ -85,7 +85,7 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
 
     override suspend fun version(): String = withContext(Dispatchers.IO) {
         val bin = binaryFile()
-        if (!bin.exists()) return@withContext "missing: ${bin.absolutePath}"
+        if (!bin.exists()) return@withContext "missing"
         runCatching {
             val startedProc = ProcessBuilder(bin.absolutePath, "version")
                 .redirectErrorStream(true)
@@ -112,7 +112,7 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
             mutex.withLock {
                 runCatching {
                     val bin = binaryFile()
-                    check(bin.exists()) { "Бинарник Hysteria 2 не найден: ${bin.absolutePath}" }
+                    check(bin.exists()) { "Бинарник Hysteria 2 не найден" }
                     if (process?.isAlive == true) {
                         stopInternal()
                     }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.mirage.vpn.MainActivity
+import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnConnectionState
@@ -293,10 +294,10 @@ class NullSpaceTileService : TileService() {
             openMainActivity = { openMainActivity() },
             renderTile = { presentation -> applyTilePresentation(presentation) },
             onStartReadError = { err ->
-                NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", throwable = err)
+                NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
             },
             onStartDispatchFailure = { profileId, err ->
-                NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profileId), err)
+                NullSpaceLogger.e(applicationContext, "Tile", "Сбой запуска VPN с плитки", mapOf("profileId" to profileId, "code" to LogSanitizer.classifyFailureCode(err)))
             },
             onClickObserved = { state ->
                 NullSpaceLogger.i(applicationContext, "Tile", "Нажатие QS-плитки", mapOf("state" to state.name))
@@ -335,7 +336,7 @@ class NullSpaceTileService : TileService() {
     override fun onStopListening() {
         if (receiverRegistered) {
             runCatching { applicationContext.unregisterReceiver(stateReceiver) }.onFailure { err ->
-                NullSpaceLogger.w(applicationContext, "Tile", "Ошибка unregisterReceiver", throwable = err)
+                NullSpaceLogger.w(applicationContext, "Tile", "Ошибка unregisterReceiver", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
             }
             receiverRegistered = false
         }

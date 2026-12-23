@@ -66,6 +66,16 @@ object LogSanitizer {
         "response", "opaque", "algorithm", "stale", "domain", "userhash", "charset",
     )
 
+    internal val sensitiveParamKeys = setOf(
+        "profile", "profilename", "newname", "groupname", "rawuri", "configjson",
+        "auth", "password", "pass", "token", "secret", "authorization",
+        "proxy-authorization", "sni", "servername", "host", "server", "address",
+        "username", "user", "stdout", "stderr", "description", "obfs-password",
+        "privatekey", "publickey", "pbk", "shortid", "salamander", "seed",
+        "ech", "echconfiglist", "pinsha256", "pcs", "fingerprint",
+        "networkkey", "profilekey", "policykey",
+    )
+
     fun redact(input: String): String {
         if (input.isEmpty()) return input
         var out = shareLinkRegex.replace(input) { m -> "${m.groupValues[1].lowercase()}://<redacted>" }
@@ -609,18 +619,47 @@ object LogSanitizer {
 
     fun classifyFailureCode(throwable: Throwable?): String {
         if (throwable == null) return "UNKNOWN"
+        var current: Throwable? = throwable
+        val visited = HashSet<Throwable>(4)
+        var fallbackCode: String? = null
+        var depth = 0
+        while (current != null && depth < 8 && visited.add(current)) {
+            val code = classifySingleThrowable(current)
+            if (code != "INTERNAL_ERROR") return code
+            if (fallbackCode == null) fallbackCode = code
+            current = current.cause
+            depth++
+        }
+        return fallbackCode ?: "INTERNAL_ERROR"
+    }
+
+    private fun classifySingleThrowable(throwable: Throwable): String {
         val className = throwable.javaClass.simpleName
+        val classLower = className.lowercase(Locale.US)
         val msg = throwable.message.orEmpty().lowercase(Locale.US)
         return when {
-            className == "ProfileConfigException" || "json" in className.lowercase(Locale.US) -> "CONFIG_INVALID"
+            className == "ProfileConfigException" || "json" in classLower -> "CONFIG_INVALID"
             "eaddrinuse" in msg || "address already in use" in msg || "bind" in msg -> "BIND_CONFLICT"
-            "timeout" in className.lowercase(Locale.US) || "timed out" in msg -> "TIMEOUT"
+            "timeout" in classLower || "timed out" in msg -> "TIMEOUT"
+            throwable is java.net.UnknownHostException -> "DNS_ERROR"
+            throwable is javax.net.ssl.SSLException -> "TLS_ERROR"
             throwable is IllegalArgumentException -> "INVALID_ARGUMENT"
             throwable is SecurityException -> "SECURITY_DENIED"
             throwable is java.io.IOException -> "IO_ERROR"
             throwable is IllegalStateException -> "ILLEGAL_STATE"
             else -> "INTERNAL_ERROR"
         }
+    }
+
+    fun safeVpnUserErrorMessage(throwable: Throwable?): String = when (classifyFailureCode(throwable)) {
+        "CONFIG_INVALID" -> "Некорректная конфигурация профиля"
+        "BIND_CONFLICT" -> "Конфликт локального порта SOCKS5"
+        "TIMEOUT" -> "Превышено время ожидания запуска туннеля"
+        "DNS_ERROR" -> "Не удалось разрешить адрес сервера"
+        "TLS_ERROR" -> "Ошибка защищённого соединения (TLS)"
+        "SECURITY_DENIED" -> "Нет системного разрешения VPN"
+        "IO_ERROR" -> "Сетевая ошибка при запуске туннеля"
+        else -> "Не удалось запустить VPN-туннель"
     }
 
     fun classifyFallbackReason(reason: String?): String {
@@ -799,6 +838,8 @@ object NullSpaceLogger {
                 val singleLineRaw = rawStr.replace('\r', ' ').replace('\n', ' ').trim()
                 if (k == "sid" && safeSessionIdRegex.matches(singleLineRaw)) {
                     "sid=$singleLineRaw"
+                } else if (k.lowercase(Locale.US) in LogSanitizer.sensitiveParamKeys) {
+                    "$k=***"
                 } else {
                     LogSanitizer.redact("$k=$rawStr").replace('\r', ' ').replace('\n', ' ').trim()
                 }

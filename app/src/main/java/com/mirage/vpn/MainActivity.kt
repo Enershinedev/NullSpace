@@ -128,7 +128,7 @@ class MainActivity : ComponentActivity() {
             onMessage = { msg -> pendingUiNotice.value = msg },
             onDispatchFailure = { profileId, err ->
                 val msg = err.message ?: "Не удалось запустить VPN-сервис"
-                NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId), err)
+                NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId, "code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
                 viewModel.showMessage(msg)
                 viewModel.refreshVpnState()
             },
@@ -397,7 +397,7 @@ class MainActivity : ComponentActivity() {
                     VpnIpc.requestStateSync(this@MainActivity)
                     onDispose {
                         runCatching { unregisterReceiver(receiver) }.onFailure { err ->
-                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", throwable = err)
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
                         }
                     }
                 }

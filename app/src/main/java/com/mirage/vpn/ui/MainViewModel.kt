@@ -154,11 +154,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeSession = { vpnState.activeSession() },
         stopSession = { VpnIpc.stopVpnSession(appCtx, it) },
         onFailure = {
-            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", throwable = it)
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить библиотеку", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
             showMessage("Не удалось сохранить изменения в списке серверов и подписок. Повторите попытку.")
         },
         onCommitPending = {
-            NullSpaceLogger.w(appCtx, "UI", "Применение изменений библиотеки не завершено", throwable = it)
+            NullSpaceLogger.w(appCtx, "UI", "Применение изменений библиотеки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
             showMessage("Изменения библиотеки записаны, но применение не завершено. Повторите действие или перезапустите приложение.")
         },
         writeForDelete = { session, transform -> editLibrary(pendingStopSession = session, transform = transform) },
@@ -196,7 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         },
         onPersistError = { err ->
-            NullSpaceLogger.w(appCtx, "Ping", "Не удалось сохранить пакет результатов пинга", throwable = err)
+            NullSpaceLogger.w(appCtx, "Ping", "Не удалось сохранить пакет результатов пинга", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
             if (err is LibraryCommitPendingException) {
                 showMessage("Результаты проверки записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
             } else {
@@ -215,7 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         onMessage = ::showMessage,
         onFailure = { err ->
-            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", throwable = err)
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
             showMessage("Не удалось сохранить выбранный сервер")
         },
     )
@@ -250,7 +250,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         onMessage = ::showMessage,
         onFailure = { err ->
-            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", throwable = err)
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
             showMessage("Не удалось сохранить выбранный сервер")
         },
     )
@@ -318,7 +318,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val previous = settingsEdits.confirmed
                 val result = settingsEdits.save(revision) { withContext(Dispatchers.IO) { action() } }
                 result.onFailure {
-                    NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", throwable = it)
+                    NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
                     dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = true)
                 }
                 result.onSuccess {
@@ -473,7 +473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: LibraryCommitPendingException) {
-                    NullSpaceLogger.w(appCtx, "UI", "Не удалось завершить чтение незавершённой библиотеки", throwable = e)
+                    NullSpaceLogger.w(appCtx, "UI", "Не удалось завершить чтение незавершённой библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                     showMessage("Применение изменений библиотеки не завершено. Повторите попытку.")
                     return@withLock
                 }
@@ -684,7 +684,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
                 }
             }.onSuccess(settingsEdits::confirm).onFailure {
-                NullSpaceLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", throwable = it)
+                NullSpaceLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
                 showMessage("Не удалось обновить расписание подписок")
             }
         }
@@ -1275,11 +1275,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: LibraryCommitPendingException) {
-                        NullSpaceLogger.w(appCtx, "Backup", "Применение восстановленной библиотеки не завершено", throwable = e)
+                        NullSpaceLogger.w(appCtx, "Backup", "Применение восстановленной библиотеки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                         showMessage("Резервная копия записана, но применение не завершено. Повторите попытку или перезапустите приложение.")
                         return@withLock
                     } catch (e: Exception) {
-                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", throwable = e)
+                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                         showMessage("Не удалось завершить запись библиотеки")
                         return@withLock
                     }
@@ -1359,7 +1359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", throwable = e)
+                        NullSpaceLogger.w(appCtx, "Backup", "Не удалось синхронизировать расписание автообновления", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                         issues += "Не удалось синхронизировать расписание автообновления."
                     }
                     NullSpaceLogger.i(
@@ -1379,7 +1379,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleDeepLink(rawUri: String?) {
         val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
         currentTab = NullSpaceTab.SERVERS
-        NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to rawUri?.substringBefore("://")))
+        val safeScheme = rawUri?.takeIf { "://" in it }?.substringBefore("://")?.take(16)?.lowercase() ?: "none"
+        NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to safeScheme))
         importBatch(payload)
     }
 
