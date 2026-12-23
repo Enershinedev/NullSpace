@@ -116,6 +116,71 @@ internal class SettingsEdits {
     }
 }
 
+internal sealed interface ManualSelectOutcome {
+    data class Committed(val settings: AppSettings) : ManualSelectOutcome
+    data object Cancelled : ManualSelectOutcome
+    data object ProfileMissing : ManualSelectOutcome
+    data class Failed(val error: Throwable) : ManualSelectOutcome
+}
+
+/**
+ * Привязывает сохранение ручного выбора профиля (при переключении A → B на активном VPN)
+ * к намерению запуска, очереди [writes] и точке необратимой фиксации на диске.
+ */
+internal class ManualSelectionPersister(
+    private val writes: Mutex,
+    private val settingsEdits: SettingsEdits,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val persistOnIo: suspend (
+        profileId: String,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit,
+    ) -> ManualSelectOutcome,
+    private val onMessage: (String) -> Unit = {},
+    private val onFailure: (Throwable) -> Unit = {},
+) {
+    suspend fun commitForStart(
+        profileId: String,
+        canCommit: () -> Boolean,
+    ): ManualSelectOutcome {
+        if (!canCommit()) return ManualSelectOutcome.Cancelled
+        return writes.withLock {
+            if (!canCommit()) return@withLock ManualSelectOutcome.Cancelled
+            val committedOnDisk = java.util.concurrent.atomic.AtomicReference<AppSettings?>(null)
+            val outcome = try {
+                withContext(ioDispatcher) {
+                    persistOnIo(profileId, canCommit) { saved ->
+                        committedOnDisk.set(saved)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                committedOnDisk.get()?.let { settingsEdits.confirm(it) }
+                throw cancelled
+            } catch (error: Exception) {
+                ManualSelectOutcome.Failed(error)
+            }
+            when (outcome) {
+                is ManualSelectOutcome.Committed -> {
+                    settingsEdits.confirm(outcome.settings)
+                    outcome
+                }
+
+                ManualSelectOutcome.ProfileMissing -> {
+                    if (canCommit()) onMessage("Сервер уже удалён")
+                    outcome
+                }
+
+                is ManualSelectOutcome.Failed -> {
+                    if (canCommit()) onFailure(outcome.error)
+                    outcome
+                }
+
+                ManualSelectOutcome.Cancelled -> outcome
+            }
+        }
+    }
+}
+
 /**
  * Привязывает сохранение автоматического выбора к поколению операции, очереди [writes]
  * и проверке актуальности кандидата до точки фиксации на диске.
@@ -135,6 +200,12 @@ internal class AutomaticSelectionPersister(
     ) -> AutomaticSelectOutcome,
     private val onMessage: (String) -> Unit,
     private val onFailure: (Throwable) -> Unit,
+    private val persistOnIoWithCommitHook: (suspend (
+        candidate: AutomaticCandidate,
+        currentBoundary: NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit,
+    ) -> AutomaticSelectOutcome)? = null,
 ) {
     suspend fun commitAndPublish(
         generation: Long,
@@ -145,11 +216,22 @@ internal class AutomaticSelectionPersister(
         return writes.withLock {
             if (!isStillCurrentOnMain(generation)) return@withLock AutomaticSelectOutcome.Cancelled
             val currentBoundary = (readCurrentBoundary ?: readCurrentBoundaryOnMain)()
+            val committedOnDisk = java.util.concurrent.atomic.AtomicReference<AppSettings?>(null)
             val outcome = try {
                 withContext(ioDispatcher) {
-                    persistOnIo(candidate, currentBoundary) { isStillCurrentOnIo(generation) }
+                    val hookPersister = persistOnIoWithCommitHook
+                    if (hookPersister != null) {
+                        hookPersister(candidate, currentBoundary, { isStillCurrentOnIo(generation) }) { saved ->
+                            committedOnDisk.set(saved)
+                        }
+                    } else {
+                        persistOnIo(candidate, currentBoundary) { isStillCurrentOnIo(generation) }.also { res ->
+                            if (res is AutomaticSelectOutcome.Committed) committedOnDisk.set(res.settings)
+                        }
+                    }
                 }
             } catch (cancelled: CancellationException) {
+                committedOnDisk.get()?.let { settingsEdits.confirm(it) }
                 throw cancelled
             } catch (error: Exception) {
                 AutomaticSelectOutcome.Failed(error)
@@ -171,7 +253,9 @@ internal class AutomaticSelectionPersister(
                 }
 
                 is AutomaticSelectOutcome.Failed -> {
-                    onFailure(outcome.error)
+                    if (isStillCurrentOnMain(generation)) {
+                        onFailure(outcome.error)
+                    }
                     outcome
                 }
 

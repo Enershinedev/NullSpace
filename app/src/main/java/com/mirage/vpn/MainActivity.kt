@@ -132,6 +132,13 @@ class MainActivity : ComponentActivity() {
                 viewModel.showMessage(msg)
                 viewModel.refreshVpnState()
             },
+            persistSelectionBeforeStart = { profileId, canCommit ->
+                viewModel.persistProfileSelectionForStart(profileId, canCommit)
+            },
+            resolveProfileConfigDigest = { profileId ->
+                viewModel.profiles.firstOrNull { it.id == profileId }
+                    ?.connectionConfigDigest(viewModel.settings.hy2ViaXray)
+            },
         )
     }
 
@@ -248,8 +255,12 @@ class MainActivity : ComponentActivity() {
         startCoordinator.clear()
     }
 
-    private fun startVpnFlow(profileId: String, automatic: AutomaticConnection.Request? = null) {
-        startCoordinator.start(profileId, automatic)
+    private fun startVpnFlow(
+        profileId: String,
+        automatic: AutomaticConnection.Request? = null,
+        selectBeforeStart: Boolean = false,
+    ) {
+        startCoordinator.start(profileId, automatic, selectBeforeStart)
     }
 
     private fun importFromClipboard() {
@@ -370,7 +381,6 @@ class MainActivity : ComponentActivity() {
                                 }
 
                                 VpnIpc.ACTION_LIBRARY_UPDATED -> {
-                                    clearStartPreparation()
                                     viewModel.onLibraryBroadcastReceived()
                                 }
                             }
@@ -395,6 +405,12 @@ class MainActivity : ComponentActivity() {
                 val currentTab = viewModel.currentTab
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
+                LaunchedEffect(profiles, settings.hy2ViaXray) {
+                    startCoordinator.onLibraryUpdated { profileId ->
+                        profiles.firstOrNull { it.id == profileId }
+                            ?.connectionConfigDigest(settings.hy2ViaXray)
+                    }
+                }
 
                 if (viewModel.settingsSaveFailed) {
                     AlertDialog(
@@ -423,10 +439,10 @@ class MainActivity : ComponentActivity() {
                 val reconnectNow: () -> Unit = {
                     when (val plan = ReconnectTargetPolicy.resolve(vpnState, profiles, settings.selectedProfileId)) {
                         is ReconnectPlan.StartExisting -> {
-                            if (plan.replacesMissingActiveProfile) {
-                                viewModel.selectProfile(plan.targetProfile)
-                            }
-                            startVpnFlow(plan.targetProfile.id)
+                            startVpnFlow(
+                                profileId = plan.targetProfile.id,
+                                selectBeforeStart = plan.replacesMissingActiveProfile,
+                            )
                         }
 
                         ReconnectPlan.EmptyLibrary -> {
@@ -500,10 +516,11 @@ class MainActivity : ComponentActivity() {
                                 onScanQrCamera = { launchQrScanner() },
                                 onScanQrGallery = { qrGalleryLauncher.launch("image/*") },
                                 onSelectProfile = { profile ->
-                                    clearStartPreparation()
-                                    viewModel.selectProfile(profile)
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
-                                        startVpnFlow(profile.id)
+                                        startVpnFlow(profile.id, selectBeforeStart = true)
+                                    } else {
+                                        clearStartPreparation()
+                                        viewModel.selectProfile(profile)
                                     }
                                     viewModel.selectTab(NullSpaceTab.HOME)
                                 },

@@ -38,6 +38,8 @@ internal class VpnStartCoordinator(
     ) -> VpnStartDispatchResult,
     private val onMessage: (String) -> Unit = {},
     private val onDispatchFailure: (profileId: String, error: Throwable) -> Unit = { _, _ -> },
+    private val persistSelectionBeforeStart: (suspend (profileId: String, canCommit: () -> Boolean) -> Boolean)? = null,
+    private val resolveProfileConfigDigest: (profileId: String) -> String? = { null },
 ) {
     private enum class PermissionKind {
         NOTIFICATION,
@@ -48,6 +50,8 @@ internal class VpnStartCoordinator(
         val generation: Long,
         val profileId: String,
         val automatic: AutomaticConnection.Request?,
+        val selectBeforeStart: Boolean,
+        val initialConfigDigest: String?,
         val stopStamp: VpnStartStamp,
         val startedWithVpn: Boolean,
         var notificationStepHandled: Boolean = false,
@@ -78,7 +82,11 @@ internal class VpnStartCoordinator(
         }
     }
 
-    fun start(profileId: String, automatic: AutomaticConnection.Request? = null): Long {
+    fun start(
+        profileId: String,
+        automatic: AutomaticConnection.Request? = null,
+        selectBeforeStart: Boolean = false,
+    ): Long {
         if (closed) return 0L
         if (automatic == null) cancelAutoSelection()
         clearActiveIntent()
@@ -88,6 +96,8 @@ internal class VpnStartCoordinator(
             generation = ++nextGeneration,
             profileId = profileId,
             automatic = automatic,
+            selectBeforeStart = selectBeforeStart,
+            initialConfigDigest = automatic?.expectedConfigDigest ?: resolveProfileConfigDigest(profileId),
             stopStamp = captureStopStamp(),
             startedWithVpn = state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING,
         )
@@ -98,6 +108,15 @@ internal class VpnStartCoordinator(
             prepare(intent)
         }
         return intent.generation
+    }
+
+    fun onLibraryUpdated(resolveDigest: (profileId: String) -> String? = resolveProfileConfigDigest) {
+        val current = activeIntent ?: return
+        val expected = current.initialConfigDigest ?: return
+        val actual = resolveDigest(current.profileId)
+        if (actual == null || actual != expected) {
+            invalidateIntent(current)
+        }
     }
 
     fun clear() {
@@ -179,8 +198,15 @@ internal class VpnStartCoordinator(
         var handoffToPermissionOrDispatch = false
         try {
             if (!isCurrent(intent)) return
-            if (!awaitSaved()) return
-            if (!isCurrent(intent)) return
+            if (intent.selectBeforeStart && persistSelectionBeforeStart != null) {
+                val persisted = persistSelectionBeforeStart.invoke(intent.profileId) {
+                    isCurrentForCommit(intent)
+                }
+                if (!persisted || !isCurrent(intent)) return
+            } else {
+                if (!awaitSaved()) return
+                if (!isCurrent(intent)) return
+            }
 
             val validation = validateTunPolicy()
             if (!isCurrent(intent)) return

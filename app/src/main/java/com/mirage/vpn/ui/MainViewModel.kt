@@ -206,6 +206,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
     )
 
+    private val manualSelectionPersister = ManualSelectionPersister(
+        writes = writes,
+        settingsEdits = settingsEdits,
+        ioDispatcher = Dispatchers.IO,
+        persistOnIo = { profileId, canCommit, onCommittedOnDisk ->
+            NullSpaceStorage.selectManualProfileForStart(appCtx, profileId, canCommit, onCommittedOnDisk)
+        },
+        onMessage = ::showMessage,
+        onFailure = { err ->
+            NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", throwable = err)
+            showMessage("Не удалось сохранить выбранный сервер")
+        },
+    )
+
+    internal suspend fun persistProfileSelectionForStart(
+        profileId: String,
+        canCommit: () -> Boolean,
+    ): Boolean = manualSelectionPersister.commitForStart(profileId, canCommit) is ManualSelectOutcome.Committed
+
     private val automaticSelectionPersister = AutomaticSelectionPersister(
         writes = writes,
         settingsEdits = settingsEdits,
@@ -225,6 +244,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         persistOnIo = { candidate, currentBoundary, canCommit ->
             NullSpaceStorage.selectAutomaticProfile(appCtx, candidate, currentBoundary, canCommit)
+        },
+        persistOnIoWithCommitHook = { candidate, currentBoundary, canCommit, onCommittedOnDisk ->
+            NullSpaceStorage.selectAutomaticProfile(appCtx, candidate, currentBoundary, canCommit, onCommittedOnDisk)
         },
         onMessage = ::showMessage,
         onFailure = { err ->

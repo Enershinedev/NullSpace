@@ -223,11 +223,32 @@ object NullSpaceStorage {
             current.copy(selectedProfileId = profileId)
         }
 
+    internal fun selectManualProfileForStart(
+        context: Context,
+        profileId: String,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit = {},
+    ): com.mirage.vpn.ui.ManualSelectOutcome = withFileLock(context, "settings") {
+        if (!canCommit()) return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.Cancelled
+        val currentSettings = readSettingsUnlocked(context, strict = true)
+        val profiles = readProfilesUnlocked(context, strict = true)
+        if (profiles.none { it.id == profileId }) {
+            return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.ProfileMissing
+        }
+        if (!canCommit()) return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.Cancelled
+        val updated = currentSettings.copy(selectedProfileId = profileId)
+        val committed = saveSettingsUnlocked(context, updated, canCommitBeforeReplace = canCommit)
+        if (!committed) return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.Cancelled
+        onCommittedOnDisk(updated)
+        com.mirage.vpn.ui.ManualSelectOutcome.Committed(updated)
+    }
+
     internal fun selectAutomaticProfile(
         context: Context,
         candidate: com.mirage.vpn.vpn.AutomaticCandidate,
         currentBoundary: com.mirage.vpn.vpn.NetworkMeasurementBoundary,
         canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit = {},
     ): com.mirage.vpn.vpn.AutomaticSelectOutcome = withFileLock(context, "settings") {
         if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
         val currentSettings = readSettingsUnlocked(context, strict = true)
@@ -245,14 +266,27 @@ object NullSpaceStorage {
         }
         if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
         val updated = currentSettings.copy(selectedProfileId = valid.profile.id)
-        saveSettingsUnlocked(context, updated)
+        val committed = saveSettingsUnlocked(context, updated, canCommitBeforeReplace = canCommit)
+        if (!committed) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+        onCommittedOnDisk(updated)
         com.mirage.vpn.vpn.AutomaticSelectOutcome.Committed(updated, valid.profile, valid.configDigest)
     }
 
-    private fun saveSettingsUnlocked(context: Context, settings: AppSettings, staged: Boolean = false) {
-        if (!staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
+    private fun saveSettingsUnlocked(
+        context: Context,
+        settings: AppSettings,
+        staged: Boolean = false,
+        canCommitBeforeReplace: (() -> Boolean)? = null,
+    ): Boolean {
         val json = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = true)
-        writeAtomic(settingsFile(context), json.toString(), staged)
+        val committed = libraryStore.writeAtomic(
+            target = settingsFile(context),
+            content = json.toString(),
+            staged = staged,
+            canCommitBeforeReplace = canCommitBeforeReplace,
+        )
+        if (committed && !staged) AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
+        return committed
     }
 
     fun readProfiles(context: Context): List<VpnProfile> = withFileLock(context, "profiles") {

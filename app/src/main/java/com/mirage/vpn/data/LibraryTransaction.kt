@@ -262,11 +262,21 @@ internal class LibraryFileStore(
         )
     }
 
-    fun writeAtomic(target: File, content: String, staged: Boolean = false) {
+    fun writeAtomic(
+        target: File,
+        content: String,
+        staged: Boolean = false,
+        canCommitBeforeReplace: (() -> Boolean)? = null,
+    ): Boolean {
         val dest = if (staged) File(target.parentFile, target.name + ".pending") else target
         val tmp = File(target.parentFile, target.name + ".tmp")
         fileOps.writeText(tmp, content)
+        if (canCommitBeforeReplace != null && !canCommitBeforeReplace()) {
+            runCatching { tmp.delete() }
+            return false
+        }
         fileOps.moveAtomic(tmp, dest)
+        return true
     }
 
     fun readLibrary(
@@ -448,10 +458,24 @@ internal class LibraryFileStore(
         }.getOrElse { if (strict) throw it else AppSettings() }
     }
 
-    fun saveSettingsUnlocked(filesDir: File, noBackupDir: File?, settings: AppSettings, staged: Boolean = false) {
-        if (!staged && noBackupDir != null) AdaptiveLibraryStamp.rotate(noBackupDir)
+    fun saveSettingsUnlocked(
+        filesDir: File,
+        noBackupDir: File?,
+        settings: AppSettings,
+        staged: Boolean = false,
+        canCommitBeforeReplace: (() -> Boolean)? = null,
+    ): Boolean {
         val json = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = true)
-        writeAtomic(File(filesDir, "settings.json"), json.toString(), staged)
+        val committed = writeAtomic(
+            target = File(filesDir, "settings.json"),
+            content = json.toString(),
+            staged = staged,
+            canCommitBeforeReplace = canCommitBeforeReplace,
+        )
+        if (committed && !staged && noBackupDir != null) {
+            AdaptiveLibraryStamp.rotate(noBackupDir)
+        }
+        return committed
     }
 
     fun readProfilesUnlocked(

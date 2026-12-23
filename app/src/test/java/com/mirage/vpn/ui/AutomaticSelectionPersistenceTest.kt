@@ -621,4 +621,171 @@ class AutomaticSelectionPersistenceTest {
             }
         }
     }
+
+    @Test
+    fun k01_barrierBeforeFileReplaceAbortsWriteAndLeavesDiskUnchanged() {
+        val dir = java.nio.file.Files.createTempDirectory("k01-before-replace").toFile()
+        try {
+            val store = com.mirage.vpn.data.LibraryFileStore()
+            val initial = AppSettings(selectedProfileId = "A")
+            assertTrue(store.saveSettingsUnlocked(dir, dir, initial))
+
+            var allowCommit = true
+            val committed = store.saveSettingsUnlocked(
+                filesDir = dir,
+                noBackupDir = dir,
+                settings = AppSettings(selectedProfileId = "B"),
+                canCommitBeforeReplace = {
+                    // Barrier right before moveAtomic: STOP arrives here
+                    allowCommit = false
+                    allowCommit
+                },
+            )
+            assertFalse("Write must be aborted before atomic file replace", committed)
+            assertFalse("Temporary file must be cleaned up", java.io.File(dir, "settings.json.tmp").exists())
+            val onDisk = store.readSettingsUnlocked(dir, dir, strict = true)
+            assertEquals("A", onDisk.selectedProfileId)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun k01_cancellationAfterDiskCommitSyncsConfirmedWithoutStartingBAndFreesWrites() {
+        kotlinx.coroutines.runBlocking {
+            val mainDispatcher = ManualDispatcher()
+            val ioDispatcher = ManualDispatcher()
+            val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+            val writes = Mutex()
+            val settingsEdits = SettingsEdits().apply { confirm(AppSettings(selectedProfileId = "A")) }
+            val automatic = AutomaticConnection()
+            val messages = mutableListOf<String>()
+            val failures = mutableListOf<Throwable>()
+            val dir = java.nio.file.Files.createTempDirectory("k01-after-commit").toFile()
+            try {
+                val store = com.mirage.vpn.data.LibraryFileStore()
+                store.saveSettingsUnlocked(dir, dir, AppSettings(selectedProfileId = "A"))
+                val profileB = profile("B", latencyMs = 20L)
+                val boundary = NetworkMeasurementBoundary(FailoverPingContext(PingNetworkType.WIFI, hy2ViaXray = false, nowMs = 1_500L))
+                val candidate = AutomaticCandidate(profileB, fromCurrentRun = false, boundary = boundary)
+
+                var stopCount = 0L
+                val gen = automatic.begin(VpnConnectionState.RUNNING, stopCount)
+                var commitJob: kotlinx.coroutines.Job? = null
+                val persister = AutomaticSelectionPersister(
+                    writes = writes,
+                    settingsEdits = settingsEdits,
+                    automaticConnection = automatic,
+                    ioDispatcher = ioDispatcher,
+                    isStillCurrentOnMain = { automatic.isCurrent(it) },
+                    isStillCurrentOnIo = { automatic.isCurrentThreadSafe(it, stopCount) },
+                    readCurrentBoundaryOnMain = { boundary },
+                    persistOnIo = { _, _, _ -> AutomaticSelectOutcome.Cancelled },
+                    persistOnIoWithCommitHook = { _, _, canCommit, onCommittedOnDisk ->
+                        val updated = AppSettings(selectedProfileId = "B")
+                        val ok = store.saveSettingsUnlocked(dir, dir, updated, canCommitBeforeReplace = canCommit)
+                        if (!ok) {
+                            AutomaticSelectOutcome.Cancelled
+                        } else {
+                            onCommittedOnDisk(updated)
+                            // Barrier AFTER moveAtomic, BEFORE resuming on Main: STOP cancels coroutine!
+                            stopCount++
+                            automatic.cancel()
+                            commitJob?.cancel()
+                            AutomaticSelectOutcome.Committed(updated, profileB, profileB.connectionConfigDigest(false))
+                        }
+                    },
+                    onMessage = { messages += it },
+                    onFailure = { failures += it },
+                )
+
+                commitJob = scope.launch {
+                    persister.commitAndPublish(gen, candidate)
+                }
+                var guard = 0
+                while (guard++ < 32) {
+                    mainDispatcher.drain()
+                    ioDispatcher.drain()
+                }
+
+                // Disk and confirmed UI state converge to B (since moveAtomic completed before STOP)
+                assertEquals("B", store.readSettingsUnlocked(dir, dir, strict = true).selectedProfileId)
+                assertEquals("B", settingsEdits.confirmed.selectedProfileId)
+                // B must NOT be published/started and no late error may be shown
+                assertNull(automatic.pending)
+                assertTrue(messages.isEmpty())
+                assertTrue(failures.isEmpty())
+                // Writes queue is released
+                assertTrue(writes.tryLock())
+                writes.unlock()
+            } finally {
+                scope.cancel()
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun manualSwitchSelectionHeldByWritesIsCancelledByStopWithoutTouchingDisk() {
+        kotlinx.coroutines.runBlocking {
+            val mainDispatcher = ManualDispatcher()
+            val ioDispatcher = ManualDispatcher()
+            val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+            val writes = Mutex()
+            val settingsEdits = SettingsEdits().apply { confirm(AppSettings(selectedProfileId = "A")) }
+            val dir = java.nio.file.Files.createTempDirectory("d11-manual-switch").toFile()
+            val messages = mutableListOf<String>()
+            val failures = mutableListOf<Throwable>()
+            try {
+                val store = com.mirage.vpn.data.LibraryFileStore()
+                store.saveSettingsUnlocked(dir, dir, AppSettings(selectedProfileId = "A"))
+                var active = true
+                val persister = ManualSelectionPersister(
+                    writes = writes,
+                    settingsEdits = settingsEdits,
+                    ioDispatcher = ioDispatcher,
+                    persistOnIo = { profileId, canCommit, onCommitted ->
+                        if (!canCommit()) return@ManualSelectionPersister ManualSelectOutcome.Cancelled
+                        val updated = AppSettings(selectedProfileId = profileId)
+                        val ok = store.saveSettingsUnlocked(dir, dir, updated, canCommitBeforeReplace = canCommit)
+                        if (!ok) ManualSelectOutcome.Cancelled else {
+                            onCommitted(updated)
+                            ManualSelectOutcome.Committed(updated)
+                        }
+                    },
+                    onMessage = { messages += it },
+                    onFailure = { failures += it },
+                )
+
+                // Hold writes with another save
+                writes.lock()
+                var outcome: ManualSelectOutcome? = null
+                val job = scope.launch {
+                    outcome = persister.commitForStart("B") { active }
+                }
+                mainDispatcher.drain()
+
+                // STOP arrives before writes is released
+                active = false
+                job.cancel()
+                writes.unlock()
+                var guard = 0
+                while (guard++ < 16) {
+                    mainDispatcher.drain()
+                    ioDispatcher.drain()
+                }
+
+                assertEquals("A", store.readSettingsUnlocked(dir, dir, strict = true).selectedProfileId)
+                assertEquals("A", settingsEdits.confirmed.selectedProfileId)
+                assertNull(outcome)
+                assertTrue(messages.isEmpty())
+                assertTrue(failures.isEmpty())
+                assertTrue(writes.tryLock())
+                writes.unlock()
+            } finally {
+                scope.cancel()
+                dir.deleteRecursively()
+            }
+        }
+    }
 }

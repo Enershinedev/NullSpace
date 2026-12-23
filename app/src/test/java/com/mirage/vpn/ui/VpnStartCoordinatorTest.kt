@@ -53,6 +53,9 @@ class VpnStartCoordinatorTest {
 
         var vpnState: VpnConnectionState = initialState
         var awaitSavedGate: CompletableDeferred<Boolean>? = null
+        var persistSelectionGate: CompletableDeferred<Boolean>? = null
+        var persistedSelectionIds = mutableListOf<String>()
+        var profileDigests = mutableMapOf<String, String>()
         var tunPolicyGate: CompletableDeferred<Result<Unit>>? = null
         var beforeDispatchHook: (() -> Unit)? = null
         var sendStartHook: ((String, Long) -> Unit)? = null
@@ -101,6 +104,16 @@ class VpnStartCoordinatorTest {
             },
             onMessage = { messages += it },
             onDispatchFailure = { id, err -> failures += id to err },
+            persistSelectionBeforeStart = { profileId, canCommit ->
+                val ok = persistSelectionGate?.await() ?: true
+                if (ok && canCommit()) {
+                    persistedSelectionIds += profileId
+                    true
+                } else {
+                    false
+                }
+            },
+            resolveProfileConfigDigest = { profileId -> profileDigests[profileId] },
         )
 
         fun externalStop(): Long = gate.recordStop(
@@ -600,6 +613,63 @@ class VpnStartCoordinatorTest {
             assertEquals(VpnStartDispatchResult.Superseded, result)
             assertEquals(emptyList<String>(), h.startedProfiles)
             assertEquals(stopId, VpnIpc.stopId(h.commandFile.readText()))
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun libraryUpdateWithUnchangedDigestPreservesPendingCButConfigOrHy2ChangeRevokesIt() {
+        val h = Harness(initialState = VpnConnectionState.STOPPED)
+        try {
+            val saveGate = CompletableDeferred<Boolean>()
+            h.awaitSavedGate = saveGate
+            h.profileDigests["C"] = "digest-v1"
+
+            h.coordinator.start("C")
+            h.drainAll()
+
+            // Favorite toggle / rename / stale ACTION_LIBRARY_UPDATED keeps the same config digest -> C stays valid
+            h.coordinator.onLibraryUpdated()
+            saveGate.complete(true)
+            h.drainAll()
+            assertEquals(listOf("C"), h.startedProfiles)
+
+            // Now real config or hy2ViaXray change changes digest -> pending B is revoked
+            val saveGate2 = CompletableDeferred<Boolean>()
+            h.awaitSavedGate = saveGate2
+            h.profileDigests["B"] = "digest-b-v1"
+            h.coordinator.start("B")
+            h.drainAll()
+
+            h.profileDigests["B"] = "digest-b-v2"
+            h.coordinator.onLibraryUpdated()
+            saveGate2.complete(true)
+            h.drainAll()
+            assertEquals(listOf("C"), h.startedProfiles)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun manualSwitchSelectBeforeStartCancelledByStopNeverPersistsOrStartsB() {
+        val h = Harness(initialState = VpnConnectionState.RUNNING)
+        try {
+            val persistGate = CompletableDeferred<Boolean>()
+            h.persistSelectionGate = persistGate
+
+            h.coordinator.start("B", selectBeforeStart = true)
+            h.drainAll()
+
+            h.externalStop()
+            h.drainAll()
+
+            persistGate.complete(true)
+            h.drainAll()
+
+            assertEquals(emptyList<String>(), h.persistedSelectionIds)
+            assertEquals(emptyList<String>(), h.startedProfiles)
         } finally {
             h.close()
         }
