@@ -11,6 +11,7 @@ internal data class PendingWinner(
     val candidate: PlannedCandidate,
     val requestId: Long,
     val finishedElapsedMs: Long,
+    val launchContext: TrialLaunchContext? = null,
 )
 
 internal data class FirstFailureRecord(
@@ -132,6 +133,7 @@ internal sealed class AdaptiveEvent {
             outcome != AdaptiveOutcome.STALE &&
             outcome != AdaptiveOutcome.CANCELLED),
         val startedElapsedMs: Long? = null,
+        val launchContext: TrialLaunchContext? = null,
     ) : AdaptiveEvent()
 
     data class AllTrialsCleaned(val waveIndex: Int? = null) : AdaptiveEvent()
@@ -165,6 +167,7 @@ internal sealed class AdaptiveEffect {
         val candidate: PlannedCandidate,
         val requestId: Long,
         val trialFinishedElapsedMs: Long = 0L,
+        val launchContext: TrialLaunchContext? = null,
     ) : AdaptiveEffect()
     data class WouldSwitch(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
     data class Hold(val reason: AdaptiveReason) : AdaptiveEffect()
@@ -811,7 +814,12 @@ internal class AdaptiveController(
             val fresh = nowElapsedMs - event.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
                 (trial.candidate.expiresElapsedMs == null || nowElapsedMs < trial.candidate.expiresElapsedMs)
             if (fresh) {
-                val candidateWinner = PendingWinner(trial.candidate, event.requestId, event.finishedElapsedMs)
+                val candidateWinner = PendingWinner(
+                    candidate = trial.candidate,
+                    requestId = event.requestId,
+                    finishedElapsedMs = event.finishedElapsedMs,
+                    launchContext = event.launchContext,
+                )
                 winner = when {
                     winner == null -> candidateWinner
                     candidateWinner.candidate.ordinal < winner.candidate.ordinal -> candidateWinner
@@ -1158,7 +1166,7 @@ internal class AdaptiveController(
         return AdaptiveTransition(
             next,
             prefixEffects + listOf(
-                AdaptiveEffect.Admit(winner.candidate, winner.requestId, winner.finishedElapsedMs),
+                AdaptiveEffect.Admit(winner.candidate, winner.requestId, winner.finishedElapsedMs, winner.launchContext),
                 publishEffect(next),
             ),
         )

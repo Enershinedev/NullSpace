@@ -3,9 +3,14 @@ package com.mirage.vpn.vpn
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.ConnectionHealth
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveSession
 import com.mirage.vpn.vpn.adaptive.CoordinatorIdentity
+import com.mirage.vpn.vpn.adaptive.RoundEvidence
+import com.mirage.vpn.vpn.adaptive.StableConfirmationTracker
+import com.mirage.vpn.vpn.adaptive.StablePathToken
 
 /**
  * Immutable context captured BEFORE a monitor HTTPS probe round starts.
@@ -284,5 +289,123 @@ internal object MonitorRoundAdmission {
             )
         }
         return appliedResult ?: MonitorRoundApplyResult.Skipped
+    }
+
+    /**
+     * Unified production adaptive follow-up after a main-monitor round has been admitted (K03).
+     *
+     * Re-checks [isRoundCurrent] (which verifies `commands.isCurrent(opId)` and [checkLocked]
+     * under `networkLock` without holding `networkLock` during disk I/O) immediately before every
+     * irreversible side effect:
+     * - before mutating [stableTracker] on success or failure,
+     * - inside `isAuthorized` passed to strategy history writer and profile promoter,
+     * - before `recordOwnPromotion`,
+     * - immediately before [adaptiveRuntime.onMainRoundCompleted] and `drainEvents`.
+     *
+     * Returns the updated wait deadline from [adaptiveRuntime.nextWaitMs], or `null` if rejected.
+     */
+    fun applyAdaptiveFollowUp(
+        context: MonitorRoundContext,
+        evidence: RoundEvidence,
+        activeKey: CandidateKey,
+        profileId: String,
+        nowRoundMs: Long,
+        fallbackWaitMs: Long,
+        adaptiveSession: AdaptiveSession,
+        adaptiveRuntime: AdaptiveRuntime,
+        stableTracker: StableConfirmationTracker,
+        isRoundCurrent: () -> Boolean,
+        readLiveSettings: () -> AppSettings?,
+        onRecordHistorySuccess: (liveSettings: AppSettings, expectedGen: Long, isAuthorized: () -> Boolean) -> Unit,
+        onPromoteProfile: (liveSettings: AppSettings, expectedGen: Long, isAuthorized: () -> Boolean) -> Boolean,
+        onPromotionRecorded: (promotedFingerprint: String) -> Unit = {},
+    ): Long? {
+        if (!context.adaptiveActive || !isRoundCurrent()) {
+            return null
+        }
+        if (evidence.verdict == ProbeVerdict.SUCCESS) {
+            val currentPolicy = adaptiveSession.policy ?: return null
+            val liveSettings = readLiveSettings()
+            // Re-verify AFTER disk read and BEFORE mutating stableTracker (K03 barrier).
+            if (!isRoundCurrent()) {
+                return null
+            }
+            val stableToken = StablePathToken(
+                sessionEpoch = context.sessionEpoch,
+                opId = context.opId,
+                linkEpoch = context.linkEpoch,
+                candidateKey = activeKey,
+                ownerEpoch = context.ownerEpoch,
+                resetGeneration = currentPolicy.resetGeneration,
+                policyDigest = currentPolicy.effectiveSettingsDigest,
+            )
+            if (stableTracker.onSuccess(stableToken, nowRoundMs)) {
+                val expectedGen = currentPolicy.resetGeneration
+                val sessionAuthorized = currentPolicy.adaptiveRecovery &&
+                    liveSettings != null &&
+                    liveSettings.adaptiveRecovery &&
+                    liveSettings.adaptiveResetGeneration == expectedGen &&
+                    adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
+                    isRoundCurrent()
+
+                if (sessionAuthorized && liveSettings != null && liveSettings.adaptiveRemember) {
+                    val historyAuth: () -> Boolean = {
+                        val p = adaptiveSession.policy
+                        p != null &&
+                            p.adaptiveRecovery &&
+                            p.resetGeneration == expectedGen &&
+                            adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
+                            isRoundCurrent()
+                    }
+                    onRecordHistorySuccess(liveSettings, expectedGen, historyAuth)
+                }
+
+                if (sessionAuthorized &&
+                    liveSettings != null &&
+                    currentPolicy.autoFailoverEnabled &&
+                    liveSettings.autoFailoverEnabled &&
+                    profileId != adaptiveSession.state.rootProfileId &&
+                    !stableTracker.isPromoted(context.opId)
+                ) {
+                    val promoteAuth: () -> Boolean = {
+                        val p = adaptiveSession.policy
+                        p != null &&
+                            p.adaptiveRecovery &&
+                            p.autoFailoverEnabled &&
+                            p.resetGeneration == expectedGen &&
+                            adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
+                            isRoundCurrent()
+                    }
+                    if (promoteAuth()) {
+                        val promoted = onPromoteProfile(liveSettings, expectedGen, promoteAuth)
+                        if (promoted && promoteAuth()) {
+                            stableTracker.markPromoted(context.opId)
+                            if (adaptiveSession.recordOwnPromotion(
+                                    expectedSessionEpoch = context.sessionEpoch,
+                                    expectedOwnerEpoch = context.ownerEpoch,
+                                    promotedProfileId = profileId,
+                                    promotedFingerprint = activeKey.fingerprint,
+                                )
+                            ) {
+                                onPromotionRecorded(activeKey.fingerprint)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (!isRoundCurrent()) {
+                return null
+            }
+            stableTracker.onFailure()
+        }
+
+        // Final re-check immediately before feeding AdaptiveRuntime (K03 barrier).
+        if (!isRoundCurrent()) {
+            return null
+        }
+        adaptiveRuntime.onMainRoundCompleted(evidence, activeKey, nowRoundMs)
+        adaptiveRuntime.drainEvents(nowRoundMs)
+        return adaptiveRuntime.nextWaitMs(nowRoundMs, fallbackWaitMs)
     }
 }

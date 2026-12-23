@@ -388,4 +388,341 @@ class MonitorRoundAdmissionTest {
             MonitorRoundAdmission.checkLocked(ctxBeforeTransfer, coordinator, 10L, 5L, session),
         )
     }
+
+    @Test
+    fun k03_barriersAfterAwaitAndAfterStillValid_allMutationsRejectWithZeroSideEffects(): Unit = runBlocking {
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val settings = AppSettings(
+            monitorEnabled = true,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveRemember = true,
+        )
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
+        val wifi = PhysicalLink("wifi1", "WIFI", validated = true, signature = "s1")
+        val cell = PhysicalLink("cell2", "CELLULAR", validated = true, signature = "s2")
+
+        suspend fun runMutationCase(
+            verdict: ProbeVerdict,
+            barrierInsideFollowUpRead: Boolean,
+            mutate: (
+                commands: TunnelCommands,
+                session: AdaptiveSession,
+                getCoord: () -> RecoveryCoordinator,
+                setCoord: (RecoveryCoordinator) -> Unit,
+                incLinkEpoch: () -> Unit,
+                incBridge: () -> Unit,
+            ) -> Unit,
+        ) {
+            var now = 40_000L
+            val networkLock = Any()
+            var coordinator = RecoveryCoordinator { now }
+            coordinator.update(wifi)
+            now += coordinator.delayMs()
+
+            val monitor = ConnectionMonitor()
+            val outage = Outage()
+            val budget = RecoveryBudget({ now }, { 0L })
+            val commands = TunnelCommands(this)
+            val opReady = CompletableDeferred<Long>()
+            val opHold = CompletableDeferred<Unit>()
+            assertTrue(commands.submit { id ->
+                opReady.complete(id)
+                opHold.await()
+            })
+            val opId = opReady.await()
+
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profileA.id,
+                rootGroupId = group.id,
+                activeProfileId = profileB.id,
+                activeKey = activeKey,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 1_000L,
+                nowElapsedMs = now,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                scope = this,
+                onWake = {},
+                readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+                runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+                runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+                onPublish = {},
+                nowElapsedMs = { now },
+            )
+            var linkEpoch = 1L
+            var bridgeGen = 10L
+            val stableTracker = StableConfirmationTracker()
+            val ticket = coordinator.take()
+            val context = MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = bridgeGen,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = linkEpoch,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = session.isSearchAuthorized,
+            )
+
+            // Pre-seed stableTracker with 1st success at t=now-11s so a 2nd admitted success would trigger history & promotion!
+            val seedToken = StablePathToken(
+                sessionEpoch = session.sessionEpoch,
+                opId = opId,
+                linkEpoch = linkEpoch,
+                candidateKey = activeKey,
+                ownerEpoch = session.ownerEpoch,
+                resetGeneration = settings.adaptiveResetGeneration,
+                policyDigest = session.policy!!.effectiveSettingsDigest,
+            )
+            assertFalse(stableTracker.onSuccess(seedToken, now - 11_000L))
+
+            var historyWrites = 0
+            var promotions = 0
+            var alertsShown = 0
+            val evidence = if (verdict == ProbeVerdict.SUCCESS) {
+                successEvidence(1L, ticket.revision, now, now + 30L)
+            } else {
+                bothTransportEvidence(1L, ticket.revision, now, now + 30L)
+            }
+
+            if (!barrierInsideFollowUpRead) {
+                // Barrier 1: after task.await, before applyLocked
+                mutate(commands, session, { coordinator }, { coordinator = it }, { linkEpoch++ }, { bridgeGen++ })
+            }
+
+            val applyResult = synchronized(networkLock) {
+                MonitorRoundAdmission.applyLocked(
+                    context = context,
+                    recovery = coordinator,
+                    currentBridgeGeneration = bridgeGen,
+                    currentLinkEpoch = linkEpoch,
+                    adaptiveSession = session,
+                    monitor = monitor,
+                    outage = outage,
+                    budget = budget,
+                    commands = commands,
+                    verdict = verdict,
+                    revision = ticket.revision,
+                    regular = true,
+                    initialAutoFailoverEnabled = true,
+                    initialSelectedProfileId = profileA.id,
+                    profileId = profileB.id,
+                    startedAsAdaptive = true,
+                    stall = false,
+                    attempted = false,
+                    isRunning = { true },
+                    currentHealth = { ConnectionHealth.UNVERIFIED },
+                    onConfirmLoss = { alertsShown++ },
+                    onRestored = { alertsShown++ },
+                )
+            }
+
+            if (!barrierInsideFollowUpRead) {
+                assertTrue(
+                    "Expected Rejected or Skipped at barrier 1, got $applyResult",
+                    applyResult is MonitorRoundApplyResult.Rejected || applyResult is MonitorRoundApplyResult.Skipped,
+                )
+                assertEquals(0, alertsShown)
+                assertEquals(0, historyWrites)
+                assertEquals(0, promotions)
+                assertEquals(AdaptivePhase.WATCH, runtime.currentState.phase)
+                assertNull(runtime.currentState.firstFailure)
+            } else {
+                val applied = applyResult as MonitorRoundApplyResult.Applied
+                assertTrue(applied.adaptiveFollowUpAllowed)
+                val isRoundCurrent: () -> Boolean = {
+                    commands.isCurrent(opId) && synchronized(networkLock) {
+                        MonitorRoundAdmission.checkLocked(
+                            context = context,
+                            recovery = coordinator,
+                            currentBridgeGeneration = bridgeGen,
+                            currentLinkEpoch = linkEpoch,
+                            adaptiveSession = session,
+                        ) is MonitorRoundCheck.Admitted
+                    }
+                }
+                // Barrier 2: after first stillValid check, during readLiveSettings (for SUCCESS) or before onMainRoundCompleted
+                val nextWait = MonitorRoundAdmission.applyAdaptiveFollowUp(
+                    context = context,
+                    evidence = evidence,
+                    activeKey = activeKey,
+                    profileId = profileB.id,
+                    nowRoundMs = now + 30L,
+                    fallbackWaitMs = 15_000L,
+                    adaptiveSession = session,
+                    adaptiveRuntime = runtime,
+                    stableTracker = stableTracker,
+                    isRoundCurrent = isRoundCurrent,
+                    readLiveSettings = {
+                        mutate(commands, session, { coordinator }, { coordinator = it }, { linkEpoch++ }, { bridgeGen++ })
+                        settings
+                    },
+                    onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                    onPromoteProfile = { _, _, auth ->
+                        if (auth()) {
+                            promotions++
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                if (verdict == ProbeVerdict.SUCCESS) {
+                    assertNull("Expected follow-up to be rejected after barrier 2 mutation", nextWait)
+                }
+                assertEquals(0, historyWrites)
+                assertEquals(0, promotions)
+                assertFalse(stableTracker.isPromoted(opId))
+                assertNull(runtime.currentState.firstFailure)
+            }
+
+            opHold.complete(Unit)
+            runtime.stopSession(now + 100L)
+        }
+
+        val mutations: List<(TunnelCommands, AdaptiveSession, () -> RecoveryCoordinator, (RecoveryCoordinator) -> Unit, () -> Unit, () -> Unit) -> Unit> = listOf(
+            // 1. STOP / superseding command
+            { cmds, _, _, _, _, _ -> cmds.submit(isStop = true) {} },
+            // 2. Owner transfer
+            { _, sess, _, _, _, _ -> sess.transferOwnership() },
+            // 3. Coordinator replacement
+            { _, _, _, setCoord, _, _ -> setCoord(RecoveryCoordinator { 50_000L }) },
+            // 4. Ticket revision change
+            { _, _, getCoord, _, _, _ -> getCoord().update(cell) },
+            // 5. Link epoch change
+            { _, _, _, _, incLink, _ -> incLink() },
+            // 6. Bridge generation change
+            { _, _, _, _, _, incBridge -> incBridge() },
+            // 7. Policy narrowing (adaptiveRecovery = false)
+            { _, sess, _, _, _, _ -> sess.narrowPolicy(settings.copy(adaptiveRecovery = false)) },
+            // 8. Local fault signal (pendingLocal)
+            { _, _, getCoord, _, _, _ -> getCoord().localSignal() },
+        )
+
+        for (m in mutations) {
+            runMutationCase(ProbeVerdict.SUCCESS, barrierInsideFollowUpRead = false, mutate = m)
+            runMutationCase(ProbeVerdict.TRANSPORT, barrierInsideFollowUpRead = false, mutate = m)
+            runMutationCase(ProbeVerdict.SUCCESS, barrierInsideFollowUpRead = true, mutate = m)
+        }
+
+        // Positive unchanged context: 2 successes >= 10s apart -> 1 history write, 1 promotion, runtime updated.
+        run {
+            var now = 50_000L
+            val coordinator = RecoveryCoordinator { now }
+            coordinator.update(wifi)
+            now += coordinator.delayMs()
+            val commands = TunnelCommands(this)
+            val opReady = CompletableDeferred<Long>()
+            val opHold = CompletableDeferred<Unit>()
+            assertTrue(commands.submit { id ->
+                opReady.complete(id)
+                opHold.await()
+            })
+            val opId = opReady.await()
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profileA.id,
+                rootGroupId = group.id,
+                activeProfileId = profileB.id,
+                activeKey = activeKey,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 1_000L,
+                nowElapsedMs = now,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                scope = this,
+                onWake = {},
+                readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+                runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+                runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+                onPublish = {},
+                nowElapsedMs = { now },
+            )
+            val stableTracker = StableConfirmationTracker()
+            val ticket = coordinator.take()
+            val context = MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = 10L,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = 1L,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = session.isSearchAuthorized,
+            )
+            val isRoundCurrent: () -> Boolean = {
+                commands.isCurrent(opId) && MonitorRoundAdmission.checkLocked(
+                    context = context,
+                    recovery = coordinator,
+                    currentBridgeGeneration = 10L,
+                    currentLinkEpoch = 1L,
+                    adaptiveSession = session,
+                ) is MonitorRoundCheck.Admitted
+            }
+            var historyWrites = 0
+            var promotions = 0
+            assertTrue(
+                MonitorRoundAdmission.applyAdaptiveFollowUp(
+                    context = context,
+                    evidence = successEvidence(1L, ticket.revision, now, now + 30L),
+                    activeKey = activeKey,
+                    profileId = profileB.id,
+                    nowRoundMs = now + 30L,
+                    fallbackWaitMs = 15_000L,
+                    adaptiveSession = session,
+                    adaptiveRuntime = runtime,
+                    stableTracker = stableTracker,
+                    isRoundCurrent = isRoundCurrent,
+                    readLiveSettings = { settings },
+                    onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                    onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+                ) != null,
+            )
+            assertEquals(0, historyWrites)
+            assertEquals(0, promotions)
+
+            now += 11_000L
+            assertTrue(
+                MonitorRoundAdmission.applyAdaptiveFollowUp(
+                    context = context,
+                    evidence = successEvidence(2L, ticket.revision, now, now + 30L),
+                    activeKey = activeKey,
+                    profileId = profileB.id,
+                    nowRoundMs = now + 30L,
+                    fallbackWaitMs = 15_000L,
+                    adaptiveSession = session,
+                    adaptiveRuntime = runtime,
+                    stableTracker = stableTracker,
+                    isRoundCurrent = isRoundCurrent,
+                    readLiveSettings = { settings },
+                    onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                    onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+                ) != null,
+            )
+            assertEquals(1, historyWrites)
+            assertEquals(1, promotions)
+            assertEquals(profileB.id, session.expectedSelectedProfileId)
+
+            opHold.complete(Unit)
+            runtime.stopSession(now + 100L)
+        }
+    }
 }

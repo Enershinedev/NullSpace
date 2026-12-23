@@ -35,6 +35,9 @@ internal data class StablePathToken(
     val opId: Long,
     val linkEpoch: Long,
     val candidateKey: CandidateKey,
+    val ownerEpoch: Long = 0L,
+    val resetGeneration: Long = 0L,
+    val policyDigest: String = "",
 )
 
 internal class StableConfirmationTracker {

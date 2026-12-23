@@ -45,6 +45,7 @@ internal data class TrialExecutionResult(
         outcome != AdaptiveOutcome.STALE &&
         outcome != AdaptiveOutcome.CANCELLED),
     val startedElapsedMs: Long? = null,
+    val launchContext: TrialLaunchContext? = null,
 )
 
 /**
@@ -66,6 +67,7 @@ internal class AdaptiveRuntime(
     private val onPublish: (AdaptivePublishedStatus) -> Unit,
     private val onWouldSwitch: (WouldSwitchRecord) -> Unit = {},
     private val onAdmitSwitch: (candidate: PlannedCandidate, requestId: Long, trialFinishedElapsedMs: Long) -> Unit = { _, _, _ -> },
+    private val onAdmitSwitchWithContext: ((candidate: PlannedCandidate, requestId: Long, trialFinishedElapsedMs: Long, launchContext: TrialLaunchContext?) -> Unit)? = null,
     private val onTimingEvent: (event: String, requestId: Long) -> Unit = { _, _ -> },
     private val computeHistoryRanks: (profiles: List<VpnProfile>, settings: AppSettings) -> Map<CandidateKey, Int> = { _, _ -> emptyMap() },
     private val onConfirmedDoubleFailure: () -> Unit = {},
@@ -454,7 +456,12 @@ internal class AdaptiveRuntime(
                             onWouldSwitch(record)
                         }
                     } else {
-                        onAdmitSwitch(effect.candidate, effect.requestId, effect.trialFinishedElapsedMs)
+                        val withContext = onAdmitSwitchWithContext
+                        if (withContext != null) {
+                            withContext(effect.candidate, effect.requestId, effect.trialFinishedElapsedMs, effect.launchContext)
+                        } else {
+                            onAdmitSwitch(effect.candidate, effect.requestId, effect.trialFinishedElapsedMs)
+                        }
                     }
                 }
                 is AdaptiveEffect.Hold -> Unit
@@ -590,6 +597,7 @@ internal class AdaptiveRuntime(
                     finishedElapsedMs = result.finishedElapsedMs,
                     slotAcquired = result.slotAcquired,
                     startedElapsedMs = result.startedElapsedMs,
+                    launchContext = result.launchContext,
                 ),
             )
         }

@@ -2394,108 +2394,70 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 } else if (applied.adaptiveFollowUpAllowed && adaptiveRuntime != null && admittedEvidence != null && activeKey != null) {
-                    val stillValid = commands.isCurrent(id) && synchronized(networkLock) {
-                        val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
-                        MonitorRoundAdmission.checkLocked(
-                            context = roundContext,
-                            recovery = recovery,
-                            currentBridgeGeneration = bridgeGeneration,
-                            currentLinkEpoch = liveLinkEpoch,
-                            adaptiveSession = adaptiveSession,
-                        ) is MonitorRoundCheck.Admitted
+                    val isRoundCurrent: () -> Boolean = {
+                        commands.isCurrent(id) && synchronized(networkLock) {
+                            val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
+                            MonitorRoundAdmission.checkLocked(
+                                context = roundContext,
+                                recovery = recovery,
+                                currentBridgeGeneration = bridgeGeneration,
+                                currentLinkEpoch = liveLinkEpoch,
+                                adaptiveSession = adaptiveSession,
+                            ) is MonitorRoundCheck.Admitted
+                        }
                     }
-                    if (!stillValid) {
+                    val nextWait = MonitorRoundAdmission.applyAdaptiveFollowUp(
+                        context = roundContext,
+                        evidence = admittedEvidence,
+                        activeKey = activeKey,
+                        profileId = profileId,
+                        nowRoundMs = SystemClock.elapsedRealtime(),
+                        fallbackWaitMs = wait,
+                        adaptiveSession = adaptiveSession,
+                        adaptiveRuntime = adaptiveRuntime,
+                        stableTracker = stableTracker,
+                        isRoundCurrent = isRoundCurrent,
+                        readLiveSettings = { runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull() },
+                        onRecordHistorySuccess = { liveSettings, expectedGen, isAuthorized ->
+                            val hint = NetworkHint.fromLinkSnapshot(
+                                snapshot = latestAdaptiveLinkSnapshot,
+                                allowCarrierHint = liveSettings.adaptiveCarrierHint,
+                                carrierSource = carrierHintSource,
+                            )
+                            if (hint != null) {
+                                strategyHistoryWriter.recordConfirmedSuccess(
+                                    profile = profile,
+                                    settings = liveSettings,
+                                    hint = hint,
+                                    engine = activeKey.engineKind,
+                                    strategy = activeKey.strategyId,
+                                    latencyMs = admittedEvidence.durationMs,
+                                    expectedResetGeneration = expectedGen,
+                                    isAuthorized = isAuthorized,
+                                )
+                            }
+                        },
+                        onPromoteProfile = { _, expectedGen, isAuthorized ->
+                            val expectedSelected = adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId
+                            val expectedSourceFp = adaptiveSession.expectedSourceFingerprint.ifEmpty { adaptiveSessionSourceFingerprint }
+                            AdaptiveProfilePromoter.promoteIfUnchanged(
+                                context = applicationContext,
+                                expectedSelectedProfileId = expectedSelected,
+                                expectedSourceFingerprint = expectedSourceFp,
+                                activeProfileId = profileId,
+                                expectedActiveFingerprint = activeKey.fingerprint,
+                                expectedResetGeneration = expectedGen,
+                                isAuthorized = isAuthorized,
+                            )
+                        },
+                        onPromotionRecorded = { promotedFp ->
+                            adaptiveSessionSourceFingerprint = promotedFp
+                        },
+                    )
+                    if (nextWait == null) {
                         continue
                     }
-                    val nowRound = SystemClock.elapsedRealtime()
-                    if (admittedEvidence.verdict == ProbeVerdict.SUCCESS) {
-                        val stableToken = StablePathToken(
-                            sessionEpoch = roundContext.sessionEpoch,
-                            opId = id,
-                            linkEpoch = roundContext.linkEpoch,
-                            candidateKey = activeKey,
-                        )
-                        if (stableTracker.onSuccess(stableToken, nowRound)) {
-                            val currentPolicy = adaptiveSession.policy
-                            val liveSettings = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
-                            val sessionAuthorized = currentPolicy != null &&
-                                currentPolicy.adaptiveRecovery &&
-                                liveSettings != null &&
-                                liveSettings.adaptiveRecovery &&
-                                liveSettings.adaptiveResetGeneration == currentPolicy.resetGeneration &&
-                                adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
-
-                            if (sessionAuthorized && liveSettings.adaptiveRemember) {
-                                val expectedGen = currentPolicy.resetGeneration
-                                val hint = NetworkHint.fromLinkSnapshot(
-                                    snapshot = latestAdaptiveLinkSnapshot,
-                                    allowCarrierHint = liveSettings.adaptiveCarrierHint,
-                                    carrierSource = carrierHintSource,
-                                )
-                                if (hint != null) {
-                                    strategyHistoryWriter.recordConfirmedSuccess(
-                                        profile = profile,
-                                        settings = liveSettings,
-                                        hint = hint,
-                                        engine = activeKey.engineKind,
-                                        strategy = activeKey.strategyId,
-                                        latencyMs = admittedEvidence.durationMs,
-                                        expectedResetGeneration = expectedGen,
-                                        isAuthorized = {
-                                            val p = adaptiveSession.policy
-                                            p != null &&
-                                                p.adaptiveRecovery &&
-                                                p.resetGeneration == expectedGen &&
-                                                adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
-                                        },
-                                    )
-                                }
-                            }
-                            if (sessionAuthorized &&
-                                currentPolicy.autoFailoverEnabled &&
-                                liveSettings.autoFailoverEnabled &&
-                                profileId != adaptiveSession.state.rootProfileId &&
-                                !stableTracker.isPromoted(id)
-                            ) {
-                                val expectedGen = currentPolicy.resetGeneration
-                                val expectedSelected = adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId
-                                val expectedSourceFp = adaptiveSession.expectedSourceFingerprint.ifEmpty { adaptiveSessionSourceFingerprint }
-                                val promoted = AdaptiveProfilePromoter.promoteIfUnchanged(
-                                    context = applicationContext,
-                                    expectedSelectedProfileId = expectedSelected,
-                                    expectedSourceFingerprint = expectedSourceFp,
-                                    activeProfileId = profileId,
-                                    expectedActiveFingerprint = activeKey.fingerprint,
-                                    expectedResetGeneration = expectedGen,
-                                    isAuthorized = {
-                                        val p = adaptiveSession.policy
-                                        p != null &&
-                                            p.adaptiveRecovery &&
-                                            p.autoFailoverEnabled &&
-                                            p.resetGeneration == expectedGen &&
-                                            adaptiveSession.isOwnerCurrent(roundContext.sessionEpoch, roundContext.ownerEpoch)
-                                    },
-                                )
-                                if (promoted) {
-                                    stableTracker.markPromoted(id)
-                                    if (adaptiveSession.recordOwnPromotion(
-                                            expectedSessionEpoch = roundContext.sessionEpoch,
-                                            expectedOwnerEpoch = roundContext.ownerEpoch,
-                                            promotedProfileId = profileId,
-                                            promotedFingerprint = activeKey.fingerprint,
-                                        )
-                                    ) {
-                                        adaptiveSessionSourceFingerprint = activeKey.fingerprint
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        stableTracker.onFailure()
-                    }
-                    adaptiveRuntime.onMainRoundCompleted(admittedEvidence, activeKey, nowRound)
-                    adaptiveRuntime.drainEvents(nowRound)
-                    wait = adaptiveRuntime.nextWaitMs(nowRound, wait)
+                    wait = nextWait
                 }
             }
             } finally {
@@ -2645,11 +2607,41 @@ class CoreVpnService : VpnService() {
         },
         runTrial = { candidate, trialProfile, trialSettings, requestId ->
             val tracker = adaptiveLinkTracker
-            val ticket = synchronized(networkLock) { recovery.peek() }
-            val eligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
-            if (eligibility !is AdaptiveLinkEligibility.Eligible) {
+            val (startCoord, startTicket, startBridgeGen) = synchronized(networkLock) {
+                Triple(recovery, recovery.peek(), bridgeGeneration)
+            }
+            val startLinkSnap = tracker?.snapshot()
+            val eligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, startTicket)
+            val startPolicy = adaptiveSession.policy
+            val startSelected = currentSelectedAtPlan()
+            if (eligibility !is AdaptiveLinkEligibility.Eligible ||
+                startLinkSnap == null ||
+                startPolicy == null ||
+                !startPolicy.adaptiveRecovery ||
+                !adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) ||
+                !commands.isCurrent(id)
+            ) {
                 TrialExecutionResult(AdaptiveOutcome.STALE, SystemClock.elapsedRealtime())
             } else {
+                val launchContext = com.mirage.vpn.vpn.adaptive.TrialLaunchContext(
+                    requestId = requestId,
+                    sessionEpoch = sessionEpoch,
+                    ownerEpoch = ownerEpoch,
+                    opId = id,
+                    coordinator = startCoord,
+                    coordinatorIdentity = CoordinatorIdentity(startCoord),
+                    ticket = startTicket,
+                    registrationEpoch = startLinkSnap.registrationEpoch,
+                    linkEpoch = startLinkSnap.linkEpoch,
+                    networkHandle = eligibility.networkHandle,
+                    wasValidated = eligibility.validated,
+                    bridgeGeneration = startBridgeGen,
+                    policySnapshot = startPolicy,
+                    sourceFingerprint = sourceFingerprint,
+                    selectedAtPlan = startSelected,
+                    candidateKey = candidate.key,
+                    profileId = trialProfile.id,
+                )
                 val nonce = ProbeDigest.generateNonce()
                 val nowMs = SystemClock.elapsedRealtime()
                 val request = ProbeRunRequest(
@@ -2668,6 +2660,7 @@ class CoreVpnService : VpnService() {
                     finishedElapsedMs = done.finishedElapsedMs,
                     slotAcquired = done.slotAcquired,
                     startedElapsedMs = done.startedElapsedMs,
+                    launchContext = launchContext,
                 )
             }
         },
@@ -2694,46 +2687,39 @@ class CoreVpnService : VpnService() {
                 mapOf("op" to id, "req" to record.requestId, "strategy" to record.candidate.key.strategyId.name),
             )
         },
-        onAdmitSwitch = { candidate, requestId, trialFinishedElapsedMs ->
+        onAdmitSwitchWithContext = { candidate, requestId, trialFinishedElapsedMs, launchContext ->
             val policySnapshot = adaptiveSession.policy
             val state = adaptiveSession.state
-            val ticket = currentTicket()
+            val (currentCoord, liveTicket, liveBridgeGen) = synchronized(networkLock) {
+                Triple(recovery, recovery.peek(), bridgeGeneration)
+            }
             val linkSnap = currentLinkSnapshot()
             val linkElig = currentLinkEligibility()
-            val currentCoord = recovery
-            if (policySnapshot == null || ticket == null || linkElig !is AdaptiveLinkEligibility.Eligible) {
+            val decision = AdaptiveDecision.fromVerifiedTrial(
+                launchContext = launchContext,
+                candidate = candidate,
+                requestId = requestId,
+                trialFinishedElapsedMs = trialFinishedElapsedMs,
+                rootProfileId = state.rootProfileId,
+                rootGroupId = state.rootGroupId,
+                activeProfileId = activeProfileId,
+                acceptedCommandId = acceptedCommandId,
+                fromHeld = fromHeld,
+                currentSessionEpoch = adaptiveSession.sessionEpoch,
+                currentOwnerEpoch = adaptiveSession.ownerEpoch,
+                currentOpId = id,
+                currentCoordinator = currentCoord,
+                currentTicket = liveTicket,
+                currentLinkSnapshot = linkSnap,
+                currentLinkEligibility = linkElig,
+                currentBridgeGeneration = liveBridgeGen,
+                currentPolicy = policySnapshot,
+                currentSelectedAtPlan = currentSelectedAtPlan(),
+                currentSourceFingerprint = sourceFingerprint,
+            )
+            if (decision == null) {
                 activeAdaptiveRuntime?.notifyAdmitRejected(AdaptiveReason.ROUTE_UNKNOWN)
             } else {
-                val token = AttemptToken(
-                    sessionEpoch = sessionEpoch,
-                    ownerEpoch = ownerEpoch,
-                    opId = id,
-                    registrationEpoch = linkSnap.registrationEpoch,
-                    linkEpoch = linkSnap.linkEpoch,
-                    coordinatorIdentity = CoordinatorIdentity(currentCoord),
-                    ticketRevision = ticket.revision,
-                    bridgeGeneration = bridgeGeneration,
-                    settingsDigest = policySnapshot.effectiveSettingsDigest,
-                    sourceFingerprint = sourceFingerprint,
-                    selectedAtPlan = currentSelectedAtPlan(),
-                    candidateKey = candidate.key,
-                    requestId = requestId,
-                )
-                val decision = AdaptiveDecision(
-                    token = token,
-                    candidate = candidate,
-                    trialFinishedElapsedMs = trialFinishedElapsedMs,
-                    rootProfileId = state.rootProfileId,
-                    rootGroupId = state.rootGroupId,
-                    activeProfileId = activeProfileId,
-                    expectedPolicy = policySnapshot,
-                    expectedNetworkHandle = linkElig.networkHandle,
-                    coordinator = currentCoord,
-                    ticket = ticket,
-                    acceptedCommandId = acceptedCommandId,
-                    wasValidated = linkElig.validated,
-                    fromHeld = fromHeld,
-                )
                 // Launch in serviceScope so the switching job survives monitorJob cancellation upon adopt (spec 8.2).
                 val queuedNs = VpnTiming.now()
                 serviceScope.launch {

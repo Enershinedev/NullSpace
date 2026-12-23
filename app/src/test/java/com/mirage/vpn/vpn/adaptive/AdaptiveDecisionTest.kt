@@ -698,4 +698,136 @@ class AdaptiveDecisionTest {
         assertFalse(session.recordOwnPromotion(session.sessionEpoch, session.ownerEpoch, "C", candC.key.fingerprint))
         assertEquals("B", session.expectedSelectedProfileId)
     }
+
+    @Test
+    fun k04_fromVerifiedTrial_rejectsStaleRevisionCoordinatorBridgeOwnerPolicyAndHeld_acceptsUnchanged(): Unit = runBlocking {
+        fun verifyMode(fromHeld: Boolean) {
+            val f = createFixture(validated = false)
+            val startTicket = f.recovery.peek()
+            val launchContext = TrialLaunchContext(
+                requestId = 42L,
+                sessionEpoch = f.session.sessionEpoch,
+                ownerEpoch = f.session.ownerEpoch,
+                opId = 1L,
+                coordinator = f.recovery,
+                coordinatorIdentity = CoordinatorIdentity(f.recovery),
+                ticket = startTicket,
+                registrationEpoch = f.linkSnapshot.registrationEpoch,
+                linkEpoch = f.linkSnapshot.linkEpoch,
+                networkHandle = f.linkEligibility.networkHandle,
+                wasValidated = f.linkEligibility.validated,
+                bridgeGeneration = 10L,
+                policySnapshot = f.policySnapshot,
+                sourceFingerprint = AdaptiveHmac.profileFingerprint(f.profileA),
+                selectedAtPlan = "A",
+                candidateKey = f.candidateB.key,
+                profileId = f.profileB.id,
+            )
+
+            fun buildDecision(
+                coord: RecoveryCoordinator = f.recovery,
+                ticket: RecoveryCoordinator.Ticket? = coord.peek(),
+                linkSnap: AdaptiveLinkSnapshot = f.linkSnapshot,
+                linkElig: AdaptiveLinkEligibility = f.linkEligibility,
+                bridgeGen: Long = 10L,
+                policy: AdaptivePolicySnapshot? = f.policySnapshot,
+                ownerEpoch: Long = f.session.ownerEpoch,
+                selectedAtPlan: String? = "A",
+                requestId: Long = 42L,
+            ): AdaptiveDecision? = AdaptiveDecision.fromVerifiedTrial(
+                launchContext = launchContext,
+                candidate = f.candidateB,
+                requestId = requestId,
+                trialFinishedElapsedMs = 20_500L,
+                rootProfileId = f.profileA.id,
+                rootGroupId = f.group.id,
+                activeProfileId = f.profileA.id,
+                acceptedCommandId = 1L,
+                fromHeld = fromHeld,
+                currentSessionEpoch = f.session.sessionEpoch,
+                currentOwnerEpoch = ownerEpoch,
+                currentOpId = 1L,
+                currentCoordinator = coord,
+                currentTicket = ticket,
+                currentLinkSnapshot = linkSnap,
+                currentLinkEligibility = linkElig,
+                currentBridgeGeneration = bridgeGen,
+                currentPolicy = policy,
+                currentSelectedAtPlan = selectedAtPlan,
+                currentSourceFingerprint = AdaptiveHmac.profileFingerprint(f.profileA),
+            )
+
+            // 1. Positive unchanged context -> valid decision bound to original launchContext
+            val ok = buildDecision()
+            assertNotNull("Expected valid decision for unchanged context (fromHeld=$fromHeld)", ok)
+            assertEquals(startTicket.revision, ok!!.token.ticketRevision)
+            assertEquals(10L, ok.token.bridgeGeneration)
+            assertEquals(fromHeld, ok.fromHeld)
+
+            // 2. Same networkHandle and linkEpoch, but different physical ticket.revision -> MUST REJECT (no re-signing!)
+            val updatedCoord = RecoveryCoordinator { 20_100L }
+            updatedCoord.update(PhysicalLink("cell-1", "CELLULAR", validated = false, signature = "sig-1"))
+            updatedCoord.take()
+            // Force a matching launchContext on updatedCoord, then bump revision while keeping networkHandle & linkEpoch identical
+            val launchOnUpdated = launchContext.copy(
+                coordinator = updatedCoord,
+                coordinatorIdentity = CoordinatorIdentity(updatedCoord),
+                ticket = updatedCoord.peek(),
+            )
+            updatedCoord.update(PhysicalLink("cell-1", "CELLULAR", validated = false, signature = "sig-2"))
+            val rejectedByRev = AdaptiveDecision.fromVerifiedTrial(
+                launchContext = launchOnUpdated,
+                candidate = f.candidateB,
+                requestId = 42L,
+                trialFinishedElapsedMs = 20_500L,
+                rootProfileId = f.profileA.id,
+                rootGroupId = f.group.id,
+                activeProfileId = f.profileA.id,
+                acceptedCommandId = 1L,
+                fromHeld = fromHeld,
+                currentSessionEpoch = f.session.sessionEpoch,
+                currentOwnerEpoch = f.session.ownerEpoch,
+                currentOpId = 1L,
+                currentCoordinator = updatedCoord,
+                currentTicket = updatedCoord.peek(),
+                currentLinkSnapshot = f.linkSnapshot, // same linkEpoch!
+                currentLinkEligibility = f.linkEligibility, // same networkHandle!
+                currentBridgeGeneration = 10L,
+                currentPolicy = f.policySnapshot,
+                currentSelectedAtPlan = "A",
+                currentSourceFingerprint = AdaptiveHmac.profileFingerprint(f.profileA),
+            )
+            assertEquals(null, rejectedByRev)
+
+            // 3. Coordinator replaced (even with same revision number) -> MUST REJECT
+            val otherCoord = RecoveryCoordinator { 20_000L }
+            otherCoord.update(PhysicalLink("cell-1", "CELLULAR", validated = false))
+            assertEquals(startTicket.revision, otherCoord.peek().revision)
+            assertEquals(null, buildDecision(coord = otherCoord, ticket = otherCoord.peek()))
+
+            // 4. Bridge generation changed -> MUST REJECT
+            assertEquals(null, buildDecision(bridgeGen = 11L))
+
+            // 5. Owner changed -> MUST REJECT
+            assertEquals(null, buildDecision(ownerEpoch = f.session.ownerEpoch + 1L))
+
+            // 6. Policy narrowed -> MUST REJECT
+            val narrowedPolicy = f.policySnapshot.narrowWith(f.settings.copy(autoFailoverEnabled = false))
+            assertEquals(null, buildDecision(policy = narrowedPolicy))
+
+            // 7. Selected profile changed -> MUST REJECT
+            assertEquals(null, buildDecision(selectedAtPlan = "D"))
+
+            // 8. RequestId mismatch -> MUST REJECT
+            assertEquals(null, buildDecision(requestId = 99L))
+
+            // 9. Local fault signaled (pendingLocal) -> MUST REJECT without consuming pendingLocal
+            f.recovery.localSignal()
+            assertEquals(null, buildDecision())
+            assertTrue("peek() must preserve pendingLocal for main monitor", f.recovery.peek().local)
+        }
+
+        verifyMode(fromHeld = false)
+        verifyMode(fromHeld = true)
+    }
 }

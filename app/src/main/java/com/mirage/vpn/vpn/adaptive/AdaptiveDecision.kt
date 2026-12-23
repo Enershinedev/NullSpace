@@ -313,7 +313,143 @@ internal data class AdaptiveDecision(
 
     override fun toString(): String =
         "AdaptiveDecision(token=$token, candidate=$candidate, validated=$wasValidated)"
+
+    companion object {
+        /**
+         * Builds an [AdaptiveDecision] from a verified trial ONLY when the original launch context
+         * captured before running the trial still matches the live coordinator, ticket, link, bridge,
+         * policy, selection, and owner (K04). Never re-issues a fresh token for a stale trial.
+         */
+        fun fromVerifiedTrial(
+            launchContext: TrialLaunchContext?,
+            candidate: PlannedCandidate,
+            requestId: Long,
+            trialFinishedElapsedMs: Long,
+            rootProfileId: String,
+            rootGroupId: String,
+            activeProfileId: String,
+            acceptedCommandId: Long,
+            fromHeld: Boolean,
+            currentSessionEpoch: Long,
+            currentOwnerEpoch: Long,
+            currentOpId: Long,
+            currentCoordinator: RecoveryCoordinator,
+            currentTicket: RecoveryCoordinator.Ticket?,
+            currentLinkSnapshot: AdaptiveLinkSnapshot,
+            currentLinkEligibility: AdaptiveLinkEligibility,
+            currentBridgeGeneration: Long,
+            currentPolicy: AdaptivePolicySnapshot?,
+            currentSelectedAtPlan: String?,
+            currentSourceFingerprint: String,
+        ): AdaptiveDecision? {
+            if (launchContext == null) return null
+            if (launchContext.requestId != requestId ||
+                launchContext.profileId != candidate.profileId ||
+                launchContext.candidateKey != candidate.key
+            ) {
+                return null
+            }
+            if (launchContext.sessionEpoch != currentSessionEpoch ||
+                launchContext.ownerEpoch != currentOwnerEpoch ||
+                launchContext.opId != currentOpId
+            ) {
+                return null
+            }
+            if (!launchContext.coordinatorIdentity.matches(currentCoordinator) ||
+                launchContext.coordinator !== currentCoordinator
+            ) {
+                return null
+            }
+            if (currentTicket == null ||
+                currentTicket.revision != launchContext.ticket.revision ||
+                !currentCoordinator.valid(launchContext.ticket)
+            ) {
+                return null
+            }
+            if (currentBridgeGeneration != launchContext.bridgeGeneration) {
+                return null
+            }
+            if (currentLinkSnapshot.registrationEpoch != launchContext.registrationEpoch ||
+                currentLinkSnapshot.linkEpoch != launchContext.linkEpoch
+            ) {
+                return null
+            }
+            if (currentLinkEligibility !is AdaptiveLinkEligibility.Eligible ||
+                currentLinkEligibility.networkHandle != launchContext.networkHandle
+            ) {
+                return null
+            }
+            if (currentPolicy == null ||
+                !currentPolicy.adaptiveRecovery ||
+                currentPolicy.resetGeneration != launchContext.policySnapshot.resetGeneration ||
+                currentPolicy.effectiveSettingsDigest != launchContext.policySnapshot.effectiveSettingsDigest
+            ) {
+                return null
+            }
+            if (currentSelectedAtPlan != launchContext.selectedAtPlan ||
+                currentSourceFingerprint != launchContext.sourceFingerprint
+            ) {
+                return null
+            }
+
+            val token = AttemptToken(
+                sessionEpoch = launchContext.sessionEpoch,
+                ownerEpoch = launchContext.ownerEpoch,
+                opId = launchContext.opId,
+                registrationEpoch = launchContext.registrationEpoch,
+                linkEpoch = launchContext.linkEpoch,
+                coordinatorIdentity = launchContext.coordinatorIdentity,
+                ticketRevision = launchContext.ticket.revision,
+                bridgeGeneration = launchContext.bridgeGeneration,
+                settingsDigest = launchContext.policySnapshot.effectiveSettingsDigest,
+                sourceFingerprint = launchContext.sourceFingerprint,
+                selectedAtPlan = launchContext.selectedAtPlan,
+                candidateKey = launchContext.candidateKey,
+                requestId = launchContext.requestId,
+            )
+            return AdaptiveDecision(
+                token = token,
+                candidate = candidate,
+                trialFinishedElapsedMs = trialFinishedElapsedMs,
+                rootProfileId = rootProfileId,
+                rootGroupId = rootGroupId,
+                activeProfileId = activeProfileId,
+                expectedPolicy = launchContext.policySnapshot,
+                expectedNetworkHandle = launchContext.networkHandle,
+                coordinator = launchContext.coordinator,
+                ticket = launchContext.ticket,
+                acceptedCommandId = acceptedCommandId,
+                wasValidated = launchContext.wasValidated,
+                fromHeld = fromHeld,
+            )
+        }
+    }
 }
+
+/**
+ * Immutable launch context captured BEFORE a candidate trial starts executing (K04).
+ * Bound to a specific `requestId`, `profileId`, and `candidateKey`, and compared against
+ * live state at admission without ever re-signing an old result under a newer context.
+ */
+internal data class TrialLaunchContext(
+    val requestId: Long,
+    val sessionEpoch: Long,
+    val ownerEpoch: Long,
+    val opId: Long,
+    val coordinator: RecoveryCoordinator,
+    val coordinatorIdentity: CoordinatorIdentity,
+    val ticket: RecoveryCoordinator.Ticket,
+    val registrationEpoch: Long,
+    val linkEpoch: Long,
+    val networkHandle: Long,
+    val wasValidated: Boolean,
+    val bridgeGeneration: Long,
+    val policySnapshot: AdaptivePolicySnapshot,
+    val sourceFingerprint: String,
+    val selectedAtPlan: String?,
+    val candidateKey: com.mirage.vpn.data.CandidateKey,
+    val profileId: String,
+)
 
 /**
  * Context carried into `connectLocked` after [AdaptiveDecision.commitIfCurrentLocked] succeeds.
