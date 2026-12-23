@@ -351,4 +351,175 @@ class AdaptiveSwitchTest {
         }
         assertFalse(AdaptiveRuntimeFeatures.isTestSwitchEnabled)
     }
+
+    /**
+     * Independent negative VERIFY branch after an adopted model switch (separate clean fixture).
+     * Verifies that missing main probe, single/double transport failure, TARGET, LOCAL,
+     * network change (linkEpoch shift), and STOP never emit ACTIVE_VERIFIED or falsely confirm recovery.
+     * Note: model test using synthetic RoundEvidence — does not measure real TUN or user traffic.
+     */
+    @Test
+    fun modelSwitchSession_negativeVerifyOutcomesNeverClaimActiveVerified() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        IsolatedStorageFixture.requireIsolated(context)
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val settings = AppSettings(selectedProfileId = "A", adaptiveRecovery = true, autoFailoverEnabled = true)
+        val keyB = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
+
+        fun buildAdoptedVerifyFixture(): Triple<AdaptiveSession, AdaptiveRuntime, MutableList<String>> {
+            var now = 10_000L
+            val session = AdaptiveSession()
+            val activeKeyA = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
+            session.startManualSession(
+                rootProfileId = "A",
+                rootGroupId = "g1",
+                activeProfileId = "A",
+                activeKey = activeKeyA,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+                nowElapsedMs = now,
+            )
+            val verifyState = session.markSwitchSucceeded(session.sessionEpoch, "B", keyB, now + 100L)
+            assertEquals(AdaptivePhase.VERIFY, verifyState?.phase)
+            val newOwner = session.transferOwnership()
+            assertTrue("Expected adopted ownerEpoch > 0", newOwner > 0L)
+            val timingEvents = mutableListOf<String>()
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = newOwner,
+                scope = this,
+                onWake = {},
+                readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s-neg") },
+                runControlProbe = { error("Control probe not expected in negative VERIFY check") },
+                runTrial = { _, _, _, _ -> error("Trial not expected in negative VERIFY check") },
+                onPublish = {},
+                onTimingEvent = { ev, _ -> timingEvents.add(ev) },
+                onAdmitSwitch = { _, _, _ -> },
+                nowElapsedMs = { now },
+                dryRunSwitch = false,
+            )
+            return Triple(session, runtime, timingEvents)
+        }
+
+        // 1) Missing probe stays VERIFY; single transport failure -> CONFIRM; double transport failure -> SEARCH; 0 ACTIVE_VERIFIED.
+        run {
+            val (session, runtime, events) = buildAdoptedVerifyFixture()
+            try {
+                assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+
+                val firstFail = RoundEvidence(
+                    roundId = 1L,
+                    operationId = 2L,
+                    revision = 1L,
+                    primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                    secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                    startedElapsedMs = 10_500L,
+                    finishedElapsedMs = 10_520L,
+                    probe = ActiveProbe.failure(ProbeStage.CONNECT, RuntimeException("t1")),
+                    cancelled = false,
+                )
+                runtime.onMainRoundCompleted(firstFail, keyB, 10_520L)
+                assertEquals(AdaptivePhase.CONFIRM, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+
+                val secondFail = firstFail.copy(
+                    roundId = 2L,
+                    startedElapsedMs = 13_600L,
+                    finishedElapsedMs = 13_620L,
+                )
+                runtime.onMainRoundCompleted(secondFail, keyB, 13_620L)
+                assertEquals(AdaptivePhase.SEARCH, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+            } finally {
+                runtime.closeOwner()
+            }
+        }
+
+        // 2) TARGET failure in VERIFY -> BACKOFF, 0 ACTIVE_VERIFIED.
+        run {
+            val (session, runtime, events) = buildAdoptedVerifyFixture()
+            try {
+                val targetRound = RoundEvidence(
+                    roundId = 3L,
+                    operationId = 2L,
+                    revision = 1L,
+                    primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TARGET, ProbeStage.HTTP, false, false, 20L),
+                    secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TARGET, ProbeStage.HTTP, false, false, 20L),
+                    startedElapsedMs = 10_500L,
+                    finishedElapsedMs = 10_520L,
+                    probe = ActiveProbe.failure(ProbeStage.HTTP, RuntimeException("target")),
+                    cancelled = false,
+                )
+                runtime.onMainRoundCompleted(targetRound, keyB, 10_520L)
+                assertEquals(AdaptivePhase.BACKOFF, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+            } finally {
+                runtime.closeOwner()
+            }
+        }
+
+        // 3) LOCAL failure in VERIFY -> REPAIR, 0 ACTIVE_VERIFIED.
+        run {
+            val (session, runtime, events) = buildAdoptedVerifyFixture()
+            try {
+                runtime.onLocalFault(cleanupConfirmed = true, nowMs = 10_600L)
+                assertEquals(AdaptivePhase.REPAIR, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+            } finally {
+                runtime.closeOwner()
+            }
+        }
+
+        // 4) Network change (linkEpoch shift) in VERIFY preserves VERIFY (card 06a) and emits 0 ACTIVE_VERIFIED.
+        run {
+            val (session, runtime, events) = buildAdoptedVerifyFixture()
+            try {
+                runtime.syncEnvironment(
+                    AdaptiveEnvironmentSnapshot(
+                        settings = settings,
+                        linkEligibility = AdaptiveLinkEligibility.Eligible(
+                            validated = true,
+                            reason = AdaptiveReason.NONE,
+                            networkHandle = 200L,
+                            pingNetworkType = PingNetworkType.WIFI,
+                            weakNetworkHint = false,
+                        ),
+                        linkSnapshot = AdaptiveLinkSnapshot(
+                            registrationEpoch = 1L,
+                            linkEpoch = 2L,
+                            networkHandle = 200L,
+                            changedAtElapsedMs = 10_700L,
+                        ),
+                        dozing = false,
+                        screenOffOrPowerSave = false,
+                        libraryStamp = "s-neg",
+                    ),
+                    10_700L,
+                )
+                assertEquals(AdaptivePhase.VERIFY, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+            } finally {
+                runtime.closeOwner()
+            }
+        }
+
+        // 5) STOP in VERIFY -> OFF, 0 ACTIVE_VERIFIED.
+        run {
+            val (session, runtime, events) = buildAdoptedVerifyFixture()
+            try {
+                runtime.stopSession(10_800L)
+                assertEquals(AdaptivePhase.OFF, session.state.phase)
+                assertFalse(events.contains("ACTIVE_VERIFIED"))
+            } finally {
+                runtime.closeOwner()
+            }
+        }
+    }
 }

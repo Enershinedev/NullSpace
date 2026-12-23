@@ -93,6 +93,119 @@ internal object StandCheckContract {
         return StandActivation.Active(StandMode.parseRequired(modeArg))
     }
 
+    data class StandSessionSnapshot(
+        val state: VpnConnectionState,
+        val engineName: String,
+        val operationId: Long,
+        val sessionId: String,
+        val socksPort: Int,
+        val trafficHeld: Boolean,
+        val health: ConnectionHealth,
+    )
+
+    /**
+     * Independent stand observation required to prove real-TUN routing and protected-UID traffic.
+     * Raw instrumentation arguments alone (`hasIndependentSource = false`) are never sufficient proof.
+     */
+    data class StandIndependentObservation(
+        val hasIndependentSource: Boolean,
+        val session: StandSessionSnapshot,
+        val tunFdEvidence: TunFdEvidence,
+        val protectedUidEvidence: ProtectedUidRouteEvidence,
+        val protectedUidResponseConfirmed: Boolean,
+        val tunFdPreservedAfterSwitch: Boolean = false,
+    )
+
+    fun verifyModeOutcome(
+        mode: StandMode,
+        baselineOperationId: Long,
+        baselineSessionId: String,
+        observation: StandIndependentObservation,
+    ) {
+        val snap = observation.session
+        if (mode == StandMode.RESTORE) {
+            if (snap.state != VpnConnectionState.STOPPED || snap.socksPort != 0 || snap.trafficHeld) {
+                throw AssertionError(
+                    "RESTORE mode requires STOPPED with socksPort=0 and trafficHeld=false, " +
+                        "got state=${snap.state}, socksPort=${snap.socksPort}, trafficHeld=${snap.trafficHeld}.",
+                )
+            }
+            return
+        }
+
+        if (!observation.hasIndependentSource) {
+            throw AssertionError(
+                "Real-TUN stand mode '${mode.argValue}' cannot pass without an independent observation " +
+                    "source for real OS TUN fd ownership, excluded direct route, and protected-UID response " +
+                    "(raw CLI preconditions alone are not proof).",
+            )
+        }
+
+        observation.protectedUidEvidence.requireProtectedUidProof()
+        observation.tunFdEvidence.requireRealTunFd("RealTunStand[${mode.argValue}]")
+
+        val isNewSession = snap.operationId > baselineOperationId ||
+            (snap.sessionId.isNotBlank() && snap.sessionId != baselineSessionId)
+        if (!isNewSession) {
+            throw AssertionError(
+                "Mode '${mode.argValue}' observed stale session (opId=${snap.operationId} <= $baselineOperationId, " +
+                    "sessionId unchanged). Prior HEALTHY state must not be accepted as a new mode result.",
+            )
+        }
+
+        if (snap.state != VpnConnectionState.RUNNING ||
+            snap.socksPort <= 0 ||
+            snap.trafficHeld ||
+            snap.health !in setOf(ConnectionHealth.HEALTHY, ConnectionHealth.RESTORED)
+        ) {
+            throw AssertionError(
+                "Mode '${mode.argValue}' did not reach RUNNING + HEALTHY/RESTORED with active SOCKS " +
+                    "(state=${snap.state}, socksPort=${snap.socksPort}, trafficHeld=${snap.trafficHeld}, health=${snap.health}).",
+            )
+        }
+
+        when (mode) {
+            StandMode.XRAY_VLESS, StandMode.XRAY_HY2 -> {
+                if (!snap.engineName.contains("Xray", ignoreCase = true)) {
+                    throw AssertionError(
+                        "Mode '${mode.argValue}' expected Xray engine, got '${snap.engineName}'.",
+                    )
+                }
+            }
+            StandMode.NATIVE_HY2 -> {
+                if (!snap.engineName.contains("Hysteria", ignoreCase = true)) {
+                    throw AssertionError(
+                        "Mode '${mode.argValue}' expected native Hysteria 2 engine, got '${snap.engineName}'.",
+                    )
+                }
+            }
+            StandMode.REAL_TUN_SWITCH -> {
+                if (!observation.tunFdPreservedAfterSwitch) {
+                    throw AssertionError(
+                        "Mode 'real_tun_switch' requires proof that the same real OS TUN fd was preserved across switch.",
+                    )
+                }
+            }
+            StandMode.RESTORE -> Unit
+        }
+
+        if (!observation.protectedUidResponseConfirmed) {
+            throw AssertionError(
+                "Mode '${mode.argValue}' lacks confirmed response from protected non-shell UID.",
+            )
+        }
+    }
+
+    /**
+     * Polls [condition] using a monotonic clock ([clockMs]) with an inclusive deadline ([timeoutMs]).
+     *
+     * Policy:
+     * - Elapsed time is checked both BEFORE and AFTER [condition] executes.
+     * - `elapsed <= timeoutMs` is within budget (99ms and 100ms pass for limit 100ms).
+     * - `elapsed > timeoutMs` (101ms, 150ms, or a slow condition overshooting the deadline) ALWAYS fails
+     *   with [AssertionError], even if [condition] returned `true`.
+     * - Sleep intervals are clamped to the remaining time before the deadline.
+     */
     fun awaitRequired(
         stepName: String,
         timeoutMs: Long,
@@ -102,16 +215,29 @@ internal object StandCheckContract {
         condition: () -> Boolean,
     ): Long {
         require(timeoutMs > 0L) { "timeoutMs must be positive" }
+        require(pollIntervalMs > 0L) { "pollIntervalMs must be positive" }
         val start = clockMs()
         while (true) {
-            val elapsed = (clockMs() - start).coerceAtLeast(0L)
-            if (condition()) return elapsed
-            if (elapsed >= timeoutMs) {
+            val beforeElapsed = (clockMs() - start).coerceAtLeast(0L)
+            if (beforeElapsed > timeoutMs) {
                 throw AssertionError(
-                    "Required stand check '$stepName' timed out after ${elapsed}ms (limit ${timeoutMs}ms).",
+                    "Required stand check '$stepName' timed out after ${beforeElapsed}ms (limit ${timeoutMs}ms).",
                 )
             }
-            val remaining = (timeoutMs - elapsed).coerceAtMost(pollIntervalMs)
+            val ok = condition()
+            val afterElapsed = (clockMs() - start).coerceAtLeast(beforeElapsed)
+            if (afterElapsed > timeoutMs) {
+                throw AssertionError(
+                    "Required stand check '$stepName' exceeded deadline after ${afterElapsed}ms (limit ${timeoutMs}ms, condition=$ok).",
+                )
+            }
+            if (ok) return afterElapsed
+            if (afterElapsed >= timeoutMs) {
+                throw AssertionError(
+                    "Required stand check '$stepName' timed out after ${afterElapsed}ms (limit ${timeoutMs}ms).",
+                )
+            }
+            val remaining = (timeoutMs - afterElapsed).coerceAtMost(pollIntervalMs)
             sleepStep(remaining.coerceAtLeast(1L))
         }
     }

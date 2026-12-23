@@ -117,6 +117,8 @@ class AdaptiveHeldTest {
             assertTrue(subErr is IllegalStateException)
 
             val admission = ProbeAdmission.forContext(context)
+            // Model-only backend: returns synthetic VERIFIED and uses Closeable TUN stub + manual
+            // ActiveProbe.success below; does NOT measure real TUN continuity or user data transfer.
             val backend = object : ProbeSlotBackend {
                 override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = ProbeDoneResponse(
                     requestId = request.requestId,

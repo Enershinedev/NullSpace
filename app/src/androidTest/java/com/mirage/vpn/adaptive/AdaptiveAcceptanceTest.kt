@@ -59,13 +59,19 @@ class AdaptiveAcceptanceTest {
         assertFalse("android.permission.ACCESS_FINE_LOCATION" in actual)
     }
 
+    /**
+     * Checks initial OFF preconditions before any VPN session is started (default flags,
+     * no pre-spawned `:adaptive0`/`:adaptive1` processes, no pre-created history file).
+     * Does NOT prove OFF behavior after a live VPN start/stop cycle on device.
+     */
     @Test
-    fun offModeStartsNoAdaptiveProcessesAndCreatesNoHistoryFile() {
+    fun offModeInitialPreconditionsStartNoAdaptiveProcessesAndCreateNoHistoryFile() {
         IsolatedStorageFixture.requireIsolated(context)
         assertFalse(AppSettings().adaptiveRecovery)
         assertEquals(BuildConfig.DEBUG, AdaptiveFeatures.enabled)
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
+        assertFalse(AdaptiveFeatures.showExperimentsSetting)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
 
         val historyFile = File(context.noBackupFilesDir, "adaptive-history-v1.json")
@@ -79,8 +85,12 @@ class AdaptiveAcceptanceTest {
         assertFalse("OFF mode must not create adaptive history file", historyFile.exists())
     }
 
+    /**
+     * Checks pure UID comparison (`ProbeProtocol.isSendingUidAllowed`) and distinct test/target UIDs.
+     * Does NOT invoke a cross-app Binder transaction or prove isolation of two installed client apps.
+     */
     @Test
-    fun binderUidIsolationRejectsForeignUidAndConfirmsSeparateTestUid() {
+    fun pureUidCheckRejectsForeignUidAndConfirmsSeparateTestUid() {
         IsolatedStorageFixture.requireIsolated(context)
         assertEquals(TestIsolationGuard.ISOLATED_TEST_PACKAGE, context.packageName)
 

@@ -131,4 +131,266 @@ class StandCheckContractTest {
         }
         assertEquals(200L, elapsed)
     }
+
+    @Test
+    fun d20_awaitRequiredEnforcesDeadlineBeforeAndAfterCondition() {
+        // 1) First true at 150ms with 100ms limit MUST fail (late result after sleep overshoot).
+        var clock1 = 1_000L
+        var calls1 = 0
+        val lateAfterSleep = runCatching {
+            StandCheckContract.awaitRequired(
+                stepName = "late_150ms",
+                timeoutMs = 100L,
+                clockMs = { clock1 },
+                sleepStep = { clock1 += 150L },
+                pollIntervalMs = 50L,
+            ) {
+                calls1++
+                clock1 - 1_000L >= 150L
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected AssertionError for 150ms > 100ms, got: $lateAfterSleep", lateAfterSleep is AssertionError)
+        assertEquals("Condition must not be called once deadline is already exceeded", 1, calls1)
+
+        // 2) Long condition() that consumes 101ms / 150ms MUST fail even if it returns true.
+        var clock2 = 2_000L
+        val longConditionOver = runCatching {
+            StandCheckContract.awaitRequired(
+                stepName = "long_condition_150ms",
+                timeoutMs = 100L,
+                clockMs = { clock2 },
+                sleepStep = { step -> clock2 += step },
+                pollIntervalMs = 50L,
+            ) {
+                clock2 += 150L
+                true
+            }
+        }.exceptionOrNull()
+        assertTrue("Long condition returning true at 150ms must fail", longConditionOver is AssertionError)
+
+        // 3) Exact boundaries: 99ms -> pass, 100ms -> pass, 101ms -> fail.
+        var clock99 = 3_000L
+        assertEquals(
+            99L,
+            StandCheckContract.awaitRequired(
+                stepName = "boundary_99ms",
+                timeoutMs = 100L,
+                clockMs = { clock99 },
+                sleepStep = { step -> clock99 += step },
+                pollIntervalMs = 99L,
+            ) { clock99 - 3_000L >= 99L },
+        )
+
+        var clock100 = 4_000L
+        assertEquals(
+            100L,
+            StandCheckContract.awaitRequired(
+                stepName = "boundary_100ms",
+                timeoutMs = 100L,
+                clockMs = { clock100 },
+                sleepStep = { step -> clock100 += step },
+                pollIntervalMs = 100L,
+            ) { clock100 - 4_000L >= 100L },
+        )
+
+        var clock101 = 5_000L
+        val err101 = runCatching {
+            StandCheckContract.awaitRequired(
+                stepName = "boundary_101ms",
+                timeoutMs = 100L,
+                clockMs = { clock101 },
+                sleepStep = { step -> clock101 += step },
+                pollIntervalMs = 50L,
+            ) {
+                clock101 += 101L
+                true
+            }
+        }.exceptionOrNull()
+        assertTrue("101ms must fail under 100ms limit", err101 is AssertionError)
+
+        // 4) Immediate success on first check returns 0ms without sleeping.
+        var slept = 0
+        assertEquals(
+            0L,
+            StandCheckContract.awaitRequired(
+                stepName = "immediate_ok",
+                timeoutMs = 100L,
+                clockMs = { 6_000L },
+                sleepStep = { slept++ },
+            ) { true },
+        )
+        assertEquals(0, slept)
+
+        // 5) Sleep step is clamped to remaining budget (e.g., 70ms elapsed -> sleep 30ms, not 50ms).
+        var clockClamp = 7_000L
+        val recordedSleeps = mutableListOf<Long>()
+        val clampErr = runCatching {
+            StandCheckContract.awaitRequired(
+                stepName = "clamp_sleep",
+                timeoutMs = 100L,
+                clockMs = { clockClamp },
+                sleepStep = { step ->
+                    recordedSleeps.add(step)
+                    clockClamp += step
+                },
+                pollIntervalMs = 70L,
+            ) { false }
+        }.exceptionOrNull()
+        assertTrue(clampErr is AssertionError)
+        assertEquals(listOf(70L, 30L), recordedSleeps)
+    }
+
+    @Test
+    fun d20_verifyModeOutcomeDistinguishesModesStaleSessionAndIndependentSource() {
+        val validUid = StandCheckContract.ProtectedUidRouteEvidence(
+            targetAppUid = 10250,
+            observedClientUid = 10301,
+            directPathExcluded = true,
+        )
+        val validFd = StandCheckContract.TunFdEvidence(isRealOsDescriptor = true, fdNumber = 44)
+
+        fun session(
+            state: VpnConnectionState = VpnConnectionState.RUNNING,
+            engine: String = "Xray",
+            opId: Long = 2L,
+            sessionId: String = "sess-2",
+            socksPort: Int = 10808,
+            trafficHeld: Boolean = false,
+            health: ConnectionHealth = ConnectionHealth.HEALTHY,
+        ) = StandCheckContract.StandSessionSnapshot(
+            state = state,
+            engineName = engine,
+            operationId = opId,
+            sessionId = sessionId,
+            socksPort = socksPort,
+            trafficHeld = trafficHeld,
+            health = health,
+        )
+
+        // 1) RESTORE requires STOPPED + socksPort=0 + !trafficHeld.
+        StandCheckContract.verifyModeOutcome(
+            mode = StandCheckContract.StandMode.RESTORE,
+            baselineOperationId = 1L,
+            baselineSessionId = "sess-1",
+            observation = StandCheckContract.StandIndependentObservation(
+                hasIndependentSource = false,
+                session = session(state = VpnConnectionState.STOPPED, socksPort = 0),
+                tunFdEvidence = StandCheckContract.TunFdEvidence(false, -1),
+                protectedUidEvidence = validUid,
+                protectedUidResponseConfirmed = false,
+            ),
+        )
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.RESTORE,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "sess-1",
+                    observation = StandCheckContract.StandIndependentObservation(
+                        hasIndependentSource = false,
+                        session = session(state = VpnConnectionState.RUNNING, socksPort = 10808),
+                        tunFdEvidence = validFd,
+                        protectedUidEvidence = validUid,
+                        protectedUidResponseConfirmed = false,
+                    ),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+
+        // 2) Missing independent source MUST fail even if CLI preconditions and HEALTHY look valid.
+        val noSourceErr = runCatching {
+            StandCheckContract.verifyModeOutcome(
+                mode = StandCheckContract.StandMode.XRAY_VLESS,
+                baselineOperationId = 1L,
+                baselineSessionId = "sess-1",
+                observation = StandCheckContract.StandIndependentObservation(
+                    hasIndependentSource = false,
+                    session = session(engine = "Xray", opId = 2L, sessionId = "sess-2"),
+                    tunFdEvidence = validFd,
+                    protectedUidEvidence = validUid,
+                    protectedUidResponseConfirmed = true,
+                ),
+            )
+        }.exceptionOrNull()
+        assertTrue(noSourceErr is AssertionError)
+
+        // 3) Stale HEALTHY from baseline session MUST fail.
+        val staleErr = runCatching {
+            StandCheckContract.verifyModeOutcome(
+                mode = StandCheckContract.StandMode.XRAY_HY2,
+                baselineOperationId = 5L,
+                baselineSessionId = "sess-5",
+                observation = StandCheckContract.StandIndependentObservation(
+                    hasIndependentSource = true,
+                    session = session(engine = "Xray", opId = 5L, sessionId = "sess-5"),
+                    tunFdEvidence = validFd,
+                    protectedUidEvidence = validUid,
+                    protectedUidResponseConfirmed = true,
+                ),
+            )
+        }.exceptionOrNull()
+        assertTrue(staleErr is AssertionError)
+
+        // 4) Wrong engine for NATIVE_HY2 fails; Hysteria 2 engine passes.
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.NATIVE_HY2,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "sess-1",
+                    observation = StandCheckContract.StandIndependentObservation(
+                        hasIndependentSource = true,
+                        session = session(engine = "Xray", opId = 2L, sessionId = "sess-2"),
+                        tunFdEvidence = validFd,
+                        protectedUidEvidence = validUid,
+                        protectedUidResponseConfirmed = true,
+                    ),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+        StandCheckContract.verifyModeOutcome(
+            mode = StandCheckContract.StandMode.NATIVE_HY2,
+            baselineOperationId = 1L,
+            baselineSessionId = "sess-1",
+            observation = StandCheckContract.StandIndependentObservation(
+                hasIndependentSource = true,
+                session = session(engine = "Hysteria 2", opId = 2L, sessionId = "sess-2"),
+                tunFdEvidence = validFd,
+                protectedUidEvidence = validUid,
+                protectedUidResponseConfirmed = true,
+            ),
+        )
+
+        // 5) REAL_TUN_SWITCH requires tunFdPreservedAfterSwitch=true and protectedUidResponseConfirmed=true.
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.REAL_TUN_SWITCH,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "sess-1",
+                    observation = StandCheckContract.StandIndependentObservation(
+                        hasIndependentSource = true,
+                        session = session(engine = "Xray", opId = 2L, sessionId = "sess-2"),
+                        tunFdEvidence = validFd,
+                        protectedUidEvidence = validUid,
+                        protectedUidResponseConfirmed = true,
+                        tunFdPreservedAfterSwitch = false,
+                    ),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+        StandCheckContract.verifyModeOutcome(
+            mode = StandCheckContract.StandMode.REAL_TUN_SWITCH,
+            baselineOperationId = 1L,
+            baselineSessionId = "sess-1",
+            observation = StandCheckContract.StandIndependentObservation(
+                hasIndependentSource = true,
+                session = session(engine = "Xray", opId = 2L, sessionId = "sess-2"),
+                tunFdEvidence = validFd,
+                protectedUidEvidence = validUid,
+                protectedUidResponseConfirmed = true,
+                tunFdPreservedAfterSwitch = true,
+            ),
+        )
+    }
 }

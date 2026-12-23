@@ -49,7 +49,8 @@ class AdaptiveParallelTest {
     fun dualSlotPoolRoutesStaleRequestsAcrossAdaptive0AndAdaptive1AndCleansUp() = runBlocking {
         IsolatedStorageFixture.requireIsolated(context)
         // Verifies IPC routing to :adaptive0 and :adaptive1 and confirmed slot cleanup on STALE
-        // requests (missing profile IDs); does NOT prove live Xray tunnel traffic.
+        // requests (missing profile IDs); bind with STALE does NOT prove concurrent load of two
+        // live Xray engines, PSS limits, or user data transfer.
         val backend0 = MessengerProbeSlotBackend(context, AdaptiveProbeService0::class.java)
         val backend1 = MessengerProbeSlotBackend(context, AdaptiveProbeService1::class.java)
         val pool = CandidateProbePool(

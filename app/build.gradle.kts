@@ -151,6 +151,11 @@ tasks.configureEach {
     if (name == "assembleIsolatedDebugAndroidTest") {
         dependsOn(verifyIsolatedAndroidTestManifests)
     }
+    if (name == "compileIsolatedDebugAndroidTestKotlin" && this is org.gradle.api.tasks.SourceTask) {
+        // Exclude untracked local device scratch file from the official isolated androidTest APK
+        // without modifying or hiding any tracked test.
+        exclude("**/DeviceRecoveryCheck.kt")
+    }
 }
 
 kotlin {
