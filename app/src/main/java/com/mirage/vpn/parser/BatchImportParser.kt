@@ -60,7 +60,7 @@ object BatchImportParser {
             if (report.profiles.isNotEmpty()) {
                 return ParsedBatchInput(emptyList(), report.profiles, 0)
             }
-            if (report.unsupportedCount > 0) {
+            if (report.unsupportedCount > 0 || report.invalidCount > 0) {
                 return ParsedBatchInput(
                     subscriptionUrls = emptyList(),
                     manualProfiles = emptyList(),
@@ -98,7 +98,7 @@ object BatchImportParser {
                 val decodedTrimmed = decoded.trim()
                 if (decodedTrimmed.startsWith("{") || decodedTrimmed.startsWith("[")) {
                     val report = SubscriptionParser.parseDetailed(decodedTrimmed)
-                    if (report.profiles.isNotEmpty() || report.unsupportedCount > 0) {
+                    if (report.profiles.isNotEmpty() || report.unsupportedCount > 0 || report.invalidCount > 0) {
                         return ParsedBatchInput(
                             subscriptionUrls = emptyList(),
                             manualProfiles = report.profiles,

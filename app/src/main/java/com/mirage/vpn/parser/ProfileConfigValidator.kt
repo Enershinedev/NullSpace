@@ -3,13 +3,19 @@ package com.mirage.vpn.parser
 import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.data.LibraryJsonCodec
 import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.VpnProfile
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Pure structural validator for profile configurations during backup export/import.
+ * Pure structural validator for ordinary profile configurations across backup export/import,
+ * subscription parsing, manual import, and group replacement.
  * Reuses the same outbound selection rules as [XrayConfigSanitizer] and [Hy2Config.normalize]
- * without mutating the caller's strings or launching any engine/network/process.
+ * without mutating the caller's strings/objects or launching any engine/network/process.
+ *
+ * Unknown outbound protocols are rejected because Xray-core (`libXray.aar`) only supports
+ * [KNOWN_PROXY_PROTOCOLS] and [AUXILIARY_PROTOCOLS]; accepting arbitrary non-empty protocol
+ * strings would let unusable configs pass validation and break working groups.
  */
 internal object ProfileConfigValidator {
 
@@ -18,6 +24,38 @@ internal object ProfileConfigValidator {
     private const val CAT_PORT = "недопустимый порт конфигурации"
     private const val CAT_PROTOCOL = "несовместимый протокол конфигурации"
     private const val CAT_OUTBOUND_REF = "отсутствует целевое исходящее подключение"
+    private const val CAT_OUTBOUND_CYCLE = "обнаружен цикл или чрезмерная глубина ссылок исходящих подключений"
+
+    private const val MAX_DEPENDENCY_DEPTH = 16
+
+    private val KNOWN_PROXY_PROTOCOLS = setOf(
+        "vless",
+        "vmess",
+        "trojan",
+        "shadowsocks",
+        "hysteria",
+        "socks",
+        "http",
+        "wireguard",
+    )
+
+    private val AUXILIARY_PROTOCOLS = setOf(
+        "freedom",
+        "direct",
+        "blackhole",
+        "block",
+        "dns",
+        "loopback",
+    )
+
+    fun isUsable(profile: VpnProfile): Boolean = isUsable(profile.protocol, profile.configJson)
+
+    fun isUsable(protocol: ProfileProtocol, configJson: String): Boolean =
+        runCatching { validate(protocol, configJson, "Профиль") }.isSuccess
+
+    fun validateProfile(profile: VpnProfile, label: String = "Профиль") {
+        validate(profile.protocol, profile.configJson, label)
+    }
 
     fun validate(
         protocol: ProfileProtocol,
@@ -36,6 +74,12 @@ internal object ProfileConfigValidator {
             ProfileProtocol.XRAY_JSON -> validateXrayJson(root, configJson, label)
         }
     }
+
+    internal fun validateXrayJsonObject(
+        root: JSONObject,
+        rawConfigJson: String,
+        label: String,
+    ): XrayConfigSanitizer.InspectedOutbounds? = validateXrayJson(root, rawConfigJson, label)
 
     private fun validateHysteria2(root: JSONObject, label: String) {
         if (!root.has("server")) {
@@ -90,7 +134,7 @@ internal object ProfileConfigValidator {
         }
 
         try {
-            Hy2Config.normalize(root)
+            Hy2Config.normalize(JSONObject(root.toString()))
         } catch (e: Exception) {
             val msg = e.message.orEmpty().lowercase()
             if ("порт" in msg) fail(label, CAT_PORT)
@@ -106,25 +150,22 @@ internal object ProfileConfigValidator {
         val inspected = inspectXrayOutbounds(root, label)
         val primaryProtocol = inspected.primary.getString("protocol").trim().lowercase()
         if (primaryProtocol != expectedProtocol) fail(label, CAT_PROTOCOL)
-        validateKnownOutboundSettings(inspected.primary, primaryProtocol, label)
     }
 
-    private fun validateXrayJson(root: JSONObject, rawConfigJson: String, label: String) {
+    private fun validateXrayJson(
+        root: JSONObject,
+        rawConfigJson: String,
+        label: String,
+    ): XrayConfigSanitizer.InspectedOutbounds? {
         if (!root.has("outbounds") && root.has("server")) {
             validateHysteria2(root, label)
             if (Hysteria2XrayConverter.toXrayOutboundConfig(rawConfigJson).isFailure) {
                 fail(label, CAT_PROTOCOL)
             }
-            return
+            return null
         }
         if (!root.has("outbounds")) fail(label, CAT_MISSING)
-        val inspected = inspectXrayOutbounds(root, label)
-        val primaryProtocol = inspected.primary.getString("protocol").trim().lowercase()
-        when (primaryProtocol) {
-            "vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "http", "wireguard" -> {
-                validateKnownOutboundSettings(inspected.primary, primaryProtocol, label)
-            }
-        }
+        return inspectXrayOutbounds(root, label)
     }
 
     private fun inspectXrayOutbounds(root: JSONObject, label: String): XrayConfigSanitizer.InspectedOutbounds {
@@ -140,20 +181,30 @@ internal object ProfileConfigValidator {
             fail(label, CAT_CORRUPT)
         }
 
-        // Direct and block are always present after XrayConfigSanitizer.sanitize.
-        val availableTags = inspected.tags + setOf("direct", "block")
+        // Direct and block are always present after XrayConfigSanitizer.sanitize; dns-out is not a valid proxy hop.
+        val availableTags = (inspected.tags - "dns-out") + setOf("direct", "block")
+        val retained = inspected.retained
+        val indexByTag = HashMap<String, Int>(retained.size)
+        val outboundRefs = Array<List<String>>(retained.size) { emptyList() }
 
-        for (ob in inspected.retained) {
+        for ((idx, ob) in retained.withIndex()) {
+            val tag = ob.optString("tag").trim()
+            if (tag.isNotEmpty()) indexByTag[tag] = idx
+
             if (ob.has("settings") && !ob.isNull("settings") && ob.opt("settings") !is JSONObject) {
                 fail(label, CAT_CORRUPT)
             }
+            val refs = ArrayList<String>(2)
             if (ob.has("streamSettings") && !ob.isNull("streamSettings")) {
                 val stream = ob.opt("streamSettings") as? JSONObject ?: fail(label, CAT_CORRUPT)
                 if (stream.has("sockopt") && !stream.isNull("sockopt")) {
                     val sockopt = stream.opt("sockopt") as? JSONObject ?: fail(label, CAT_CORRUPT)
                     if (sockopt.has("dialerProxy") && !sockopt.isNull("dialerProxy")) {
                         val ref = sockopt.opt("dialerProxy") as? String ?: fail(label, CAT_CORRUPT)
-                        if (ref.isNotBlank() && ref !in availableTags) fail(label, CAT_OUTBOUND_REF)
+                        if (ref.isNotBlank()) {
+                            if (ref !in availableTags) fail(label, CAT_OUTBOUND_REF)
+                            refs.add(ref)
+                        }
                     }
                 }
             }
@@ -161,10 +212,47 @@ internal object ProfileConfigValidator {
                 val proxySettings = ob.opt("proxySettings") as? JSONObject ?: fail(label, CAT_CORRUPT)
                 if (proxySettings.has("tag") && !proxySettings.isNull("tag")) {
                     val ref = proxySettings.opt("tag") as? String ?: fail(label, CAT_CORRUPT)
-                    if (ref.isNotBlank() && ref !in availableTags) fail(label, CAT_OUTBOUND_REF)
+                    if (ref.isNotBlank()) {
+                        if (ref !in availableTags) fail(label, CAT_OUTBOUND_REF)
+                        refs.add(ref)
+                    }
                 }
             }
+            outboundRefs[idx] = refs
+
+            val proto = ob.getString("protocol").trim().lowercase()
+            when (proto) {
+                in KNOWN_PROXY_PROTOCOLS -> validateKnownOutboundSettings(ob, proto, label)
+                in AUXILIARY_PROTOCOLS -> Unit
+                else -> fail(label, CAT_PROTOCOL)
+            }
         }
+
+        // Cycle and excessive-depth detection over retained outbound dependency links.
+        val visiting = BooleanArray(retained.size)
+        val memoDepth = IntArray(retained.size) { -1 }
+
+        fun checkDepth(idx: Int): Int {
+            if (visiting[idx]) fail(label, CAT_OUTBOUND_CYCLE)
+            val cached = memoDepth[idx]
+            if (cached >= 0) return cached
+            visiting[idx] = true
+            var maxChildDepth = 0
+            for (ref in outboundRefs[idx]) {
+                val nextIdx = indexByTag[ref] ?: continue
+                val childDepth = 1 + checkDepth(nextIdx)
+                if (childDepth > MAX_DEPENDENCY_DEPTH) fail(label, CAT_OUTBOUND_CYCLE)
+                if (childDepth > maxChildDepth) maxChildDepth = childDepth
+            }
+            visiting[idx] = false
+            memoDepth[idx] = maxChildDepth
+            return maxChildDepth
+        }
+
+        for (idx in retained.indices) {
+            checkDepth(idx)
+        }
+
         return inspected
     }
 
@@ -235,10 +323,17 @@ internal object ProfileConfigValidator {
             }
 
             "socks", "http" -> {
-                val servers = nonEmptyObjectArray(settings, "servers", label)
-                for (entry in servers) {
-                    requireNonBlankString(entry, "address", label)
-                    requirePort(entry, "port", label)
+                if (settings.has("servers")) {
+                    val servers = nonEmptyObjectArray(settings, "servers", label)
+                    for (entry in servers) {
+                        requireNonBlankString(entry, "address", label)
+                        requirePort(entry, "port", label)
+                    }
+                } else if (settings.has("address")) {
+                    requireNonBlankString(settings, "address", label)
+                    requirePort(settings, "port", label)
+                } else {
+                    fail(label, CAT_MISSING)
                 }
             }
 

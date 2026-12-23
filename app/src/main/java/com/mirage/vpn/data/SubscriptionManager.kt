@@ -3,6 +3,7 @@ package com.mirage.vpn.data
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.core.PingFailure
 import com.mirage.vpn.parser.FetchedSubscription
+import com.mirage.vpn.parser.ProfileConfigValidator
 import com.mirage.vpn.parser.ShareLinkParsers
 
 data class LibraryState(
@@ -31,7 +32,7 @@ object SubscriptionManager {
         expectedResetGeneration: Long? = null,
         currentResetGeneration: Long? = null,
     ): LibraryState? {
-        if (profiles.isEmpty()) return null
+        if (profiles.isEmpty() || profiles.any { !ProfileConfigValidator.isUsable(it) }) return null
         if (expectedResetGeneration != null && currentResetGeneration != null &&
             expectedResetGeneration != currentResetGeneration
         ) return null
@@ -47,6 +48,9 @@ object SubscriptionManager {
         fetched: FetchedSubscription,
         parsedRawProfiles: List<VpnProfile>,
     ): Pair<LibraryState, Boolean> {
+        if (parsedRawProfiles.isEmpty() || parsedRawProfiles.any { !ProfileConfigValidator.isUsable(it) }) {
+            return state to false
+        }
         val normalizedUrl = SubscriptionGroup.normalizeUrl(fetched.info.url)
         val existing = state.subscriptions.firstOrNull {
             !it.isManual && SubscriptionGroup.normalizeUrl(it.url) == normalizedUrl
@@ -142,6 +146,7 @@ object SubscriptionManager {
         var skipped = 0
 
         for (raw in incomingProfiles) {
+            if (!ProfileConfigValidator.isUsable(raw)) continue
             val key = raw.dedupKey.ifBlank {
                 ShareLinkParsers.canonicalDedupKey(raw.rawUri, raw.configJson)
             }

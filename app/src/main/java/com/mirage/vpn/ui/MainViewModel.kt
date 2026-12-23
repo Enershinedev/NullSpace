@@ -840,20 +840,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var addedManual = 0
                 var skippedManual = 0
                 if (downloads.isNotEmpty() || parsedBatch.manualProfiles.isNotEmpty()) {
+                    var pendingAddedSubs = 0
+                    var pendingUpdatedSubs = 0
+                    var pendingAddedManual = 0
+                    var pendingSkippedManual = 0
                     editLibrary { current ->
                         var state = current
+                        var localAddedSubs = 0
+                        var localUpdatedSubs = 0
                         for (result in downloads) {
                             val (next, updated) = SubscriptionManager.upsertUrlSubscription(
                                 state, result.fetched, result.profiles,
                             )
-                            state = next
-                            if (updated) updatedSubs++ else addedSubs++
+                            if (next !== state) {
+                                state = next
+                                if (updated) localUpdatedSubs++ else localAddedSubs++
+                            }
                         }
                         val (next, added, skipped) = SubscriptionManager.addManualKeys(state, parsedBatch.manualProfiles)
-                        addedManual = added
-                        skippedManual = skipped
+                        pendingAddedSubs = localAddedSubs
+                        pendingUpdatedSubs = localUpdatedSubs
+                        pendingAddedManual = added
+                        pendingSkippedManual = skipped
                         next
                     }
+                    addedSubs = pendingAddedSubs
+                    updatedSubs = pendingUpdatedSubs
+                    addedManual = pendingAddedManual
+                    skippedManual = pendingSkippedManual
                 }
 
                 showMessage(

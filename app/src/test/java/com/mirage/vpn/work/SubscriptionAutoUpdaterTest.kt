@@ -410,4 +410,53 @@ class SubscriptionAutoUpdaterTest {
             assertEquals("CommittedNode", profiles.single().name)
         }
     }
+
+    @Test
+    fun d04_unusableXrayJsonThroughFetchAndParseLeavesTwoWorkingProfilesByteIdentical() = runBlocking {
+        withTempStore { dir, nb, store ->
+            val url = "https://sub.example.test/broken-xray"
+            val p1 = makeProfile("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Work-1", 0)
+            val p2 = makeProfile("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#Work-2", 1)
+            store.editLibrary(
+                filesDir = dir,
+                noBackupDir = nb,
+                replacementSettings = AppSettings(autoUpdateEnabled = true),
+            ) { _ ->
+                SubscriptionManager.upsertUrlSubscription(
+                    LibraryState(emptyList(), emptyList(), null),
+                    FetchedSubscription("", SubscriptionInfo(url = url, title = "Working", lastUpdatedMs = 100L)),
+                    listOf(p1, p2),
+                ).first
+            }
+            val before = store.readLibrary(dir, nb)
+            val beforeConfigs = before.second.map { it.configJson }
+
+            val brokenBody = """{"remarks":"Broken","outbounds":[{"protocol":"vless","settings":{}}]}"""
+            val res = SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                trigger = "workmanager",
+                allowRetry = false,
+                readSettings = { store.readLibrary(dir, nb).third },
+                readSubscriptions = { store.readLibrary(dir, nb).first },
+                fetchSubscription = { sub ->
+                    SubscriptionFetcher.fetchAndParse(
+                        url = sub.url,
+                        fallbackUserAgents = listOf("Fallback/1.0"),
+                        fetcher = { u, _ -> FetchedSubscription(brokenBody, SubscriptionInfo(url = u, lastUpdatedMs = 500L)) },
+                    )
+                },
+                editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
+                syncDailySchedule = { s, _ -> s },
+                notifyLibraryUpdated = {},
+                nowMs = { 5_000L },
+            )
+
+            assertEquals(0, res.updatedCount)
+            assertEquals(1, res.failedCount)
+            val after = store.readLibrary(dir, nb)
+            assertEquals(beforeConfigs, after.second.map { it.configJson })
+            assertEquals(100L, after.first.single().lastUpdatedMs)
+            assertEquals(before.third.selectedProfileId, after.third.selectedProfileId)
+        }
+    }
 }

@@ -3,6 +3,7 @@ package com.mirage.vpn.data
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.parser.FetchedSubscription
 import com.mirage.vpn.parser.ShareLinkParsers
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -230,12 +231,20 @@ class SubscriptionManagerTest {
         val state = added.copy(profiles = listOf(verified))
         val renamed = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(name = "Renamed"))).first
         assertEquals(measurement, renamed.profiles.single().pingMeasurement)
-        val changed = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(configJson = "{}"))).first
+        val changedCfg = JSONObject(raw.configJson).put("auth", "other-pass").toString()
+        val changed = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(configJson = changedCfg))).first
         assertEquals(p.id, changed.profiles.single().id)
         assertTrue(changed.profiles.single().isFavorite)
         assertNull(changed.profiles.single().pingMeasurement)
         assertNull(changed.profiles.single().latencyMs)
         assertEquals(PingStatus.UNTESTED, changed.profiles.single().pingStatus)
+
+        // Непригодный конфиг не заменяет рабочую группу и не добавляется вручную.
+        val untouched = SubscriptionManager.upsertUrlSubscription(state, fetched, listOf(raw.copy(configJson = "{}"))).first
+        assertEquals(state, untouched)
+        val (manualAfterBroken, manualAdded, _) = SubscriptionManager.addManualKeys(state, listOf(raw.copy(configJson = "{}")))
+        assertEquals(state, manualAfterBroken)
+        assertEquals(0, manualAdded)
     }
 
     @Test
@@ -360,7 +369,8 @@ class SubscriptionManagerTest {
                 else it
             },
         )
-        val changedConfig = makeProfile(uri1New, 1).copy(configJson = "{}")
+        val baseProfile = makeProfile(uri1New, 1)
+        val changedConfig = makeProfile(uri1New.replace(":443", ":8443"), 1).copy(dedupKey = baseProfile.dedupKey)
         state = SubscriptionManager.upsertUrlSubscription(
             state,
             FetchedSubscription("", SubscriptionInfo(url = urlA, title = "Group A v3", lastUpdatedMs = 30L)),

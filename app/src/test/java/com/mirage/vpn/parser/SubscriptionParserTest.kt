@@ -116,11 +116,13 @@ class SubscriptionParserTest {
         assertEquals(ProfileProtocol.TROJAN, profiles[1].protocol)
         assertEquals(ProfileProtocol.SHADOWSOCKS, profiles[2].protocol)
 
-        val jsonArr = """[{"remarks":"J1","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443}]}}]}]"""
+        val jsonArr = """[{"remarks":"J1","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}]"""
         val jsonProfiles = SubscriptionParser.parse(jsonArr)
         assertEquals(1, jsonProfiles.size)
         assertEquals(ProfileProtocol.XRAY_JSON, jsonProfiles[0].protocol)
         assertEquals("J1", jsonProfiles[0].name)
+        assertEquals("1.1.1.1", jsonProfiles[0].address)
+        assertEquals(443, jsonProfiles[0].port)
     }
 
     @Test
@@ -363,5 +365,76 @@ class SubscriptionParserTest {
             java.net.UnknownHostException("Unable to resolve host \"private-sub.internal.example\": No address"),
         )
         assertFalse(hostErrMsg.contains("private-sub.internal.example"))
+    }
+
+    @Test
+    fun d04_unusableXrayJsonResponseDoesNotReplaceWorkingSubscriptionAndAllowsValidFallback() {
+        val subUrl = "https://sub.example.test/xray"
+        val p1 = SubscriptionParser.parse("vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls#Working-1").single()
+        val p2 = SubscriptionParser.parse("vless://22222222-2222-2222-2222-222222222222@198.51.100.2:443?security=tls#Working-2").single()
+        val initial = com.mirage.vpn.data.SubscriptionManager.upsertUrlSubscription(
+            com.mirage.vpn.data.LibraryState(emptyList(), emptyList(), null),
+            FetchedSubscription("", SubscriptionInfo(url = subUrl, title = "Working", lastUpdatedMs = 100L)),
+            listOf(p1, p2),
+        ).first
+        val group = initial.subscriptions.single()
+
+        val brokenVlessJson = """{"remarks":"Broken","outbounds":[{"protocol":"vless","settings":{}}]}"""
+
+        // 1. Все ответы содержат структурно непригодный VLESS JSON -> fetchAndParse падает, группа не меняется.
+        val err = runCatching {
+            SubscriptionFetcher.fetchAndParse(
+                url = subUrl,
+                fallbackUserAgents = listOf("FallbackUA/1.0"),
+                fetcher = { url, _ -> FetchedSubscription(brokenVlessJson, SubscriptionInfo(url = url, lastUpdatedMs = 200L)) },
+            )
+        }.exceptionOrNull()
+        assertNotNull("D04: broken VLESS Xray JSON must be rejected by fetchAndParse", err)
+
+        // Даже если испорченный профиль попадёт в refreshExisting напрямую, рабочая группа остаётся нетронутой.
+        val fakeBrokenProfile = p1.copy(configJson = brokenVlessJson)
+        val refreshed = com.mirage.vpn.data.SubscriptionManager.refreshExisting(
+            state = initial,
+            original = group,
+            fetched = FetchedSubscription("", SubscriptionInfo(url = subUrl, lastUpdatedMs = 200L)),
+            profiles = listOf(fakeBrokenProfile),
+        )
+        assertEquals(null, refreshed)
+        assertEquals(listOf(p1.configJson, p2.configJson), initial.profiles.map { it.configJson })
+
+        // 2. Ложный непустой первичный ответ (сломанный VLESS JSON) -> переход на корректный fallback.
+        val validFallbackBody = "vless://33333333-3333-3333-3333-333333333333@198.51.100.3:443?security=tls#Fallback-OK"
+        val fetched = SubscriptionFetcher.fetchAndParse(
+            url = subUrl,
+            fallbackUserAgents = listOf("FallbackUA/1.0"),
+            fetcher = { url, ua ->
+                val body = if (ua == SubscriptionFetcher.DEFAULT_USER_AGENT) brokenVlessJson else validFallbackBody
+                FetchedSubscription(body, SubscriptionInfo(url = url, lastUpdatedMs = 300L))
+            },
+        )
+        assertEquals("FallbackUA/1.0", fetched.usedUserAgent)
+        assertEquals(1, fetched.profiles.size)
+        assertEquals("Fallback-OK", fetched.profiles.single().name)
+    }
+
+    @Test
+    fun d04_jsonArrayMixedAndInvalidEntriesReportAccurateCountsAndRejectSilentlyBrokenGroup() {
+        val validObj = """{"remarks":"OK","outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+        val missingUsers = """{"remarks":"NoUsers","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"198.51.100.11","port":443}]}}]}"""
+        val nativeHy2 = """{"server":"198.51.100.12:443","auth":"secret-token","tls":{"sni":"hy2.test"}}"""
+
+        // Валидный массив с auxiliary outbound в начале извлекает адрес/порт из primary outbound.
+        val okReport = SubscriptionParser.parseDetailed("[$validObj]")
+        assertEquals(1, okReport.profiles.size)
+        assertEquals("198.51.100.10", okReport.profiles.single().address)
+        assertEquals(443, okReport.profiles.single().port)
+
+        // Смешанный массив не скрывает точное число отклонённых и не отдаёт частичный список для молчаливой замены.
+        val mixedReport = SubscriptionParser.parseDetailed("[$validObj,$missingUsers,$nativeHy2]")
+        assertTrue(mixedReport.profiles.isEmpty())
+        assertEquals(1, mixedReport.invalidCount)
+        assertEquals(1, mixedReport.unsupportedCount)
+        assertNotNull(mixedReport.firstReason)
+        assertFalse(mixedReport.firstReason.orEmpty().contains("secret-token"))
     }
 }

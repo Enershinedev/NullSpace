@@ -827,4 +827,87 @@ class BackupManagerTest {
         val failure = BackupManager.parseBackupJson(damaged.toString()).exceptionOrNull()
         assertTrue(failure?.message.orEmpty().contains("Профиль №1"))
     }
+
+    @Test
+    fun d03_rejectsDamagedLinkedOutboundCycleAndUnknownXrayProtocol() {
+        val secretHost = "linked-secret.internal.test"
+        val secretUuid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+        val validPrimaryWithBrokenTrojanLink = """{
+            "outbounds": [
+                {
+                    "tag": "entry",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "$secretHost", "port": 443, "users": [{"id": "$secretUuid", "encryption": "none"}]}]},
+                    "proxySettings": {"tag": "next-hop"}
+                },
+                {
+                    "tag": "next-hop",
+                    "protocol": "trojan",
+                    "settings": {}
+                }
+            ]
+        }"""
+        val dialerCycle = """{
+            "outbounds": [
+                {
+                    "tag": "hop-a",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "$secretHost", "port": 443, "users": [{"id": "$secretUuid"}]}]},
+                    "streamSettings": {"sockopt": {"dialerProxy": "hop-b"}}
+                },
+                {
+                    "tag": "hop-b",
+                    "protocol": "socks",
+                    "settings": {"servers": [{"address": "$secretHost", "port": 1080}]},
+                    "streamSettings": {"sockopt": {"dialerProxy": "hop-a"}}
+                }
+            ]
+        }"""
+        val unknownProto = """{"outbounds":[{"protocol":"bogus_proto","settings":{"address":"$secretHost","port":443}}]}"""
+        val selfCycle = """{"outbounds":[{"tag":"self","protocol":"vless","settings":{"vnext":[{"address":"$secretHost","port":443,"users":[{"id":"$secretUuid"}]}]},"proxySettings":{"tag":"self"}}]}"""
+        val dnsOutRef = """{"outbounds":[{"tag":"dns-out","protocol":"dns"},{"tag":"entry","protocol":"vless","settings":{"vnext":[{"address":"$secretHost","port":443,"users":[{"id":"$secretUuid"}]}]},"streamSettings":{"sockopt":{"dialerProxy":"dns-out"}}}]}"""
+        val deepChainOutbounds = JSONArray().apply {
+            for (i in 0..17) {
+                val ob = JSONObject()
+                    .put("tag", "hop-$i")
+                    .put("protocol", "socks")
+                    .put("settings", JSONObject().put("servers", JSONArray().put(JSONObject().put("address", secretHost).put("port", 1080))))
+                if (i < 17) {
+                    ob.put("streamSettings", JSONObject().put("sockopt", JSONObject().put("dialerProxy", "hop-${i + 1}")))
+                }
+                put(ob)
+            }
+        }
+        val deepChain = JSONObject().put("outbounds", deepChainOutbounds).toString()
+
+        for ((label, cfg, proto) in listOf(
+            Triple("broken linked trojan", validPrimaryWithBrokenTrojanLink, ProfileProtocol.VLESS.name),
+            Triple("dialerProxy cycle", dialerCycle, ProfileProtocol.XRAY_JSON.name),
+            Triple("self cycle", selfCycle, ProfileProtocol.XRAY_JSON.name),
+            Triple("dns-out ref", dnsOutRef, ProfileProtocol.XRAY_JSON.name),
+            Triple("excessive depth", deepChain, ProfileProtocol.XRAY_JSON.name),
+            Triple("unknown protocol", unknownProto, ProfileProtocol.XRAY_JSON.name),
+        )) {
+            val root = backup(
+                profiles = JSONArray()
+                    .put(profile("ok-1"))
+                    .put(JSONObject().put("id", "bad").put("name", label).put("protocol", proto).put("configJson", cfg)),
+            )
+            var previewCreated = false
+            var writeCalls = 0
+            val failure = runCatching {
+                val payload = BackupManager.parseBackupJson(root.toString()).getOrThrow()
+                previewCreated = true
+                BackupRestorePreview(payload).finish(confirmed = true)?.let { writeCalls++ }
+            }.exceptionOrNull()
+
+            assertTrue("D03: expected rejection for $label", failure != null)
+            assertFalse("No preview for $label", previewCreated)
+            assertEquals("No writes for $label", 0, writeCalls)
+            val msg = failure?.message.orEmpty()
+            assertTrue("Must mention Профиль №2 for $label: $msg", msg.contains("Профиль №2"))
+            assertFalse("Must not leak host: $msg", msg.contains(secretHost))
+            assertFalse("Must not leak uuid: $msg", msg.contains(secretUuid))
+        }
+    }
 }

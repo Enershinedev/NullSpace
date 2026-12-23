@@ -49,21 +49,7 @@ object SubscriptionParser {
         if (trimmed.isEmpty()) return SubscriptionParseReport(emptyList())
 
         if (trimmed.startsWith("{")) {
-            val single = parseSingleXrayJson(trimmed)
-            if (single != null) return SubscriptionParseReport(listOf(single))
-            val obj = runCatching { JSONObject(trimmed) }.getOrNull()
-            if (obj != null && isNativeHysteria2Json(obj)) {
-                return SubscriptionParseReport(
-                    profiles = emptyList(),
-                    unsupportedCount = 1,
-                    firstReason = UNSUPPORTED_NATIVE_HY2_JSON_REASON,
-                )
-            }
-            return SubscriptionParseReport(
-                profiles = emptyList(),
-                invalidCount = 1,
-                firstReason = "Некорректный JSON конфигурации",
-            )
+            return parseSingleXrayJsonReport(trimmed)
         }
 
         if (trimmed.startsWith("[")) {
@@ -131,20 +117,44 @@ object SubscriptionParser {
         )
     }
 
-    private fun parseSingleXrayJson(rawJson: String, index: Int = 0): VpnProfile? {
-        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
-        val outbounds = json.optJSONArray("outbounds") ?: return null
-        if (outbounds.length() == 0) return null
-        for (i in 0 until outbounds.length()) {
-            val outbound = outbounds.optJSONObject(i) ?: return null
-            if (outbound.optString("protocol").isBlank()) return null
+    private fun parseSingleXrayJsonReport(rawJson: String, index: Int = 0): SubscriptionParseReport {
+        val json = runCatching { com.mirage.vpn.data.LibraryJsonCodec.readJsonObject(rawJson) }.getOrNull()
+            ?: return SubscriptionParseReport(
+                profiles = emptyList(),
+                invalidCount = 1,
+                firstReason = "Некорректный JSON конфигурации",
+            )
+        if (isNativeHysteria2Json(json)) {
+            return SubscriptionParseReport(
+                profiles = emptyList(),
+                unsupportedCount = 1,
+                firstReason = UNSUPPORTED_NATIVE_HY2_JSON_REASON,
+            )
         }
+        val parsed = parseValidatedXrayJsonObject(json, rawJson, index)
+        return parsed.fold(
+            onSuccess = { SubscriptionParseReport(listOf(it)) },
+            onFailure = { err ->
+                SubscriptionParseReport(
+                    profiles = emptyList(),
+                    invalidCount = 1,
+                    firstReason = safeValidatorReason(err),
+                )
+            },
+        )
+    }
 
+    private fun parseValidatedXrayJsonObject(
+        json: JSONObject,
+        rawJson: String,
+        index: Int,
+    ): Result<VpnProfile> = runCatching {
+        val inspected = ProfileConfigValidator.validateXrayJsonObject(json, rawJson, "Конфигурация")
+            ?: throw IllegalArgumentException("Конфигурация: несовместимый протокол конфигурации")
         val remarks = json.optString("remarks").ifBlank { "Xray JSON #${index + 1}" }
-        val firstOutbound = json.optJSONArray("outbounds")?.optJSONObject(0)
-        val (address, port) = extractAddressPort(firstOutbound)
+        val (address, port) = extractAddressPort(inspected.primary)
 
-        return VpnProfile(
+        VpnProfile(
             id = ShareLinkParsers.stableId(rawJson, index),
             name = remarks,
             protocol = ProfileProtocol.XRAY_JSON,
@@ -155,6 +165,12 @@ object SubscriptionParser {
         )
     }
 
+    private fun safeValidatorReason(err: Throwable): String {
+        val msg = err.message.orEmpty()
+        val stripped = msg.removePrefix("Конфигурация: ").trim()
+        return stripped.ifBlank { "Некорректный JSON конфигурации" }
+    }
+
     private fun parseXrayJsonArrayDetailed(rawJson: String): SubscriptionParseReport {
         val arr = runCatching { JSONArray(rawJson) }.getOrNull()
             ?: return SubscriptionParseReport(emptyList(), invalidCount = 1, firstReason = "Некорректный JSON конфигурации")
@@ -162,18 +178,35 @@ object SubscriptionParser {
             return SubscriptionParseReport(emptyList(), invalidCount = 1, firstReason = "Пустой список конфигураций")
         }
         val list = ArrayList<VpnProfile>(arr.length())
+        var unsupported = 0
+        var invalid = 0
+        var firstReason: String? = null
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i)
-                ?: return SubscriptionParseReport(emptyList(), invalidCount = 1, firstReason = "Некорректный JSON конфигурации")
-            val parsed = parseSingleXrayJson(obj.toString(), i)
-            if (parsed == null) {
-                return if (isNativeHysteria2Json(obj)) {
-                    SubscriptionParseReport(emptyList(), unsupportedCount = 1, firstReason = UNSUPPORTED_NATIVE_HY2_JSON_REASON)
-                } else {
-                    SubscriptionParseReport(emptyList(), invalidCount = 1, firstReason = "Некорректный JSON конфигурации")
-                }
+            if (obj == null) {
+                invalid++
+                if (firstReason == null) firstReason = "Некорректный JSON конфигурации"
+                continue
             }
-            list.add(parsed)
+            if (isNativeHysteria2Json(obj)) {
+                unsupported++
+                if (firstReason == null) firstReason = UNSUPPORTED_NATIVE_HY2_JSON_REASON
+                continue
+            }
+            val parsed = parseValidatedXrayJsonObject(obj, obj.toString(), i)
+            parsed.onSuccess { list.add(it) }
+                .onFailure { err ->
+                    invalid++
+                    if (firstReason == null) firstReason = safeValidatorReason(err)
+                }
+        }
+        if (invalid > 0 || unsupported > 0) {
+            return SubscriptionParseReport(
+                profiles = emptyList(),
+                unsupportedCount = unsupported,
+                invalidCount = invalid,
+                firstReason = firstReason ?: "Подписка содержит некорректные или неподдерживаемые записи",
+            )
         }
         return SubscriptionParseReport(list)
     }
@@ -188,6 +221,19 @@ object SubscriptionParser {
         val servers = settings.optJSONArray("servers")?.optJSONObject(0)
         if (servers != null) {
             return servers.optString("address", "") to servers.optInt("port", 0)
+        }
+        val flatAddress = settings.optString("address", "")
+        if (flatAddress.isNotBlank()) {
+            return flatAddress to settings.optInt("port", 0)
+        }
+        val peerEndpoint = settings.optJSONArray("peers")?.optJSONObject(0)?.optString("endpoint", "").orEmpty()
+        if (peerEndpoint.isNotBlank()) {
+            val idx = peerEndpoint.lastIndexOf(':')
+            if (idx > 0) {
+                val host = peerEndpoint.substring(0, idx).removePrefix("[").removeSuffix("]")
+                val port = peerEndpoint.substring(idx + 1).toIntOrNull() ?: 0
+                return host to port
+            }
         }
         return "" to 0
     }
