@@ -630,10 +630,10 @@ class AdaptiveRuntimeTest {
         controlDeferred.complete(bothTransportEvidence(99L, now, now + 10L))
         pumpCoroutines()
 
-        // Simulate 99 virtual monitor wakes — must NOT stay stuck in SEARCH
+        // Simulate 120 virtual monitor wakes of 5 virtual seconds each — must NOT stay stuck in SEARCH
         var searchInFlightCount = 0
-        repeat(99) {
-            now += 10_000L
+        repeat(120) {
+            now += 5_000L
             runtime.drainEvents(now)
             if (runtime.isSearchInFlight()) searchInFlightCount++
         }
@@ -1210,5 +1210,290 @@ class AdaptiveRuntimeTest {
             assertEquals(AdaptivePhase.WATCH, runtime.currentState.phase)
             runtime.stopSession(now + 100L)
         }
+    }
+
+    @Test
+    fun n05_disableAdaptiveRecoveryMidSession_keepsRegularMonitorAliveWithoutLegacyFailoverAndPreservesHeld(): Unit = runBlocking {
+        var now = 20_000L
+        val profileA = vlessProfile("A", "node-a.example.org", groupId = "g1")
+        val profileB = vlessProfile("B", "node-b.example.org", groupId = "g1")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val initialSettings = AppSettings(
+            monitorEnabled = true,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveRemember = true,
+        )
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, initialSettings)
+
+        val session = AdaptiveSession()
+        session.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileA.id,
+            activeKey = activeKey,
+            settings = initialSettings,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 1_000L,
+            nowElapsedMs = now,
+        )
+
+        val published = mutableListOf<AdaptivePublishedStatus>()
+        val runtime = AdaptiveRuntime(
+            session = session,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = session.ownerEpoch,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), initialSettings, "s1") },
+            runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+            runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+            onPublish = { published.add(it) },
+            nowElapsedMs = { now },
+            dryRunSwitch = false,
+        )
+
+        // Disable adaptiveRecovery mid-session without stopping the tunnel.
+        val offSettings = initialSettings.copy(adaptiveRecovery = false)
+        runtime.syncEnvironment(unvalidatedEnv(offSettings), now + 100L)
+        now += 100L
+
+        assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
+        assertTrue(session.isSessionAdaptive)
+        assertFalse(session.isSearchAuthorized)
+
+        // Regular probes respect monitorEnabled after OFF, without creating unnecessary probes when monitorEnabled=false.
+        assertTrue(
+            com.mirage.vpn.vpn.MonitorRoundAdmission.shouldRunRegularProbes(
+                settings = offSettings,
+                initialAutoFailoverEnabled = initialSettings.autoFailoverEnabled,
+                startedAsAdaptive = session.isSessionAdaptive,
+                adaptiveSearchAuthorized = session.isSearchAuthorized,
+            ),
+        )
+        assertFalse(
+            com.mirage.vpn.vpn.MonitorRoundAdmission.shouldRunRegularProbes(
+                settings = offSettings.copy(monitorEnabled = false),
+                initialAutoFailoverEnabled = initialSettings.autoFailoverEnabled,
+                startedAsAdaptive = session.isSessionAdaptive,
+                adaptiveSearchAuthorized = session.isSearchAuthorized,
+            ),
+        )
+
+        // Production round handler MUST apply fresh regular monitor rounds after OFF,
+        // update health, confirm outage, restore on 204, and keep legacy failover suppressed.
+        val coordinator = com.mirage.vpn.vpn.RecoveryCoordinator { now }
+        coordinator.update(com.mirage.vpn.vpn.PhysicalLink("wifi1", "WIFI", validated = true, signature = "s1"))
+        now += coordinator.delayMs()
+        val monitor = com.mirage.vpn.vpn.ConnectionMonitor()
+        val outage = com.mirage.vpn.vpn.Outage()
+        val budget = com.mirage.vpn.vpn.RecoveryBudget({ now }, { 0L })
+        val commands = com.mirage.vpn.vpn.TunnelCommands(this)
+        val opReady = CompletableDeferred<Long>()
+        val opHold = CompletableDeferred<Unit>()
+        assertTrue(commands.submit { id ->
+            opReady.complete(id)
+            opHold.await()
+        })
+        val opId = opReady.await()
+        var currentHealth = com.mirage.vpn.data.ConnectionHealth.UNVERIFIED
+        val confirmedLosses = mutableListOf<com.mirage.vpn.data.ConnectionHealth>()
+        val restoredAlerts = mutableListOf<com.mirage.vpn.data.ConnectionHealth>()
+
+        fun applyRegularRound(verdict: ProbeVerdict): com.mirage.vpn.vpn.MonitorRoundApplyResult {
+            val ticket = coordinator.take()
+            val ctx = com.mirage.vpn.vpn.MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = 1L,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = 1L,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = session.isSearchAuthorized,
+            )
+            return com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+                context = ctx,
+                recovery = coordinator,
+                currentBridgeGeneration = 1L,
+                currentLinkEpoch = 1L,
+                adaptiveSession = session,
+                monitor = monitor,
+                outage = outage,
+                budget = budget,
+                commands = commands,
+                verdict = verdict,
+                revision = ticket.revision,
+                regular = true,
+                initialAutoFailoverEnabled = initialSettings.autoFailoverEnabled,
+                initialSelectedProfileId = profileA.id,
+                profileId = profileA.id,
+                startedAsAdaptive = session.isSessionAdaptive,
+                stall = false,
+                attempted = false,
+                isRunning = { true },
+                currentHealth = { currentHealth },
+                onConfirmLoss = { h ->
+                    outage.confirm(h)
+                    currentHealth = h
+                    confirmedLosses.add(h)
+                },
+                onPublishHealth = { h -> currentHealth = h },
+                onRestored = { h -> restoredAlerts.add(h) },
+            )
+        }
+
+        // Two transport failures confirm PATH_UNAVAILABLE, but legacy failover MUST remain null and adaptive follow-up false.
+        val r1 = applyRegularRound(ProbeVerdict.TRANSPORT) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertEquals(com.mirage.vpn.data.ConnectionHealth.CHECKING, r1.sample)
+        assertFalse(r1.adaptiveFollowUpAllowed)
+        now += 3_000L
+        val r2 = applyRegularRound(ProbeVerdict.TRANSPORT) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertEquals(com.mirage.vpn.data.ConnectionHealth.PATH_UNAVAILABLE, r2.sample)
+        assertEquals(null, r2.failover)
+        assertFalse(r2.adaptiveFollowUpAllowed)
+        assertEquals(listOf(com.mirage.vpn.data.ConnectionHealth.PATH_UNAVAILABLE), confirmedLosses)
+
+        // Fresh 204 restores regular monitor health and emits RESTORED exactly once without legacy promotion.
+        val r3 = applyRegularRound(ProbeVerdict.SUCCESS) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertEquals(com.mirage.vpn.data.ConnectionHealth.HEALTHY, r3.sample)
+        assertEquals(com.mirage.vpn.data.ConnectionHealth.RESTORED, currentHealth)
+        assertEquals(listOf(com.mirage.vpn.data.ConnectionHealth.RESTORED), restoredAlerts)
+        assertFalse(r3.promoteSelectedProfile)
+        assertFalse(r3.adaptiveFollowUpAllowed)
+
+        // Control: initial OFF session with autoFailoverEnabled=true still allows legacy failover and regular probes.
+        assertTrue(
+            com.mirage.vpn.vpn.MonitorRoundAdmission.shouldRunRegularProbes(
+                settings = AppSettings(monitorEnabled = false, adaptiveRecovery = false, autoFailoverEnabled = true),
+                initialAutoFailoverEnabled = true,
+                startedAsAdaptive = false,
+                adaptiveSearchAuthorized = false,
+            ),
+        )
+        val controlMonitor = com.mirage.vpn.vpn.ConnectionMonitor()
+        val controlOutage = com.mirage.vpn.vpn.Outage()
+        val controlSession = AdaptiveSession()
+        val controlTicket = coordinator.take()
+        val controlCtx = com.mirage.vpn.vpn.MonitorRoundContext(
+            opId = opId,
+            ticket = controlTicket,
+            coordinatorIdentity = CoordinatorIdentity(coordinator),
+            bridgeGeneration = 1L,
+            sessionEpoch = 0L,
+            ownerEpoch = 0L,
+            linkEpoch = 0L,
+            policyDigest = null,
+            adaptiveActive = false,
+        )
+        com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+            context = controlCtx,
+            recovery = coordinator,
+            currentBridgeGeneration = 1L,
+            currentLinkEpoch = 0L,
+            adaptiveSession = controlSession,
+            monitor = controlMonitor,
+            outage = controlOutage,
+            budget = budget,
+            commands = commands,
+            verdict = ProbeVerdict.TRANSPORT,
+            revision = controlTicket.revision,
+            regular = true,
+            initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = profileA.id,
+            profileId = profileA.id,
+            startedAsAdaptive = false,
+            stall = false,
+            attempted = false,
+            isRunning = { true },
+            currentHealth = { com.mirage.vpn.data.ConnectionHealth.UNVERIFIED },
+        )
+        val controlR2 = com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+            context = controlCtx,
+            recovery = coordinator,
+            currentBridgeGeneration = 1L,
+            currentLinkEpoch = 0L,
+            adaptiveSession = controlSession,
+            monitor = controlMonitor,
+            outage = controlOutage,
+            budget = budget,
+            commands = commands,
+            verdict = ProbeVerdict.TRANSPORT,
+            revision = controlTicket.revision,
+            regular = true,
+            initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = profileA.id,
+            profileId = profileA.id,
+            startedAsAdaptive = false,
+            stall = false,
+            attempted = false,
+            isRunning = { true },
+            currentHealth = { com.mirage.vpn.data.ConnectionHealth.CHECKING },
+        ) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertTrue(controlR2.failover != null)
+
+        // HELD + mid-session disable: preserves trafficHeld=true and held=true while stopping search; STOP clears both.
+        val heldSession = AdaptiveSession()
+        heldSession.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileA.id,
+            activeKey = activeKey,
+            settings = initialSettings,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 1_000L,
+            nowElapsedMs = now,
+        )
+        heldSession.markSwitchAdopted(heldSession.sessionEpoch, heldSession.ownerEpoch, now)
+        heldSession.markSwitchFailed(
+            expectedSessionEpoch = heldSession.sessionEpoch,
+            tunAlive = true,
+            cleanupConfirmed = true,
+            failedKey = activeKey,
+            nowElapsedMs = now + 50L,
+        )
+        val heldPublished = mutableListOf<AdaptivePublishedStatus>()
+        val heldRuntime = AdaptiveRuntime(
+            session = heldSession,
+            sessionEpoch = heldSession.sessionEpoch,
+            ownerEpoch = heldSession.ownerEpoch,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), offSettings, "s1") },
+            runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+            runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+            onPublish = { heldPublished.add(it) },
+            nowElapsedMs = { now },
+            dryRunSwitch = false,
+        )
+        val heldSearch = HeldSearch(
+            operationId = opId,
+            runtime = heldRuntime,
+            wakeChannel = kotlinx.coroutines.channels.Channel(kotlinx.coroutines.channels.Channel.CONFLATED),
+            isOperationCurrent = { true },
+            isTunValid = { true },
+            readEnvironment = { unvalidatedEnv(offSettings) },
+            nowElapsedMs = { now },
+        )
+        assertEquals(null, heldSearch.stepOnce(unvalidatedEnv(offSettings), now + 100L))
+        assertEquals(AdaptivePhase.OFF, heldRuntime.currentState.phase)
+        assertTrue(heldRuntime.currentState.held)
+        assertTrue(heldRuntime.currentState.trafficHeld)
+        assertTrue(heldPublished.last().trafficHeld)
+        assertFalse(heldPublished.last().active)
+        assertFalse(heldSession.isSearchAuthorized)
+
+        // STOP remains available and clears held/trafficHeld cleanly.
+        heldRuntime.stopSession(now + 200L)
+        assertFalse(heldRuntime.currentState.held)
+        assertFalse(heldRuntime.currentState.trafficHeld)
+
+        opHold.complete(Unit)
+        runtime.stopSession(now + 300L)
     }
 }

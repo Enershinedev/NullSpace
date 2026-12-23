@@ -183,7 +183,10 @@ class AdaptiveVerifyAndColdStartTest {
         val keyA = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
         val keyB = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
 
-        fun createVerifyRuntime(nowRef: () -> Long): Pair<AdaptiveSession, AdaptiveRuntime> {
+        fun createVerifyRuntime(
+            nowRef: () -> Long,
+            timingEvents: MutableList<String> = mutableListOf(),
+        ): Pair<AdaptiveSession, AdaptiveRuntime> {
             val session = AdaptiveSession()
             session.startManualSession(
                 rootProfileId = profileA.id,
@@ -210,56 +213,99 @@ class AdaptiveVerifyAndColdStartTest {
                 runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
                 runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
                 onPublish = {},
+                onTimingEvent = { ev, _ -> timingEvents.add(ev) },
                 nowElapsedMs = nowRef,
             )
             runtime.syncEnvironment(env(settings, linkEpoch = 1L, validated = true), nowRef())
             return session to runtime
         }
 
-        // 1. Negative transport probe in VERIFY -> CONFIRM (not WATCH)
+        // 1. Negative transport probe in VERIFY -> CONFIRM (not WATCH), zero ACTIVE_VERIFIED
         run {
             val now = 20_000L
-            val (_, runtime) = createVerifyRuntime { now }
+            val timingEvents = mutableListOf<String>()
+            val (_, runtime) = createVerifyRuntime({ now }, timingEvents)
             assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
             runtime.onMainRoundCompleted(bothTransportEvidence(1L, now, now + 90L), keyB, now + 90L)
             assertEquals(AdaptivePhase.CONFIRM, runtime.currentState.phase)
+            assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
             runtime.stopSession(now + 100L)
         }
 
-        // 2. Negative TARGET probe in VERIFY -> BACKOFF (not WATCH)
+        // 2. Negative TARGET probe in VERIFY -> BACKOFF (not WATCH), zero ACTIVE_VERIFIED
         run {
             val now = 20_000L
-            val (_, runtime) = createVerifyRuntime { now }
+            val timingEvents = mutableListOf<String>()
+            val (_, runtime) = createVerifyRuntime({ now }, timingEvents)
             runtime.onMainRoundCompleted(targetEvidence(2L, now, now + 50L), keyB, now + 50L)
             assertEquals(AdaptivePhase.BACKOFF, runtime.currentState.phase)
+            assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
             runtime.stopSession(now + 100L)
         }
 
-        // 3. Local fault in VERIFY -> REPAIR (not WATCH)
+        // 3. Local fault in VERIFY -> REPAIR (not WATCH), zero ACTIVE_VERIFIED
         run {
             val now = 20_000L
-            val (_, runtime) = createVerifyRuntime { now }
+            val timingEvents = mutableListOf<String>()
+            val (_, runtime) = createVerifyRuntime({ now }, timingEvents)
             runtime.onMainRoundCompleted(localEvidence(3L, now, now + 5L), keyB, now + 5L)
             assertEquals(AdaptivePhase.REPAIR, runtime.currentState.phase)
+            assertFalse(timingEvents.contains("ACTIVE_VERIFIED"))
             runtime.stopSession(now + 100L)
         }
 
-        // 4. Real network change in VERIFY invalidates evidence
+        // 4. D17: Real network change in VERIFY invalidates evidence, stays in VERIFY (never premature WATCH / ACTIVE_VERIFIED)
         run {
-            val now = 20_000L
-            val (_, runtime) = createVerifyRuntime { now }
+            var now = 20_000L
+            val timingEvents = mutableListOf<String>()
+            val (_, runtime) = createVerifyRuntime({ now }, timingEvents)
             runtime.syncEnvironment(env(settings, linkEpoch = 2L, validated = true), now + 50L)
             assertEquals(2L, runtime.currentState.linkEpoch)
+            assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
+            assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
+
+            // Link loss -> WAIT_LINK, then usable network returns -> still VERIFY until fresh main 204
+            now += 100L
+            runtime.syncEnvironment(
+                AdaptiveEnvironmentSnapshot(
+                    settings = settings,
+                    linkEligibility = AdaptiveLinkEligibility.Ineligible(AdaptiveReason.NO_LINK),
+                    linkSnapshot = AdaptiveLinkSnapshot(
+                        registrationEpoch = 1L,
+                        linkEpoch = 3L,
+                        networkHandle = null,
+                        changedAtElapsedMs = now,
+                    ),
+                    dozing = false,
+                    screenOffOrPowerSave = false,
+                    libraryStamp = "s1",
+                ),
+                now,
+            )
+            assertEquals(AdaptivePhase.WAIT_LINK, runtime.currentState.phase)
+            assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
+
+            now += 200L
+            runtime.syncEnvironment(env(settings, linkEpoch = 4L, validated = true), now)
+            assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
+            assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
+
+            // Fresh main SOCKS 204 on the new usable network confirms recovery exactly once
+            now += 1_500L
+            runtime.onMainRoundCompleted(successEvidence(4L, now, now + 35L), keyB, now + 35L)
             assertEquals(AdaptivePhase.WATCH, runtime.currentState.phase)
+            assertEquals(1, timingEvents.count { it == "ACTIVE_VERIFIED" })
             runtime.stopSession(now + 100L)
         }
 
-        // 5. STOP in VERIFY -> OFF immediately
+        // 5. STOP in VERIFY -> OFF immediately, zero ACTIVE_VERIFIED
         run {
             val now = 20_000L
-            val (_, runtime) = createVerifyRuntime { now }
+            val timingEvents = mutableListOf<String>()
+            val (_, runtime) = createVerifyRuntime({ now }, timingEvents)
             runtime.stopSession(now + 10L)
             assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
+            assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
         }
     }
 
@@ -342,5 +388,204 @@ class AdaptiveVerifyAndColdStartTest {
                 isAdaptiveSwitchDecision = true,
             ),
         )
+    }
+
+    @Test
+    fun d17_verifyNetworkChangeAndStaleResponse_zeroActiveVerifiedAndZeroRestoredUntilFresh204(): Unit = runBlocking {
+        var now = 30_000L
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val settings = AppSettings(monitorEnabled = true, adaptiveRecovery = true, autoFailoverEnabled = true)
+        val keyA = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
+        val keyB = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
+
+        val session = AdaptiveSession()
+        session.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileA.id,
+            activeKey = keyA,
+            settings = settings,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 2_000L,
+            nowElapsedMs = now,
+        )
+
+        val outage = Outage()
+        outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
+
+        // Adopt switch to B -> VERIFY, transfer ownership
+        assertTrue(session.markSwitchAdopted(session.sessionEpoch, session.ownerEpoch, now) != null)
+        assertEquals(AdaptivePhase.VERIFY, session.markSwitchSucceeded(session.sessionEpoch, profileB.id, keyB, now + 50L)?.phase)
+        val newOwner = session.transferOwnership()
+
+        val timingEvents = mutableListOf<String>()
+        val runtime = AdaptiveRuntime(
+            session = session,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = newOwner,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+            runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+            runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+            onPublish = {},
+            onTimingEvent = { ev, _ -> timingEvents.add(ev) },
+            nowElapsedMs = { now },
+        )
+        runtime.syncEnvironment(env(settings, linkEpoch = 1L, validated = true), now + 100L)
+        assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
+
+        val coordinator = com.mirage.vpn.vpn.RecoveryCoordinator { now }
+        coordinator.update(com.mirage.vpn.vpn.PhysicalLink("wifi1", "WIFI", validated = true, signature = "s1"))
+        now += coordinator.delayMs()
+        val oldTicket = coordinator.take()
+        val monitor = com.mirage.vpn.vpn.ConnectionMonitor()
+        val budget = com.mirage.vpn.vpn.RecoveryBudget({ now }, { 0L })
+        val commands = com.mirage.vpn.vpn.TunnelCommands(this)
+        val opReady = CompletableDeferred<Long>()
+        val opHold = CompletableDeferred<Unit>()
+        assertTrue(commands.submit { id ->
+            opReady.complete(id)
+            opHold.await()
+        })
+        val opId = opReady.await()
+        var currentHealth = ConnectionHealth.PATH_UNAVAILABLE
+        var restoredNotifications = 0
+
+        // Capture old round context on linkEpoch=1 before network changes
+        val staleContext = com.mirage.vpn.vpn.MonitorRoundContext(
+            opId = opId,
+            ticket = oldTicket,
+            coordinatorIdentity = CoordinatorIdentity(coordinator),
+            bridgeGeneration = 1L,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = newOwner,
+            linkEpoch = 1L,
+            policyDigest = session.policy?.effectiveSettingsDigest,
+            adaptiveActive = session.isSearchAuthorized,
+        )
+
+        // Network changes (linkEpoch 1 -> 2, coordinator wifi -> cell) BEFORE any fresh main 204
+        now += 200L
+        coordinator.update(com.mirage.vpn.vpn.PhysicalLink("cell2", "CELLULAR", validated = true, signature = "s2"))
+        runtime.syncEnvironment(env(settings, linkEpoch = 2L, validated = true), now)
+        assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
+        assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
+        assertEquals(0, restoredNotifications)
+
+        // Late 204 from old network (linkEpoch=1) MUST be rejected by production MonitorRoundAdmission
+        val staleResult = com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+            context = staleContext,
+            recovery = coordinator,
+            currentBridgeGeneration = 1L,
+            currentLinkEpoch = 2L,
+            adaptiveSession = session,
+            monitor = monitor,
+            outage = outage,
+            budget = budget,
+            commands = commands,
+            verdict = ProbeVerdict.SUCCESS,
+            revision = oldTicket.revision,
+            regular = true,
+            initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = profileA.id,
+            profileId = profileB.id,
+            startedAsAdaptive = true,
+            stall = false,
+            attempted = false,
+            isRunning = { true },
+            currentHealth = { currentHealth },
+            onPublishHealth = { currentHealth = it },
+            onRestored = { restoredNotifications++ },
+        )
+        assertTrue(staleResult is com.mirage.vpn.vpn.MonitorRoundApplyResult.Rejected)
+        assertEquals(AdaptivePhase.VERIFY, runtime.currentState.phase)
+        assertEquals(0, timingEvents.count { it == "ACTIVE_VERIFIED" })
+        assertEquals(0, restoredNotifications)
+        assertEquals(ConnectionHealth.PATH_UNAVAILABLE, outage.failure)
+
+        // Fresh main SOCKS 204 on the new network (linkEpoch=2) confirms both consumers exactly once
+        now += coordinator.delayMs() + 1_500L
+        val freshTicket = coordinator.take()
+        val freshContext = com.mirage.vpn.vpn.MonitorRoundContext(
+            opId = opId,
+            ticket = freshTicket,
+            coordinatorIdentity = CoordinatorIdentity(coordinator),
+            bridgeGeneration = 1L,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = newOwner,
+            linkEpoch = 2L,
+            policyDigest = session.policy?.effectiveSettingsDigest,
+            adaptiveActive = session.isSearchAuthorized,
+        )
+        val freshResult = com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+            context = freshContext,
+            recovery = coordinator,
+            currentBridgeGeneration = 1L,
+            currentLinkEpoch = 2L,
+            adaptiveSession = session,
+            monitor = monitor,
+            outage = outage,
+            budget = budget,
+            commands = commands,
+            verdict = ProbeVerdict.SUCCESS,
+            revision = freshTicket.revision,
+            regular = true,
+            initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = profileA.id,
+            profileId = profileB.id,
+            startedAsAdaptive = true,
+            stall = false,
+            attempted = false,
+            isRunning = { true },
+            currentHealth = { currentHealth },
+            onPublishHealth = { currentHealth = it },
+            onRestored = { restoredNotifications++ },
+        ) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertTrue(freshResult.adaptiveFollowUpAllowed)
+        runtime.onMainRoundCompleted(successEvidence(10L, now, now + 30L), keyB, now + 30L)
+        assertEquals(AdaptivePhase.WATCH, runtime.currentState.phase)
+        assertEquals(1, timingEvents.count { it == "ACTIVE_VERIFIED" })
+        assertEquals(1, restoredNotifications)
+        assertEquals(ConnectionHealth.RESTORED, currentHealth)
+
+        // Subsequent 204 does NOT emit a second ACTIVE_VERIFIED or second RESTORED
+        now += 15_000L
+        val repeatResult = com.mirage.vpn.vpn.MonitorRoundAdmission.applyLocked(
+            context = freshContext,
+            recovery = coordinator,
+            currentBridgeGeneration = 1L,
+            currentLinkEpoch = 2L,
+            adaptiveSession = session,
+            monitor = monitor,
+            outage = outage,
+            budget = budget,
+            commands = commands,
+            verdict = ProbeVerdict.SUCCESS,
+            revision = freshTicket.revision,
+            regular = true,
+            initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = profileA.id,
+            profileId = profileB.id,
+            startedAsAdaptive = true,
+            stall = false,
+            attempted = false,
+            isRunning = { true },
+            currentHealth = { currentHealth },
+            onPublishHealth = { currentHealth = it },
+            onRestored = { restoredNotifications++ },
+        ) as com.mirage.vpn.vpn.MonitorRoundApplyResult.Applied
+        assertTrue(repeatResult.adaptiveFollowUpAllowed)
+        runtime.onMainRoundCompleted(successEvidence(11L, now, now + 30L), keyB, now + 30L)
+        assertEquals(1, timingEvents.count { it == "ACTIVE_VERIFIED" })
+        assertEquals(1, restoredNotifications)
+        assertEquals(ConnectionHealth.HEALTHY, currentHealth)
+
+        opHold.complete(Unit)
+        runtime.stopSession(now + 100L)
     }
 }

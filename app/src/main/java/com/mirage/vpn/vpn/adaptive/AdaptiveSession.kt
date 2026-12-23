@@ -142,6 +142,19 @@ internal class AdaptiveSession {
     val isSessionAdaptive: Boolean
         get() = startedAsAdaptive
 
+    /**
+     * True only while the session originated as adaptive AND search authority has not
+     * been revoked mid-session (`adaptiveRecovery == true` and phase != `OFF`).
+     * Once false, regular monitoring may continue applying fresh rounds according to
+     * its own settings while legacy failover remains suppressed (N05 / spec 5.2).
+     */
+    val isSearchAuthorized: Boolean
+        get() = synchronized(lock) {
+            startedAsAdaptive &&
+                policySnapshot?.adaptiveRecovery == true &&
+                currentState.phase != AdaptivePhase.OFF
+        }
+
     val policy: AdaptivePolicySnapshot?
         get() = policySnapshot
 
@@ -450,10 +463,20 @@ internal class AdaptiveSession {
                 preSwitchLedger = null,
             )
             else -> {
-                val nextPhase = if (prev.linkUsable && !prev.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+                val searchAllowed = policySnapshot?.adaptiveRecovery == true && prev.phase != AdaptivePhase.OFF
+                val nextPhase = when {
+                    !searchAllowed -> AdaptivePhase.OFF
+                    prev.linkUsable && !prev.dozing -> AdaptivePhase.HELD
+                    else -> AdaptivePhase.WAIT_LINK
+                }
+                val nextReason = when {
+                    !searchAllowed -> AdaptiveReason.POLICY_CHANGED
+                    nextPhase == AdaptivePhase.HELD -> AdaptiveReason.LOCAL
+                    else -> reason.adaptiveReason
+                }
                 prev.copy(
                     phase = nextPhase,
-                    reason = if (nextPhase == AdaptivePhase.HELD) AdaptiveReason.LOCAL else reason.adaptiveReason,
+                    reason = nextReason,
                     held = true,
                     trafficHeld = true,
                     firstFailure = null,

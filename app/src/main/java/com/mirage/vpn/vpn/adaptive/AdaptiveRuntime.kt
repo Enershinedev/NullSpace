@@ -335,7 +335,7 @@ internal class AdaptiveRuntime(
         if (closed.compareAndSet(false, true)) {
             cancelAllActiveJobs()
             val prev = session.state
-            if (prev.phase != AdaptivePhase.OFF) {
+            if (prev.phase != AdaptivePhase.OFF || prev.held || prev.trafficHeld) {
                 val transition = controller.reduce(prev, AdaptiveEvent.StopOrManualStart, nowMs)
                 session.updateState(sessionEpoch, ownerEpoch, transition.state)
             }
@@ -382,7 +382,7 @@ internal class AdaptiveRuntime(
                 onConfirmedDoubleFailure()
             }
         }
-        if (prev.phase == AdaptivePhase.VERIFY && transition.state.phase == AdaptivePhase.WATCH) {
+        if (transition.activeVerified) {
             onTimingEvent("ACTIVE_VERIFIED", transition.state.attemptCount.toLong())
         }
 

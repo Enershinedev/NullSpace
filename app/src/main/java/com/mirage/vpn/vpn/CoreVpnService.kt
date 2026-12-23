@@ -2077,7 +2077,13 @@ class CoreVpnService : VpnService() {
                     adaptiveRuntime.drainEvents(nowSync)
                 }
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
-                val regular = settings.runsRegularProbes(initial.autoFailoverEnabled, adaptiveSessionActive)
+                val adaptiveSearchActive = adaptiveRuntime != null && adaptiveSession.isSearchAuthorized
+                val regular = MonitorRoundAdmission.shouldRunRegularProbes(
+                    settings = settings,
+                    initialAutoFailoverEnabled = initial.autoFailoverEnabled,
+                    startedAsAdaptive = adaptiveSessionActive,
+                    adaptiveSearchAuthorized = adaptiveSearchActive,
+                )
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
                     if (!settings.monitorEnabled || !settings.notifyLoss) alerts.clear()
@@ -2167,6 +2173,7 @@ class CoreVpnService : VpnService() {
                 }
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
+                val adaptiveSearchAtStart = adaptiveRuntime != null && adaptiveSession.isSearchAuthorized
                 val roundContext = synchronized(networkLock) {
                     MonitorRoundContext(
                         opId = id,
@@ -2177,7 +2184,7 @@ class CoreVpnService : VpnService() {
                         ownerEpoch = claimedOwnerEpoch,
                         linkEpoch = latestAdaptiveLinkSnapshot.linkEpoch,
                         policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
-                        adaptiveActive = adaptiveRuntime != null,
+                        adaptiveActive = adaptiveSearchAtStart,
                     )
                 }
                 val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
@@ -2229,135 +2236,108 @@ class CoreVpnService : VpnService() {
                 val probeFinishedNs = VpnTiming.now()
                 ensureActive()
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
-                var fault: Fault? = null
-                var promoteSelectedProfile = false
-                var failover: FailoverDecision? = null
                 var qualityWarning: QualityWarning? = null
                 var qualityEntry: QualityHistoryEntry? = null
-                var roundAdmitted = false
-                synchronized(networkLock) {
+                val applyResult = synchronized(networkLock) {
                     val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
-                    val admissionCheck = MonitorRoundAdmission.checkLocked(
+                    val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
+                    val verdict = probe.verdict
+                    MonitorRoundAdmission.applyLocked(
                         context = roundContext,
                         recovery = recovery,
                         currentBridgeGeneration = bridgeGeneration,
                         currentLinkEpoch = liveLinkEpoch,
                         adaptiveSession = adaptiveSession,
+                        monitor = monitor,
+                        outage = outage,
+                        budget = budget,
+                        commands = commands,
+                        verdict = verdict,
+                        revision = revision,
+                        regular = regular,
+                        initialAutoFailoverEnabled = initial.autoFailoverEnabled,
+                        initialSelectedProfileId = initial.selectedProfileId,
+                        profileId = profileId,
+                        startedAsAdaptive = adaptiveSessionActive,
+                        stall = stall,
+                        attempted = attempted,
+                        isRunning = { currentState == VpnConnectionState.RUNNING },
+                        currentHealth = { currentSnapshot.health },
+                        onBeforeSample = {
+                            if (verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
+                                NullSpaceLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
+                                    "stage" to probe.stage.name, "cause" to if (dns) "DNS" else verdict.name,
+                                ))
+                            }
+                        },
+                        onAdmittedSample = { result ->
+                            val resultStage = when (probe.destination) {
+                                ProbeDestination.PRIMARY -> TimingStage.PROBE_RESULT_PRIMARY
+                                ProbeDestination.SECONDARY -> TimingStage.PROBE_RESULT_SECONDARY
+                                null -> TimingStage.PROBE_RESULT_LOCAL
+                            }
+                            VpnTiming.mark(id, resultStage, revision, probeFinishedNs, roundId = roundId)
+                            if (verdict != ProbeVerdict.SUCCESS || !socksSuccessRecorded) {
+                                val stage = when (verdict) {
+                                    ProbeVerdict.SUCCESS -> TimingStage.SOCKS_RESPONSE
+                                    ProbeVerdict.LOCAL -> TimingStage.PROBE_LOCAL_ERROR
+                                    ProbeVerdict.TRANSPORT -> TimingStage.PROBE_TRANSPORT_ERROR
+                                    ProbeVerdict.TARGET -> TimingStage.PROBE_TARGET_ERROR
+                                }
+                                VpnTiming.mark(id, stage, revision, probeFinishedNs, roundId = roundId)
+                                socksSuccessRecorded = verdict == ProbeVerdict.SUCCESS
+                            }
+                            if (result == ConnectionHealth.PATH_UNAVAILABLE) {
+                                VpnTiming.mark(id, TimingStage.PATH_FAILURE_CONFIRMED, revision)
+                            }
+                            quality?.takeIf { ticket.ready }?.let { observer ->
+                                val responseMs = probe.result.getOrNull()
+                                val observation = observer.observeRound(
+                                    revision, SystemClock.elapsedRealtime(), verdict,
+                                    result == ConnectionHealth.PATH_UNAVAILABLE, ticket.roaming,
+                                    probe.destination, responseMs,
+                                )
+                                qualityWarning = observation.warning
+                                val milestone = observation.milestone
+                                val network = if (milestone != null) recovery.link.pingNetworkType else null
+                                if (milestone != null && network != null) {
+                                    qualityEntry = QualityHistoryEntry(
+                                        profileId, network, qualityEngine, milestone, System.currentTimeMillis(),
+                                        responseMs, observation.durationMs,
+                                    )
+                                }
+                            }
+                        },
+                        onConfirmLoss = { health -> confirmLoss(health, settings) },
+                        onPublishHealth = { health -> publishState(currentSnapshot.copy(health = health)) },
+                        onRestored = { health ->
+                            alerts.show(health, activeSessionId, settings)
+                            NullSpaceLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
+                        },
+                        onRoamingReport = {
+                            reportRecovery(ticket, Fault.ROAMING, Repair.KEEP, verdict.name, started)
+                        },
                     )
-                    if (admissionCheck is MonitorRoundCheck.Rejected) {
-                        if (admissionCheck.shouldResetMonitor) {
-                            monitor.reset()
+                }
+                val applied = when (applyResult) {
+                    is MonitorRoundApplyResult.Rejected -> {
+                        if (applyResult.shouldResetMonitor) {
                             wait = 0
                         }
-                        return@synchronized
+                        continue
                     }
-                    val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
-                    val verdict = probe.verdict
-                    if (verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
-                        NullSpaceLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
-                            "stage" to probe.stage.name, "cause" to if (dns) "DNS" else verdict.name,
-                        ))
-                    }
-                    val result = monitor.sample(revision, recovery.revision, ticket.ready, verdict) ?: return@synchronized
-                    commands.commit(id) {
-                        if (currentState != VpnConnectionState.RUNNING) return@commit
-                        roundAdmitted = true
-                        val resultStage = when (probe.destination) {
-                            ProbeDestination.PRIMARY -> TimingStage.PROBE_RESULT_PRIMARY
-                            ProbeDestination.SECONDARY -> TimingStage.PROBE_RESULT_SECONDARY
-                            null -> TimingStage.PROBE_RESULT_LOCAL
-                        }
-                        VpnTiming.mark(id, resultStage, revision, probeFinishedNs, roundId = roundId)
-                        if (verdict != ProbeVerdict.SUCCESS || !socksSuccessRecorded) {
-                            val stage = when (verdict) {
-                                ProbeVerdict.SUCCESS -> TimingStage.SOCKS_RESPONSE
-                                ProbeVerdict.LOCAL -> TimingStage.PROBE_LOCAL_ERROR
-                                ProbeVerdict.TRANSPORT -> TimingStage.PROBE_TRANSPORT_ERROR
-                                ProbeVerdict.TARGET -> TimingStage.PROBE_TARGET_ERROR
-                            }
-                            VpnTiming.mark(id, stage, revision, probeFinishedNs, roundId = roundId)
-                            socksSuccessRecorded = verdict == ProbeVerdict.SUCCESS
-                        }
-                        if (result == ConnectionHealth.PATH_UNAVAILABLE) {
-                            VpnTiming.mark(id, TimingStage.PATH_FAILURE_CONFIRMED, revision)
-                        }
-                        quality?.takeIf { ticket.ready }?.let { observer ->
-                            val responseMs = probe.result.getOrNull()
-                            val observation = observer.observeRound(
-                                revision, SystemClock.elapsedRealtime(), verdict,
-                                result == ConnectionHealth.PATH_UNAVAILABLE, ticket.roaming,
-                                probe.destination, responseMs,
-                            )
-                            qualityWarning = observation.warning
-                            val milestone = observation.milestone
-                            val network = if (milestone != null) recovery.link.pingNetworkType else null
-                            if (milestone != null && network != null) {
-                                qualityEntry = QualityHistoryEntry(
-                                    profileId, network, qualityEngine, milestone, System.currentTimeMillis(),
-                                    responseMs, observation.durationMs,
-                                )
-                            }
-                        }
-                        fault = RecoveryCoordinator.transportFault(ticket, verdict,
-                            stall && !initial.autoFailoverEnabled, result == ConnectionHealth.PATH_UNAVAILABLE)
-                        if (fault != null) {
-                            if (regular) confirmLoss(result, settings)
-                            return@commit
-                        }
-                        when (result) {
-                            ConnectionHealth.CHECKING -> {
-                                if (regular && monitor.checkingHealth == ConnectionHealth.PROBE_ERROR) {
-                                    confirmLoss(ConnectionHealth.PROBE_ERROR, settings)
-                                } else if (outage.failure == null && currentSnapshot.health != result) {
-                                    publishState(currentSnapshot.copy(health = result))
-                                }
-                                wait = recovery.scheduleConfirmation(ticket)
-                            }
-                            ConnectionHealth.HEALTHY -> {
-                                lastVerifiedProbeStart = started
-                                promoteSelectedProfile = if (adaptiveSessionActive) {
-                                    false
-                                } else {
-                                    outage.canPromote(initial.selectedProfileId, profileId)
-                                }
-                                val health = outage.verifiedHealth()
-                                if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
-                                if (health == ConnectionHealth.RESTORED) {
-                                    alerts.show(health, activeSessionId, settings)
-                                    NullSpaceLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
-                                }
-                                budget.verified()
-                                attempted = false
-                                stall = false
-                                verify = false
-                            }
-                            ConnectionHealth.LOCAL_ERROR -> {
-                                confirmLoss(result, settings)
-                                fault = Fault.SOCKS
-                            }
-                            ConnectionHealth.PROBE_ERROR, ConnectionHealth.OFFLINE -> {
-                                if (regular) confirmLoss(result, settings)
-                                stall = false
-                                verify = false
-                            }
-                            ConnectionHealth.PATH_UNAVAILABLE -> {
-                                verify = false
-                                if (!outage.canTryAlternative()) attempted = true
-                                if (regular) confirmLoss(result, settings)
-                                if (!adaptiveSessionActive && initial.autoFailoverEnabled && !attempted) {
-                                    failover = FailoverDecision(recovery, ticket, profileId, outage.tried)
-                                }
-                            }
-                            else -> Unit
-                        }
-                        if (ticket.roaming && result != ConnectionHealth.CHECKING && fault == null) {
-                            reportRecovery(ticket, Fault.ROAMING, Repair.KEEP, verdict.name, started)
-                        }
-                    }
+                    MonitorRoundApplyResult.Skipped -> continue
+                    is MonitorRoundApplyResult.Applied -> applyResult
                 }
-                if (!roundAdmitted) {
-                    continue
-                }
+                if (applied.recordVerifiedProbeStart) lastVerifiedProbeStart = started
+                if (applied.resetAttempted) attempted = false
+                if (applied.markAttempted) attempted = true
+                if (applied.resetStall) stall = false
+                if (applied.resetVerify) verify = false
+                applied.nextWaitMs?.let { wait = it }
+                val fault = applied.fault
+                val promoteSelectedProfile = applied.promoteSelectedProfile
+                val failover = applied.failover
                 val admittedEvidence = roundEvidence
                 roundEvidence = null
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
@@ -2413,7 +2393,7 @@ class CoreVpnService : VpnService() {
                             wait = POST_RELOAD_VERIFY_DELAY_MS
                         }
                     }
-                } else if (adaptiveRuntime != null && admittedEvidence != null && activeKey != null) {
+                } else if (applied.adaptiveFollowUpAllowed && adaptiveRuntime != null && admittedEvidence != null && activeKey != null) {
                     val stillValid = commands.isCurrent(id) && synchronized(networkLock) {
                         val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
                         MonitorRoundAdmission.checkLocked(

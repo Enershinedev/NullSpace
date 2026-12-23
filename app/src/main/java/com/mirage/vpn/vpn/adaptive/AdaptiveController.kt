@@ -46,6 +46,7 @@ internal data class AdaptiveState(
     val screenOffOrPowerSave: Boolean = false,
     val held: Boolean = false,
     val trafficHeld: Boolean = false,
+    val awaitingVerification: Boolean = false,
     val firstFailure: FirstFailureRecord? = null,
     val controlProbeRequestId: Long? = null,
     val controlConfirmedFailure: Boolean = false,
@@ -181,6 +182,7 @@ internal sealed class AdaptiveEffect {
 internal data class AdaptiveTransition(
     val state: AdaptiveState,
     val effects: List<AdaptiveEffect>,
+    val activeVerified: Boolean = false,
 )
 
 /**
@@ -249,7 +251,7 @@ internal class AdaptiveController(
         // 2. Policy narrowed -> revoke active search authority synchronously and transition safely.
         if (event is AdaptiveEvent.PolicyNarrowed) {
             if (!event.adaptiveAllowed) {
-                return terminateToOff(state, AdaptiveReason.POLICY_CHANGED)
+                return terminateToOff(state, AdaptiveReason.POLICY_CHANGED, preserveHeld = true)
             }
             return handlePolicyNarrowed(state, nowElapsedMs)
         }
@@ -261,6 +263,7 @@ internal class AdaptiveController(
             val next = state.copy(
                 phase = nextPhase,
                 reason = AdaptiveReason.LOCAL,
+                awaitingVerification = false,
                 firstFailure = null,
                 controlProbeRequestId = null,
                 controlConfirmedFailure = false,
@@ -328,11 +331,17 @@ internal class AdaptiveController(
         }
     }
 
-    private fun terminateToOff(state: AdaptiveState, reason: AdaptiveReason): AdaptiveTransition {
-        val cancels = cancelAllTrials(state, "stop")
+    private fun terminateToOff(
+        state: AdaptiveState,
+        reason: AdaptiveReason,
+        preserveHeld: Boolean = false,
+    ): AdaptiveTransition {
+        val cancels = cancelAllTrials(state, if (preserveHeld) "policy_narrowed" else "stop")
         val next = state.copy(
             phase = AdaptivePhase.OFF,
             reason = reason,
+            adaptiveAllowed = if (preserveHeld) false else state.adaptiveAllowed,
+            awaitingVerification = false,
             firstFailure = null,
             controlProbeRequestId = null,
             controlConfirmedFailure = false,
@@ -340,8 +349,8 @@ internal class AdaptiveController(
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
             nextRetryAtElapsedMs = 0L,
-            trafficHeld = false,
-            held = false,
+            trafficHeld = if (preserveHeld) state.trafficHeld else false,
+            held = if (preserveHeld) state.held else false,
         )
         return AdaptiveTransition(next, cancels + publishEffect(next))
     }
@@ -410,13 +419,14 @@ internal class AdaptiveController(
         if (dozing) {
             val cancels = cancelAllTrials(state, "doze")
             val nextPhase = when (state.phase) {
-                AdaptivePhase.SEARCH, AdaptivePhase.BACKOFF, AdaptivePhase.HELD -> AdaptivePhase.WAIT_LINK
+                AdaptivePhase.SEARCH, AdaptivePhase.BACKOFF, AdaptivePhase.HELD, AdaptivePhase.VERIFY -> AdaptivePhase.WAIT_LINK
                 else -> state.phase
             }
             val next = state.copy(
                 phase = nextPhase,
                 reason = if (nextPhase == AdaptivePhase.WAIT_LINK) AdaptiveReason.IDLE else state.reason,
                 dozing = true,
+                awaitingVerification = state.awaitingVerification || state.phase == AdaptivePhase.VERIFY,
                 controlProbeRequestId = null,
                 controlConfirmedFailure = false,
                 inFlight = emptyMap(),
@@ -429,15 +439,22 @@ internal class AdaptiveController(
         // Exiting Doze: keep confirmation lower bound, resume from WAIT_LINK if link is usable.
         val resumed = state.copy(dozing = false)
         if (resumed.phase == AdaptivePhase.WAIT_LINK && resumed.linkUsable) {
-            val nextPhase = if (resumed.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+            val nextPhase = when {
+                resumed.held -> AdaptivePhase.HELD
+                resumed.awaitingVerification -> AdaptivePhase.VERIFY
+                else -> AdaptivePhase.WATCH
+            }
             val next = resumed.copy(
                 phase = nextPhase,
                 reason = if (resumed.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
             )
-            return if (next.held) {
-                tryStartWaveOrWait(next, nowElapsedMs, listOf(publishEffect(next)))
-            } else {
-                AdaptiveTransition(next, listOf(publishEffect(next)))
+            return when (nextPhase) {
+                AdaptivePhase.HELD -> tryStartWaveOrWait(next, nowElapsedMs, listOf(publishEffect(next)))
+                AdaptivePhase.VERIFY -> AdaptiveTransition(
+                    next,
+                    listOf(AdaptiveEffect.WakeAt(nowElapsedMs + VERIFY_INITIAL_DELAY_MS), publishEffect(next)),
+                )
+                else -> AdaptiveTransition(next, listOf(publishEffect(next)))
             }
         }
         return AdaptiveTransition(resumed, emptyList())
@@ -454,6 +471,7 @@ internal class AdaptiveController(
         } else {
             state.ledger
         }
+        val stillAwaitingVerify = state.awaitingVerification || state.phase == AdaptivePhase.VERIFY
 
         if (!event.usable || state.dozing) {
             val next = state.copy(
@@ -463,6 +481,7 @@ internal class AdaptiveController(
                 linkValidated = event.validated,
                 linkEpoch = event.linkEpoch,
                 linkStableAtElapsedMs = event.stableAtElapsedMs,
+                awaitingVerification = stillAwaitingVerify,
                 firstFailure = null,
                 controlProbeRequestId = null,
                 controlConfirmedFailure = false,
@@ -486,7 +505,11 @@ internal class AdaptiveController(
         ) {
             return AdaptiveTransition(state, emptyList())
         }
-        val nextPhase = if (state.held) AdaptivePhase.HELD else AdaptivePhase.WATCH
+        val nextPhase = when {
+            state.held -> AdaptivePhase.HELD
+            stillAwaitingVerify -> AdaptivePhase.VERIFY
+            else -> AdaptivePhase.WATCH
+        }
         val next = state.copy(
             phase = nextPhase,
             reason = if (event.validated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
@@ -494,6 +517,7 @@ internal class AdaptiveController(
             linkValidated = event.validated,
             linkEpoch = event.linkEpoch,
             linkStableAtElapsedMs = event.stableAtElapsedMs,
+            awaitingVerification = nextPhase == AdaptivePhase.VERIFY,
             firstFailure = null,
             controlProbeRequestId = null,
             controlConfirmedFailure = false,
@@ -503,10 +527,13 @@ internal class AdaptiveController(
             nextRetryAtElapsedMs = 0L,
             ledger = updatedLedger,
         )
-        return if (next.held) {
-            tryStartWaveOrWait(next, nowElapsedMs, cancels + publishEffect(next))
-        } else {
-            AdaptiveTransition(next, cancels + publishEffect(next))
+        return when (nextPhase) {
+            AdaptivePhase.HELD -> tryStartWaveOrWait(next, nowElapsedMs, cancels + publishEffect(next))
+            AdaptivePhase.VERIFY -> AdaptiveTransition(
+                next,
+                cancels + listOf(AdaptiveEffect.WakeAt(nowElapsedMs + VERIFY_INITIAL_DELAY_MS), publishEffect(next)),
+            )
+            else -> AdaptiveTransition(next, cancels + publishEffect(next))
         }
     }
 
@@ -529,6 +556,7 @@ internal class AdaptiveController(
                 reason = AdaptiveReason.NONE,
                 held = false,
                 trafficHeld = false,
+                awaitingVerification = true,
                 nextRetryAtElapsedMs = 0L,
             )
             return AdaptiveTransition(
@@ -582,9 +610,11 @@ internal class AdaptiveController(
                     cancelledByWinner = true,
                 )
             }
+            val verifiedNow = state.phase == AdaptivePhase.VERIFY
             val next = state.copy(
                 phase = AdaptivePhase.WATCH,
                 reason = if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED,
+                awaitingVerification = false,
                 firstFailure = null,
                 controlProbeRequestId = null,
                 controlConfirmedFailure = false,
@@ -594,7 +624,7 @@ internal class AdaptiveController(
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger.copy(consecutiveEmptyWaves = 0, nextWaveAtElapsedMs = 0L),
             )
-            return AdaptiveTransition(next, cancels + publishEffect(next))
+            return AdaptiveTransition(next, cancels + publishEffect(next), activeVerified = verifiedNow)
         }
 
         // Mixed TARGET/TRANSPORT or incomplete round -> clear pair, drop winner, no switch.
@@ -604,6 +634,7 @@ internal class AdaptiveController(
             val next = state.copy(
                 phase = nextPhase,
                 reason = reason,
+                awaitingVerification = false,
                 firstFailure = null,
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
@@ -622,6 +653,7 @@ internal class AdaptiveController(
             val next = state.copy(
                 phase = AdaptivePhase.CONFIRM,
                 reason = AdaptiveReason.PATH_FAILURE,
+                awaitingVerification = false,
                 firstFailure = FirstFailureRecord(
                     linkEpoch = state.linkEpoch,
                     activeKey = event.activeKey,
@@ -868,6 +900,7 @@ internal class AdaptiveController(
                 strategy = event.newActiveKey?.strategyId ?: StrategyId.BASE,
                 held = false,
                 trafficHeld = false,
+                awaitingVerification = true,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger,
                 preSwitchLedger = null,
