@@ -22,6 +22,7 @@ internal data class SearchLedger(
     val penalties: Map<CandidateKey, KeyPenalty> = emptyMap(),
     val probeStarts: List<Long> = emptyList(),
     val reservedLaunches: Map<Long, CandidateKey> = emptyMap(),
+    val committedLaunchIds: Set<Long> = emptySet(),
     val switchTimes: List<Long> = emptyList(),
     val consecutiveEmptyWaves: Int = 0,
     val nextWaveAtElapsedMs: Long = 0L,
@@ -102,12 +103,16 @@ internal data class SearchLedger(
         reservedLaunches = reservedLaunches + (requestId to key),
     )
 
-    fun commitProbeLaunch(requestId: Long, key: CandidateKey, startedElapsedMs: Long): SearchLedger {
+    fun commitProbeLaunch(requestId: Long, key: CandidateKey?, startedElapsedMs: Long): SearchLedger {
+        if (requestId in committedLaunchIds) {
+            return releaseProbeReservation(requestId)
+        }
         val pruned = probeStarts.filter { startedElapsedMs - it < PROBE_WINDOW_LONG_MS }
         return copy(
-            attemptedThisPass = attemptedThisPass + key,
+            attemptedThisPass = if (key != null) attemptedThisPass + key else attemptedThisPass,
             probeStarts = (pruned + startedElapsedMs).sorted(),
             reservedLaunches = reservedLaunches - requestId,
+            committedLaunchIds = committedLaunchIds + requestId,
         )
     }
 

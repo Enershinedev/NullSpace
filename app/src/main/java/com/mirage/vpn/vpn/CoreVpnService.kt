@@ -234,6 +234,9 @@ class CoreVpnService : VpnService() {
                 activeAdaptiveRuntime?.onProbePoolStateChanged()
                 monitorWake.trySend(Unit)
             }
+            pool.addOnSlotAcquiredListener { requestId, startedElapsedMs ->
+                activeAdaptiveRuntime?.onTrialSlotAcquired(requestId, startedElapsedMs)
+            }
         }
     }
     @Volatile private var stallSignal: HevTrafficSample? = null
@@ -2654,7 +2657,14 @@ class CoreVpnService : VpnService() {
                     networkHandle = eligibility.networkHandle,
                     expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
                 )
-                val done = ensureAdaptiveProbePool().runSingleXrayProbe(request)
+                val done = ensureAdaptiveProbePool().runSingleXrayProbe(request) { reqId, startedAtMs ->
+                    adaptiveSession.recordSlotAcquired(
+                        expectedSessionEpoch = sessionEpoch,
+                        requestId = reqId,
+                        candidateKey = candidate.key,
+                        startedElapsedMs = startedAtMs,
+                    )
+                }
                 TrialExecutionResult(
                     outcome = done.outcome,
                     finishedElapsedMs = done.finishedElapsedMs,

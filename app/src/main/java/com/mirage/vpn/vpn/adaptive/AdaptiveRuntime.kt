@@ -87,6 +87,8 @@ internal class AdaptiveRuntime(
 
     private val eventQueue = Channel<QueuedAdaptiveEvent>(capacity = EVENT_QUEUE_CAPACITY)
     private val trialJobs = ConcurrentHashMap<Long, Job>()
+    private val activeRequestKeys = ConcurrentHashMap<Long, CandidateKey>()
+    private val acquiredSlotStarts = ConcurrentHashMap<Long, Long>()
     private val closed = AtomicBoolean(false)
     private val lastCleanupSignalledWave = AtomicInteger(-1)
 
@@ -261,6 +263,23 @@ internal class AdaptiveRuntime(
      */
     fun onProbePoolStateChanged() {
         maybeNotifyCleanupForAdmit(ownerEpoch)
+    }
+
+    /**
+     * Called immediately when [CandidateProbePool] acquires a physical slot for [requestId]
+     * and hands execution to the backend (outside `poolLock`).
+     * Debits the session budget once with the actual monotonic timestamp even if the request
+     * is later cancelled, `inFlight` is revoked, or `ownerEpoch` changes within the same session.
+     */
+    fun onTrialSlotAcquired(requestId: Long, startedElapsedMs: Long) {
+        acquiredSlotStarts.putIfAbsent(requestId, startedElapsedMs)
+        val key = activeRequestKeys[requestId]
+        session.recordSlotAcquired(
+            expectedSessionEpoch = sessionEpoch,
+            requestId = requestId,
+            candidateKey = key,
+            startedElapsedMs = startedElapsedMs,
+        )
     }
 
     fun onMainRoundCompleted(
@@ -564,6 +583,7 @@ internal class AdaptiveRuntime(
                 } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
                     TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else {
+                    activeRequestKeys[requestId] = candidate.key
                     val trialDispatchMs = nowElapsedMs()
                     try {
                         val raw = runTrial(candidate, profile, effectiveSettings, requestId)
@@ -572,7 +592,10 @@ internal class AdaptiveRuntime(
                         } else {
                             raw
                         }
-                        if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
+                        val observedStart = acquiredSlotStarts[requestId]
+                        if (observedStart != null) {
+                            normalized.copy(slotAcquired = true, startedElapsedMs = observedStart)
+                        } else if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
                             normalized.copy(startedElapsedMs = trialDispatchMs)
                         } else {
                             normalized
@@ -580,7 +603,16 @@ internal class AdaptiveRuntime(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Throwable) {
-                        TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = true, startedElapsedMs = trialDispatchMs)
+                        val observedStart = acquiredSlotStarts[requestId]
+                        TrialExecutionResult(
+                            outcome = AdaptiveOutcome.LOCAL,
+                            finishedElapsedMs = nowElapsedMs(),
+                            slotAcquired = observedStart != null,
+                            startedElapsedMs = observedStart,
+                        )
+                    } finally {
+                        activeRequestKeys.remove(requestId)
+                        acquiredSlotStarts.remove(requestId)
                     }
                 }
             }

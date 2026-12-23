@@ -590,10 +590,16 @@ internal class CandidateProbePool(
     private val backendsClosed = AtomicBoolean(false)
     private val stickyUnconfirmedCleanup = AtomicBoolean(false)
     private val onSlotReleasedListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val onSlotAcquiredListeners = CopyOnWriteArrayList<(requestId: Long, startedElapsedMs: Long) -> Unit>()
 
     fun addOnSlotReleasedListener(listener: () -> Unit): AutoCloseable {
         onSlotReleasedListeners.add(listener)
         return AutoCloseable { onSlotReleasedListeners.remove(listener) }
+    }
+
+    fun addOnSlotAcquiredListener(listener: (requestId: Long, startedElapsedMs: Long) -> Unit): AutoCloseable {
+        onSlotAcquiredListeners.add(listener)
+        return AutoCloseable { onSlotAcquiredListeners.remove(listener) }
     }
 
     private fun notifySlotReleased() {
@@ -602,12 +608,21 @@ internal class CandidateProbePool(
         }
     }
 
+    private fun notifySlotAcquired(requestId: Long, startedElapsedMs: Long) {
+        for (listener in onSlotAcquiredListeners) {
+            runCatching { listener(requestId, startedElapsedMs) }
+        }
+    }
+
     internal inner class WaveSession internal constructor() : AutoCloseable {
         private val closed = AtomicBoolean(false)
 
-        suspend fun runXray(request: ProbeRunRequest): ProbeDoneResponse {
+        suspend fun runXray(
+            request: ProbeRunRequest,
+            onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
+        ): ProbeDoneResponse {
             check(!closed.get()) { "WaveSession already closed" }
-            return executeOnXraySlot(request, requireLease = false)
+            return executeOnXraySlot(request, requireLease = false, onSlotAcquired = onSlotAcquired)
         }
 
         suspend fun runNativeHy2(
@@ -618,6 +633,7 @@ internal class CandidateProbePool(
             expiresElapsedMs: Long,
             requireDirectRoute: () -> Unit = {},
             runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)? = null,
+            onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
         ): ProbeDoneResponse {
             check(!closed.get()) { "WaveSession already closed" }
             return executeNativeHy2(
@@ -629,6 +645,7 @@ internal class CandidateProbePool(
                 requireDirectRoute = requireDirectRoute,
                 runner = runner,
                 requireLease = false,
+                onSlotAcquired = onSlotAcquired,
             )
         }
 
@@ -693,8 +710,11 @@ internal class CandidateProbePool(
         }
     }
 
-    suspend fun runSingleXrayProbe(request: ProbeRunRequest): ProbeDoneResponse =
-        executeOnXraySlot(request, requireLease = true)
+    suspend fun runSingleXrayProbe(
+        request: ProbeRunRequest,
+        onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
+    ): ProbeDoneResponse =
+        executeOnXraySlot(request, requireLease = true, onSlotAcquired = onSlotAcquired)
 
     suspend fun runSingleNativeHy2Probe(
         requestId: Long,
@@ -704,6 +724,7 @@ internal class CandidateProbePool(
         expiresElapsedMs: Long,
         requireDirectRoute: () -> Unit = {},
         runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)? = null,
+        onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
     ): ProbeDoneResponse = executeNativeHy2(
         requestId = requestId,
         binaryFile = binaryFile,
@@ -713,6 +734,7 @@ internal class CandidateProbePool(
         requireDirectRoute = requireDirectRoute,
         runner = runner,
         requireLease = true,
+        onSlotAcquired = onSlotAcquired,
     )
 
     private sealed class SlotAcquireResult {
@@ -818,6 +840,7 @@ internal class CandidateProbePool(
     private suspend fun executeOnXraySlot(
         request: ProbeRunRequest,
         requireLease: Boolean,
+        onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
     ): ProbeDoneResponse {
         val acquired = tryAcquireXraySlot(requireLease)
         if (acquired is SlotAcquireResult.Failed) {
@@ -834,6 +857,8 @@ internal class CandidateProbePool(
         val slot = acquired as SlotAcquireResult.Acquired
         val startedAtMs = nowElapsedMs()
         return try {
+            onSlotAcquired?.let { runCatching { it(request.requestId, startedAtMs) } }
+            notifySlotAcquired(request.requestId, startedAtMs)
             xrayBackends[slot.slotIndex].executeXray(request).copy(
                 slotAcquired = true,
                 startedElapsedMs = startedAtMs,
@@ -852,6 +877,7 @@ internal class CandidateProbePool(
         requireDirectRoute: () -> Unit,
         runner: (suspend (NativeCandidateProbe, Long) -> com.mirage.vpn.core.NativeProbeTypedResult)?,
         requireLease: Boolean,
+        onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
     ): ProbeDoneResponse {
         if (!nativeHy2Allowed()) {
             return ProbeDoneResponse(
@@ -888,6 +914,8 @@ internal class CandidateProbePool(
         val token = (acquired as NativeAcquireResult.Acquired).token
         val startedAtMs = nowElapsedMs()
         return try {
+            onSlotAcquired?.let { runCatching { it(requestId, startedAtMs) } }
+            notifySlotAcquired(requestId, startedAtMs)
             val remainingMs = (expiresElapsedMs - nowElapsedMs())
                 .coerceAtMost(ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS)
             val typed = if (runner != null) {
@@ -940,6 +968,7 @@ internal class CandidateProbePool(
     private fun closeBackendsOnce() {
         if (backendsClosed.compareAndSet(false, true)) {
             onSlotReleasedListeners.clear()
+            onSlotAcquiredListeners.clear()
             xrayBackends.forEach { it.close() }
         }
     }

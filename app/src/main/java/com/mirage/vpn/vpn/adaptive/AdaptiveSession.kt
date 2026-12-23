@@ -241,6 +241,48 @@ internal class AdaptiveSession {
             true
         }
 
+    /**
+     * Atomically records a confirmed physical slot acquisition for [requestId] in [expectedSessionEpoch].
+     *
+     * - Rejects stale callbacks from any prior session (`sessionEpoch` mismatch).
+     * - Idempotent per `requestId` (`committedLaunchIds`) so duplicate signals or later `TrialCompleted`
+     *   never double-debit the budget.
+     * - Preserves launch cost in the same session even if `inFlight` was already revoked by cancellation,
+     *   policy narrowing, or `ownerEpoch` transfer, without assigning a false candidate penalty.
+     */
+    fun recordSlotAcquired(
+        expectedSessionEpoch: Long,
+        requestId: Long,
+        candidateKey: CandidateKey?,
+        startedElapsedMs: Long,
+    ): Boolean = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch) return false
+        val st = currentState
+        if (requestId in st.ledger.committedLaunchIds) return false
+        val trial = st.inFlight[requestId]
+        val nextLedger = if (trial != null) {
+            st.ledger.commitProbeLaunch(requestId, trial.candidate.key, startedElapsedMs)
+        } else {
+            st.ledger.commitProbeLaunch(requestId, key = null, startedElapsedMs = startedElapsedMs)
+        }
+        val nextInFlight = if (trial != null && !trial.launchCommitted) {
+            st.inFlight + (requestId to trial.copy(launchCommitted = true))
+        } else {
+            st.inFlight
+        }
+        val nextPreSwitchLedger = st.preSwitchLedger?.commitProbeLaunch(
+            requestId = requestId,
+            key = null,
+            startedElapsedMs = startedElapsedMs,
+        )
+        currentState = st.copy(
+            inFlight = nextInFlight,
+            ledger = nextLedger,
+            preSwitchLedger = nextPreSwitchLedger,
+        )
+        true
+    }
+
     fun narrowPolicy(currentSettings: AppSettings): PolicyNarrowOutcome? = synchronized(lock) {
         val prev = policySnapshot ?: return null
         val next = prev.narrowWith(currentSettings)

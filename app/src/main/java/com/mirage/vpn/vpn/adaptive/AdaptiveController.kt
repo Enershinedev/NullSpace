@@ -247,6 +247,12 @@ internal class AdaptiveController(
             return AdaptiveTransition(next, listOf(publishEffect(next)))
         }
 
+        // Record confirmed physical slot acquisition even if phase already moved to OFF/BLOCKED_LOCAL
+        // or inFlight was revoked within the same session (N09).
+        if (event is AdaptiveEvent.TrialSlotAcquired) {
+            return handleTrialSlotAcquired(state, event)
+        }
+
         if (state.phase == AdaptivePhase.OFF) {
             return AdaptiveTransition(state, emptyList())
         }
@@ -766,18 +772,38 @@ internal class AdaptiveController(
         state: AdaptiveState,
         event: AdaptiveEvent.TrialSlotAcquired,
     ): AdaptiveTransition {
-        val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
-        if (trial.launchCommitted) return AdaptiveTransition(state, emptyList())
-        val updatedLedger = state.ledger.commitProbeLaunch(
+        if (event.requestId in state.ledger.committedLaunchIds) {
+            return AdaptiveTransition(state, emptyList())
+        }
+        val trial = state.inFlight[event.requestId]
+        val updatedLedger = if (trial != null) {
+            state.ledger.commitProbeLaunch(
+                requestId = event.requestId,
+                key = trial.candidate.key,
+                startedElapsedMs = event.startedElapsedMs,
+            )
+        } else {
+            state.ledger.commitProbeLaunch(
+                requestId = event.requestId,
+                key = null,
+                startedElapsedMs = event.startedElapsedMs,
+            )
+        }
+        val updatedInFlight = if (trial != null && !trial.launchCommitted) {
+            state.inFlight + (event.requestId to trial.copy(launchCommitted = true))
+        } else {
+            state.inFlight
+        }
+        val updatedPreSwitchLedger = state.preSwitchLedger?.commitProbeLaunch(
             requestId = event.requestId,
-            key = trial.candidate.key,
+            key = null,
             startedElapsedMs = event.startedElapsedMs,
         )
-        val updatedTrial = trial.copy(launchCommitted = true)
         return AdaptiveTransition(
             state.copy(
-                inFlight = state.inFlight + (event.requestId to updatedTrial),
+                inFlight = updatedInFlight,
                 ledger = updatedLedger,
+                preSwitchLedger = updatedPreSwitchLedger,
             ),
             emptyList(),
         )
@@ -791,8 +817,9 @@ internal class AdaptiveController(
         val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
         val remainingInFlight = state.inFlight - event.requestId
         val cancelledByWinner = trial.cancelling && state.pendingWinner != null
-        val ledgerAfterLaunch = if (trial.launchCommitted) {
-            state.ledger
+        val alreadyCommitted = trial.launchCommitted || event.requestId in state.ledger.committedLaunchIds
+        val ledgerAfterLaunch = if (alreadyCommitted) {
+            state.ledger.releaseProbeReservation(event.requestId)
         } else if (event.slotAcquired) {
             state.ledger.commitProbeLaunch(
                 requestId = event.requestId,
