@@ -42,6 +42,43 @@ class StrategyProjectorTest {
     }
 
     @Test
+    fun n04_legacyAdaptiveExperimentsFlagRejectedOnBothProjectionAndPlanBoundaries() = runBlocking {
+        val vless = parse(
+            "vless://11111111-1111-1111-1111-111111111111@entry.example.com:443?security=tls&sni=entry.example.com&fp=chrome&type=tcp#p",
+        )
+        val hy2 = parse("hy2://secret-auth@hy2.example.com:443?sni=hy2.example.com")
+        val legacySettings = AppSettings(
+            adaptiveRecovery = true,
+            adaptiveExperiments = true,
+            hy2ViaXray = true,
+            ipv6Enabled = true,
+        )
+        val auth = SocksCredentials.generate(23459)
+
+        // BASE passes through both projection and AdaptivePlan.build.
+        assertTrue(StrategyProjector.project(vless, StrategyId.BASE, settings = legacySettings) is ProjectionResult.Accepted)
+        assertTrue(
+            AdaptivePlan.build(vless, legacySettings, auth, strategy = StrategyId.BASE) {
+                CoreValidationResult(true, "ok")
+            } is AdaptivePlanResult.Ready,
+        )
+
+        // All E1-E7 strategies are rejected on both boundaries even with legacy adaptiveExperiments=true.
+        for (strategy in StrategyId.entries.filter { it != StrategyId.BASE }) {
+            val target = if (strategy == StrategyId.GECKO_XRAY || strategy == StrategyId.HY2_NO_PARROT) hy2 else vless
+            val projDefault = StrategyProjector.project(target, strategy)
+            val projLegacy = StrategyProjector.project(target, strategy, settings = legacySettings)
+            assertTrue("Default projection must reject $strategy", projDefault is ProjectionResult.Rejected)
+            assertTrue("Legacy settings projection must reject $strategy", projLegacy is ProjectionResult.Rejected)
+
+            val plan = AdaptivePlan.build(target, legacySettings, auth, strategy = strategy) {
+                error("Rejected strategy $strategy must not invoke Xray validation")
+            }
+            assertTrue("AdaptivePlan must reject $strategy", plan is AdaptivePlanResult.Rejected)
+        }
+    }
+
+    @Test
     fun adaptivePlanIsolatesControlTargetsBeforeLanDirectRuleAndProtectsSecrets() = runBlocking {
         val profile = parse(
             "vless://secret-uuid-9999@entry.example.com:443" +

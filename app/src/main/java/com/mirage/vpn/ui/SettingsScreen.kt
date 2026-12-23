@@ -377,7 +377,7 @@ fun SettingsScreen(
                 if (AdaptiveFeatures.showExperimentsSetting) {
                     SwitchRow(
                         title = "Экспериментальные стратегии",
-                        subtitle = "В DEBUG открывает TLS fragment, TCP split, uTLS Firefox, Gecko Xray и Hy2 без Chrome parroting",
+                        subtitle = "Только утверждённые варианты",
                         checked = settings.adaptiveExperiments,
                         onCheckedChange = { onUpdateSettings(settings.copy(adaptiveExperiments = it)) },
                     )

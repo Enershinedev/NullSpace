@@ -502,6 +502,17 @@ open class AdaptiveProbeService : Service() {
             )
         }
 
+        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(request.strategyId, settings)) {
+            val fin = SystemClock.elapsedRealtime()
+            return ProbeDoneResponse(
+                requestId = request.requestId,
+                outcome = AdaptiveOutcome.STALE,
+                actualEngine = null,
+                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                finishedElapsedMs = fin,
+            )
+        }
+
         val group = subscriptions.firstOrNull { it.id == profile.subscriptionId }
         val engineKindForXray = if (profile.protocol == ProfileProtocol.HYSTERIA2) {
             EngineKind.XRAY_HY2

@@ -27,7 +27,7 @@ internal object AdaptiveFeatures {
     val approvedExperiments: Set<StrategyId> = emptySet()
 
     val showExperimentsSetting: Boolean
-        get() = BuildConfig.DEBUG || approvedExperiments.isNotEmpty()
+        get() = approvedExperiments.isNotEmpty()
 
     /**
      * Automatic background native Hysteria 2 probes stay disabled until orphan-child

@@ -239,4 +239,30 @@ class ProfileCapabilitiesTest {
             ProfileCapabilities.inspect(valid2, defaultSettings).eligible,
         )
     }
+
+    @Test
+    fun legacyAdaptiveExperimentsFlagDoesNotUnlockExperimentalStrategiesInDebug() {
+        val legacySettings = AppSettings(
+            adaptiveRecovery = true,
+            adaptiveExperiments = true,
+            hy2ViaXray = true,
+            ipv6Enabled = true,
+        )
+        val vless = ShareLinkParsers.parseUri(
+            "vless://11111111-1111-1111-1111-111111111111@entry.example.com:443?encryption=none&security=tls&sni=entry.example.com&fp=chrome&type=tcp#v",
+            0,
+        )!!.copy(id = "v1", subscriptionId = "g1")
+        val hy2 = ShareLinkParsers.parseUri(
+            "hysteria2://secret-auth@hy2.example.com:443?sni=hy2.example.com#h",
+            0,
+        )!!.copy(id = "h1", subscriptionId = "g1")
+
+        val vlessInspection = ProfileCapabilities.inspect(vless, legacySettings)
+        assertTrue(vlessInspection.eligible)
+        assertEquals(setOf(StrategyId.BASE), vlessInspection.allowedStrategies)
+
+        val hy2Inspection = ProfileCapabilities.inspect(hy2, legacySettings)
+        assertTrue(hy2Inspection.eligible)
+        assertEquals(setOf(StrategyId.BASE), hy2Inspection.allowedStrategies)
+    }
 }

@@ -1233,7 +1233,13 @@ class CoreVpnService : VpnService() {
         val isHy2 = profile.protocol == ProfileProtocol.HYSTERIA2
         val initialEngineName = if (isHy2 && !settings.hy2ViaXray) hysteriaEngine.name else xrayEngine.name
         val projectedProfile = if (adaptiveAdmission != null) {
-            when (val proj = StrategyProjector.project(profile, adaptiveAdmission.decision.candidate.key.strategyId)) {
+            when (
+                val proj = StrategyProjector.project(
+                    profile = profile,
+                    strategy = adaptiveAdmission.decision.candidate.key.strategyId,
+                    settings = settings,
+                )
+            ) {
                 is ProjectionResult.Accepted -> proj.profile
                 is ProjectionResult.Rejected -> throw ProfileConfigException("Адаптивная проекция отклонена: ${proj.reason}")
             }

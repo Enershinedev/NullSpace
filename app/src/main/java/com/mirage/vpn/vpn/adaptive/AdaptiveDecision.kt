@@ -215,7 +215,17 @@ internal data class AdaptiveDecision(
         if (!inspection.eligible) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROFILE_INELIGIBLE)
         }
-        if (candidate.key.strategyId !in inspection.allowedStrategies) {
+        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(candidate.key.strategyId, effectiveSettings) ||
+            candidate.key.strategyId !in inspection.allowedStrategies
+        ) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
+        }
+        val projection = com.mirage.vpn.core.adaptive.StrategyProjector.project(
+            profile = targetProfile,
+            strategy = candidate.key.strategyId,
+            settings = effectiveSettings,
+        )
+        if (projection !is com.mirage.vpn.core.adaptive.ProjectionResult.Accepted) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
         }
 

@@ -123,20 +123,33 @@ internal object AdaptiveRuntimeFeatures {
             if (isHy2NoParrotEnabled) add(StrategyId.HY2_NO_PARROT)
         }
 
-    val debugUiExperimentalStrategies: Set<StrategyId> = setOf(
-        StrategyId.TLS_RECORD_1,
-        StrategyId.TCP_WRITE_1,
-        StrategyId.TLS_FP_FIREFOX,
-        StrategyId.GECKO_XRAY,
-        StrategyId.HY2_NO_PARROT,
-    )
+    fun isUserAdaptiveAllowed(isDebugBuild: Boolean, settings: AppSettings): Boolean =
+        isDebugBuild && settings.adaptiveRecovery
+
+    fun isStrategyAllowedForBuild(
+        isDebugBuild: Boolean,
+        strategy: StrategyId,
+        settings: AppSettings,
+        labOverrides: Set<StrategyId> = activeExperimentalStrategies,
+    ): Boolean {
+        if (strategy in AdaptiveFeatures.allowedStrategies) return true
+        if (settings.adaptiveExperiments && strategy in AdaptiveFeatures.approvedExperiments) return true
+        return isDebugBuild && strategy in labOverrides
+    }
 
     fun isStrategyEnabled(strategy: StrategyId): Boolean =
-        strategy in AdaptiveFeatures.allowedStrategies || strategy in activeExperimentalStrategies
+        isStrategyAllowedForBuild(
+            isDebugBuild = BuildConfig.DEBUG,
+            strategy = strategy,
+            settings = AppSettings(),
+        )
 
     fun isStrategyEnabled(strategy: StrategyId, settings: AppSettings): Boolean =
-        isStrategyEnabled(strategy) ||
-            (BuildConfig.DEBUG && settings.adaptiveExperiments && strategy in debugUiExperimentalStrategies)
+        isStrategyAllowedForBuild(
+            isDebugBuild = BuildConfig.DEBUG,
+            strategy = strategy,
+            settings = settings,
+        )
 
     val maxProbeSlots: Int
         get() = if (BuildConfig.DEBUG) {

@@ -237,4 +237,47 @@ class CandidatePlannerTest {
         assertEquals("sub_root", pickedGroups[0])
         assertEquals(setOf("sub_root", "sub_1", "sub_2"), pickedGroups.toSet())
     }
+
+    @Test
+    fun n04_legacyAdaptiveExperimentsFlagNeverPlansExperimentalStrategies() {
+        val legacySettings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveExperiments = true,
+            hy2ViaXray = true,
+        )
+        val pRoot = vlessProfile("root", "root.example.com", uuid = "10000000-1111-1111-1111-111111111111")
+        val pVless = vlessProfile("alt1", "alt1.example.com", uuid = "10000001-1111-1111-1111-111111111111")
+        val pHy2 = hy2Profile("alt2", "alt2.example.com")
+        val pingCtx = FailoverPingContext(PingNetworkType.WIFI, hy2ViaXray = true, nowMs = 10_000L)
+
+        var ledger = SearchLedger()
+        val pickedStrategies = mutableListOf<com.mirage.vpn.data.StrategyId>()
+        repeat(6) { idx ->
+            val wave = CandidatePlanner.nextWave(
+                PlannerInput(
+                    profiles = listOf(pRoot, pVless, pHy2),
+                    groups = listOf(group("sub_a")),
+                    settings = legacySettings,
+                    rootProfileId = "root",
+                    rootGroupId = "sub_a",
+                    activeProfileId = "root",
+                    pingContext = pingCtx,
+                    nowEpochSec = 100L,
+                    nowElapsedMs = 1_000L + idx * 10_000L,
+                    maxWaveSize = 1,
+                    waveIndex = idx,
+                ),
+                ledger,
+            )
+            val candidate = wave.candidates.firstOrNull() ?: return@repeat
+            pickedStrategies.add(candidate.key.strategyId)
+            ledger = ledger.recordProbeLaunch(candidate.key, 1_000L + idx * 10_000L)
+        }
+        assertTrue(pickedStrategies.isNotEmpty())
+        assertTrue(
+            "Planner emitted non-BASE strategies: $pickedStrategies",
+            pickedStrategies.all { it == com.mirage.vpn.data.StrategyId.BASE },
+        )
+    }
 }

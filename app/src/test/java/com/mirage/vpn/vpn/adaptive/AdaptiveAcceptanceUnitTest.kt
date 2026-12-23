@@ -92,8 +92,134 @@ class AdaptiveAcceptanceUnitTest {
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
         assertTrue(AdaptiveFeatures.approvedExperiments.isEmpty())
+        assertFalse(AdaptiveFeatures.showExperimentsSetting)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
         assertFalse(AppSettings().adaptiveRecovery)
+        assertFalse(AppSettings().adaptiveExperiments)
+
+        val defaultSettings = AppSettings()
+        val legacyTrueSettings = AppSettings(adaptiveRecovery = true, adaptiveExperiments = true)
+        for (strategy in StrategyId.entries) {
+            val expected = strategy == StrategyId.BASE
+            assertEquals("no-arg isStrategyEnabled($strategy)", expected, AdaptiveRuntimeFeatures.isStrategyEnabled(strategy))
+            assertEquals("default settings isStrategyEnabled($strategy)", expected, AdaptiveRuntimeFeatures.isStrategyEnabled(strategy, defaultSettings))
+            assertEquals("legacy adaptiveExperiments=true isStrategyEnabled($strategy)", expected, AdaptiveRuntimeFeatures.isStrategyEnabled(strategy, legacyTrueSettings))
+            // Non-DEBUG build protection: even with labOverrides populated and legacy flag true, only BASE is allowed
+            // while user-facing adaptive recovery itself stays closed outside DEBUG.
+            assertEquals(
+                "release build strategy gate ($strategy)",
+                expected,
+                AdaptiveRuntimeFeatures.isStrategyAllowedForBuild(
+                    isDebugBuild = false,
+                    strategy = strategy,
+                    settings = legacyTrueSettings,
+                    labOverrides = StrategyId.entries.toSet(),
+                ),
+            )
+        }
+        assertFalse(AdaptiveRuntimeFeatures.isUserAdaptiveAllowed(isDebugBuild = false, settings = legacyTrueSettings))
+        assertTrue(AdaptiveRuntimeFeatures.isUserAdaptiveAllowed(isDebugBuild = true, settings = legacyTrueSettings))
+        assertFalse(AdaptiveRuntimeFeatures.isUserAdaptiveAllowed(isDebugBuild = true, settings = defaultSettings))
+    }
+
+    @Test
+    fun n04_disallowedStrategyRejectedBeforeNetworkLockAndStopOfActiveEngine() {
+        val pA = vlessProfile("pA", "a.example", "000000000001")
+        val pB = vlessProfile("pB", "b.example", "000000000002")
+        val group = SubscriptionGroup("g1", "Main")
+        val legacySettings = AppSettings(
+            selectedProfileId = pA.id,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveExperiments = true,
+        )
+        val policy = AdaptivePolicySnapshot.capture(legacySettings)
+        val recovery = com.mirage.vpn.vpn.RecoveryCoordinator { 5_000L }
+        recovery.update(com.mirage.vpn.vpn.PhysicalLink("wifi-1", "WIFI", validated = true))
+        val ticket = recovery.take()
+        val tunPolicy = com.mirage.vpn.vpn.TunPolicy.resolve(legacySettings, ownUid = 42) { null }
+        val library = com.mirage.vpn.data.AdaptiveLibrarySnapshot(
+            subscriptions = listOf(group),
+            profiles = listOf(pA, pB),
+            settings = legacySettings,
+            stamp = "stamp-n04",
+        )
+
+        fun preAdoptInput() = AdaptivePreAdoptInput(
+            allProbeSlotsClean = true,
+            pendingStopId = null,
+            lastStartId = 1L,
+            library = library,
+            recheckedLibraryStamp = "stamp-n04",
+            resolvedTunPolicy = tunPolicy,
+            tunMatchesCurrent = true,
+            runtimeRunningWithSocks = true,
+            liveLinkEligibility = AdaptiveLinkEligibility.Eligible(
+                validated = true,
+                reason = com.mirage.vpn.data.AdaptiveReason.NONE,
+                networkHandle = 100L,
+                pingNetworkType = com.mirage.vpn.data.PingNetworkType.WIFI,
+                weakNetworkHint = false,
+            ),
+            nowElapsedMs = 5_000L,
+            nowEpochSec = 100L,
+            nativeHy2Allowed = false,
+        )
+
+        fun buildDecision(strategy: StrategyId): AdaptiveDecision {
+            val key = com.mirage.vpn.data.CandidateKey(
+                fingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pB),
+                strategyId = strategy,
+                engineKind = com.mirage.vpn.data.EngineKind.XRAY,
+            )
+            val candidate = PlannedCandidate(
+                key = key,
+                profileId = pB.id,
+                groupId = group.id,
+                outer = com.mirage.vpn.data.OuterTransport.TCP,
+                endpointKey = "ep-b",
+                credentialKey = "cred-b",
+                ordinal = 0,
+            )
+            val token = AttemptToken(
+                sessionEpoch = 1L,
+                ownerEpoch = 1L,
+                opId = 10L,
+                registrationEpoch = 1L,
+                linkEpoch = 1L,
+                coordinatorIdentity = CoordinatorIdentity(recovery),
+                ticketRevision = ticket.revision,
+                bridgeGeneration = 1L,
+                settingsDigest = policy.effectiveSettingsDigest,
+                sourceFingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pA),
+                selectedAtPlan = pA.id,
+                candidateKey = key,
+                requestId = 1L,
+            )
+            return AdaptiveDecision(
+                token = token,
+                candidate = candidate,
+                trialFinishedElapsedMs = 4_500L,
+                rootProfileId = pA.id,
+                rootGroupId = group.id,
+                activeProfileId = pA.id,
+                expectedPolicy = policy,
+                expectedNetworkHandle = 100L,
+                coordinator = recovery,
+                ticket = ticket,
+                acceptedCommandId = 1L,
+                wasValidated = true,
+            )
+        }
+
+        // Disallowed experimental strategy is rejected before networkLock / stopping A.
+        val rejected = buildDecision(StrategyId.TLS_RECORD_1).validateBeforeNetworkLock(preAdoptInput())
+        assertTrue(rejected is AdaptivePreAdoptResult.Rejected)
+        assertEquals(AdaptiveSwitchRejection.STRATEGY_DISALLOWED, (rejected as AdaptivePreAdoptResult.Rejected).rejection)
+
+        // Allowed BASE passes pre-adopt validation.
+        val valid = buildDecision(StrategyId.BASE).validateBeforeNetworkLock(preAdoptInput())
+        assertTrue(valid is AdaptivePreAdoptResult.Valid)
     }
 
     @Test

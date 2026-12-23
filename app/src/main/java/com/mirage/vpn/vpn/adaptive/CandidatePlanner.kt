@@ -196,10 +196,9 @@ internal object CandidatePlanner {
             val endpointKey = inspection.endpointKey ?: normalizeEndpointHost(profile.address)
             val credentialKey = inspection.credentialKey ?: AdaptiveHmac.macHex("cred_fallback", profile.id)
             val fingerprint = AdaptiveHmac.profileFingerprint(profile)
-            val strategiesToConsider = if (com.mirage.vpn.BuildConfig.DEBUG && input.settings.adaptiveExperiments) {
-                strategyOrder.filter { it in inspection.allowedStrategies }
-            } else {
-                listOf(StrategyId.BASE)
+            val strategiesToConsider = strategyOrder.filter { strategyId ->
+                strategyId in inspection.allowedStrategies &&
+                    AdaptiveRuntimeFeatures.isStrategyEnabled(strategyId, input.settings)
             }
             val candidates = strategiesToConsider.mapNotNull { strategyId ->
                 if (!input.allowCandidate(profile, strategyId)) return@mapNotNull null
