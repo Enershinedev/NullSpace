@@ -28,12 +28,17 @@ import com.mirage.vpn.data.EngineKind
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.ProfileProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Independent watchdog thread guarding JNI libXray calls that might outlive coroutine timeouts.
@@ -114,6 +119,261 @@ internal fun shutdownWatchdogAfterJob(job: Job?, shutdown: () -> Unit) {
     }
 }
 
+internal interface ProbeReplyTarget {
+    fun sendDone(response: ProbeDoneResponse)
+    fun linkToDeath(onDied: () -> Unit): AutoCloseable?
+}
+
+internal class MessengerProbeReplyTarget(
+    private val replyTo: Messenger,
+) : ProbeReplyTarget {
+    override fun sendDone(response: ProbeDoneResponse) {
+        runCatching {
+            replyTo.send(ProbeProtocol.encodeDoneMessage(response))
+        }
+    }
+
+    override fun linkToDeath(onDied: () -> Unit): AutoCloseable? {
+        val binder = replyTo.binder
+        val recipient = IBinder.DeathRecipient { onDied() }
+        return try {
+            binder.linkToDeath(recipient, 0)
+            AutoCloseable { runCatching { binder.unlinkToDeath(recipient, 0) } }
+        } catch (_: RemoteException) {
+            null
+        }
+    }
+}
+
+/**
+ * Core single-slot worker state machine for [AdaptiveProbeService].
+ * Guarantees single-shot finalization and `activeRequestId` release even when cancellation,
+ * unbind, destroy, or parent binder death arrives before the coroutine body starts executing.
+ */
+internal class AdaptiveProbeWorker(
+    private val scope: CoroutineScope,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
+    private val isCleanupFailed: () -> Boolean,
+    private val onDisarmWatchdog: (Long) -> Unit,
+    private val runProbe: suspend (ProbeRunRequest, Long) -> ProbeDoneResponse,
+) {
+    private class ActiveRunEntry(
+        val requestId: Long,
+        val token: Long,
+        val job: Job,
+        val onEarlyCancel: () -> Unit,
+    )
+
+    private val stateLock = Any()
+    private var activeRun: ActiveRunEntry? = null
+    private var nextRunToken: Long = 1L
+    private var destroyed: Boolean = false
+
+    fun activeRequestIdOrNull(): Long? = synchronized(stateLock) { activeRun?.requestId }
+
+    fun handleRun(request: ProbeRunRequest, replyTo: ProbeReplyTarget) {
+        val now = nowElapsedMs()
+        val validationError = ProbeProtocol.validateRunRequest(request, now)
+        if (validationError != null) {
+            val outcome = if (validationError == "expired") AdaptiveOutcome.TIMEOUT else AdaptiveOutcome.REJECTED
+            replyTo.sendDone(
+                ProbeDoneResponse(
+                    requestId = request.requestId,
+                    outcome = outcome,
+                    actualEngine = null,
+                    elapsedBucket = 0,
+                    finishedElapsedMs = now,
+                ),
+            )
+            return
+        }
+
+        val stateQueued = 0
+        val stateRunning = 1
+        val stateCancelledBeforeStart = 2
+
+        val token: Long
+        val entry: ActiveRunEntry?
+        val parentDied = AtomicBoolean(false)
+        val finalized = AtomicBoolean(false)
+        val doneSent = AtomicBoolean(false)
+        val runState = AtomicInteger(stateQueued)
+        val deathUnlink = AtomicReference<AutoCloseable?>(null)
+
+        fun unlinkDeathOnce() {
+            deathUnlink.getAndSet(null)?.let { runCatching { it.close() } }
+        }
+
+        fun finalizeOnce(runToken: Long, responseOrNull: ProbeDoneResponse?) {
+            if (!finalized.compareAndSet(false, true)) return
+            unlinkDeathOnce()
+            onDisarmWatchdog(request.requestId)
+            synchronized(stateLock) {
+                val cur = activeRun
+                if (cur != null && cur.token == runToken && cur.requestId == request.requestId) {
+                    activeRun = null
+                }
+            }
+            if (!parentDied.get() && doneSent.compareAndSet(false, true)) {
+                val response = responseOrNull ?: run {
+                    val fin = nowElapsedMs()
+                    val outcome = if (isCleanupFailed()) {
+                        AdaptiveOutcome.CLEANUP_FAILED
+                    } else {
+                        AdaptiveOutcome.CANCELLED
+                    }
+                    ProbeDoneResponse(
+                        requestId = request.requestId,
+                        outcome = outcome,
+                        actualEngine = null,
+                        elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - now),
+                        finishedElapsedMs = fin,
+                    )
+                }
+                replyTo.sendDone(response)
+            }
+        }
+
+        var rejectOutcome: AdaptiveOutcome? = null
+        synchronized(stateLock) {
+            val current = activeRun
+            if (destroyed) {
+                rejectOutcome = AdaptiveOutcome.LOCAL
+                token = 0L
+                entry = null
+            } else if (current != null && !current.job.isCompleted) {
+                rejectOutcome = AdaptiveOutcome.BUSY
+                token = 0L
+                entry = null
+            } else {
+                token = nextRunToken++
+                val job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
+                    if (!runState.compareAndSet(stateQueued, stateRunning)) {
+                        return@launch
+                    }
+                    val execStartedMs = nowElapsedMs()
+                    var computedResponse: ProbeDoneResponse? = null
+                    try {
+                        if (!parentDied.get()) {
+                            computedResponse = runProbe(request, execStartedMs)
+                        }
+                    } catch (_: CancellationException) {
+                        val fin = nowElapsedMs()
+                        val outcome = if (isCleanupFailed()) {
+                            AdaptiveOutcome.CLEANUP_FAILED
+                        } else {
+                            AdaptiveOutcome.CANCELLED
+                        }
+                        computedResponse = ProbeDoneResponse(
+                            requestId = request.requestId,
+                            outcome = outcome,
+                            actualEngine = null,
+                            elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - execStartedMs),
+                            finishedElapsedMs = fin,
+                        )
+                    } catch (_: Exception) {
+                        val fin = nowElapsedMs()
+                        val outcome = if (isCleanupFailed()) {
+                            AdaptiveOutcome.CLEANUP_FAILED
+                        } else {
+                            AdaptiveOutcome.LOCAL
+                        }
+                        computedResponse = ProbeDoneResponse(
+                            requestId = request.requestId,
+                            outcome = outcome,
+                            actualEngine = null,
+                            elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - execStartedMs),
+                            finishedElapsedMs = fin,
+                        )
+                    } finally {
+                        finalizeOnce(token, computedResponse)
+                    }
+                }
+                val created = ActiveRunEntry(
+                    requestId = request.requestId,
+                    token = token,
+                    job = job,
+                    onEarlyCancel = {
+                        if (runState.compareAndSet(stateQueued, stateCancelledBeforeStart)) {
+                            finalizeOnce(token, null)
+                        }
+                    },
+                )
+                activeRun = created
+                entry = created
+            }
+        }
+
+        rejectOutcome?.let { outcome ->
+            replyTo.sendDone(
+                ProbeDoneResponse(
+                    requestId = request.requestId,
+                    outcome = outcome,
+                    actualEngine = null,
+                    elapsedBucket = 0,
+                    finishedElapsedMs = now,
+                ),
+            )
+            return
+        }
+
+        val active = entry ?: return
+        active.job.invokeOnCompletion {
+            finalizeOnce(token, null)
+        }
+
+        val unlink = replyTo.linkToDeath {
+            parentDied.set(true)
+            cancelByToken(token, request.requestId, "Parent binder died")
+        }
+        if (unlink == null) {
+            parentDied.set(true)
+            active.job.cancel(CancellationException("Parent binder already dead"))
+            active.onEarlyCancel()
+            return
+        }
+        deathUnlink.set(unlink)
+        if (finalized.get()) {
+            unlinkDeathOnce()
+            return
+        }
+        active.job.start()
+    }
+
+    fun handleCancel(requestId: Long) {
+        val target = synchronized(stateLock) {
+            activeRun?.takeIf { it.requestId == requestId }
+        } ?: return
+        target.job.cancel(CancellationException("Cancelled by parent"))
+        target.onEarlyCancel()
+    }
+
+    fun cancelActive(reason: String = "Service unbound or destroyed") {
+        val target = synchronized(stateLock) { activeRun } ?: return
+        target.job.cancel(CancellationException(reason))
+        target.onEarlyCancel()
+    }
+
+    fun destroy(): Job? {
+        val target = synchronized(stateLock) {
+            destroyed = true
+            activeRun
+        }
+        target?.job?.cancel(CancellationException("Service destroyed"))
+        target?.onEarlyCancel()
+        return target?.job
+    }
+
+    private fun cancelByToken(runToken: Long, requestId: Long, reason: String) {
+        val target = synchronized(stateLock) {
+            activeRun?.takeIf { it.token == runToken && it.requestId == requestId }
+        } ?: return
+        target.job.cancel(CancellationException(reason))
+        target.onEarlyCancel()
+    }
+}
+
 /**
  * Bound service running temporary Xray candidate probes in an isolated `:adaptiveN` process.
  * Holds exactly one [XrayCoreEngine] and allows at most one active `RUN` request at a time.
@@ -125,21 +385,23 @@ open class AdaptiveProbeService : Service() {
     private val engine by lazy { XrayCoreEngine(applicationContext) }
     private val deepProbe = DeepProfileProbe()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val stateLock = Any()
-
-    @Volatile
-    private var activeRequestId: Long? = null
-
-    @Volatile
-    private var activeJob: Job? = null
 
     private lateinit var ipcThread: HandlerThread
     private lateinit var messenger: Messenger
     private lateinit var watchdog: NativeWatchdog
+    private lateinit var worker: AdaptiveProbeWorker
 
     override fun onCreate() {
         super.onCreate()
         watchdog = NativeWatchdog(expectedProcessSuffix = expectedProcessSuffix)
+        worker = AdaptiveProbeWorker(
+            scope = scope,
+            dispatcher = Dispatchers.IO,
+            nowElapsedMs = SystemClock::elapsedRealtime,
+            isCleanupFailed = { deepProbe.isCleanupFailed },
+            onDisarmWatchdog = { reqId -> watchdog.disarm(reqId) },
+            runProbe = { req, startedMs -> runProbeOnIo(req, startedMs) },
+        )
         ipcThread = HandlerThread("adaptive-probe-ipc").apply { start() }
         val handler = object : Handler(ipcThread.looper) {
             override fun handleMessage(msg: Message) {
@@ -152,17 +414,15 @@ open class AdaptiveProbeService : Service() {
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onUnbind(intent: Intent?): Boolean {
-        cancelActiveRun()
+        if (::worker.isInitialized) {
+            worker.cancelActive("Service unbound")
+        }
         return false
     }
 
     override fun onDestroy() {
         if (::ipcThread.isInitialized) ipcThread.quitSafely()
-        val jobToWatch = synchronized(stateLock) {
-            val job = activeJob
-            job?.cancel(CancellationException("Service destroyed"))
-            job
-        }
+        val jobToWatch = if (::worker.isInitialized) worker.destroy() else null
         scope.cancel()
         if (::watchdog.isInitialized) {
             shutdownWatchdogAfterJob(jobToWatch) { watchdog.shutdown() }
@@ -182,129 +442,15 @@ open class AdaptiveProbeService : Service() {
 
     private fun handleRunMessage(msg: Message) {
         val replyTo = msg.replyTo ?: return
-        val now = SystemClock.elapsedRealtime()
-        val request = ProbeProtocol.decodeRunMessage(msg)
-        if (request == null) {
-            return
-        }
-        val validationError = ProbeProtocol.validateRunRequest(request, now)
-        if (validationError != null) {
-            val outcome = if (validationError == "expired") AdaptiveOutcome.TIMEOUT else AdaptiveOutcome.REJECTED
-            sendDone(
-                replyTo = replyTo,
-                response = ProbeDoneResponse(
-                    requestId = request.requestId,
-                    outcome = outcome,
-                    actualEngine = null,
-                    elapsedBucket = 0,
-                    finishedElapsedMs = now,
-                ),
-            )
-            return
-        }
-
-        synchronized(stateLock) {
-            if (activeRequestId != null || activeJob?.isCompleted == false) {
-                sendDone(
-                    replyTo = replyTo,
-                    response = ProbeDoneResponse(
-                        requestId = request.requestId,
-                        outcome = AdaptiveOutcome.BUSY,
-                        actualEngine = null,
-                        elapsedBucket = 0,
-                        finishedElapsedMs = now,
-                    ),
-                )
-                return
-            }
-            activeRequestId = request.requestId
-            activeJob = scope.launch(Dispatchers.IO) {
-                executeRun(request, replyTo)
-            }
-        }
+        val request = ProbeProtocol.decodeRunMessage(msg) ?: return
+        if (!::worker.isInitialized) return
+        worker.handleRun(request, MessengerProbeReplyTarget(replyTo))
     }
 
     private fun handleCancelMessage(msg: Message) {
         val cancelReq = ProbeProtocol.decodeCancelMessage(msg) ?: return
-        synchronized(stateLock) {
-            if (activeRequestId == cancelReq.requestId) {
-                activeJob?.cancel(CancellationException("Cancelled by parent"))
-            }
-        }
-    }
-
-    private fun cancelActiveRun() {
-        synchronized(stateLock) {
-            activeJob?.cancel(CancellationException("Service unbound or destroyed"))
-        }
-    }
-
-    private suspend fun executeRun(request: ProbeRunRequest, replyTo: Messenger) {
-        val startedMs = SystemClock.elapsedRealtime()
-        val binder = replyTo.binder
-        var deathRecipient: IBinder.DeathRecipient? = null
-        var parentDied = false
-
-        val response: ProbeDoneResponse = try {
-            val recipient = IBinder.DeathRecipient {
-                parentDied = true
-                synchronized(stateLock) {
-                    if (activeRequestId == request.requestId) {
-                        activeJob?.cancel(CancellationException("Parent binder died"))
-                    }
-                }
-            }
-            try {
-                binder.linkToDeath(recipient, 0)
-                deathRecipient = recipient
-            } catch (_: RemoteException) {
-                parentDied = true
-                return
-            }
-
-            runProbeOnIo(request, startedMs)
-        } catch (_: CancellationException) {
-            val fin = SystemClock.elapsedRealtime()
-            val outcome = if (deepProbe.isCleanupFailed) {
-                AdaptiveOutcome.CLEANUP_FAILED
-            } else {
-                AdaptiveOutcome.CANCELLED
-            }
-            ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = outcome,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        } catch (_: Exception) {
-            val fin = SystemClock.elapsedRealtime()
-            val outcome = if (deepProbe.isCleanupFailed) {
-                AdaptiveOutcome.CLEANUP_FAILED
-            } else {
-                AdaptiveOutcome.LOCAL
-            }
-            ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = outcome,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        } finally {
-            deathRecipient?.let { runCatching { binder.unlinkToDeath(it, 0) } }
-            watchdog.disarm(request.requestId)
-            synchronized(stateLock) {
-                if (activeRequestId == request.requestId) {
-                    activeRequestId = null
-                    activeJob = null
-                }
-            }
-        }
-
-        if (!parentDied) {
-            sendDone(replyTo, response)
-        }
+        if (!::worker.isInitialized) return
+        worker.handleCancel(cancelReq.requestId)
     }
 
     private suspend fun runProbeOnIo(request: ProbeRunRequest, startedMs: Long): ProbeDoneResponse {
@@ -455,12 +601,6 @@ open class AdaptiveProbeService : Service() {
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
         if (!usable) {
             throw AdaptiveRouteStaleException("Direct network unavailable")
-        }
-    }
-
-    private fun sendDone(replyTo: Messenger, response: ProbeDoneResponse) {
-        runCatching {
-            replyTo.send(ProbeProtocol.encodeDoneMessage(response))
         }
     }
 }

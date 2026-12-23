@@ -1177,4 +1177,148 @@ class ParallelWaveTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun k05_disconnectAfterRunWithoutBinderDeathBlocksWinnerAdmitEvenWhenSlot0Verified() = runBlocking {
+        val dir = tempFolder.newFolder("k05-disconnect-blocks-admit")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), kotlinx.coroutines.sync.Mutex())
+        val slot1RunDispatched = CompletableDeferred<Unit>()
+        val controlGate = CompletableDeferred<Unit>()
+        val backend0 = FakeSlotBackend(onExecute = { req ->
+            slot1RunDispatched.await()
+            doneResponse(req.requestId, AdaptiveOutcome.VERIFIED, finishedMs = 13_600L)
+        })
+        val disconnectingTransport = object : ProbeBinderTransport {
+            override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                callbacks.onConnected(
+                    object : ProbeBoundEndpoint {
+                        override fun linkToDeath(onDied: () -> Unit): AutoCloseable = AutoCloseable {}
+                        override fun sendRun(request: ProbeRunRequest) {
+                            slot1RunDispatched.complete(Unit)
+                            // Connection drops after RUN without DeathRecipient
+                            callbacks.onServiceDisconnected()
+                        }
+                        override fun sendCancel(requestId: Long) {
+                            throw RuntimeException("IPC disconnected")
+                        }
+                    },
+                )
+                return AutoCloseable {}
+            }
+        }
+        val backend1 = BoundProbeSlotBackend(
+            transport = disconnectingTransport,
+            nowElapsedMs = { 13_600L },
+            bindTimeoutMs = 500L,
+            cleanupTimeoutMs = 80L,
+        )
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackends = listOf(backend0, backend1),
+            maxConcurrentSlots = { 2 },
+            nowElapsedMs = { 13_600L },
+        )
+
+        val pActive = vlessProfile("p0", "a.example")
+        val p1 = vlessProfile("p1", "b.example")
+        val p2 = vlessProfile("p2", "c.example")
+        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val group = SubscriptionGroup(id = "g1", name = "G1")
+        val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
+        val session = AdaptiveSession()
+        val now = AtomicLong(10_000L)
+        val admitted = CopyOnWriteArrayList<Long>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        try {
+            val activeKey = com.mirage.vpn.data.CandidateKey(
+                fingerprint = com.mirage.vpn.data.AdaptiveHmac.profileFingerprint(pActive),
+                engineKind = EngineKind.XRAY,
+                strategyId = StrategyId.BASE,
+            )
+            val started = session.startManualSession(
+                pActive.id, group.id, pActive.id, activeKey, settings, true, true, 1L, 0L, false,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = started.sessionEpoch,
+                ownerEpoch = started.ownerEpoch,
+                scope = scope,
+                onWake = {},
+                readLibrary = { lib },
+                runControlProbe = { reqId ->
+                    controlGate.await()
+                    transportEvidence(reqId, now.get())
+                },
+                runTrial = { _, profile, _, reqId ->
+                    val done = pool.runSingleXrayProbe(sampleRequest(reqId).copy(profileId = profile.id))
+                    TrialExecutionResult(done.outcome, done.finishedElapsedMs, done.slotAcquired, done.startedElapsedMs)
+                },
+                onPublish = {},
+                onAdmitSwitch = { _, reqId, _ -> admitted.add(reqId) },
+                maxProbeSlots = { 2 },
+                probeCleanupState = { pool.cleanupState() },
+                nowElapsedMs = { now.get() },
+                dryRunSwitch = false,
+            )
+            pool.addOnSlotReleasedListener { runtime.onProbePoolStateChanged() }
+
+            runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
+            now.set(13_500L)
+            runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            slot1RunDispatched.await()
+            controlGate.complete(Unit)
+
+            var waited = 0
+            while (runtime.currentState.phase != AdaptivePhase.BLOCKED_LOCAL && waited < 100) {
+                runtime.drainEvents(now.get())
+                Thread.sleep(10)
+                waited++
+            }
+            assertEquals(AdaptivePhase.BLOCKED_LOCAL, runtime.currentState.phase)
+            assertEquals(AdaptiveReason.CLEANUP, runtime.currentState.reason)
+            assertTrue("Admit must be forbidden when disconnect leaves cleanup unconfirmed", admitted.isEmpty())
+            assertTrue(pool.hasUnconfirmedCleanup())
+            runtime.closeOwner()
+        } finally {
+            scope.cancel()
+            pool.close()
+        }
+    }
+
+    @Test
+    fun poolCloseDefersLeaseAndBackendCloseUntilActiveSlotFinishes() = runBlocking {
+        val dir = tempFolder.newFolder("pool-deferred-close")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), kotlinx.coroutines.sync.Mutex())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val backend = FakeSlotBackend(onExecute = { req ->
+            entered.complete(Unit)
+            release.await()
+            doneResponse(req.requestId, AdaptiveOutcome.VERIFIED)
+        })
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackends = listOf(backend),
+            maxConcurrentSlots = { 1 },
+            nowElapsedMs = { 1_000L },
+        )
+        val job = async(Dispatchers.Default) { pool.runSingleXrayProbe(sampleRequest(1L)) }
+        entered.await()
+
+        // Closing pool while slot is active must NOT release admission lease or close backend yet.
+        pool.close()
+        assertFalse("Backend must remain open until active slot releases", backend.closed.get())
+        assertEquals("Admission lease must remain held until active slot releases", null, admission.tryAcquire())
+        // New requests are rejected immediately after close.
+        assertEquals(AdaptiveOutcome.BUSY, pool.runSingleXrayProbe(sampleRequest(2L)).outcome)
+
+        release.complete(Unit)
+        assertEquals(AdaptiveOutcome.VERIFIED, job.await().outcome)
+        assertTrue("Backend must close once last active slot releases", backend.closed.get())
+        val lease = admission.tryAcquire()
+        assertNotNull("Admission lease must be released once last active slot finishes", lease)
+        lease?.close()
+        Unit
+    }
 }

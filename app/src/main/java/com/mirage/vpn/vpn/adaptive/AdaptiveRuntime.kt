@@ -589,6 +589,10 @@ internal class AdaptiveRuntime(
                 staggerWake?.complete(Unit)
             }
             onTimingEvent("TRIAL_FINISHED", requestId)
+            val currentJob = coroutineContext[Job]
+            if (currentJob != null) {
+                trialJobs.remove(requestId, currentJob)
+            }
             enqueueTerminal(
                 capturedOwner,
                 AdaptiveEvent.TrialCompleted(

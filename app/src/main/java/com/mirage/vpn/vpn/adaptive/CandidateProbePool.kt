@@ -24,11 +24,13 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal enum class ProbeCleanupState {
     CLEAN,
@@ -38,6 +40,8 @@ internal enum class ProbeCleanupState {
 
 /**
  * Thread-safe lazy holder for a single shared [CandidateProbePool] instance.
+ * Preserves any previously observed unconfirmed-cleanup state across close/recreate
+ * so recreating the pool can never bypass an unconfirmed native/worker cleanup.
  */
 internal class ProbePoolHolder(
     private val factory: () -> CandidateProbePool,
@@ -47,19 +51,43 @@ internal class ProbePoolHolder(
     @Volatile
     private var instance: CandidateProbePool? = null
 
+    @Volatile
+    private var unconfirmedCleanupSticky: Boolean = false
+
     fun getOrNull(): CandidateProbePool? = instance
+
+    fun hasUnconfirmedCleanup(): Boolean =
+        unconfirmedCleanupSticky || (instance?.hasUnconfirmedCleanup() == true)
+
+    fun isAllSlotsClean(): Boolean =
+        !unconfirmedCleanupSticky && (instance?.isAllSlotsClean() ?: true)
+
+    fun cleanupState(): ProbeCleanupState {
+        if (unconfirmedCleanupSticky) return ProbeCleanupState.UNCONFIRMED_CLEANUP
+        return instance?.cleanupState() ?: ProbeCleanupState.CLEAN
+    }
 
     fun getOrCreate(): CandidateProbePool {
         instance?.let { return it }
         return synchronized(lock) {
             instance?.let { return@synchronized it }
-            factory().also { instance = it }
+            factory().also { created ->
+                if (unconfirmedCleanupSticky) {
+                    created.markUnconfirmedCleanup()
+                }
+                instance = created
+            }
         }
     }
 
     fun closeAndClear() {
         val pool = synchronized(lock) {
-            instance.also { instance = null }
+            val current = instance
+            if (current?.hasUnconfirmedCleanup() == true) {
+                unconfirmedCleanupSticky = true
+            }
+            instance = null
+            current
         }
         pool?.close()
     }
@@ -71,27 +99,60 @@ internal interface ProbeSlotBackend {
     fun close()
 }
 
+internal interface ProbeBoundEndpoint {
+    fun linkToDeath(onDied: () -> Unit): AutoCloseable?
+    fun sendRun(request: ProbeRunRequest)
+    fun sendCancel(requestId: Long)
+}
+
+internal interface ProbeBinderCallbacks {
+    fun onConnected(endpoint: ProbeBoundEndpoint)
+    fun onServiceDisconnected()
+    fun onBindingDied()
+    fun onNullBinding()
+    fun onDone(response: ProbeDoneResponse)
+}
+
+internal interface ProbeBinderTransport {
+    fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable?
+    fun close() {}
+}
+
 /**
- * Single-slot (slot 0) Messenger client for `:adaptive0` (`AdaptiveProbeService0`).
- * Binds explicitly only for the duration of an execution, enforces bind/total/cleanup deadlines,
- * links binder death, and unbinds exactly once on every exit path.
+ * Production Binder/Messenger slot state machine.
+ * Distinguishes:
+ * 1) Work never started (bind failure, null binding, disconnect/timeout/cancel before RUN) -> clean.
+ * 2) Confirmed termination (matching DONE != CLEANUP_FAILED, or DeathRecipient on the bound IBinder) -> clean.
+ * 3) Confirmed cleanup failure (DONE == CLEANUP_FAILED) -> unconfirmed cleanup.
+ * 4) Unknown state after RUN dispatch (onServiceDisconnected/onBindingDied/send error without DeathRecipient,
+ *    or cleanup timeout) -> unconfirmed cleanup; never grants switch admission.
  */
-internal class MessengerProbeSlotBackend(
-    context: Context,
-    private val serviceClass: Class<out AdaptiveProbeService> = AdaptiveProbeService0::class.java,
+internal class BoundProbeSlotBackend(
+    private val transport: ProbeBinderTransport,
     private val nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val bindTimeoutMs: Long = ProbeProtocol.BIND_TIMEOUT_MS,
     private val cleanupTimeoutMs: Long = ProbeProtocol.CLEANUP_TIMEOUT_MS,
 ) : ProbeSlotBackend {
 
-    private val appContext = context.applicationContext
     private val cleanupFailed = AtomicBoolean(false)
-    private val replyThread = HandlerThread("adaptive-pool-reply").apply { start() }
 
     override fun hasUnconfirmedCleanup(): Boolean = cleanupFailed.get()
 
     override fun close() {
-        replyThread.quitSafely()
+        transport.close()
+    }
+
+    private sealed class WaitOutcome {
+        data class Done(val response: ProbeDoneResponse) : WaitOutcome()
+        object BinderDied : WaitOutcome()
+        object ConnectionLost : WaitOutcome()
+        object TimedOut : WaitOutcome()
+    }
+
+    private sealed class CleanupOutcome {
+        data class Done(val response: ProbeDoneResponse) : CleanupOutcome()
+        object BinderDied : CleanupOutcome()
+        object Unconfirmed : CleanupOutcome()
     }
 
     override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse {
@@ -106,70 +167,54 @@ internal class MessengerProbeSlotBackend(
             )
         }
 
-        val connected = CompletableDeferred<IBinder>()
-        val binderDied = CompletableDeferred<Unit>()
+        val connected = CompletableDeferred<ProbeBoundEndpoint>()
+        val bindFailed = CompletableDeferred<Unit>()
+        val binderDeathConfirmed = CompletableDeferred<Unit>()
+        val connectionLost = CompletableDeferred<Unit>()
         val doneDeferred = CompletableDeferred<ProbeDoneResponse>()
-        val unbound = AtomicBoolean(false)
-        val unlinked = AtomicBoolean(false)
-        var boundBinder: IBinder? = null
+        val runDispatched = AtomicBoolean(false)
+        val deathUnlink = AtomicReference<AutoCloseable?>(null)
+        val unbindHandle = AtomicReference<AutoCloseable?>(null)
 
-        val deathRecipient = IBinder.DeathRecipient {
-            binderDied.complete(Unit)
-            doneDeferred.completeExceptionally(RemoteException("Worker binder died"))
+        fun cleanupBindingOnce() {
+            deathUnlink.getAndSet(null)?.let { runCatching { it.close() } }
+            unbindHandle.getAndSet(null)?.let { runCatching { it.close() } }
         }
 
-        val replyHandler = object : Handler(replyThread.looper) {
-            override fun handleMessage(msg: Message) {
-                val decoded = ProbeProtocol.decodeDoneMessage(msg) ?: return
-                if (decoded.protocolVersion != ProbeProtocol.VERSION) return
-                if (decoded.requestId != request.requestId) return
-                doneDeferred.complete(decoded)
-            }
-        }
-        val replyMessenger = Messenger(replyHandler)
-
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                if (service == null) {
-                    connected.completeExceptionally(IllegalStateException("Null binder"))
-                    return
-                }
-                connected.complete(service)
+        val callbacks = object : ProbeBinderCallbacks {
+            override fun onConnected(endpoint: ProbeBoundEndpoint) {
+                connected.complete(endpoint)
             }
 
-            override fun onServiceDisconnected(name: ComponentName?) {
-                binderDied.complete(Unit)
-                doneDeferred.completeExceptionally(RemoteException("Service disconnected"))
+            override fun onServiceDisconnected() {
+                // Service disconnect alone does NOT prove death of the specific bound IBinder.
+                connectionLost.complete(Unit)
             }
 
-            override fun onBindingDied(name: ComponentName?) {
-                binderDied.complete(Unit)
-                connected.completeExceptionally(RemoteException("Binding died"))
-                doneDeferred.completeExceptionally(RemoteException("Binding died"))
+            override fun onBindingDied() {
+                // Binding death alone does NOT prove death of the worker process after RUN.
+                bindFailed.complete(Unit)
+                connectionLost.complete(Unit)
             }
 
-            override fun onNullBinding(name: ComponentName?) {
-                connected.completeExceptionally(IllegalStateException("Null binding"))
+            override fun onNullBinding() {
+                bindFailed.complete(Unit)
+            }
+
+            override fun onDone(response: ProbeDoneResponse) {
+                if (response.protocolVersion != ProbeProtocol.VERSION) return
+                if (response.requestId != request.requestId) return
+                if (!runDispatched.get()) return
+                doneDeferred.complete(response)
             }
         }
 
-        fun unbindOnce() {
-            if (unlinked.compareAndSet(false, true)) {
-                boundBinder?.let { runCatching { it.unlinkToDeath(deathRecipient, 0) } }
-            }
-            if (unbound.compareAndSet(false, true)) {
-                runCatching { appContext.unbindService(connection) }
-            }
-        }
-
-        val intent = Intent(appContext, serviceClass)
-        val bindRequested = try {
-            appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        val handle = try {
+            transport.bind(callbacks)
         } catch (_: Exception) {
-            false
+            null
         }
-        if (!bindRequested) {
-            unbindOnce()
+        if (handle == null) {
             val fin = nowElapsedMs()
             return ProbeDoneResponse(
                 requestId = request.requestId,
@@ -179,20 +224,26 @@ internal class MessengerProbeSlotBackend(
                 finishedElapsedMs = fin,
             )
         }
+        unbindHandle.set(handle)
 
         try {
             val remainingForBind = minOf(bindTimeoutMs, (request.expiresElapsedMs - nowElapsedMs()).coerceAtLeast(1L))
-            val serviceBinder = try {
-                withTimeoutOrNull(remainingForBind) { connected.await() }
-            } catch (_: CancellationException) {
-                throw CancellationException("Cancelled during bind")
+            val endpoint = try {
+                withTimeoutOrNull(remainingForBind) {
+                    select<ProbeBoundEndpoint?> {
+                        connected.onAwait { it }
+                        bindFailed.onAwait { null }
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (_: Exception) {
                 null
             }
 
-            if (serviceBinder == null) {
+            if (endpoint == null) {
                 val fin = nowElapsedMs()
-                val outcome = if (connected.isCompleted && !connected.isCancelled) {
+                val outcome = if (bindFailed.isCompleted) {
                     AdaptiveOutcome.LOCAL
                 } else {
                     AdaptiveOutcome.TIMEOUT
@@ -206,10 +257,10 @@ internal class MessengerProbeSlotBackend(
                 )
             }
 
-            boundBinder = serviceBinder
-            try {
-                serviceBinder.linkToDeath(deathRecipient, 0)
-            } catch (_: RemoteException) {
+            val unlink = endpoint.linkToDeath {
+                binderDeathConfirmed.complete(Unit)
+            }
+            if (unlink == null) {
                 val fin = nowElapsedMs()
                 return ProbeDoneResponse(
                     requestId = request.requestId,
@@ -219,97 +270,276 @@ internal class MessengerProbeSlotBackend(
                     finishedElapsedMs = fin,
                 )
             }
+            deathUnlink.set(unlink)
 
-            val remoteMessenger = Messenger(serviceBinder)
-            try {
-                remoteMessenger.send(ProbeProtocol.encodeRunMessage(request, replyMessenger))
-            } catch (_: RemoteException) {
-                val fin = nowElapsedMs()
-                return ProbeDoneResponse(
-                    requestId = request.requestId,
-                    outcome = AdaptiveOutcome.LOCAL,
-                    actualEngine = null,
-                    elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                    finishedElapsedMs = fin,
-                )
+            runDispatched.set(true)
+            val sendRunError = runCatching { endpoint.sendRun(request) }.exceptionOrNull()
+            if (sendRunError != null) {
+                if (binderDeathConfirmed.isCompleted) {
+                    val fin = nowElapsedMs()
+                    return ProbeDoneResponse(
+                        requestId = request.requestId,
+                        outcome = AdaptiveOutcome.LOCAL,
+                        actualEngine = null,
+                        elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                        finishedElapsedMs = fin,
+                    )
+                }
+                // Unknown whether worker accepted RUN; require confirmed termination or death.
+                return when (val cleanup = awaitConfirmedCleanup(endpoint, request.requestId, sendCancel = false, doneDeferred, binderDeathConfirmed)) {
+                    is CleanupOutcome.Done -> cleanup.response
+                    CleanupOutcome.BinderDied -> {
+                        val fin = nowElapsedMs()
+                        ProbeDoneResponse(
+                            requestId = request.requestId,
+                            outcome = AdaptiveOutcome.LOCAL,
+                            actualEngine = null,
+                            elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                            finishedElapsedMs = fin,
+                        )
+                    }
+                    CleanupOutcome.Unconfirmed -> {
+                        val fin = nowElapsedMs()
+                        ProbeDoneResponse(
+                            requestId = request.requestId,
+                            outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                            actualEngine = null,
+                            elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                            finishedElapsedMs = fin,
+                        )
+                    }
+                }
             }
 
             val waitMs = minOf(
                 ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
                 (request.expiresElapsedMs - nowElapsedMs()).coerceAtLeast(1L),
             )
-            val result = try {
-                withTimeoutOrNull(waitMs) { doneDeferred.await() }
+            val waitOutcome = try {
+                withTimeoutOrNull(waitMs) {
+                    select<WaitOutcome> {
+                        doneDeferred.onAwait { WaitOutcome.Done(it) }
+                        binderDeathConfirmed.onAwait { WaitOutcome.BinderDied }
+                        connectionLost.onAwait { WaitOutcome.ConnectionLost }
+                    }
+                } ?: WaitOutcome.TimedOut
             } catch (cancel: CancellationException) {
-                awaitCancelOrDeath(remoteMessenger, request.requestId, doneDeferred, binderDied)
+                awaitConfirmedCleanup(endpoint, request.requestId, sendCancel = true, doneDeferred, binderDeathConfirmed)
                 throw cancel
-            } catch (_: RemoteException) {
-                // Worker process died -> slot is clean (no leaked Xray process).
-                val fin = nowElapsedMs()
-                return ProbeDoneResponse(
-                    requestId = request.requestId,
-                    outcome = AdaptiveOutcome.LOCAL,
-                    actualEngine = null,
-                    elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                    finishedElapsedMs = fin,
+            }
+
+            return when (waitOutcome) {
+                is WaitOutcome.Done -> {
+                    if (waitOutcome.response.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+                        cleanupFailed.set(true)
+                    }
+                    waitOutcome.response
+                }
+                WaitOutcome.BinderDied -> {
+                    // Confirmed death of the bound worker IBinder -> OS terminated the worker process.
+                    val fin = nowElapsedMs()
+                    ProbeDoneResponse(
+                        requestId = request.requestId,
+                        outcome = AdaptiveOutcome.LOCAL,
+                        actualEngine = null,
+                        elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                        finishedElapsedMs = fin,
+                    )
+                }
+                WaitOutcome.ConnectionLost -> {
+                    // Disconnection/binding loss without DeathRecipient: wait for confirmed DONE or binder death.
+                    when (val cleanup = awaitConfirmedCleanup(endpoint, request.requestId, sendCancel = true, doneDeferred, binderDeathConfirmed)) {
+                        is CleanupOutcome.Done -> cleanup.response
+                        CleanupOutcome.BinderDied -> {
+                            val fin = nowElapsedMs()
+                            ProbeDoneResponse(
+                                requestId = request.requestId,
+                                outcome = AdaptiveOutcome.LOCAL,
+                                actualEngine = null,
+                                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                                finishedElapsedMs = fin,
+                            )
+                        }
+                        CleanupOutcome.Unconfirmed -> {
+                            val fin = nowElapsedMs()
+                            ProbeDoneResponse(
+                                requestId = request.requestId,
+                                outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                                actualEngine = null,
+                                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                                finishedElapsedMs = fin,
+                            )
+                        }
+                    }
+                }
+                WaitOutcome.TimedOut -> {
+                    val cleanup = awaitConfirmedCleanup(endpoint, request.requestId, sendCancel = true, doneDeferred, binderDeathConfirmed)
+                    val fin = nowElapsedMs()
+                    val outcome = if (cleanup is CleanupOutcome.Unconfirmed) {
+                        AdaptiveOutcome.CLEANUP_FAILED
+                    } else {
+                        AdaptiveOutcome.TIMEOUT
+                    }
+                    ProbeDoneResponse(
+                        requestId = request.requestId,
+                        outcome = outcome,
+                        actualEngine = null,
+                        elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                        finishedElapsedMs = fin,
+                    )
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                cleanupBindingOnce()
+            }
+        }
+    }
+
+    private suspend fun awaitConfirmedCleanup(
+        endpoint: ProbeBoundEndpoint,
+        requestId: Long,
+        sendCancel: Boolean,
+        doneDeferred: CompletableDeferred<ProbeDoneResponse>,
+        binderDeathConfirmed: CompletableDeferred<Unit>,
+    ): CleanupOutcome = withContext(NonCancellable) {
+        if (sendCancel) {
+            // Failure to send CANCEL does NOT prove worker death on its own.
+            runCatching { endpoint.sendCancel(requestId) }
+        }
+        if (binderDeathConfirmed.isCompleted) {
+            return@withContext CleanupOutcome.BinderDied
+        }
+        if (doneDeferred.isCompleted) {
+            val done = doneDeferred.await()
+            if (done.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+                cleanupFailed.set(true)
+                return@withContext CleanupOutcome.Unconfirmed
+            }
+            return@withContext CleanupOutcome.Done(done)
+        }
+        val outcome = withTimeoutOrNull(cleanupTimeoutMs) {
+            select<CleanupOutcome> {
+                doneDeferred.onAwait { done ->
+                    if (done.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+                        CleanupOutcome.Unconfirmed
+                    } else {
+                        CleanupOutcome.Done(done)
+                    }
+                }
+                binderDeathConfirmed.onAwait { CleanupOutcome.BinderDied }
+            }
+        } ?: CleanupOutcome.Unconfirmed
+
+        if (outcome is CleanupOutcome.Unconfirmed) {
+            cleanupFailed.set(true)
+        }
+        outcome
+    }
+}
+
+internal class AndroidMessengerBinderTransport(
+    context: Context,
+    private val serviceClass: Class<out AdaptiveProbeService>,
+) : ProbeBinderTransport {
+    private val appContext = context.applicationContext
+    private val replyThread = HandlerThread("adaptive-pool-reply").apply { start() }
+
+    override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable? {
+        val replyHandler = object : Handler(replyThread.looper) {
+            override fun handleMessage(msg: Message) {
+                val decoded = ProbeProtocol.decodeDoneMessage(msg) ?: return
+                callbacks.onDone(decoded)
+            }
+        }
+        val replyMessenger = Messenger(replyHandler)
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (service == null) {
+                    callbacks.onNullBinding()
+                    return
+                }
+                val remoteMessenger = Messenger(service)
+                callbacks.onConnected(
+                    object : ProbeBoundEndpoint {
+                        override fun linkToDeath(onDied: () -> Unit): AutoCloseable? {
+                            val recipient = IBinder.DeathRecipient { onDied() }
+                            return try {
+                                service.linkToDeath(recipient, 0)
+                                AutoCloseable { runCatching { service.unlinkToDeath(recipient, 0) } }
+                            } catch (_: RemoteException) {
+                                null
+                            }
+                        }
+
+                        override fun sendRun(request: ProbeRunRequest) {
+                            remoteMessenger.send(ProbeProtocol.encodeRunMessage(request, replyMessenger))
+                        }
+
+                        override fun sendCancel(requestId: Long) {
+                            remoteMessenger.send(ProbeProtocol.encodeCancelMessage(requestId))
+                        }
+                    },
                 )
             }
 
-            if (result != null) {
-                if (result.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
-                    cleanupFailed.set(true)
-                }
-                return result
+            override fun onServiceDisconnected(name: ComponentName?) {
+                callbacks.onServiceDisconnected()
             }
 
-            // Timed out waiting for DONE: send CANCEL and wait for confirmed cleanup or binder death.
-            val cleaned = awaitCancelOrDeath(remoteMessenger, request.requestId, doneDeferred, binderDied)
-            val fin = nowElapsedMs()
-            val outcome = if (!cleaned) {
-                AdaptiveOutcome.CLEANUP_FAILED
-            } else {
-                AdaptiveOutcome.TIMEOUT
+            override fun onBindingDied(name: ComponentName?) {
+                callbacks.onBindingDied()
             }
-            return ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = outcome,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        } finally {
-            withContext(NonCancellable) {
-                unbindOnce()
+
+            override fun onNullBinding(name: ComponentName?) {
+                callbacks.onNullBinding()
             }
+        }
+
+        val intent = Intent(appContext, serviceClass)
+        val bound = try {
+            appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        } catch (_: Exception) {
+            false
+        }
+        if (!bound) {
+            runCatching { appContext.unbindService(connection) }
+            return null
+        }
+        return AutoCloseable {
+            runCatching { appContext.unbindService(connection) }
         }
     }
 
-    private suspend fun awaitCancelOrDeath(
-        remoteMessenger: Messenger,
-        requestId: Long,
-        doneDeferred: CompletableDeferred<ProbeDoneResponse>,
-        binderDied: CompletableDeferred<Unit>,
-    ): Boolean = withContext(NonCancellable) {
-        val cancelSent = runCatching {
-            remoteMessenger.send(ProbeProtocol.encodeCancelMessage(requestId))
-        }.isSuccess
-        if (!cancelSent && binderDied.isCompleted) {
-            return@withContext true
-        }
-        val confirmed = withTimeoutOrNull(cleanupTimeoutMs) {
-            try {
-                val done = doneDeferred.await()
-                done.outcome != AdaptiveOutcome.CLEANUP_FAILED
-            } catch (_: Exception) {
-                binderDied.isCompleted
-            }
-        } ?: binderDied.isCompleted
-
-        if (!confirmed) {
-            cleanupFailed.set(true)
-        }
-        confirmed
+    override fun close() {
+        replyThread.quitSafely()
     }
+}
+
+/**
+ * Single-slot Messenger client for `:adaptiveN` (`AdaptiveProbeService0` / `AdaptiveProbeService1`).
+ * Delegates protocol and cleanup state machine to [BoundProbeSlotBackend].
+ */
+internal class MessengerProbeSlotBackend(
+    context: Context,
+    serviceClass: Class<out AdaptiveProbeService> = AdaptiveProbeService0::class.java,
+    nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
+    bindTimeoutMs: Long = ProbeProtocol.BIND_TIMEOUT_MS,
+    cleanupTimeoutMs: Long = ProbeProtocol.CLEANUP_TIMEOUT_MS,
+) : ProbeSlotBackend {
+    private val delegate = BoundProbeSlotBackend(
+        transport = AndroidMessengerBinderTransport(context, serviceClass),
+        nowElapsedMs = nowElapsedMs,
+        bindTimeoutMs = bindTimeoutMs,
+        cleanupTimeoutMs = cleanupTimeoutMs,
+    )
+
+    override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse =
+        delegate.executeXray(request)
+
+    override fun hasUnconfirmedCleanup(): Boolean = delegate.hasUnconfirmedCleanup()
+
+    override fun close() = delegate.close()
 }
 
 /**
@@ -357,6 +587,8 @@ internal class CandidateProbePool(
     private var waveSessionCount = 0
     private var sharedLease: ProbeAdmission.ProbeLease? = null
     private var closed = false
+    private val backendsClosed = AtomicBoolean(false)
+    private val stickyUnconfirmedCleanup = AtomicBoolean(false)
     private val onSlotReleasedListeners = CopyOnWriteArrayList<() -> Unit>()
 
     fun addOnSlotReleasedListener(listener: () -> Unit): AutoCloseable {
@@ -407,8 +639,14 @@ internal class CandidateProbePool(
         }
     }
 
+    fun markUnconfirmedCleanup() {
+        stickyUnconfirmedCleanup.set(true)
+    }
+
     fun hasUnconfirmedCleanup(): Boolean =
-        xrayBackends.any { it.hasUnconfirmedCleanup() } || (nativeProbe?.hasPendingStops() == true)
+        stickyUnconfirmedCleanup.get() ||
+            xrayBackends.any { it.hasUnconfirmedCleanup() } ||
+            (nativeProbe?.hasPendingStops() == true)
 
     fun isAllSlotsClean(): Boolean = synchronized(poolLock) {
         activeCount == 0 && xraySlotBusy.none { it } && !nativeSlotBusy && !hasUnconfirmedCleanup()
@@ -437,9 +675,11 @@ internal class CandidateProbePool(
     }
 
     private fun releaseWaveSession() {
+        var closeBackendsNow = false
         val leaseToClose = synchronized(poolLock) {
             if (waveSessionCount > 0) waveSessionCount--
             if (waveSessionCount == 0 && activeCount == 0) {
+                closeBackendsNow = closed
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -448,6 +688,9 @@ internal class CandidateProbePool(
             }
         }
         leaseToClose?.close()
+        if (closeBackendsNow) {
+            closeBackendsOnce()
+        }
     }
 
     suspend fun runSingleXrayProbe(request: ProbeRunRequest): ProbeDoneResponse =
@@ -502,6 +745,7 @@ internal class CandidateProbePool(
 
     private fun releaseXraySlot(slotIndex: Int, token: Long) {
         var released = false
+        var closeBackendsNow = false
         val leaseToClose = synchronized(poolLock) {
             if (slotIndex in xraySlotBusy.indices && xraySlotBusy[slotIndex] && xraySlotTokens[slotIndex] == token) {
                 xraySlotBusy[slotIndex] = false
@@ -510,6 +754,7 @@ internal class CandidateProbePool(
                 released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
+                closeBackendsNow = closed
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -520,6 +765,9 @@ internal class CandidateProbePool(
         leaseToClose?.close()
         if (released) {
             notifySlotReleased()
+        }
+        if (closeBackendsNow) {
+            closeBackendsOnce()
         }
     }
 
@@ -541,6 +789,7 @@ internal class CandidateProbePool(
 
     private fun releaseNativeSlot(token: Long) {
         var released = false
+        var closeBackendsNow = false
         val leaseToClose = synchronized(poolLock) {
             if (nativeSlotBusy && nativeSlotToken == token) {
                 nativeSlotBusy = false
@@ -549,6 +798,7 @@ internal class CandidateProbePool(
                 released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
+                closeBackendsNow = closed
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -559,6 +809,9 @@ internal class CandidateProbePool(
         leaseToClose?.close()
         if (released) {
             notifySlotReleased()
+        }
+        if (closeBackendsNow) {
+            closeBackendsOnce()
         }
     }
 
@@ -666,15 +919,29 @@ internal class CandidateProbePool(
     }
 
     fun close() {
+        var closeBackendsNow = false
         val leaseToClose = synchronized(poolLock) {
             closed = true
-            val l = sharedLease
-            sharedLease = null
-            l
+            if (activeCount == 0 && waveSessionCount == 0) {
+                closeBackendsNow = true
+                val l = sharedLease
+                sharedLease = null
+                l
+            } else {
+                null
+            }
         }
-        onSlotReleasedListeners.clear()
         leaseToClose?.close()
-        xrayBackends.forEach { it.close() }
+        if (closeBackendsNow) {
+            closeBackendsOnce()
+        }
+    }
+
+    private fun closeBackendsOnce() {
+        if (backendsClosed.compareAndSet(false, true)) {
+            onSlotReleasedListeners.clear()
+            xrayBackends.forEach { it.close() }
+        }
     }
 
     companion object {

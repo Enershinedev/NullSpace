@@ -1170,7 +1170,7 @@ class CoreVpnService : VpnService() {
         decision: AdaptiveDecision,
         nowElapsedMs: Long,
     ): AdaptivePreAdoptInput {
-        val allClean = adaptiveProbePoolHolder.getOrNull()?.isAllSlotsClean() ?: true
+        val allClean = adaptiveProbePoolHolder.isAllSlotsClean()
         val pendingStopId = runCatching { VpnIpc.pendingStop(applicationContext) }.getOrElse { -1L }
         val lastStartId = try {
             VpnIpc.lastStartId(applicationContext)
@@ -2783,7 +2783,7 @@ class CoreVpnService : VpnService() {
             )
         },
         memoryPressure = ::queryMemoryPressure,
-        probeCleanupState = { adaptiveProbePoolHolder.getOrNull()?.cleanupState() ?: ProbeCleanupState.CLEAN },
+        probeCleanupState = { adaptiveProbePoolHolder.cleanupState() },
         nowElapsedMs = SystemClock::elapsedRealtime,
         dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSwitch,
     )

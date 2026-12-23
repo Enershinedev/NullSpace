@@ -9,11 +9,21 @@ import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import java.util.ArrayDeque
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -277,5 +287,398 @@ class AdaptiveWorkerTest {
         assertTrue(instances.all { it === first })
         holder.closeAndClear()
         assertNull(holder.getOrNull())
+    }
+
+    @Test
+    fun probePoolHolderPreservesUnconfirmedCleanupAcrossRecreate() = runBlocking {
+        val dir = tempFolder.newFolder("pool-holder-sticky-cleanup")
+        val dirty = AtomicBoolean(true)
+        val holder = ProbePoolHolder {
+            CandidateProbePool(
+                admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), Mutex()),
+                xrayBackend = object : ProbeSlotBackend {
+                    override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse =
+                        ProbeDoneResponse(
+                            requestId = request.requestId,
+                            outcome = AdaptiveOutcome.VERIFIED,
+                            actualEngine = EngineKind.XRAY,
+                            elapsedBucket = 1,
+                            finishedElapsedMs = 100L,
+                        )
+                    override fun hasUnconfirmedCleanup(): Boolean = dirty.get()
+                    override fun close() {}
+                },
+                nowElapsedMs = { 100L },
+            )
+        }
+        val first = holder.getOrCreate()
+        assertTrue(first.hasUnconfirmedCleanup())
+        holder.closeAndClear()
+
+        // Recreating the pool must not bypass previously observed unconfirmed cleanup.
+        dirty.set(false)
+        val recreated = holder.getOrCreate()
+        assertTrue(
+            "Recreated pool must inherit unconfirmed cleanup state",
+            recreated.hasUnconfirmedCleanup(),
+        )
+        assertEquals(AdaptiveOutcome.CLEANUP_FAILED, recreated.runSingleXrayProbe(validRequest(1L)).outcome)
+        holder.closeAndClear()
+    }
+
+    private class ManualQueuedDispatcher : CoroutineDispatcher() {
+        private val queue = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            synchronized(queue) { queue.addLast(block) }
+        }
+
+        fun runAll() {
+            while (true) {
+                val next = synchronized(queue) { if (queue.isEmpty()) null else queue.removeFirst() } ?: break
+                next.run()
+            }
+        }
+    }
+
+    private class RecordingReplyTarget(
+        private val linkSucceeds: Boolean = true,
+    ) : ProbeReplyTarget {
+        val responses = CopyOnWriteArrayList<ProbeDoneResponse>()
+        val unlinkCount = AtomicInteger(0)
+        private val deathCallback = AtomicReference<(() -> Unit)?>(null)
+
+        override fun sendDone(response: ProbeDoneResponse) {
+            responses.add(response)
+        }
+
+        override fun linkToDeath(onDied: () -> Unit): AutoCloseable? {
+            if (!linkSucceeds) return null
+            deathCallback.set(onDied)
+            return AutoCloseable { unlinkCount.incrementAndGet() }
+        }
+
+        fun triggerParentDeath() {
+            deathCallback.get()?.invoke()
+        }
+    }
+
+    @Test
+    fun d19_earlyCancelUnbindDestroyAndParentDeathBeforeBodyStarts() {
+        val manual = ManualQueuedDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + manual)
+        val bodyEntries = AtomicInteger(0)
+        val disarmed = CopyOnWriteArrayList<Long>()
+        val cleanupFailedFlag = AtomicBoolean(false)
+        val worker = AdaptiveProbeWorker(
+            scope = scope,
+            dispatcher = manual,
+            nowElapsedMs = { 1_000L },
+            isCleanupFailed = { cleanupFailedFlag.get() },
+            onDisarmWatchdog = { disarmed.add(it) },
+            runProbe = { req, _ ->
+                bodyEntries.incrementAndGet()
+                ProbeDoneResponse(
+                    requestId = req.requestId,
+                    outcome = AdaptiveOutcome.VERIFIED,
+                    actualEngine = EngineKind.XRAY,
+                    elapsedBucket = 1,
+                    finishedElapsedMs = 1_100L,
+                )
+            },
+        )
+
+        try {
+            // 1. RUN(1) queued on paused dispatcher -> CANCEL(1) before body starts
+            val reply1 = RecordingReplyTarget()
+            worker.handleRun(validRequest(1L), reply1)
+            assertEquals(1L, worker.activeRequestIdOrNull())
+            worker.handleCancel(1L)
+            worker.handleCancel(1L) // duplicate cancel is safe
+            assertNull("activeRequestId must clear on early cancel before body starts", worker.activeRequestIdOrNull())
+            assertEquals(1, reply1.responses.size)
+            assertEquals(AdaptiveOutcome.CANCELLED, reply1.responses.single().outcome)
+            assertEquals(1, reply1.unlinkCount.get())
+            assertEquals(listOf(1L), disarmed)
+            manual.runAll()
+            assertEquals(0, bodyEntries.get())
+            assertEquals("DONE must not duplicate after dispatcher drains", 1, reply1.responses.size)
+
+            // 2. Subsequent normal RUN(2) succeeds after early cancel
+            val reply2 = RecordingReplyTarget()
+            worker.handleRun(validRequest(2L), reply2)
+            assertEquals(2L, worker.activeRequestIdOrNull())
+            manual.runAll()
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(1, bodyEntries.get())
+            assertEquals(1, reply2.responses.size)
+            assertEquals(AdaptiveOutcome.VERIFIED, reply2.responses.single().outcome)
+            assertEquals(1, reply2.unlinkCount.get())
+
+            // 3. Early cancel with cleanupFailed=true must NOT report false CANCELLED
+            cleanupFailedFlag.set(true)
+            val reply3 = RecordingReplyTarget()
+            worker.handleRun(validRequest(3L), reply3)
+            worker.handleCancel(3L)
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(1, reply3.responses.size)
+            assertEquals(AdaptiveOutcome.CLEANUP_FAILED, reply3.responses.single().outcome)
+            cleanupFailedFlag.set(false)
+
+            // 4. Unbind (cancelActive) before body starts clears activeRequestId and notifies once
+            val reply4 = RecordingReplyTarget()
+            worker.handleRun(validRequest(4L), reply4)
+            worker.cancelActive("Service unbound")
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(1, reply4.responses.size)
+            assertEquals(AdaptiveOutcome.CANCELLED, reply4.responses.single().outcome)
+            assertEquals(1, reply4.unlinkCount.get())
+
+            // 5. Parent binder dies before body starts -> clears activeRequestId, sends 0 DONE, accepts next RUN
+            val reply5 = RecordingReplyTarget()
+            worker.handleRun(validRequest(5L), reply5)
+            reply5.triggerParentDeath()
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(0, reply5.responses.size)
+            assertEquals(1, reply5.unlinkCount.get())
+
+            // 6. Parent binder already dead at linkToDeath -> clears activeRequestId, sends 0 DONE
+            val reply6 = RecordingReplyTarget(linkSucceeds = false)
+            worker.handleRun(validRequest(6L), reply6)
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(0, reply6.responses.size)
+
+            // 7. Destroy before body starts clears activeRequestId and rejects subsequent RUN
+            val reply7 = RecordingReplyTarget()
+            worker.handleRun(validRequest(7L), reply7)
+            worker.destroy()
+            assertNull(worker.activeRequestIdOrNull())
+            assertEquals(1, reply7.responses.size)
+            val reply8 = RecordingReplyTarget()
+            worker.handleRun(validRequest(8L), reply8)
+            assertEquals(1, reply8.responses.size)
+            assertEquals(AdaptiveOutcome.LOCAL, reply8.responses.single().outcome)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun d19_inFlightCancelWaitsForDelayedFinallyAndEmitsSingleDone() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val releaseFinally = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val watchdogShutdown = AtomicBoolean(false)
+        val worker = AdaptiveProbeWorker(
+            scope = scope,
+            dispatcher = Dispatchers.Default,
+            nowElapsedMs = { 2_000L },
+            isCleanupFailed = { false },
+            onDisarmWatchdog = {},
+            runProbe = { _, _ ->
+                entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        releaseFinally.await()
+                    }
+                }
+            },
+        )
+        try {
+            val reply = RecordingReplyTarget()
+            worker.handleRun(validRequest(10L), reply)
+            entered.await()
+
+            val jobToWatch = worker.destroy()
+            shutdownWatchdogAfterJob(jobToWatch) { watchdogShutdown.set(true) }
+
+            // While finally is still running, activeRequestId must remain held and watchdog must stay armed.
+            assertEquals(10L, worker.activeRequestIdOrNull())
+            assertFalse(watchdogShutdown.get())
+            assertEquals(0, reply.responses.size)
+
+            releaseFinally.complete(Unit)
+            jobToWatch?.join()
+
+            assertNull(worker.activeRequestIdOrNull())
+            assertTrue(watchdogShutdown.get())
+            assertEquals("Exactly one DONE must be emitted", 1, reply.responses.size)
+            assertEquals(AdaptiveOutcome.CANCELLED, reply.responses.single().outcome)
+            assertEquals(1, reply.unlinkCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun k05_boundBackendDistinguishesBeforeRunBinderDeathDisconnectAndTimeout() = runBlocking {
+        // Case 1: onNullBinding / onBindingDied before RUN -> work never started -> clean LOCAL, single unbind
+        run {
+            val unbinds = AtomicInteger(0)
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    callbacks.onNullBinding()
+                    return AutoCloseable { unbinds.incrementAndGet() }
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 150L)
+            val res = backend.executeXray(validRequest(1L))
+            assertEquals(AdaptiveOutcome.LOCAL, res.outcome)
+            assertFalse(backend.hasUnconfirmedCleanup())
+            assertEquals(1, unbinds.get())
+        }
+
+        // Case 2: onBindingDied before onConnected -> work never started -> clean LOCAL
+        run {
+            val unbinds = AtomicInteger(0)
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    callbacks.onBindingDied()
+                    return AutoCloseable { unbinds.incrementAndGet() }
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 150L)
+            val res = backend.executeXray(validRequest(2L))
+            assertEquals(AdaptiveOutcome.LOCAL, res.outcome)
+            assertFalse(backend.hasUnconfirmedCleanup())
+            assertEquals(1, unbinds.get())
+        }
+
+        // Case 3: onServiceDisconnected AFTER RUN without DeathRecipient -> unknown state -> CLEANUP_FAILED
+        run {
+            val unbinds = AtomicInteger(0)
+            val unlinks = AtomicInteger(0)
+            val cancelSent = AtomicInteger(0)
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    callbacks.onConnected(
+                        object : ProbeBoundEndpoint {
+                            override fun linkToDeath(onDied: () -> Unit): AutoCloseable =
+                                AutoCloseable { unlinks.incrementAndGet() }
+
+                            override fun sendRun(request: ProbeRunRequest) {
+                                // Disconnect after RUN without firing DeathRecipient
+                                callbacks.onServiceDisconnected()
+                                callbacks.onServiceDisconnected() // duplicate disconnect
+                            }
+
+                            override fun sendCancel(requestId: Long) {
+                                cancelSent.incrementAndGet()
+                                throw RuntimeException("Channel broken")
+                            }
+                        },
+                    )
+                    return AutoCloseable { unbinds.incrementAndGet() }
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 80L)
+            val res = backend.executeXray(validRequest(3L))
+            assertEquals(AdaptiveOutcome.CLEANUP_FAILED, res.outcome)
+            assertTrue("Disconnect without DeathRecipient must mark unconfirmed cleanup", backend.hasUnconfirmedCleanup())
+            assertEquals(1, cancelSent.get())
+            assertEquals(1, unlinks.get())
+            assertEquals(1, unbinds.get())
+            // Next request is immediately blocked by unconfirmed cleanup
+            assertEquals(AdaptiveOutcome.CLEANUP_FAILED, backend.executeXray(validRequest(4L)).outcome)
+        }
+
+        // Case 4: DeathRecipient on bound IBinder AFTER RUN -> confirmed worker death -> clean LOCAL
+        run {
+            val unbinds = AtomicInteger(0)
+            val unlinks = AtomicInteger(0)
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    var onDiedCb: (() -> Unit)? = null
+                    callbacks.onConnected(
+                        object : ProbeBoundEndpoint {
+                            override fun linkToDeath(onDied: () -> Unit): AutoCloseable {
+                                onDiedCb = onDied
+                                return AutoCloseable { unlinks.incrementAndGet() }
+                            }
+
+                            override fun sendRun(request: ProbeRunRequest) {
+                                onDiedCb?.invoke()
+                            }
+
+                            override fun sendCancel(requestId: Long) {}
+                        },
+                    )
+                    return AutoCloseable { unbinds.incrementAndGet() }
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 150L)
+            val res = backend.executeXray(validRequest(5L))
+            assertEquals(AdaptiveOutcome.LOCAL, res.outcome)
+            assertFalse("Confirmed DeathRecipient proves worker process died cleanly", backend.hasUnconfirmedCleanup())
+            assertEquals(1, unlinks.get())
+            assertEquals(1, unbinds.get())
+        }
+
+        // Case 5: sendRun throws WITHOUT DeathRecipient -> unknown state -> CLEANUP_FAILED
+        run {
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    callbacks.onConnected(
+                        object : ProbeBoundEndpoint {
+                            override fun linkToDeath(onDied: () -> Unit): AutoCloseable = AutoCloseable {}
+                            override fun sendRun(request: ProbeRunRequest) {
+                                throw RuntimeException("Transaction failed")
+                            }
+                            override fun sendCancel(requestId: Long) {}
+                        },
+                    )
+                    return AutoCloseable {}
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 80L)
+            val res = backend.executeXray(validRequest(6L))
+            assertEquals(AdaptiveOutcome.CLEANUP_FAILED, res.outcome)
+            assertTrue(backend.hasUnconfirmedCleanup())
+        }
+
+        // Case 6: onServiceDisconnected after RUN, wrong requestId DONE ignored, then matching DONE confirms cleanup
+        run {
+            val transport = object : ProbeBinderTransport {
+                override fun bind(callbacks: ProbeBinderCallbacks): AutoCloseable {
+                    callbacks.onConnected(
+                        object : ProbeBoundEndpoint {
+                            override fun linkToDeath(onDied: () -> Unit): AutoCloseable = AutoCloseable {}
+                            override fun sendRun(request: ProbeRunRequest) {
+                                callbacks.onServiceDisconnected()
+                            }
+                            override fun sendCancel(requestId: Long) {
+                                // Foreign requestId must be ignored
+                                callbacks.onDone(
+                                    ProbeDoneResponse(
+                                        requestId = requestId + 99L,
+                                        outcome = AdaptiveOutcome.VERIFIED,
+                                        actualEngine = EngineKind.XRAY,
+                                        elapsedBucket = 1,
+                                        finishedElapsedMs = 150L,
+                                    ),
+                                )
+                                // Matching requestId confirms cleanup
+                                callbacks.onDone(
+                                    ProbeDoneResponse(
+                                        requestId = requestId,
+                                        outcome = AdaptiveOutcome.CANCELLED,
+                                        actualEngine = null,
+                                        elapsedBucket = 1,
+                                        finishedElapsedMs = 160L,
+                                    ),
+                                )
+                            }
+                        },
+                    )
+                    return AutoCloseable {}
+                }
+            }
+            val backend = BoundProbeSlotBackend(transport, nowElapsedMs = { 100L }, bindTimeoutMs = 500L, cleanupTimeoutMs = 150L)
+            val res = backend.executeXray(validRequest(7L))
+            assertEquals(AdaptiveOutcome.CANCELLED, res.outcome)
+            assertFalse(backend.hasUnconfirmedCleanup())
+        }
     }
 }
