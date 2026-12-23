@@ -140,6 +140,10 @@ class AdaptiveIpcTest {
             baseSettings.copy(adaptiveRecovery = true, adaptiveResetGeneration = 3L),
         )
         val stampBeforeRestore = NullSpaceStorage.readLibraryStamp(context)
+        val trustedMinBefore = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+            .readTrustedMinGeneration()
+            .getOrDefault(0L)
+        val expectedResetGen = maxOf(3L, trustedMinBefore) + 1L
         NullSpaceStorage.editLibrary(
             context,
             replacementSettings = baseSettings.copy(adaptiveRecovery = true),
@@ -148,7 +152,7 @@ class AdaptiveIpcTest {
         }
         val restored = NullSpaceStorage.readSettings(context)
         assertFalse(restored.adaptiveRecovery)
-        assertEquals(4L, restored.adaptiveResetGeneration)
+        assertEquals(expectedResetGen, restored.adaptiveResetGeneration)
         assertFalse(historyFile.exists())
         assertNotEquals(stampBeforeRestore, NullSpaceStorage.readLibraryStamp(context))
     }

@@ -26,8 +26,12 @@ import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.vpn.TunnelCommands
 import com.mirage.vpn.vpn.adaptive.AdaptiveAdoptResult
 import com.mirage.vpn.vpn.adaptive.AdaptiveCommitCheckInput
+import com.mirage.vpn.vpn.adaptive.AdaptiveController
 import com.mirage.vpn.vpn.adaptive.AdaptiveDecision
+import com.mirage.vpn.vpn.adaptive.AdaptiveEffect
+import com.mirage.vpn.vpn.adaptive.AdaptiveEvent
 import com.mirage.vpn.vpn.adaptive.AdaptiveEnvironmentSnapshot
+import com.mirage.vpn.vpn.adaptive.PlannedWave
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
@@ -372,6 +376,19 @@ class AdaptiveSwitchTest {
             var now = 10_000L
             val session = AdaptiveSession()
             val activeKeyA = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
+            val candidateB = PlannedCandidate(
+                key = keyB,
+                profileId = profileB.id,
+                groupId = group.id,
+                outer = com.mirage.vpn.data.OuterTransport.TCP,
+                endpointKey = profileB.address,
+                credentialKey = "cred-b",
+                ordinal = 0,
+            )
+            val controller = AdaptiveController(
+                planWave = { _, _ -> PlannedWave(listOf(candidateB), 0, false, null, true) },
+                dryRunSwitch = false,
+            )
             session.startManualSession(
                 rootProfileId = "A",
                 rootGroupId = "g1",
@@ -382,9 +399,34 @@ class AdaptiveSwitchTest {
                 linkValidated = true,
                 linkEpoch = 1L,
                 linkStableAtElapsedMs = 0L,
+                controller = controller,
                 nowElapsedMs = now,
             )
-            val verifyState = session.markSwitchSucceeded(session.sessionEpoch, "B", keyB, now + 100L)
+            // Drive session cleanly into SWITCH before adopting B into VERIFY.
+            fun bothTransport(id: Long, atMs: Long) = RoundEvidence(
+                roundId = id,
+                operationId = 1L,
+                revision = 1L,
+                primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
+                startedElapsedMs = atMs - 20L,
+                finishedElapsedMs = atMs,
+                probe = ActiveProbe.failure(ProbeStage.CONNECT, RuntimeException("pre-switch")),
+                cancelled = false,
+            )
+            var st = session.state
+            st = controller.reduce(st, AdaptiveEvent.MainRoundCompleted(bothTransport(100L, now + 100L), activeKeyA), now + 100L).state
+            val searchTr = controller.reduce(st, AdaptiveEvent.MainRoundCompleted(bothTransport(101L, now + 3_200L), activeKeyA), now + 3_200L)
+            st = searchTr.state
+            val ctrlReq = searchTr.effects.filterIsInstance<AdaptiveEffect.ProbeCurrent>().single().requestId
+            val trialReq = searchTr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().single().requestId
+            st = controller.reduce(st, AdaptiveEvent.TrialCompleted(trialReq, AdaptiveOutcome.VERIFIED, now + 4_000L), now + 4_000L).state
+            st = controller.reduce(st, AdaptiveEvent.ControlProbeCompleted(ctrlReq, bothTransport(ctrlReq, now + 4_100L)), now + 4_100L).state
+            assertEquals(AdaptivePhase.SWITCH, st.phase)
+            assertTrue(session.updateState(session.sessionEpoch, session.ownerEpoch, st))
+            now += 4_200L
+
+            val verifyState = session.markSwitchSucceeded(session.sessionEpoch, "B", keyB, now)
             assertEquals(AdaptivePhase.VERIFY, verifyState?.phase)
             val newOwner = session.transferOwnership()
             assertTrue("Expected adopted ownerEpoch > 0", newOwner > 0L)
