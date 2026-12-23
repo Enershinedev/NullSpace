@@ -116,11 +116,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var legacyConfigChanged by mutableStateOf(false)
     private var restoreConfigChanged by mutableStateOf(false)
     val needsVpnReconnect: Boolean
-        get() = restoreConfigChanged ||
+        get() = (restoreConfigChanged && vpnState.appliedProfileDigest.isNullOrBlank()) ||
             VpnStateSync.needsVpnReconnect(
                 snapshot = vpnState,
                 confirmedSettings = settingsEdits.confirmed,
                 fallbackConfigChanged = legacyConfigChanged,
+                profiles = profiles,
             )
     val needsBaseReturn: Boolean
         get() = VpnStateSync.needsBaseReturnAction(vpnState, settingsEdits.confirmed)
@@ -281,13 +282,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun commitDnsPayload(payload: DnsCommitPayload?) {
         if (payload == null) return
+        val commitRevision = dnsDraftController.lastSubmittedEditRevision
         val current = settings
         if (current.dnsServer == payload.dnsServer && current.dnsCustomSet == payload.dnsCustomSet) return
-        updateSettings(
-            current.copy(
+        updateSettingsInternal(
+            updated = current.copy(
                 dnsServer = payload.dnsServer,
                 dnsCustomSet = payload.dnsCustomSet,
             ),
+            dnsCommitRevision = commitRevision,
         )
     }
 
@@ -317,6 +320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveChange(
         updated: AppSettings,
+        dnsCommitRevision: Long? = null,
         onSaved: suspend (previous: AppSettings, saved: AppSettings) -> Unit = { _, _ -> },
         action: () -> AppSettings,
     ) {
@@ -327,13 +331,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val result = settingsEdits.save(revision) { withContext(Dispatchers.IO) { action() } }
                 result.onFailure {
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
-                    dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = true)
+                    if (dnsCommitRevision != null) {
+                        dnsDraftController.onCommitResult(
+                            revision = dnsCommitRevision,
+                            confirmedDnsServer = settingsEdits.confirmed.dnsServer,
+                            success = false,
+                        )
+                    } else {
+                        dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = false)
+                    }
                     if (it is LibraryCommitPendingException) {
                         showMessage("Изменения настроек записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
                     }
                 }
                 result.onSuccess {
-                    dnsDraftController.syncFromConfirmed(it.dnsServer)
+                    if (dnsCommitRevision != null) {
+                        dnsDraftController.onCommitResult(
+                            revision = dnsCommitRevision,
+                            confirmedDnsServer = it.dnsServer,
+                            success = true,
+                        )
+                    } else {
+                        dnsDraftController.syncFromConfirmed(it.dnsServer, force = false)
+                    }
                     onSaved(previous, it)
                 }
             }
@@ -661,8 +681,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(updated: AppSettings) {
+        updateSettingsInternal(updated, dnsCommitRevision = null)
+    }
+
+    private fun updateSettingsInternal(updated: AppSettings, dnsCommitRevision: Long?) {
         val base = settings
-        saveChange(updated, onSaved = ::applySavedSettings) {
+        saveChange(updated, dnsCommitRevision = dnsCommitRevision, onSaved = ::applySavedSettings) {
             NullSpaceStorage.updateSettings(appCtx) { latest ->
                 SettingsMergePolicy.applyIntent(base = base, updated = updated, latest = latest)
             }

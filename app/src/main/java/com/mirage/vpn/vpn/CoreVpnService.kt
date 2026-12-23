@@ -1287,6 +1287,11 @@ class CoreVpnService : VpnService() {
                     } else {
                         null
                     },
+                    appliedProfileDigest = if (tunInterface?.fileDescriptor?.valid() == true) {
+                        currentSnapshot.appliedProfileDigest
+                    } else {
+                        null
+                    },
                     mtu = effectiveMtu,
                     operationId = opId,
                 ),
@@ -1451,6 +1456,7 @@ class CoreVpnService : VpnService() {
                     nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = adaptiveState.trafficHeld,
                     appliedConfigDigest = settings.appliedTunnelConfigDigest(),
+                    appliedProfileDigest = profile.connectionConfigDigest(settings.hy2ViaXray),
                     mtu = effectiveMtu,
                     socksPort = socksPort,
                     connectedSinceMs = System.currentTimeMillis(),

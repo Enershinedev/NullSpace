@@ -206,6 +206,7 @@ object VpnIpc {
     private const val EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS = "extra_adaptive_next_retry_elapsed_ms"
     private const val EXTRA_TRAFFIC_HELD = "extra_traffic_held"
     private const val EXTRA_APPLIED_CONFIG_DIGEST = "extra_applied_config_digest"
+    private const val EXTRA_APPLIED_PROFILE_DIGEST = "extra_applied_profile_digest"
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
@@ -424,6 +425,7 @@ object VpnIpc {
         val nextRetryAtElapsedMs: Long = 0L,
         val trafficHeld: Boolean = false,
         val appliedConfigDigest: String? = null,
+        val appliedProfileDigest: String? = null,
     )
 
     internal fun parseSnapshotFields(raw: RawVpnSnapshotFields): ParsedVpnSnapshot? {
@@ -490,6 +492,7 @@ object VpnIpc {
             nextRetryAtElapsedMs = effectiveNextRetry,
             trafficHeld = effectiveTrafficHeld,
             appliedConfigDigest = raw.appliedConfigDigest?.ifBlank { null },
+            appliedProfileDigest = raw.appliedProfileDigest?.ifBlank { null },
         )
         return ParsedVpnSnapshot(snapshot, requiresRefresh)
     }
@@ -521,6 +524,7 @@ object VpnIpc {
             putExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, snapshot.nextRetryAtElapsedMs.coerceAtLeast(0L))
             putExtra(EXTRA_TRAFFIC_HELD, snapshot.trafficHeld)
             putExtra(EXTRA_APPLIED_CONFIG_DIGEST, snapshot.appliedConfigDigest)
+            putExtra(EXTRA_APPLIED_PROFILE_DIGEST, snapshot.appliedProfileDigest)
         }
 
     fun notifyStateChanged(context: Context, snapshot: VpnStatusSnapshot) {
@@ -556,6 +560,7 @@ object VpnIpc {
                 nextRetryAtElapsedMs = intent.getLongExtra(EXTRA_ADAPTIVE_NEXT_RETRY_ELAPSED_MS, 0L),
                 trafficHeld = intent.getBooleanExtra(EXTRA_TRAFFIC_HELD, false),
                 appliedConfigDigest = intent.getStringExtra(EXTRA_APPLIED_CONFIG_DIGEST),
+                appliedProfileDigest = intent.getStringExtra(EXTRA_APPLIED_PROFILE_DIGEST),
             ),
         )
     }

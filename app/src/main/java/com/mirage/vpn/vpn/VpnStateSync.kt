@@ -203,13 +203,29 @@ object VpnStateSync {
         return fallbackConfigChanged || snapshot.mtu != effectiveMtu
     }
 
+    internal fun needsProfileConfigReconnect(
+        snapshot: VpnStatusSnapshot,
+        confirmedSettings: AppSettings,
+        profiles: List<com.mirage.vpn.data.VpnProfile>,
+    ): Boolean {
+        if (snapshot.state != VpnConnectionState.RUNNING) return false
+        val appliedProfile = snapshot.appliedProfileDigest
+        if (appliedProfile.isNullOrBlank()) return false
+        val activeId = snapshot.profileId
+        if (activeId.isNullOrBlank()) return false
+        val current = profiles.firstOrNull { it.id == activeId } ?: return true
+        return current.connectionConfigDigest(confirmedSettings.hy2ViaXray) != appliedProfile
+    }
+
     internal fun needsVpnReconnect(
         snapshot: VpnStatusSnapshot,
         confirmedSettings: AppSettings,
         fallbackConfigChanged: Boolean = false,
         featureEnabled: Boolean = AdaptiveFeatures.enabled,
+        profiles: List<com.mirage.vpn.data.VpnProfile>? = null,
     ): Boolean =
         needsTunnelConfigReconnect(snapshot, confirmedSettings, fallbackConfigChanged) ||
+            (profiles != null && needsProfileConfigReconnect(snapshot, confirmedSettings, profiles)) ||
             needsFailoverReconnect(snapshot, confirmedSettings.autoFailoverEnabled) ||
             needsAdaptiveReconnect(snapshot, confirmedSettings, featureEnabled)
 

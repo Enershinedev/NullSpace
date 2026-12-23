@@ -244,4 +244,163 @@ class AppliedConfigAndDnsDraftTest {
         edits.acknowledgeFailure()
         assertFalse(edits.saveFailed)
     }
+
+    @Test
+    fun n07_staleSuccessOrFailureOrUnrelatedErrorNeverOverwritesNewerDnsDraftAndAvoidsDuplicateCommit() {
+        val controller = DnsDraftController(NetworkValidators.DEFAULT_DNS_STRING)
+
+        // Вводим валидный A и отправляем после 450 мс
+        controller.onInputChanged("9.9.9.9")
+        val commitA = controller.onDebounceElapsed()
+        assertEquals(DnsCommitPayload("9.9.9.9", dnsCustomSet = true), commitA)
+        val revA = controller.lastSubmittedEditRevision
+
+        // Повторный Done или уход с экрана для той же ревизии A не создаёт вторую запись
+        assertNull(controller.onDone())
+        assertNull(controller.onLeaveScreen(isConfigurationChange = false))
+
+        // Пока запись A в полёте, пользователь начинает вводить черновик B
+        controller.onInputChanged("8.8.4.")
+        assertEquals("8.8.4.", controller.draft)
+
+        // Возвращается success(A) -> подтверждённый DNS обновился, но черновик B не затёрт!
+        controller.onCommitResult(revA, "9.9.9.9", success = true)
+        assertEquals("8.8.4.", controller.draft)
+
+        // Ошибка несвязанной настройки (syncFromConfirmed force=false) не стирает B
+        controller.syncFromConfirmed("9.9.9.9", force = false)
+        assertEquals("8.8.4.", controller.draft)
+
+        // Дописываем B до валидного адреса, отправляем, затем приходит failure(A) — B сохранён
+        controller.onInputChanged("8.8.4.4")
+        val commitB = controller.onDebounceElapsed()
+        assertEquals(DnsCommitPayload("8.8.4.4", dnsCustomSet = true), commitB)
+        val revB = controller.lastSubmittedEditRevision
+        controller.onCommitResult(revA, "9.9.9.9", success = false)
+        assertEquals("8.8.4.4", controller.draft)
+
+        // Подтверждение B
+        controller.onCommitResult(revB, "8.8.4.4", success = true)
+        assertEquals("8.8.4.4", controller.draft)
+        assertFalse(controller.isDirty)
+
+        // Явное восстановление другой библиотеки (force = true) обновляет черновик
+        controller.onInputChanged("77.88.8.")
+        controller.syncFromConfirmed("1.1.1.1, 8.8.8.8", force = true)
+        assertEquals("1.1.1.1, 8.8.8.8", controller.draft)
+    }
+
+    @Test
+    fun d15_appliedProfileDigestSurvivesUiRecreationAndHandlesRenameRestoreBackupAndDelete() {
+        val baseJson = """{"remarks":"Old","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+        val renamedJson = """{"remarks":"New","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+        val changedPortJson = """{"remarks":"Old","outbounds":[{"tag":"main","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}]}"""
+
+        val settings = AppSettings(selectedProfileId = "p1", hy2ViaXray = false)
+        val profileA = com.mirage.vpn.data.VpnProfile(
+            id = "p1",
+            name = "Old",
+            protocol = com.mirage.vpn.data.ProfileProtocol.XRAY_JSON,
+            address = "198.51.100.10",
+            port = 443,
+            rawUri = "",
+            configJson = baseJson,
+        )
+        val runningA = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = "p1",
+            appliedConfigDigest = settings.appliedTunnelConfigDigest(),
+            appliedProfileDigest = profileA.connectionConfigDigest(settings.hy2ViaXray),
+            mtu = settings.mtu,
+            socksPort = 10808,
+        )
+
+        // Round-trip через LibraryJsonCodec (имитация пересоздания ViewModel / гибели процесса UI)
+        val restoredSnapshot = com.mirage.vpn.data.LibraryJsonCodec.parseVpnState(
+            com.mirage.vpn.data.LibraryJsonCodec.serializeVpnState(runningA),
+        )
+        assertEquals(runningA.appliedProfileDigest, restoredSnapshot.appliedProfileDigest)
+
+        // 1. Восстановлена конфигурация B с тем же ID и прежними настройками туннеля -> требуется переподключение
+        val profileB = profileA.copy(port = 8443, configJson = changedPortJson)
+        assertTrue(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = restoredSnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = false,
+                profiles = listOf(profileB),
+            ),
+        )
+
+        // 2. Безвредное переименование / remarks / избранное -> переподключение НЕ требуется
+        val profileRenamed = profileA.copy(name = "Renamed", isFavorite = true, configJson = renamedJson)
+        assertFalse(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = restoredSnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = false,
+                profiles = listOf(profileRenamed),
+            ),
+        )
+
+        // 3. Возврат старой конфигурации A -> переподключение НЕ требуется
+        assertFalse(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = restoredSnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = false,
+                profiles = listOf(profileA),
+            ),
+        )
+
+        // 4. Удалённый профиль / пустая библиотека -> требуется переподключение
+        assertTrue(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = restoredSnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = false,
+                profiles = emptyList(),
+            ),
+        )
+
+        // 5. Временно работающий резерв (profileId = "backup", selectedProfileId = "p1")
+        val backupProfile = profileA.copy(id = "backup", address = "198.51.100.20")
+        val runningBackup = runningA.copy(
+            profileId = "backup",
+            appliedProfileDigest = backupProfile.connectionConfigDigest(settings.hy2ViaXray),
+        )
+        assertFalse(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = runningBackup,
+                confirmedSettings = settings,
+                profiles = listOf(profileB, backupProfile),
+            ),
+        )
+        assertTrue(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = runningBackup,
+                confirmedSettings = settings,
+                profiles = listOf(profileA, backupProfile.copy(port = 9443, configJson = changedPortJson)),
+            ),
+        )
+
+        // 6. Старый IPC без appliedConfigDigest и appliedProfileDigest сохраняет совместимость
+        val legacySnapshot = runningA.copy(appliedConfigDigest = null, appliedProfileDigest = null)
+        assertFalse(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = legacySnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = false,
+                profiles = listOf(profileB),
+            ),
+        )
+        assertTrue(
+            VpnStateSync.needsVpnReconnect(
+                snapshot = legacySnapshot,
+                confirmedSettings = settings,
+                fallbackConfigChanged = true,
+                profiles = listOf(profileB),
+            ),
+        )
+    }
 }
