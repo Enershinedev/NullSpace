@@ -16,8 +16,10 @@ import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -340,6 +342,241 @@ class PingBatchProgressTest {
             assertNotNull(finalProfiles)
             assertEquals(1, disk.writeCount)
             assertTrue(disk.readFromDisk().profiles.all { it.pingStatus == PingStatus.REACHABLE })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun n06_cancelWhileBatchAlreadyDequeuedIntoPersistBatchBeforeWritesDoesNotLoseBatch() = runBlocking {
+        val initial = (1..5).map { profile("p$it") }
+        val disk = DiskLibrary(LibraryState(emptyList(), initial, "p1"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val enteredPersist = CompletableDeferred<Unit>()
+        val allowWrites = CompletableDeferred<Unit>()
+        var persistCalls = 0
+        try {
+            val writer = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 0L,
+                cancelFlushTimeoutMs = 2_000L,
+                nowMs = { 50_000L },
+                delayFn = { },
+                persistBatch = { batch, tested ->
+                    persistCalls++
+                    enteredPersist.complete(Unit)
+                    // Барьер ДО получения writes: на этой стадии pending уже очищен, пакет в inFlight.
+                    allowWrites.await()
+                    runCatching {
+                        disk.edit { state ->
+                            SubscriptionManager.applyPingResults(state, batch, tested, nowMs = 50_000L)
+                        }.profiles
+                    }
+                },
+            )
+            val session = writer.openSession(initial.associateBy { it.id })
+            val batch = initial.associate { p ->
+                p.id to PingProbeResult(
+                    delayMs = 33L,
+                    measurement = PingMeasurement(49_500L, PingNetworkType.WIFI),
+                    routeStability = PingRouteStability.STABLE_KNOWN,
+                )
+            }
+            assertTrue(session.accept(batch))
+            // Ждём, пока flushOnce извлечёт пакет из pending и войдёт в persistBatch до writes
+            enteredPersist.await()
+
+            // Двойная отмена в этот момент должна сохранить уже извлечённый пакет и вернуть ту же задачу
+            val cancelJob1 = session.stopAcceptingAndFlushAsync()
+            val cancelJob2 = session.stopAcceptingAndFlushAsync()
+            assertNotNull(cancelJob1)
+            assertEquals(cancelJob1, cancelJob2)
+
+            // Поздние результаты после отмены немедленно отбрасываются
+            assertFalse(session.accept(mapOf("p1" to PingProbeResult(5L, measurement = PingMeasurement(50_000L, PingNetworkType.WIFI)))))
+
+            // Освобождаем ожидание writes в пределах срока
+            allowWrites.complete(Unit)
+            cancelJob1?.join()
+
+            assertEquals(PingBatchStatus.CONFIRMED, session.status)
+            assertEquals(1, persistCalls)
+            assertEquals(1, disk.writeCount)
+            val reloaded = disk.readFromDisk().profiles.associateBy { it.id }
+            for (p in initial) {
+                assertEquals(PingStatus.REACHABLE, reloaded.getValue(p.id).pingStatus)
+                assertEquals(33L, reloaded.getValue(p.id).latencyMs)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelFlushTimeoutAndIoFailureProduceDistinctOutcomesWithoutUnconfirmedStart() = runBlocking {
+        val initial = (1..3).map { profile("p$it") }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val entered = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<Unit>()
+        var timedOutFlag = false
+        var afterCancelFlag = false
+        try {
+            val timeoutWriter = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 0L,
+                cancelFlushTimeoutMs = 80L,
+                nowMs = { 50_000L },
+                delayFn = { },
+                persistBatch = { _, _ ->
+                    entered.complete(Unit)
+                    neverComplete.await()
+                    Result.success(initial)
+                },
+                onPersistFailureWithContext = { _, afterCancel, timedOut ->
+                    afterCancelFlag = afterCancel
+                    timedOutFlag = timedOut
+                },
+            )
+            val sTimeout = timeoutWriter.openSession(initial.associateBy { it.id })
+            assertTrue(sTimeout.accept(mapOf("p1" to PingProbeResult(20L, measurement = PingMeasurement(50_000L, PingNetworkType.WIFI)))))
+            entered.await()
+            val job = sTimeout.stopAcceptingAndFlushAsync()
+            assertNotNull(job)
+            job?.join()
+            assertEquals(PingBatchStatus.TIMED_OUT, sTimeout.status)
+            assertTrue(timedOutFlag)
+            assertTrue(afterCancelFlag)
+
+            // Отказ I/O: finishAndFlush обязан вернуть null (неподтверждённый результат не допускается к START)
+            var ioErrorCalls = 0
+            val failWriter = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 0L,
+                nowMs = { 50_000L },
+                delayFn = { },
+                persistBatch = { _, _ -> Result.failure(java.io.IOException("disk error")) },
+                onPersistFailureWithContext = { _, afterCancel, timedOut ->
+                    if (!afterCancel && !timedOut) ioErrorCalls++
+                },
+            )
+            val sFail = failWriter.openSession(initial.associateBy { it.id })
+            assertTrue(sFail.accept(mapOf("p1" to PingProbeResult(20L, measurement = PingMeasurement(50_000L, PingNetworkType.WIFI)))))
+            val confirmed = sFail.finishAndFlush(mapOf("p2" to PingProbeResult(25L, measurement = PingMeasurement(50_000L, PingNetworkType.WIFI))))
+            assertNull(confirmed)
+            assertEquals(PingBatchStatus.FAILED, sFail.status)
+            assertEquals(1, ioErrorCalls)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun finishAndFlushRacesWithActiveFlushAndPreservesTrailingShortBatchAndNewerConcurrentSession() = runBlocking {
+        val initial = (1..7).map { profile("p$it") }
+        val disk = DiskLibrary(LibraryState(emptyList(), initial, "p1"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val firstBatchInFlight = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        var firstBlocked = false
+        try {
+            val writer = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 0L,
+                nowMs = { 60_000L },
+                delayFn = { },
+                persistBatch = { batch, tested ->
+                    if (!firstBlocked) {
+                        firstBlocked = true
+                        firstBatchInFlight.complete(Unit)
+                        releaseFirst.await()
+                    }
+                    runCatching {
+                        disk.edit { state ->
+                            SubscriptionManager.applyPingResults(state, batch, tested, nowMs = 60_000L)
+                        }.profiles
+                    }
+                },
+            )
+            val sessionA = writer.openSession(initial.associateBy { it.id })
+            val batch1 = (1..5).associate { i ->
+                "p$i" to PingProbeResult(40L, measurement = PingMeasurement(59_000L, PingNetworkType.WIFI))
+            }
+            assertTrue(sessionA.accept(batch1))
+            firstBatchInFlight.await()
+
+            // Последний короткий пакет (p6, p7) передаётся через finishAndFlush во время активной записи batch1
+            val finalAll = batch1 + mapOf(
+                "p6" to PingProbeResult(55L, measurement = PingMeasurement(59_500L, PingNetworkType.WIFI)),
+                "p7" to PingProbeResult(65L, measurement = PingMeasurement(59_500L, PingNetworkType.WIFI)),
+            )
+            val finishJob = scope.async { sessionA.finishAndFlush(finalAll) }
+            releaseFirst.complete(Unit)
+            val confirmed = finishJob.await()
+            assertNotNull(confirmed)
+            assertEquals(PingBatchStatus.CONFIRMED, sessionA.status)
+            assertEquals(2, disk.writeCount)
+
+            // Параллельная новая сессия с более свежим замером для p1 не затирается старым
+            val sessionB = writer.openSession(initial.associateBy { it.id })
+            val newer = mapOf("p1" to PingProbeResult(12L, measurement = PingMeasurement(60_000L, PingNetworkType.WIFI)))
+            assertNotNull(sessionB.finishAndFlush(newer))
+            val staleSession = writer.openSession(initial.associateBy { it.id })
+            val older = mapOf("p1" to PingProbeResult(99L, measurement = PingMeasurement(58_000L, PingNetworkType.WIFI)))
+            assertNotNull(staleSession.finishAndFlush(older))
+
+            val reloaded = disk.readFromDisk().profiles.associateBy { it.id }
+            assertEquals(12L, reloaded.getValue("p1").latencyMs)
+            assertEquals(55L, reloaded.getValue("p6").latencyMs)
+            assertEquals(65L, reloaded.getValue("p7").latencyMs)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun largeSyntheticLibraryCoalescesWritesFarBelowPerProfileCount() = runBlocking {
+        val totalProfiles = 200
+        val profiles = (1..totalProfiles).map { profile("p$it") }
+        val disk = DiskLibrary(LibraryState(emptyList(), profiles, "p1"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var virtualNowMs = 100_000L
+        val timerGate = CompletableDeferred<Unit>()
+        try {
+            val writer = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 350L,
+                nowMs = { virtualNowMs },
+                delayFn = { ms ->
+                    timerGate.await()
+                    virtualNowMs += ms
+                },
+                persistBatch = { batch, tested ->
+                    runCatching {
+                        disk.edit { state ->
+                            SubscriptionManager.applyPingResults(state, batch, tested, nowMs = virtualNowMs)
+                        }.profiles
+                    }
+                },
+            )
+            val session = writer.openSession(profiles.associateBy { it.id })
+            // 40 пакетов по 5 профилей с шагом 100 мс (меньше окна 350 мс)
+            val allResults = LinkedHashMap<String, PingProbeResult>(totalProfiles)
+            for (chunk in profiles.chunked(5)) {
+                virtualNowMs += 100L
+                val batch = chunk.associate { p ->
+                    p.id to PingProbeResult(
+                        delayMs = 45L,
+                        measurement = PingMeasurement(virtualNowMs, PingNetworkType.WIFI),
+                    )
+                }
+                allResults.putAll(batch)
+                assertTrue(session.accept(batch))
+            }
+            timerGate.complete(Unit)
+            val confirmed = session.finishAndFlush(allResults)
+            assertNotNull(confirmed)
+            assertTrue("Expected coalesced full writes << 200, got ${disk.writeCount}", disk.writeCount <= 15)
+            assertEquals(totalProfiles, disk.readFromDisk().profiles.count { it.pingStatus == PingStatus.REACHABLE })
         } finally {
             scope.cancel()
         }

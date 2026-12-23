@@ -195,12 +195,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }.after.profiles
             }
         },
-        onPersistError = { err ->
-            NullSpaceLogger.w(appCtx, "Ping", "Не удалось сохранить пакет результатов пинга", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
-            if (err is LibraryCommitPendingException) {
-                showMessage("Результаты проверки записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
-            } else {
-                showMessage("Не удалось сохранить часть результатов проверки")
+        onPersistFailureWithContext = { err, afterCancel, timedOut ->
+            NullSpaceLogger.w(
+                appCtx,
+                "Ping",
+                if (timedOut) "Истёк срок сохранения пакета результатов пинга" else "Не удалось сохранить пакет результатов пинга",
+                mapOf("code" to LogSanitizer.classifyFailureCode(err), "afterCancel" to afterCancel, "timedOut" to timedOut),
+            )
+            // При отмене не перезаписываем сообщения следующего запроса, но всегда согласуем UI с диском.
+            if (!afterCancel) {
+                if (err is LibraryCommitPendingException) {
+                    showMessage("Результаты проверки записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
+                } else {
+                    showMessage("Не удалось сохранить часть результатов проверки")
+                }
             }
             onLibraryBroadcastReceived()
         },
@@ -1211,7 +1219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         coroutineContext.ensureActive()
                         val session = batchSession
                         if (session != null) {
-                            session.finishAndFlush(results) ?: profiles
+                            session.finishAndFlush(results) ?: emptyList()
                         } else {
                             editLibrary {
                                 SubscriptionManager.applyPingResults(

@@ -59,10 +59,18 @@ internal class ManualPingTracker {
     }
 }
 
+internal enum class PingBatchStatus {
+    ACTIVE,
+    CONFIRMED,
+    FAILED,
+    TIMED_OUT,
+}
+
 /**
  * Объединяет принятые пакеты пинга и сериализованно сохраняет их с ограниченной частотой.
  * При отмене закрывает приём новых пакетов и выполняет ограниченный по времени flush
- * только уже принятых результатов без использования неограниченного NonCancellable.
+ * только уже принятых результатов без потери пакета, извлечённого из очереди,
+ * и без использования неограниченного NonCancellable.
  */
 internal class PingBatchWriter(
     private val scope: CoroutineScope,
@@ -75,6 +83,7 @@ internal class PingBatchWriter(
         testedProfiles: Map<String, VpnProfile>,
     ) -> Result<List<VpnProfile>>,
     private val onPersistError: suspend (Throwable) -> Unit = {},
+    private val onPersistFailureWithContext: (suspend (error: Throwable, afterCancel: Boolean, timedOut: Boolean) -> Unit)? = null,
 ) {
     private val flushMutex = Mutex()
 
@@ -85,19 +94,33 @@ internal class PingBatchWriter(
     ) {
         private val lock = Any()
         private var accepting = true
+        private var cancelled = false
         private var failed = false
+        private var timedOut = false
+        private var inFlushOnce = false
         private val pending = LinkedHashMap<String, PingProbeResult>()
-        private val flushedKeys = HashSet<String>()
+        private val inFlight = LinkedHashMap<String, PingProbeResult>()
+        private val confirmedKeys = HashSet<String>()
         private var lastConfirmedProfiles: List<VpnProfile>? = null
         private var lastWriteAtMs = Long.MIN_VALUE
         private var scheduledJob: Job? = null
         private var cancelFlushJob: Job? = null
 
+        val status: PingBatchStatus
+            get() = synchronized(lock) {
+                when {
+                    failed -> PingBatchStatus.FAILED
+                    timedOut -> PingBatchStatus.TIMED_OUT
+                    !accepting && pending.isEmpty() && inFlight.isEmpty() -> PingBatchStatus.CONFIRMED
+                    else -> PingBatchStatus.ACTIVE
+                }
+            }
+
         /** Принимает пакет результатов. Возвращает false, если сессия уже закрыта или пакет пуст. */
         fun accept(batch: Map<String, PingProbeResult>): Boolean {
             if (batch.isEmpty()) return false
             synchronized(lock) {
-                if (!accepting || failed) return false
+                if (!accepting || failed || timedOut) return false
                 pending.putAll(batch)
                 if (scheduledJob?.isActive != true) {
                     scheduledJob = scope.launch { runScheduledFlush() }
@@ -108,22 +131,57 @@ internal class PingBatchWriter(
 
         /**
          * Закрывает приём новых пакетов (поздние ответы игнорируются) и запускает
-         * ограниченный по времени flush только уже принятых результатов.
+         * ограниченный по времени flush уже принятых результатов, включая пакет,
+         * который уже извлечён из очереди и находится в процессе записи.
+         * Повторный вызов идемпотентен и возвращает уже запущенную задачу завершения.
          */
         fun stopAcceptingAndFlushAsync(): Job? {
-            val toCancel: Job?
+            val existingCancelJob: Job?
+            val timerJobToCancel: Job?
+            val activeScheduledJob: Job?
             val shouldFlush: Boolean
             synchronized(lock) {
                 accepting = false
-                toCancel = scheduledJob
-                scheduledJob = null
-                shouldFlush = pending.isNotEmpty() && !failed
+                cancelled = true
+                existingCancelJob = cancelFlushJob
+                if (existingCancelJob != null) {
+                    return existingCancelJob
+                }
+                val currentScheduled = scheduledJob
+                if (!inFlushOnce) {
+                    timerJobToCancel = currentScheduled
+                    scheduledJob = null
+                    activeScheduledJob = null
+                } else {
+                    timerJobToCancel = null
+                    activeScheduledJob = currentScheduled
+                }
+                shouldFlush = (pending.isNotEmpty() || inFlight.isNotEmpty() || activeScheduledJob?.isActive == true) &&
+                    !failed && !timedOut
             }
-            toCancel?.cancel()
+            timerJobToCancel?.cancel()
             if (!shouldFlush) return null
             val job = scope.launch {
-                withTimeoutOrNull(cancelFlushTimeoutMs) {
+                val finishedInTime = withTimeoutOrNull(cancelFlushTimeoutMs) {
+                    activeScheduledJob?.join()
                     flushAllPending()
+                    true
+                }
+                if (finishedInTime == null) {
+                    val strayJob = synchronized(lock) {
+                        timedOut = true
+                        pending.clear()
+                        inFlight.clear()
+                        val j = scheduledJob
+                        scheduledJob = null
+                        j
+                    }
+                    strayJob?.cancel()
+                    notifyFailure(
+                        error = java.util.concurrent.TimeoutException("Превышен срок сохранения результатов проверки"),
+                        afterCancel = true,
+                        isTimeout = true,
+                    )
                 }
             }
             synchronized(lock) { cancelFlushJob = job }
@@ -131,31 +189,50 @@ internal class PingBatchWriter(
         }
 
         /**
-         * Завершает сессию при нормальном окончании теста: дописывает незаписанные результаты
-         * и возвращает подтверждённый список профилей (или null при ошибке записи).
+         * Завершает сессию при нормальном окончании теста: дожидается текущего пакета,
+         * дописывает незаписанные результаты и возвращает подтверждённый список профилей
+         * (или null при ошибке/таймауте записи).
          */
         suspend fun finishAndFlush(finalResults: Map<String, PingProbeResult>): List<VpnProfile>? {
-            val toCancel: Job?
+            val timerJobToCancel: Job?
+            val activeScheduledJob: Job?
+            val existingCancelJob: Job?
             synchronized(lock) {
                 accepting = false
-                for ((id, res) in finalResults) {
-                    if (id !in flushedKeys && id !in pending) {
-                        pending[id] = res
+                existingCancelJob = cancelFlushJob
+                if (!failed && !timedOut && existingCancelJob == null) {
+                    for ((id, res) in finalResults) {
+                        if (id !in confirmedKeys && id !in inFlight && id !in pending) {
+                            pending[id] = res
+                        }
                     }
                 }
-                toCancel = scheduledJob
-                scheduledJob = null
+                val currentScheduled = scheduledJob
+                if (!inFlushOnce) {
+                    timerJobToCancel = currentScheduled
+                    scheduledJob = null
+                    activeScheduledJob = null
+                } else {
+                    timerJobToCancel = null
+                    activeScheduledJob = currentScheduled
+                }
             }
-            toCancel?.cancel()
-            flushAllPending()
-            return synchronized(lock) { lastConfirmedProfiles }
+            timerJobToCancel?.cancel()
+            existingCancelJob?.join()
+            activeScheduledJob?.join()
+            if (synchronized(lock) { !failed && !timedOut }) {
+                flushAllPending()
+            }
+            return synchronized(lock) {
+                if (failed || timedOut) null else lastConfirmedProfiles
+            }
         }
 
         private suspend fun runScheduledFlush() {
             try {
                 while (true) {
                     val waitMs = synchronized(lock) {
-                        if (pending.isEmpty() || failed) return
+                        if (pending.isEmpty() || failed || timedOut) return
                         if (lastWriteAtMs == Long.MIN_VALUE) {
                             minFlushIntervalMs
                         } else {
@@ -178,22 +255,39 @@ internal class PingBatchWriter(
 
         private suspend fun flushOnce(): Boolean = flushMutex.withLock {
             val snapshot = synchronized(lock) {
-                if (pending.isEmpty() || failed) return@withLock false
+                if (pending.isEmpty() || failed || timedOut) return@withLock false
+                inFlushOnce = true
                 val copy = LinkedHashMap(pending)
                 pending.clear()
+                inFlight.putAll(copy)
                 copy
             }
             val result = try {
                 persistBatch(snapshot, testedProfiles)
             } catch (e: CancellationException) {
+                synchronized(lock) {
+                    inFlushOnce = false
+                    // Вернуть неподтверждённый пакет обратно в pending, если сессия не упала и не истекла по таймауту.
+                    for ((id, res) in snapshot) {
+                        inFlight.remove(id)
+                        if (!failed && !timedOut && id !in confirmedKeys && id !in pending) {
+                            pending[id] = res
+                        }
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }
-            result.fold(
+            var notifyAfterCancel = false
+            val outcome = result.fold(
                 onSuccess = { confirmedProfiles ->
                     synchronized(lock) {
-                        flushedKeys.addAll(snapshot.keys)
+                        inFlushOnce = false
+                        for (id in snapshot.keys) {
+                            inFlight.remove(id)
+                            confirmedKeys.add(id)
+                        }
                         lastConfirmedProfiles = confirmedProfiles
                         lastWriteAtMs = nowMs()
                     }
@@ -201,13 +295,26 @@ internal class PingBatchWriter(
                 },
                 onFailure = { err ->
                     synchronized(lock) {
+                        inFlushOnce = false
                         failed = true
                         pending.clear()
+                        inFlight.clear()
+                        notifyAfterCancel = cancelled
                     }
-                    onPersistError(err)
+                    notifyFailure(err, afterCancel = notifyAfterCancel, isTimeout = false)
                     false
                 },
             )
+            outcome
+        }
+
+        private suspend fun notifyFailure(error: Throwable, afterCancel: Boolean, isTimeout: Boolean) {
+            val withCtx = onPersistFailureWithContext
+            if (withCtx != null) {
+                withCtx(error, afterCancel, isTimeout)
+            } else {
+                onPersistError(error)
+            }
         }
     }
 }
