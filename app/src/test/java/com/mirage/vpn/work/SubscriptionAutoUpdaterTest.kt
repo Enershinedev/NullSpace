@@ -459,4 +459,67 @@ class SubscriptionAutoUpdaterTest {
             assertEquals(before.third.selectedProfileId, after.third.selectedProfileId)
         }
     }
+
+    @Test
+    fun d10_workerCancelledAfterCommitBeforeNotifyStillDeliversNotificationOnReconcileWithoutOldUi() = runBlocking {
+        withTempStore { dir, nb, store ->
+            val url = "https://sub.example.test/cancel-after-commit"
+            seedInitialLibrary(store, dir, nb, url = url, lastUpdatedMs = 100L)
+            store.updatePendingEffects(dir, nb) { emptyList() }
+
+            var directNotifyCalls = 0
+            var caught: Throwable? = null
+            try {
+                SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                    trigger = "workmanager",
+                    allowRetry = false,
+                    readSettings = { store.readLibrary(dir, nb).third },
+                    readSubscriptions = { store.readLibrary(dir, nb).first },
+                    fetchSubscription = { sub ->
+                        FetchedSubscriptionProfiles(
+                            FetchedSubscription("", SubscriptionInfo(url = sub.url, lastUpdatedMs = 500L)),
+                            listOf(makeProfile("vless://33333333-3333-3333-3333-333333333333@198.51.100.3:443?security=tls#WorkerCommitted")),
+                            SubscriptionFetcher.DEFAULT_USER_AGENT,
+                        )
+                    },
+                    editLibrary = { transform ->
+                        store.editLibrary(dir, nb, recordLibraryUpdatedEffect = true, transform = transform)
+                    },
+                    updateSettings = {
+                        // Имитируем отмену worker сразу после фиксации библиотеки до notifyLibraryUpdated.
+                        throw CancellationException("worker cancelled after library commit")
+                    },
+                    syncDailySchedule = { s, _ -> s },
+                    notifyLibraryUpdated = { directNotifyCalls++ },
+                    nowMs = { 5_000L },
+                )
+            } catch (c: CancellationException) {
+                caught = c
+            }
+
+            assertTrue(caught is CancellationException)
+            assertEquals(0, directNotifyCalls)
+
+            // Новый владелец без прежнего UI видит обновлённую библиотеку и доставляет уведомление через reconciler.
+            val freshStore = LibraryFileStore()
+            assertEquals("WorkerCommitted", freshStore.readLibrary(dir, nb).second.single().name)
+            val pending = freshStore.readPendingEffects(dir, nb)
+            assertEquals(1, pending.size)
+            assertEquals(com.mirage.vpn.data.PendingEffectKind.LIBRARY_UPDATED, pending.single().kind)
+
+            var reconciledNotifyCalls = 0
+            val report = com.mirage.vpn.data.LibraryEffectsReconciler(
+                store = freshStore,
+                filesDir = dir,
+                noBackupDir = nb,
+                notifyLibraryUpdated = {
+                    reconciledNotifyCalls++
+                    true
+                },
+            ).reconcile()
+            assertTrue(report.allSucceeded)
+            assertEquals(1, reconciledNotifyCalls)
+            assertTrue(freshStore.readPendingEffects(dir, nb).isEmpty())
+        }
+    }
 }

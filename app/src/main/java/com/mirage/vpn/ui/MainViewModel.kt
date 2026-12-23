@@ -320,6 +320,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 result.onFailure {
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить настройки", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
                     dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = true)
+                    if (it is LibraryCommitPendingException) {
+                        showMessage("Изменения настроек записаны, но применение не завершено. Повторите попытку или перезапустите приложение.")
+                    }
                 }
                 result.onSuccess {
                     dnsDraftController.syncFromConfirmed(it.dnsServer)
@@ -331,19 +334,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun editLibrary(
         pendingStopSession: VpnSession? = null,
+        recordLibraryUpdatedEffect: Boolean = false,
         transform: (LibraryState) -> LibraryState,
     ): LibraryEdit = writes.withLock {
-        val saved = withContext(Dispatchers.IO) {
-            NullSpaceStorage.editLibrary(
-                context = appCtx,
-                pendingStopSession = pendingStopSession,
-                transform = transform,
-            )
+        val committedOnDisk = java.util.concurrent.atomic.AtomicReference<LibraryEdit?>(null)
+        val saved = try {
+            withContext(Dispatchers.IO) {
+                NullSpaceStorage.editLibrary(
+                    context = appCtx,
+                    pendingStopSession = pendingStopSession,
+                    recordLibraryUpdatedEffect = recordLibraryUpdatedEffect,
+                    transform = transform,
+                ).also { committedOnDisk.set(it) }
+            }
+        } catch (cancelled: CancellationException) {
+            committedOnDisk.get()?.let { applyCommittedLibraryEdit(it) }
+            throw cancelled
         }
+        applyCommittedLibraryEdit(saved)
+        saved
+    }
+
+    private fun applyCommittedLibraryEdit(saved: LibraryEdit) {
         subscriptions = saved.after.subscriptions
         profiles = saved.after.profiles
-        settingsEdits.confirm(settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId))
-        saved
+        val committed = saved.committedSettings
+            ?: settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId)
+        settingsEdits.confirm(committed)
+    }
+
+    private suspend fun markLibraryUpdatedNotified(operationId: String?) {
+        if (operationId == null) return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                    list.map { effect ->
+                        if (effect.operationId == operationId) {
+                            effect.copy(notifyLibraryUpdated = false)
+                        } else {
+                            effect
+                        }
+                    }
+                }
+            }
+        }
     }
 
     init {
@@ -519,15 +553,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     true
                 },
                 handleDeleteStop = { session ->
-                    val live = NullSpaceStorage.readVpnState(appCtx).activeSession()
-                    val currentProfiles = NullSpaceStorage.readProfiles(appCtx)
-                    if (live != null && live == session && currentProfiles.none { it.id == session.profileId }) {
-                        VpnIpc.stopVpnSession(appCtx, session)
+                    when (
+                        com.mirage.vpn.data.DeleteSessionStopPolicy.evaluate(
+                            targetSession = session,
+                            readActiveSession = { runCatching { NullSpaceStorage.readVpnState(appCtx).activeSession() } },
+                            readProfilesStrict = { runCatching { NullSpaceStorage.readProfilesStrict(appCtx) } },
+                        )
+                    ) {
+                        com.mirage.vpn.data.DeleteStopDecision.STOP_SESSION -> {
+                            VpnIpc.stopVpnSession(appCtx, session)
+                            true
+                        }
+                        com.mirage.vpn.data.DeleteStopDecision.SKIP_PROFILE_PRESENT,
+                        com.mirage.vpn.data.DeleteStopDecision.SKIP_SESSION_MISMATCH,
+                        -> true
+                        com.mirage.vpn.data.DeleteStopDecision.RETRY_READ_ERROR -> false
                     }
-                    true
                 },
             )
             reconciler.reconcile()
+        }
+        if (report.effectsReadFailed) {
+            NullSpaceLogger.w(
+                appCtx,
+                "UI",
+                "Не удалось прочитать журнал отложенных действий библиотеки",
+                mapOf("reason" to (report.effectsReadErrorReason?.name ?: "UNKNOWN")),
+            )
         }
         if (report.processedOperations > 0) {
             val freshSettings = withContext(Dispatchers.IO) {
@@ -775,6 +827,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             isBusy = true
             try {
+                var committedOperationId: String? = null
                 val result = com.mirage.vpn.data.SubscriptionBatchImporter.run(
                     rawInput = rawInput,
                     parseInput = { input -> withContext(Dispatchers.IO) { BatchImportParser.parse(input) } },
@@ -788,7 +841,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     },
-                    editLibrary = { transform -> editLibrary(transform = transform) },
+                    editLibrary = { transform ->
+                        val edit = editLibrary(recordLibraryUpdatedEffect = true, transform = transform)
+                        if (edit.changed) {
+                            committedOperationId = edit.operationId
+                        }
+                    },
                     onUnrecognized = { parsedBatch ->
                         NullSpaceLogger.w(
                             appCtx,
@@ -806,9 +864,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     },
                 )
+                if (committedOperationId != null) {
+                    VpnIpc.notifyLibraryUpdated(appCtx)
+                    markLibraryUpdatedNotified(committedOperationId)
+                }
                 showMessage(result.summary)
             } catch (error: CancellationException) {
                 throw error
+            } catch (e: LibraryCommitPendingException) {
+                NullSpaceLogger.w(appCtx, "Sub", "Применение импортированной библиотеки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
+                showMessage("Импорт записан, но применение изменений не завершено. Повторите попытку или перезапустите приложение.")
             } catch (t: Throwable) {
                 NullSpaceLogger.e(appCtx, "Sub", "Сбой пакетного импорта", mapOf("code" to LogSanitizer.classifyFailureCode(t)))
                 showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
@@ -832,7 +897,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     res.fetched to res.profiles
                 }
-                editLibrary { current ->
+                val saved = editLibrary(recordLibraryUpdatedEffect = true) { current ->
                     ctx.ensureActive()
                     val currentResetGeneration = NullSpaceStorage.readSettings(appCtx).adaptiveResetGeneration
                     SubscriptionManager.refreshExisting(
@@ -844,10 +909,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         currentResetGeneration = currentResetGeneration,
                     ) ?: throw com.mirage.vpn.parser.SafeSubscriptionException("Подписка удалена или уже обновлена")
                 }
+                if (saved.changed) {
+                    VpnIpc.notifyLibraryUpdated(appCtx)
+                    markLibraryUpdatedNotified(saved.operationId)
+                }
                 NullSpaceLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
                 showMessage("Обновлено серверов: ${parsed.size}")
             } catch (error: CancellationException) {
                 throw error
+            } catch (e: LibraryCommitPendingException) {
+                NullSpaceLogger.w(
+                    appCtx,
+                    "Sub",
+                    "Применение обновлённой подписки не завершено",
+                    mapOf("subId" to group.id, "code" to LogSanitizer.classifyFailureCode(e)),
+                )
+                showMessage("Обновление подписки записано, но применение не завершено. Повторите попытку или перезапустите приложение.")
             } catch (err: Throwable) {
                 NullSpaceLogger.e(
                     appCtx,
@@ -948,6 +1025,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: LibraryCommitPendingException) {
+                NullSpaceLogger.w(appCtx, "Ping", "Применение результата глубокой проверки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
+                showMessage("Результат проверки записан, но применение не завершено. Повторите попытку или перезапустите приложение.")
+                onLibraryBroadcastReceived()
             } catch (error: Exception) {
                 showMessage(error.message ?: "Не удалось выполнить глубокую проверку")
             } finally {

@@ -49,6 +49,7 @@ object SubscriptionAutoUpdater {
             return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = true)
         }
         try {
+            val committedOperationId = java.util.concurrent.atomic.AtomicReference<String?>(null)
             runAutoUpdateWithDependencies(
                 trigger = trigger,
                 allowRetry = allowRetry,
@@ -58,7 +59,14 @@ object SubscriptionAutoUpdater {
                     SubscriptionFetcher.fetchAndParseCancellable(url = sub.url, context = appCtx)
                 },
                 editLibrary = { transform ->
-                    NullSpaceStorage.editLibrary(appCtx, transform = transform)
+                    val edit = NullSpaceStorage.editLibrary(
+                        context = appCtx,
+                        recordLibraryUpdatedEffect = true,
+                        transform = transform,
+                    )
+                    if (edit.changed) {
+                        committedOperationId.set(edit.operationId)
+                    }
                 },
                 updateSettings = { transform ->
                     NullSpaceStorage.updateSettings(appCtx, transform)
@@ -66,7 +74,23 @@ object SubscriptionAutoUpdater {
                 syncDailySchedule = { saved, appendDaily ->
                     SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, appendDaily = appendDaily)
                 },
-                notifyLibraryUpdated = { VpnIpc.notifyLibraryUpdated(appCtx) },
+                notifyLibraryUpdated = {
+                    VpnIpc.notifyLibraryUpdated(appCtx)
+                    val opId = committedOperationId.get()
+                    if (opId != null) {
+                        runCatching {
+                            NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                                list.map { effect ->
+                                    if (effect.operationId == opId) {
+                                        effect.copy(notifyLibraryUpdated = false)
+                                    } else {
+                                        effect
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 nowMs = { System.currentTimeMillis() },
                 elapsedMs = { SystemClock.elapsedRealtime() },
                 logInfo = { msg, params -> NullSpaceLogger.i(appCtx, TAG, msg, params) },

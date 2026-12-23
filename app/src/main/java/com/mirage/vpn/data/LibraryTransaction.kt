@@ -10,14 +10,19 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 
 internal interface LibraryFileOps {
+    fun readText(file: File): String = file.readText(Charsets.UTF_8)
     fun writeText(file: File, content: String)
     fun moveAtomic(from: File, to: File)
     fun delete(file: File): Boolean
 }
 
 internal object RealLibraryFileOps : LibraryFileOps {
+    override fun readText(file: File): String = file.readText(Charsets.UTF_8)
+
     override fun writeText(file: File, content: String) {
         file.writeText(content, Charsets.UTF_8)
     }
@@ -45,10 +50,28 @@ internal class LibraryCommitPendingException(
     cause: Throwable? = null,
 ) : IOException(message, cause)
 
+internal enum class PendingEffectsErrorReason {
+    IO_ERROR,
+    INVALID_JSON,
+    UNSUPPORTED_FORMAT,
+    INVALID_ENTRY,
+}
+
+/**
+ * Выбрасывается при ошибке чтения или разбора `.library.effects.json`, чтобы вызывающий
+ * не затирал неразобранный журнал и не выполнял сомнительные действия по повреждённой записи.
+ */
+internal class PendingEffectsReadException(
+    val reason: PendingEffectsErrorReason,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 internal enum class PendingEffectKind {
     BACKUP_RESTORE,
     DELETE_SESSION_STOP,
     HISTORY_RESET,
+    LIBRARY_UPDATED,
 }
 
 /**
@@ -107,45 +130,118 @@ internal object PendingLibraryEffectsCodec {
     }
 
     fun parse(raw: String): List<PendingLibraryEffect> {
-        val root = JSONObject(raw)
-        val array = root.optJSONArray("effects") ?: return emptyList()
+        if (raw.isBlank()) {
+            throw PendingEffectsReadException(
+                PendingEffectsErrorReason.INVALID_JSON,
+                "Журнал последствий пуст или повреждён",
+            )
+        }
+        val root = try {
+            JSONObject(raw)
+        } catch (err: Exception) {
+            throw PendingEffectsReadException(
+                PendingEffectsErrorReason.INVALID_JSON,
+                "Ошибка разбора JSON журнала последствий",
+                err,
+            )
+        }
+        val version = parseExactLong(root.opt("v"))
+        if (version != FORMAT_VERSION.toLong()) {
+            throw PendingEffectsReadException(
+                PendingEffectsErrorReason.UNSUPPORTED_FORMAT,
+                "Неподдерживаемая версия журнала последствий",
+            )
+        }
+        val array = root.opt("effects") as? JSONArray
+            ?: throw PendingEffectsReadException(
+                PendingEffectsErrorReason.UNSUPPORTED_FORMAT,
+                "В журнале последствий отсутствует массив effects",
+            )
+
         val result = ArrayList<PendingLibraryEffect>(array.length())
+        val seenOpIds = HashSet<String>(array.length())
         for (index in 0 until array.length()) {
-            val obj = array.optJSONObject(index) ?: continue
-            val opId = obj.optString("opId", "").trim()
-            val kind = runCatching { PendingEffectKind.valueOf(obj.optString("kind", "")) }.getOrNull()
-            if (opId.isEmpty() || kind == null) continue
+            val obj = array.opt(index) as? JSONObject
+                ?: throw PendingEffectsReadException(
+                    PendingEffectsErrorReason.INVALID_ENTRY,
+                    "Запись #$index журнала последствий не является JSON-объектом",
+                )
+            val opId = (obj.opt("opId") as? String)?.trim().orEmpty()
+            if (opId.isEmpty() || !seenOpIds.add(opId)) {
+                throw PendingEffectsReadException(
+                    PendingEffectsErrorReason.INVALID_ENTRY,
+                    "Некорректный или дублирующийся opId в записи #$index",
+                )
+            }
+            val kindName = (obj.opt("kind") as? String)?.trim().orEmpty()
+            val kind = runCatching { PendingEffectKind.valueOf(kindName) }.getOrNull()
+                ?: throw PendingEffectsReadException(
+                    PendingEffectsErrorReason.INVALID_ENTRY,
+                    "Неизвестный тип операции в записи #$index",
+                )
+
+            val syncSchedule = parseOptionalBoolean(obj, "syncSchedule", index)
+            val notifyLibraryUpdated = parseOptionalBoolean(obj, "notifyLibraryUpdated", index)
+            val notifyMonitorChanged = parseOptionalBoolean(obj, "notifyMonitorChanged", index)
+
             val historyResetGen = if (obj.has("historyResetGeneration") && !obj.isNull("historyResetGeneration")) {
-                obj.optLong("historyResetGeneration", -1L).takeIf { it > 0L }
+                parseExactLong(obj.opt("historyResetGeneration"))?.takeIf { it > 0L }
+                    ?: throw PendingEffectsReadException(
+                        PendingEffectsErrorReason.INVALID_ENTRY,
+                        "Некорректное поле historyResetGeneration в записи #$index",
+                    )
             } else {
                 null
             }
-            val stopSession = obj.optJSONObject("stopSession")?.let { s ->
-                val profileId = s.optString("profileId", "")
-                if (profileId.isEmpty()) {
-                    null
-                } else {
-                    VpnSession(
-                        profileId = profileId,
-                        servicePid = s.optInt("servicePid", 0),
-                        operationId = s.optLong("operationId", 0L),
-                        commandId = s.optLong("commandId", 0L),
+
+            val scheduleFingerprint = if (obj.has("scheduleFingerprint") && !obj.isNull("scheduleFingerprint")) {
+                (obj.opt("scheduleFingerprint") as? String)?.takeIf { it.isNotBlank() }
+                    ?: throw PendingEffectsReadException(
+                        PendingEffectsErrorReason.INVALID_ENTRY,
+                        "Некорректное поле scheduleFingerprint в записи #$index",
+                    )
+            } else {
+                null
+            }
+
+            val stopSession = if (obj.has("stopSession") && !obj.isNull("stopSession")) {
+                val s = obj.opt("stopSession") as? JSONObject
+                    ?: throw PendingEffectsReadException(
+                        PendingEffectsErrorReason.INVALID_ENTRY,
+                        "Некорректное поле stopSession в записи #$index",
+                    )
+                val profileId = (s.opt("profileId") as? String)?.trim().orEmpty()
+                val servicePid = parseExactLong(s.opt("servicePid"))
+                val operationId = parseExactLong(s.opt("operationId"))
+                val commandId = parseExactLong(s.opt("commandId"))
+                if (profileId.isEmpty() ||
+                    servicePid == null || servicePid <= 0L || servicePid > Int.MAX_VALUE ||
+                    operationId == null || operationId <= 0L ||
+                    commandId == null || commandId < 0L
+                ) {
+                    throw PendingEffectsReadException(
+                        PendingEffectsErrorReason.INVALID_ENTRY,
+                        "Некорректные поля stopSession в записи #$index",
                     )
                 }
-            }
-            val scheduleFingerprint = if (obj.has("scheduleFingerprint") && !obj.isNull("scheduleFingerprint")) {
-                obj.optString("scheduleFingerprint", "").takeIf { it.isNotBlank() }
+                VpnSession(
+                    profileId = profileId,
+                    servicePid = servicePid.toInt(),
+                    operationId = operationId,
+                    commandId = commandId,
+                )
             } else {
                 null
             }
+
             val parsed = PendingLibraryEffect(
                 operationId = opId,
                 kind = kind,
                 historyResetGeneration = historyResetGen,
-                syncSchedule = obj.optBoolean("syncSchedule", false),
+                syncSchedule = syncSchedule,
                 scheduleFingerprint = scheduleFingerprint,
-                notifyLibraryUpdated = obj.optBoolean("notifyLibraryUpdated", false),
-                notifyMonitorChanged = obj.optBoolean("notifyMonitorChanged", false),
+                notifyLibraryUpdated = notifyLibraryUpdated,
+                notifyMonitorChanged = notifyMonitorChanged,
                 stopSession = stopSession,
             )
             if (!parsed.isComplete()) {
@@ -154,6 +250,50 @@ internal object PendingLibraryEffectsCodec {
         }
         return result
     }
+
+    private fun parseOptionalBoolean(obj: JSONObject, key: String, index: Int): Boolean {
+        if (!obj.has(key) || obj.isNull(key)) return false
+        return obj.opt(key) as? Boolean
+            ?: throw PendingEffectsReadException(
+                PendingEffectsErrorReason.INVALID_ENTRY,
+                "Поле $key в записи #$index должно быть логическим",
+            )
+    }
+
+    private fun parseExactLong(value: Any?): Long? = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> null
+    }
+}
+
+internal enum class DeleteStopDecision {
+    STOP_SESSION,
+    SKIP_PROFILE_PRESENT,
+    SKIP_SESSION_MISMATCH,
+    RETRY_READ_ERROR,
+}
+
+internal object DeleteSessionStopPolicy {
+    fun evaluate(
+        targetSession: VpnSession,
+        readActiveSession: () -> Result<VpnSession?>,
+        readProfilesStrict: () -> Result<List<VpnProfile>>,
+    ): DeleteStopDecision {
+        val profilesResult = readProfilesStrict()
+        if (profilesResult.isFailure) return DeleteStopDecision.RETRY_READ_ERROR
+        if (profilesResult.getOrThrow().any { it.id == targetSession.profileId }) {
+            return DeleteStopDecision.SKIP_PROFILE_PRESENT
+        }
+        val activeResult = readActiveSession()
+        if (activeResult.isFailure) return DeleteStopDecision.RETRY_READ_ERROR
+        val live = activeResult.getOrNull()
+        return if (live != null && live == targetSession) {
+            DeleteStopDecision.STOP_SESSION
+        } else {
+            DeleteStopDecision.SKIP_SESSION_MISMATCH
+        }
+    }
 }
 
 internal data class ReconcileReport(
@@ -161,10 +301,16 @@ internal data class ReconcileReport(
     val historyResetFailed: Boolean = false,
     val scheduleSyncFailed: Boolean = false,
     val notifyFailed: Boolean = false,
+    val effectsReadFailed: Boolean = false,
+    val effectsReadErrorReason: PendingEffectsErrorReason? = null,
     val remainingEffects: Int = 0,
 ) {
     val allSucceeded: Boolean
-        get() = !historyResetFailed && !scheduleSyncFailed && !notifyFailed && remainingEffects == 0
+        get() = !historyResetFailed &&
+            !scheduleSyncFailed &&
+            !notifyFailed &&
+            !effectsReadFailed &&
+            remainingEffects == 0
 }
 
 /**
@@ -200,31 +346,36 @@ internal class LibraryFileStore(
                 JSONObject(text).optString("opId", "").takeIf { it.isNotBlank() }
             }.getOrNull()
         }
-    }
 
-    private val lock = Any()
-    private var libraryLocked = false
+        private val inProcessLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+        private fun lockFor(file: File): ReentrantLock =
+            inProcessLocks.computeIfAbsent(file.canonicalPath) { ReentrantLock() }
+    }
 
     fun <T> withFileLock(
         filesDir: File,
         noBackupDir: File?,
         name: String,
         block: () -> T,
-    ): T = synchronized(lock) {
+    ): T {
         val library = "$name.json" in LIBRARY_FILES || name == "library" || name == ".library.effects"
-        if (library && libraryLocked) return@synchronized block()
         val key = if (library) "library" else name
-        RandomAccessFile(File(filesDir, ".$key.lock"), "rw").use { raf ->
-            raf.channel.lock().use {
-                if (!library) return@synchronized block()
-                libraryLocked = true
-                try {
+        val lockFile = File(filesDir, ".$key.lock")
+        val mutex = lockFor(lockFile)
+        val reentrant = mutex.isHeldByCurrentThread
+        mutex.lock()
+        try {
+            if (reentrant) return block()
+            return RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    if (!library) return@use block()
                     completeCommit(filesDir, noBackupDir)
                     block()
-                } finally {
-                    libraryLocked = false
                 }
             }
+        } finally {
+            mutex.unlock()
         }
     }
 
@@ -294,6 +445,14 @@ internal class LibraryFileStore(
             )
         }
 
+    fun readProfilesStrict(
+        filesDir: File,
+        noBackupDir: File?,
+        onWarning: (String, Throwable?) -> Unit = { _, _ -> },
+    ): List<VpnProfile> = withFileLock(filesDir, noBackupDir, "library") {
+        readProfilesUnlocked(filesDir, strict = true, onWarning = onWarning)
+    }
+
     fun readPendingEffects(
         filesDir: File,
         noBackupDir: File?,
@@ -326,6 +485,7 @@ internal class LibraryFileStore(
         noBackupDir: File?,
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
+        recordLibraryUpdatedEffect: Boolean = false,
         onWarning: (String, Throwable?) -> Unit = { _, _ -> },
         onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
         migrateLegacySubscriptions: (() -> List<SubscriptionGroup>)? = null,
@@ -397,6 +557,12 @@ internal class LibraryFileStore(
                 kind = PendingEffectKind.DELETE_SESSION_STOP,
                 notifyLibraryUpdated = true,
                 stopSession = pendingStopSession,
+            )
+
+            recordLibraryUpdatedEffect -> PendingLibraryEffect(
+                operationId = operationId,
+                kind = PendingEffectKind.LIBRARY_UPDATED,
+                notifyLibraryUpdated = true,
             )
 
             else -> null
@@ -534,11 +700,25 @@ internal class LibraryFileStore(
     ): List<PendingLibraryEffect> {
         val file = File(filesDir, EFFECTS_FILE_NAME)
         if (!file.exists()) return emptyList()
-        return runCatching {
-            PendingLibraryEffectsCodec.parse(file.readText(Charsets.UTF_8))
-        }.onFailure { err ->
-            onWarning("Ошибка чтения .library.effects.json", err)
-        }.getOrDefault(emptyList())
+        val raw = try {
+            fileOps.readText(file)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            val wrapped = PendingEffectsReadException(
+                PendingEffectsErrorReason.IO_ERROR,
+                "Ошибка чтения .library.effects.json",
+                err,
+            )
+            onWarning("Ошибка чтения .library.effects.json", wrapped)
+            throw wrapped
+        }
+        return try {
+            PendingLibraryEffectsCodec.parse(raw)
+        } catch (err: PendingEffectsReadException) {
+            onWarning("Ошибка разбора .library.effects.json", err)
+            throw err
+        }
     }
 }
 
@@ -558,12 +738,23 @@ internal class LibraryEffectsReconciler(
     private val handleDeleteStop: suspend (VpnSession) -> Boolean = { true },
 ) {
     suspend fun reconcile(): ReconcileReport {
-        val effects = store.readPendingEffects(filesDir, noBackupDir)
+        val effects = try {
+            store.readPendingEffects(filesDir, noBackupDir)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: PendingEffectsReadException) {
+            return ReconcileReport(
+                effectsReadFailed = true,
+                effectsReadErrorReason = err.reason,
+            )
+        }
         if (effects.isEmpty()) return ReconcileReport()
 
         var historyFailed = false
         var scheduleFailed = false
         var notifyFailed = false
+        var effectsReadFailed = false
+        var effectsReadErrorReason: PendingEffectsErrorReason? = null
 
         for (effect in effects) {
             var remaining = effect
@@ -573,16 +764,22 @@ internal class LibraryEffectsReconciler(
                 val ok = runNonCancelling { resetHistory(resetGen) }
                 if (ok) {
                     remaining = remaining.copy(historyResetGeneration = null)
-                    store.updatePendingEffects(filesDir, noBackupDir) { list ->
-                        list.map { item ->
-                            if (item.operationId == effect.operationId ||
-                                (item.historyResetGeneration != null && item.historyResetGeneration <= resetGen)
-                            ) {
-                                item.copy(historyResetGeneration = null)
-                            } else {
-                                item
+                    try {
+                        store.updatePendingEffects(filesDir, noBackupDir) { list ->
+                            list.map { item ->
+                                if (item.operationId == effect.operationId ||
+                                    (item.historyResetGeneration != null && item.historyResetGeneration <= resetGen)
+                                ) {
+                                    item.copy(historyResetGeneration = null)
+                                } else {
+                                    item
+                                }
                             }
                         }
+                    } catch (err: PendingEffectsReadException) {
+                        effectsReadFailed = true
+                        effectsReadErrorReason = err.reason
+                        break
                     }
                 } else {
                     historyFailed = true
@@ -596,15 +793,27 @@ internal class LibraryEffectsReconciler(
                     LibraryFileStore.scheduleFingerprint(currentSettings) != expectedFp
                 if (isStale) {
                     remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
-                    persistUpdate(effect.operationId) {
-                        it.copy(syncSchedule = false, scheduleFingerprint = null)
+                    try {
+                        persistUpdate(effect.operationId) {
+                            it.copy(syncSchedule = false, scheduleFingerprint = null)
+                        }
+                    } catch (err: PendingEffectsReadException) {
+                        effectsReadFailed = true
+                        effectsReadErrorReason = err.reason
+                        break
                     }
                 } else {
                     val ok = runNonCancelling { syncSchedule(currentSettings) }
                     if (ok) {
                         remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
-                        persistUpdate(effect.operationId) {
-                            it.copy(syncSchedule = false, scheduleFingerprint = null)
+                        try {
+                            persistUpdate(effect.operationId) {
+                                it.copy(syncSchedule = false, scheduleFingerprint = null)
+                            }
+                        } catch (err: PendingEffectsReadException) {
+                            effectsReadFailed = true
+                            effectsReadErrorReason = err.reason
+                            break
                         }
                     } else {
                         scheduleFailed = true
@@ -618,14 +827,26 @@ internal class LibraryEffectsReconciler(
                     val ok = runNonCancelling { handleDeleteStop(stopSession) }
                     if (ok) {
                         remaining = remaining.copy(stopSession = null)
-                        persistUpdate(effect.operationId) { it.copy(stopSession = null) }
+                        try {
+                            persistUpdate(effect.operationId) { it.copy(stopSession = null) }
+                        } catch (err: PendingEffectsReadException) {
+                            effectsReadFailed = true
+                            effectsReadErrorReason = err.reason
+                            break
+                        }
                     } else {
                         notifyFailed = true
                     }
                 } else {
                     // Для восстановления или обычного импорта правило автостопа от удаления не применяется.
                     remaining = remaining.copy(stopSession = null)
-                    persistUpdate(effect.operationId) { it.copy(stopSession = null) }
+                    try {
+                        persistUpdate(effect.operationId) { it.copy(stopSession = null) }
+                    } catch (err: PendingEffectsReadException) {
+                        effectsReadFailed = true
+                        effectsReadErrorReason = err.reason
+                        break
+                    }
                 }
             }
 
@@ -633,7 +854,13 @@ internal class LibraryEffectsReconciler(
                 val ok = runNonCancelling { notifyLibraryUpdated() }
                 if (ok) {
                     remaining = remaining.copy(notifyLibraryUpdated = false)
-                    persistUpdate(effect.operationId) { it.copy(notifyLibraryUpdated = false) }
+                    try {
+                        persistUpdate(effect.operationId) { it.copy(notifyLibraryUpdated = false) }
+                    } catch (err: PendingEffectsReadException) {
+                        effectsReadFailed = true
+                        effectsReadErrorReason = err.reason
+                        break
+                    }
                 } else {
                     notifyFailed = true
                 }
@@ -643,20 +870,34 @@ internal class LibraryEffectsReconciler(
                 val ok = runNonCancelling { notifyMonitorChanged() }
                 if (ok) {
                     remaining = remaining.copy(notifyMonitorChanged = false)
-                    persistUpdate(effect.operationId) { it.copy(notifyMonitorChanged = false) }
+                    try {
+                        persistUpdate(effect.operationId) { it.copy(notifyMonitorChanged = false) }
+                    } catch (err: PendingEffectsReadException) {
+                        effectsReadFailed = true
+                        effectsReadErrorReason = err.reason
+                        break
+                    }
                 } else {
                     notifyFailed = true
                 }
             }
         }
 
-        val leftover = store.readPendingEffects(filesDir, noBackupDir)
+        val leftover = try {
+            store.readPendingEffects(filesDir, noBackupDir).size
+        } catch (err: PendingEffectsReadException) {
+            effectsReadFailed = true
+            effectsReadErrorReason = err.reason
+            effects.size
+        }
         return ReconcileReport(
             processedOperations = effects.size,
             historyResetFailed = historyFailed,
             scheduleSyncFailed = scheduleFailed,
             notifyFailed = notifyFailed,
-            remainingEffects = leftover.size,
+            effectsReadFailed = effectsReadFailed,
+            effectsReadErrorReason = effectsReadErrorReason,
+            remainingEffects = leftover,
         )
     }
 

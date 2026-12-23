@@ -72,6 +72,7 @@ object NullSpaceStorage {
         context: Context,
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
+        recordLibraryUpdatedEffect: Boolean = false,
         transformWithSettings: ((LibraryState, AppSettings) -> LibraryState)? = null,
         transform: (LibraryState) -> LibraryState = { it },
     ): LibraryEdit {
@@ -80,6 +81,7 @@ object NullSpaceStorage {
             noBackupDir = context.noBackupFilesDir,
             replacementSettings = replacementSettings,
             pendingStopSession = pendingStopSession,
+            recordLibraryUpdatedEffect = recordLibraryUpdatedEffect,
             onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
             onDnsMigrated = { from, to ->
                 NullSpaceLogger.i(
@@ -291,6 +293,10 @@ object NullSpaceStorage {
 
     fun readProfiles(context: Context): List<VpnProfile> = withFileLock(context, "profiles") {
         readProfilesUnlocked(context)
+    }
+
+    internal fun readProfilesStrict(context: Context): List<VpnProfile> = withFileLock(context, "profiles") {
+        readProfilesUnlocked(context, strict = true)
     }
 
     private fun readProfilesUnlocked(context: Context, strict: Boolean = false): List<VpnProfile> {

@@ -413,4 +413,278 @@ class LibraryTransactionTest {
         assertEquals(listOf("history:2", "schedule:2", "notifyLibrary", "notifyMonitor"), steps)
         assertTrue(owner2.readPendingEffects(filesDir, noBackupDir).isEmpty())
     }
+
+    @Test
+    fun d08_corruptedEffectsJournalIsNotOverwrittenBySubsequentRestore() {
+        val filesDir = folder.newFolder("files_d08_corrupt")
+        val noBackupDir = folder.newFolder("nobackup_d08_corrupt")
+        seedInitialLibrary(filesDir, noBackupDir)
+        val (newSubs, newProfiles, newSettings) = newLibraryPayload()
+
+        val store = LibraryFileStore()
+        store.editLibrary(filesDir, noBackupDir, replacementSettings = newSettings) {
+            LibraryState(newSubs, newProfiles, newSettings.selectedProfileId)
+        }
+        val effectsFile = File(filesDir, LibraryFileStore.EFFECTS_FILE_NAME)
+        assertTrue(effectsFile.exists())
+        // Повреждаем только журнал последствий
+        effectsFile.writeText("{corrupted-json", Charsets.UTF_8)
+
+        // Вторая замена не должна молча затирать повреждённый журнал
+        var caught: Throwable? = null
+        try {
+            store.editLibrary(filesDir, noBackupDir, replacementSettings = newSettings.copy(mtu = 1440)) {
+                LibraryState(newSubs, newProfiles, newSettings.selectedProfileId)
+            }
+        } catch (err: Throwable) {
+            caught = err
+        }
+        assertTrue("Expected failure on corrupted effects journal, got: $caught", caught is IOException)
+        assertEquals("{corrupted-json", effectsFile.readText(Charsets.UTF_8))
+    }
+
+    @Test
+    fun d08_invalidEntryAmongTwoValidEntriesFailsStrictParse() {
+        val raw = """
+            {
+              "v": 1,
+              "effects": [
+                {"opId":"op-1","kind":"BACKUP_RESTORE","notifyLibraryUpdated":true},
+                {"opId":"","kind":"UNKNOWN_KIND"},
+                {"opId":"op-2","kind":"HISTORY_RESET","historyResetGeneration":3}
+              ]
+            }
+        """.trimIndent()
+        var caught: Throwable? = null
+        try {
+            PendingLibraryEffectsCodec.parse(raw)
+        } catch (err: Throwable) {
+            caught = err
+        }
+        assertTrue("Expected strict parse failure on invalid entry, got: $caught", caught != null)
+    }
+
+    @Test
+    fun d08_parallelReadBySecondIndependentStoreInstanceDoesNotThrowOverlappingLock() {
+        val filesDir = folder.newFolder("files_d08_parallel")
+        val noBackupDir = folder.newFolder("nobackup_d08_parallel")
+        seedInitialLibrary(filesDir, noBackupDir)
+
+        val insideWrite = java.util.concurrent.CountDownLatch(1)
+        val releaseWrite = java.util.concurrent.CountDownLatch(1)
+        val writerStore = LibraryFileStore()
+        val readerStore = LibraryFileStore()
+
+        val writerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val readerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+
+        val writer = Thread {
+            try {
+                writerStore.editLibrary(filesDir, noBackupDir) { state ->
+                    insideWrite.countDown()
+                    releaseWrite.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    state.copy(
+                        profiles = state.profiles.map { it.copy(name = "Renamed") },
+                    )
+                }
+            } catch (t: Throwable) {
+                writerError.set(t)
+            }
+        }
+        val reader = Thread {
+            try {
+                assertTrue(insideWrite.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val (_, profiles, _) = readerStore.readLibrary(filesDir, noBackupDir)
+                assertEquals("Renamed", profiles.single().name)
+            } catch (t: Throwable) {
+                readerError.set(t)
+            }
+        }
+        writer.start()
+        reader.start()
+        assertTrue(insideWrite.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // Ждём, чтобы reader дошёл до ожидания блокировки, затем отпускаем writer
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100)
+        while (reader.state == Thread.State.RUNNABLE && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        releaseWrite.countDown()
+        writer.join(5000)
+        reader.join(5000)
+
+        assertTrue("Writer error: ${writerError.get()}", writerError.get() == null)
+        assertTrue("Reader error: ${readerError.get()}", readerError.get() == null)
+    }
+
+    @Test
+    fun d08_transientEffectsReadFailurePreservesJournalAndRecoversAfterIoFix() = runBlocking {
+        val filesDir = folder.newFolder("files_d08_transient_io")
+        val noBackupDir = folder.newFolder("nobackup_d08_transient_io")
+        seedInitialLibrary(filesDir, noBackupDir)
+        val (newSubs, newProfiles, newSettings) = newLibraryPayload()
+
+        var failEffectsRead = false
+        val store = LibraryFileStore(
+            fileOps = object : LibraryFileOps {
+                override fun readText(file: File): String {
+                    if (failEffectsRead && file.name == LibraryFileStore.EFFECTS_FILE_NAME) {
+                        throw IOException("Transient read error on effects journal")
+                    }
+                    return RealLibraryFileOps.readText(file)
+                }
+
+                override fun writeText(file: File, content: String) = RealLibraryFileOps.writeText(file, content)
+                override fun moveAtomic(from: File, to: File) = RealLibraryFileOps.moveAtomic(from, to)
+                override fun delete(file: File): Boolean = RealLibraryFileOps.delete(file)
+            },
+        )
+
+        store.editLibrary(filesDir, noBackupDir, replacementSettings = newSettings) {
+            LibraryState(newSubs, newProfiles, newSettings.selectedProfileId)
+        }
+        val journalBefore = File(filesDir, LibraryFileStore.EFFECTS_FILE_NAME).readText(Charsets.UTF_8)
+
+        // Временный отказ чтения журнала: reconcile сообщает об ошибке чтения и не трогает файл,
+        // а вторая замена отказывает до маркера и сохраняет первый эффект.
+        failEffectsRead = true
+        val failedReport = LibraryEffectsReconciler(store, filesDir, noBackupDir).reconcile()
+        assertTrue(failedReport.effectsReadFailed)
+        assertEquals(PendingEffectsErrorReason.IO_ERROR, failedReport.effectsReadErrorReason)
+        assertFalse(failedReport.allSucceeded)
+
+        var secondRestoreError: Throwable? = null
+        try {
+            store.editLibrary(filesDir, noBackupDir, replacementSettings = newSettings.copy(mtu = 1460)) {
+                LibraryState(newSubs, newProfiles, newSettings.selectedProfileId)
+            }
+        } catch (err: Throwable) {
+            secondRestoreError = err
+        }
+        assertTrue(secondRestoreError is PendingEffectsReadException)
+        assertEquals(journalBefore, File(filesDir, LibraryFileStore.EFFECTS_FILE_NAME).readText(Charsets.UTF_8))
+
+        // После исправления I/O второй restore сохраняет оба эффекта, и reconcile завершает всё.
+        failEffectsRead = false
+        store.editLibrary(filesDir, noBackupDir, replacementSettings = newSettings.copy(mtu = 1460)) {
+            LibraryState(newSubs, newProfiles, newSettings.selectedProfileId)
+        }
+        val freshOwner = LibraryFileStore()
+        assertEquals(2, freshOwner.readPendingEffects(filesDir, noBackupDir).size)
+
+        val reportAfterFix = LibraryEffectsReconciler(freshOwner, filesDir, noBackupDir).reconcile()
+        assertTrue(reportAfterFix.allSucceeded)
+        assertEquals(2, reportAfterFix.processedOperations)
+        assertTrue(freshOwner.readPendingEffects(filesDir, noBackupDir).isEmpty())
+    }
+
+    @Test
+    fun d10_libraryUpdatedEffectIsMinimalAndPingBatchDoesNotTouchEffectsJournal() = runBlocking {
+        val filesDir = folder.newFolder("files_d10_minimal")
+        val noBackupDir = folder.newFolder("nobackup_d10_minimal")
+        seedInitialLibrary(filesDir, noBackupDir)
+
+        val store = LibraryFileStore()
+        // Пакет пинга (recordLibraryUpdatedEffect = false) не создаёт файл эффектов.
+        store.editLibrary(filesDir, noBackupDir) { state ->
+            state.copy(profiles = state.profiles.map { it.copy(latencyMs = 42L) })
+        }
+        assertFalse(File(filesDir, LibraryFileStore.EFFECTS_FILE_NAME).exists())
+
+        // Импорт / обновление (recordLibraryUpdatedEffect = true) создаёт минимальный LIBRARY_UPDATED.
+        store.editLibrary(filesDir, noBackupDir, recordLibraryUpdatedEffect = true) { state ->
+            state.copy(profiles = state.profiles.map { it.copy(name = "Updated Server") })
+        }
+        val effects = LibraryFileStore().readPendingEffects(filesDir, noBackupDir)
+        assertEquals(1, effects.size)
+        val effect = effects.single()
+        assertEquals(PendingEffectKind.LIBRARY_UPDATED, effect.kind)
+        assertTrue(effect.notifyLibraryUpdated)
+        assertFalse(effect.notifyMonitorChanged)
+        assertFalse(effect.syncSchedule)
+        assertEquals(null, effect.historyResetGeneration)
+        assertEquals(null, effect.stopSession)
+
+        var historyCalls = 0
+        var scheduleCalls = 0
+        var stopCalls = 0
+        var notifyCalls = 0
+        val report = LibraryEffectsReconciler(
+            store = LibraryFileStore(),
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            resetHistory = { historyCalls++; true },
+            syncSchedule = { scheduleCalls++; true },
+            handleDeleteStop = { stopCalls++; true },
+            notifyLibraryUpdated = { notifyCalls++; true },
+        ).reconcile()
+        assertTrue(report.allSucceeded)
+        assertEquals(1, notifyCalls)
+        assertEquals(0, historyCalls)
+        assertEquals(0, scheduleCalls)
+        assertEquals(0, stopCalls)
+    }
+
+    @Test
+    fun d10_deleteSessionStopPolicyDistinguishesDeletedPresentMismatchAndReadError() {
+        val target = VpnSession(profileId = "prof_a", servicePid = 100, operationId = 10L, commandId = 20L)
+        val profileA = VpnProfile(
+            id = "prof_a",
+            name = "A",
+            protocol = ProfileProtocol.VLESS,
+            address = "a.example.net",
+            port = 443,
+            rawUri = "vless://11111111-1111-1111-1111-111111111111@a.example.net:443#A",
+            configJson = """{"outbounds":[{"protocol":"vless","tag":"proxy"}]}""",
+        )
+
+        // 1. Удалён A, живая сессия совпадает полностью -> STOP_SESSION
+        assertEquals(
+            DeleteStopDecision.STOP_SESSION,
+            DeleteSessionStopPolicy.evaluate(
+                targetSession = target,
+                readActiveSession = { Result.success(target) },
+                readProfilesStrict = { Result.success(emptyList()) },
+            ),
+        )
+
+        // 2. A снова есть в библиотеке -> SKIP_PROFILE_PRESENT
+        assertEquals(
+            DeleteStopDecision.SKIP_PROFILE_PRESENT,
+            DeleteSessionStopPolicy.evaluate(
+                targetSession = target,
+                readActiveSession = { Result.success(target) },
+                readProfilesStrict = { Result.success(listOf(profileA)) },
+            ),
+        )
+
+        // 3. Другой PID -> SKIP_SESSION_MISMATCH
+        assertEquals(
+            DeleteStopDecision.SKIP_SESSION_MISMATCH,
+            DeleteSessionStopPolicy.evaluate(
+                targetSession = target,
+                readActiveSession = { Result.success(target.copy(servicePid = 101)) },
+                readProfilesStrict = { Result.success(emptyList()) },
+            ),
+        )
+
+        // 4. Другая операция (новая сессия с тем же ID) -> SKIP_SESSION_MISMATCH
+        assertEquals(
+            DeleteStopDecision.SKIP_SESSION_MISMATCH,
+            DeleteSessionStopPolicy.evaluate(
+                targetSession = target,
+                readActiveSession = { Result.success(target.copy(operationId = 11L)) },
+                readProfilesStrict = { Result.success(emptyList()) },
+            ),
+        )
+
+        // 5. Ошибка чтения профилей (не означает пустую библиотеку!) -> RETRY_READ_ERROR
+        assertEquals(
+            DeleteStopDecision.RETRY_READ_ERROR,
+            DeleteSessionStopPolicy.evaluate(
+                targetSession = target,
+                readActiveSession = { Result.success(target) },
+                readProfilesStrict = { Result.failure(IOException("profiles.json unreadable")) },
+            ),
+        )
+    }
 }
