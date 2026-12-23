@@ -498,28 +498,74 @@ internal class LibraryFileStore(
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
         recordLibraryUpdatedEffect: Boolean = false,
+        readTrustedHistoryMinGeneration: (() -> Result<Long>)? = null,
         onWarning: (String, Throwable?) -> Unit = { _, _ -> },
         onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
         migrateLegacySubscriptions: (() -> List<SubscriptionGroup>)? = null,
         transformWithSettings: ((LibraryState, AppSettings) -> LibraryState)? = null,
         transform: (LibraryState) -> LibraryState = { it },
-    ): LibraryEdit = withFileLock(filesDir, noBackupDir, "library") {
-        val settings = if (replacementSettings != null) {
-            val previousGen = runCatching {
-                readSettingsUnlocked(filesDir, noBackupDir, strict = false, onWarning = onWarning, onDnsMigrated = onDnsMigrated)
-                    .adaptiveResetGeneration
-            }.getOrDefault(0L)
-            val nextGen = nextAdaptiveResetGeneration(previousGen)
-            replacementSettings.copy(
-                adaptiveRecovery = false,
-                adaptiveOtherGroups = false,
-                adaptiveCarrierHint = false,
-                adaptiveExperiments = false,
-                adaptiveResetGeneration = nextGen,
-            )
+    ): LibraryEdit {
+        // Читаем доверенный минимум поколения истории строго ВНЕ файловой блокировки библиотеки
+        // (spec 9.1: никогда не вкладывать замок истории и замок библиотеки друг в друга).
+        val trustedHistoryFloorResult: Result<Long>? = if (replacementSettings != null) {
+            readTrustedHistoryMinGeneration?.invoke()
+                ?: noBackupDir?.let {
+                    com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(
+                        noBackupDir = it,
+                        fileIo = com.mirage.vpn.vpn.adaptive.JvmHistoryFileIO,
+                    ).readTrustedMinGeneration()
+                }
         } else {
-            readSettingsUnlocked(filesDir, noBackupDir, strict = true, onWarning = onWarning, onDnsMigrated = onDnsMigrated)
+            null
         }
+        return withFileLock(filesDir, noBackupDir, "library") {
+            val settings = if (replacementSettings != null) {
+                val settingsFile = File(filesDir, "settings.json")
+                val settingsGenResult = if (!settingsFile.exists()) {
+                    Result.success(0L)
+                } else {
+                    runCatching {
+                        readSettingsUnlocked(filesDir, noBackupDir, strict = true, onWarning = onWarning, onDnsMigrated = onDnsMigrated)
+                            .adaptiveResetGeneration
+                    }
+                }
+                val floorGen = when {
+                    settingsGenResult.isSuccess -> {
+                        val trustedHistoryGen = trustedHistoryFloorResult?.getOrNull()
+                        if (trustedHistoryFloorResult != null && trustedHistoryFloorResult.isFailure && !settingsFile.exists()) {
+                            throw IOException(
+                                "Не удалось определить безопасное поколение сброса истории",
+                                trustedHistoryFloorResult.exceptionOrNull(),
+                            )
+                        }
+                        maxOf(
+                            settingsGenResult.getOrThrow().coerceAtLeast(0L),
+                            trustedHistoryGen?.coerceAtLeast(0L) ?: 0L,
+                        )
+                    }
+
+                    trustedHistoryFloorResult != null && trustedHistoryFloorResult.isSuccess -> {
+                        trustedHistoryFloorResult.getOrThrow().coerceAtLeast(0L)
+                    }
+
+                    else -> {
+                        throw IOException(
+                            "Не удалось определить безопасное поколение сброса истории при повреждённых настройках",
+                            trustedHistoryFloorResult?.exceptionOrNull() ?: settingsGenResult.exceptionOrNull(),
+                        )
+                    }
+                }
+                val nextGen = nextAdaptiveResetGeneration(floorGen)
+                replacementSettings.copy(
+                    adaptiveRecovery = false,
+                    adaptiveOtherGroups = false,
+                    adaptiveCarrierHint = false,
+                    adaptiveExperiments = false,
+                    adaptiveResetGeneration = nextGen,
+                )
+            } else {
+                readSettingsUnlocked(filesDir, noBackupDir, strict = true, onWarning = onWarning, onDnsMigrated = onDnsMigrated)
+            }
 
         val current = if (replacementSettings == null) {
             LibraryState(
@@ -603,6 +649,7 @@ internal class LibraryFileStore(
         writeAtomic(File(filesDir, COMMIT_MARKER_NAME), formatCommitMarker(operationId))
         completeCommit(filesDir, noBackupDir)
         edit
+    }
     }
 
     fun readSettingsUnlocked(

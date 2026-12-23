@@ -82,6 +82,11 @@ object NullSpaceStorage {
             replacementSettings = replacementSettings,
             pendingStopSession = pendingStopSession,
             recordLibraryUpdatedEffect = recordLibraryUpdatedEffect,
+            readTrustedHistoryMinGeneration = if (replacementSettings != null) {
+                { com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir).readTrustedMinGeneration() }
+            } else {
+                null
+            },
             onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
             onDnsMigrated = { from, to ->
                 NullSpaceLogger.i(
@@ -136,20 +141,41 @@ object NullSpaceStorage {
      * Never nests library and history locks.
      */
     internal fun resetAdaptiveHistoryChecked(context: Context): HistoryResetOutcome {
-        val updated = updateSettings(context) { current ->
-            current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration))
-        }
-        val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
-            .clearAndAdvanceReset(updated.adaptiveResetGeneration)
-        if (!cleared) {
+        val opId = java.util.UUID.randomUUID().toString()
+        val updated = withFileLock(context, "library") {
+            val current = readSettingsUnlocked(context, strict = true)
+            val next = current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration))
+            saveSettingsUnlocked(context, next)
             runCatching {
-                val opId = java.util.UUID.randomUUID().toString()
-                updatePendingEffects(context) { list ->
+                libraryStore.updatePendingEffects(
+                    context.filesDir,
+                    context.noBackupFilesDir,
+                    onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+                ) { list ->
                     list + PendingLibraryEffect(
                         operationId = opId,
                         kind = PendingEffectKind.HISTORY_RESET,
-                        historyResetGeneration = updated.adaptiveResetGeneration,
+                        historyResetGeneration = next.adaptiveResetGeneration,
                     )
+                }
+            }
+            next
+        }
+        val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+            .clearAndAdvanceReset(updated.adaptiveResetGeneration)
+        if (cleared) {
+            runCatching {
+                updatePendingEffects(context) { list ->
+                    list.map { effect ->
+                        if (effect.operationId == opId ||
+                            (effect.historyResetGeneration != null &&
+                                effect.historyResetGeneration <= updated.adaptiveResetGeneration)
+                        ) {
+                            effect.copy(historyResetGeneration = null)
+                        } else {
+                            effect
+                        }
+                    }
                 }
             }
         }

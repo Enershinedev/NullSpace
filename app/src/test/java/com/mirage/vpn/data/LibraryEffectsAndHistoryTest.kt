@@ -508,4 +508,228 @@ class LibraryEffectsAndHistoryTest {
         assertEquals(1, scheduleCalls)
         assertTrue(LibraryFileStore().readPendingEffects(filesDir, noBackupDir).isEmpty())
     }
+
+    @Test
+    fun k06_delayedClearAfterNewGenerationWritePreservesNewHistory() {
+        val noBackupDir = folder.newFolder("hist_k06_delayed_clear")
+        val profile = testProfile("prof_k06")
+        val store1 = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 100_000L },
+        )
+
+        // Поколение 1: записана старая история, minReset = 1
+        assertTrue(store1.clearAndAdvanceReset(1L))
+        assertTrue(
+            store1.recordConfirmedSuccess(
+                profile = profile,
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L),
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 150L,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = { 1L },
+                readRememberEnabled = { true },
+            ),
+        )
+        assertEquals(1, store1.readRawEntriesForTest().size)
+
+        // Ручной сброс перевёл настройки в поколение 2, но остановился ДО clearAndAdvanceReset(2L).
+        // Новый владелец (служба :vpn) видит поколение 2 и записывает разрешённую историю поколения 2.
+        val store2 = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_020_000L },
+            nowElapsedMs = { 200_000L },
+        )
+        assertTrue(
+            store2.recordConfirmedSuccess(
+                profile = profile,
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 2L),
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 80L,
+                expectedResetGeneration = 2L,
+                readLatestResetGeneration = { 2L },
+                readRememberEnabled = { true },
+            ),
+        )
+
+        // Теперь возобновляется отложенный clearAndAdvanceReset(2L):
+        // он НЕ должен уничтожить уже подтверждённую историю поколения 2!
+        assertTrue(store1.clearAndAdvanceReset(2L))
+        val remaining = store2.readRawEntriesForTest()
+        assertEquals("Confirmed gen-2 history must not be destroyed by delayed clear(2)", 1, remaining.size)
+    }
+
+    @Test
+    fun k12_damagedSettingsDoesNotResetGenerationBelowTrustedHistoryMinReset() {
+        val filesDir = folder.newFolder("files_k12_damaged")
+        val noBackupDir = folder.newFolder("nobackup_k12_damaged")
+        val historyStore = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+        )
+        // В истории уже зафиксировано минимальное поколение 5
+        assertTrue(historyStore.clearAndAdvanceReset(5L))
+
+        // Повреждаем settings.json
+        File(filesDir, "settings.json").writeText("{corrupted-settings", Charsets.UTF_8)
+
+        val profile = testProfile("prof_k12")
+        val store = LibraryFileStore()
+        val edit = store.editLibrary(
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            replacementSettings = AppSettings(
+                selectedProfileId = profile.id,
+                adaptiveRecovery = true,
+                adaptiveOtherGroups = true,
+                adaptiveCarrierHint = true,
+                adaptiveExperiments = true,
+            ),
+        ) {
+            LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+        }
+
+        val committed = edit.committedSettings!!
+        assertTrue(
+            "Expected adaptiveResetGeneration > 5 when history minReset is 5, got ${committed.adaptiveResetGeneration}",
+            committed.adaptiveResetGeneration > 5L,
+        )
+        assertFalse(committed.adaptiveRecovery)
+        assertFalse(committed.adaptiveOtherGroups)
+        assertFalse(committed.adaptiveCarrierHint)
+        assertFalse(committed.adaptiveExperiments)
+    }
+
+    @Test
+    fun k06_lateOldGenerationWriterCannotResurrectAfterNewGenerationWriteEvenIfMinResetUnreadable() {
+        val noBackupDir = folder.newFolder("hist_k06_late_old_writer")
+        val profile = testProfile("prof_k06_late")
+        val storeNew = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_020_000L },
+            nowElapsedMs = { 200_000L },
+        )
+        // Записываем подтверждённую историю поколения 2
+        assertTrue(
+            storeNew.recordConfirmedSuccess(
+                profile = profile,
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 2L),
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 70L,
+                expectedResetGeneration = 2L,
+                readLatestResetGeneration = { 2L },
+                readRememberEnabled = { true },
+            ),
+        )
+
+        // Старый владелец поколения 1 пытается записать даже если minResetFile временно нечитаем
+        val noMinResetIo = object : HistoryFileIO {
+            override fun readText(file: File): String? =
+                if (file.name == StrategyHistoryStore.MIN_RESET_FILE_NAME) null else JvmHistoryFileIO.readText(file)
+            override fun writeText(file: File, content: String) = JvmHistoryFileIO.writeText(file, content)
+            override fun delete(file: File): Boolean = JvmHistoryFileIO.delete(file)
+        }
+        val staleOwner = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = noMinResetIo,
+            nowWallMs = { 1_790_000_030_000L },
+            nowElapsedMs = { 300_000L },
+        )
+        // Даже если readLatestResetGeneration по гонке вернул 1L, файл истории уже на поколении 2 -> отказ!
+        val wrote = staleOwner.recordConfirmedSuccess(
+            profile = profile,
+            settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L),
+            hint = testHint,
+            engine = EngineKind.XRAY,
+            strategy = StrategyId.BASE,
+            latencyMs = 999L,
+            expectedResetGeneration = 1L,
+            readLatestResetGeneration = { 1L },
+            readRememberEnabled = { true },
+        )
+        assertFalse("Stale gen-1 writer must not overwrite gen-2 history", wrote)
+        val entries = storeNew.readRawEntriesForTest()
+        assertEquals(1, entries.size)
+        assertEquals(0, entries.single().latencyBucket)
+    }
+
+    @Test
+    fun k12_damagedSettingsAndUnavailableHistoryMinResetDefersRestoreBeforeMarker() {
+        val filesDir = folder.newFolder("files_k12_defer")
+        val noBackupDir = folder.newFolder("nobackup_k12_defer")
+        File(filesDir, "settings.json").writeText("{corrupted-settings", Charsets.UTF_8)
+
+        val profile = testProfile("prof_k12_defer")
+        val store = LibraryFileStore()
+        var caught: Throwable? = null
+        try {
+            store.editLibrary(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                replacementSettings = AppSettings(selectedProfileId = profile.id),
+                readTrustedHistoryMinGeneration = { Result.failure(IOException("history storage unavailable")) },
+            ) {
+                LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+            }
+        } catch (err: Throwable) {
+            caught = err
+        }
+
+        assertTrue("Expected IOException when both settings and history minReset are unavailable, got: $caught", caught is IOException)
+        assertFalse(File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).exists())
+        assertEquals("{corrupted-settings", File(filesDir, "settings.json").readText(Charsets.UTF_8))
+    }
+
+    @Test
+    fun k06_k12_recordConfirmedSuccessNeverAcquiresLibraryLockInsideHistoryLock() {
+        val noBackupDir = folder.newFolder("hist_lock_order")
+        val profile = testProfile("prof_lock_order")
+        var readGenCalls = 0
+        var readRememberCalls = 0
+
+        val store = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 100_000L },
+        )
+
+        val wrote = store.recordConfirmedSuccess(
+            profile = profile,
+            settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L),
+            hint = testHint,
+            engine = EngineKind.XRAY,
+            strategy = StrategyId.BASE,
+            latencyMs = 100L,
+            expectedResetGeneration = 1L,
+            readLatestResetGeneration = {
+                readGenCalls++
+                1L
+            },
+            readRememberEnabled = {
+                readRememberCalls++
+                true
+            },
+        )
+        assertTrue(wrote)
+        // Оба callback-а чтения настроек вызываются ровно 1 раз ДО withHistoryLock, никогда повторно внутри.
+        assertEquals(1, readGenCalls)
+        assertEquals(1, readRememberCalls)
+    }
 }

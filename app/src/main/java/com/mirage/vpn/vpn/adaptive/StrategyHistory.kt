@@ -590,7 +590,6 @@ internal class StrategyHistoryStore(
     private val nowWallMs: () -> Long = System::currentTimeMillis,
     private val nowElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val processLock = Any()
     private val historyFile = File(noBackupDir, AdaptiveLibraryStamp.HISTORY_FILE_NAME)
     private val minResetFile = File(noBackupDir, MIN_RESET_FILE_NAME)
     private val lockFile = File(noBackupDir, LOCK_FILE_NAME)
@@ -607,18 +606,61 @@ internal class StrategyHistoryStore(
     private var lastWriteKey: ThrottleKey? = null
     private var lastWriteElapsedMs: Long = Long.MIN_VALUE
 
-    private fun <T> withHistoryLock(block: () -> T): T = synchronized(processLock) {
+    private fun <T> withHistoryLock(block: () -> T): T {
         if (!noBackupDir.exists()) noBackupDir.mkdirs()
-        RandomAccessFile(lockFile, "rw").use { raf ->
-            raf.channel.lock().use {
-                block()
+        val mutex = historyLockFor(lockFile)
+        val reentrant = mutex.isHeldByCurrentThread
+        mutex.lock()
+        try {
+            if (reentrant) return block()
+            return RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    block()
+                }
             }
+        } finally {
+            mutex.unlock()
         }
     }
 
     private fun readMinResetUnlocked(): Long {
         val raw = fileIo.readText(minResetFile)?.trim() ?: return 0L
         return raw.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
+    private fun readHistoryFileGenerationUnlocked(): Long? {
+        if (!historyFile.exists()) return null
+        val raw = fileIo.readText(historyFile) ?: return null
+        return runCatching {
+            JSONObject(raw).optLong("reset", -1L).takeIf { it >= 0L }
+        }.getOrNull()
+    }
+
+    /**
+     * Читает доверенное минимальное поколение истории под собственной блокировкой истории
+     * (вне блокировки библиотеки). Возвращает ошибку, если файлы истории существуют, но
+     * недоступны для чтения или содержат некорректный формат `minResetFile`.
+     */
+    fun readTrustedMinGeneration(): Result<Long> = runCatching {
+        withHistoryLock {
+            var floor = 0L
+            if (minResetFile.exists()) {
+                val raw = fileIo.readText(minResetFile)?.trim()
+                    ?: throw java.io.IOException("Не удалось прочитать файл минимального поколения истории")
+                val parsed = raw.toLongOrNull()?.takeIf { it >= 0L }
+                    ?: throw java.io.IOException("Повреждён файл минимального поколения истории")
+                floor = maxOf(floor, parsed)
+            }
+            if (historyFile.exists()) {
+                val raw = fileIo.readText(historyFile)
+                    ?: throw java.io.IOException("Не удалось прочитать файл истории стратегий")
+                val gen = runCatching { JSONObject(raw).optLong("reset", -1L).takeIf { it >= 0L } }.getOrNull()
+                if (gen != null) {
+                    floor = maxOf(floor, gen)
+                }
+            }
+            floor
+        }
     }
 
     private fun writeMinResetUnlocked(gen: Long) {
@@ -633,6 +675,7 @@ internal class StrategyHistoryStore(
     /**
      * Clears the history file and advances `minResetGeneration` under the history lock.
      * Safe to invoke from UI when `:vpn` is stopped or during backup restore.
+     * Preserves confirmed history whose generation is already >= max(currentMin, requested).
      */
     fun clearAndAdvanceReset(newResetGeneration: Long): Boolean = runCatching {
         withHistoryLock {
@@ -641,13 +684,8 @@ internal class StrategyHistoryStore(
             val targetMin = maxOf(currentMin, requested)
             writeMinResetUnlocked(targetMin)
             if (historyFile.exists()) {
-                val existingGen = runCatching {
-                    fileIo.readText(historyFile)?.let { JSONObject(it).optLong("reset", -1L) }
-                }.getOrNull()
-                val preserveNewerHistory =
-                    currentMin >= requested &&
-                        existingGen != null &&
-                        existingGen >= targetMin
+                val existingGen = readHistoryFileGenerationUnlocked()
+                val preserveNewerHistory = existingGen != null && existingGen >= targetMin
                 if (!preserveNewerHistory) {
                     val deleted = fileIo.delete(historyFile)
                     if (!deleted || historyFile.exists()) {
@@ -739,11 +777,14 @@ internal class StrategyHistoryStore(
 
         return runCatching {
             withHistoryLock {
-                if (!readRememberEnabled() || !isAuthorized()) return@withHistoryLock false
-                val latestUnderLock = readLatestResetGeneration()
-                if (latestUnderLock != expectedResetGeneration) return@withHistoryLock false
-                val minReset = maxOf(readMinResetUnlocked(), latestUnderLock.coerceAtLeast(0L))
-                if (expectedResetGeneration < minReset) return@withHistoryLock false
+                if (!isAuthorized()) return@withHistoryLock false
+                val currentMin = readMinResetUnlocked()
+                if (expectedResetGeneration < currentMin) return@withHistoryLock false
+                val existingFileGen = readHistoryFileGenerationUnlocked()
+                if (existingFileGen != null && existingFileGen > expectedResetGeneration) {
+                    return@withHistoryLock false
+                }
+                val minReset = maxOf(currentMin, expectedResetGeneration.coerceAtLeast(0L))
                 val nowMono = nowElapsedMs()
                 if (lastWriteKey == throttleKey &&
                     lastWriteElapsedMs != Long.MIN_VALUE &&
@@ -765,6 +806,9 @@ internal class StrategyHistoryStore(
                 )
                 if (!changed) return@withHistoryLock false
                 fileIo.writeText(historyFile, history.encode(nowMs))
+                if (expectedResetGeneration > currentMin) {
+                    runCatching { writeMinResetUnlocked(expectedResetGeneration) }
+                }
                 lastWriteKey = throttleKey
                 lastWriteElapsedMs = nowMono
                 true
@@ -791,8 +835,13 @@ internal class StrategyHistoryStore(
         val policyKey = StrategyHistory.policyKey(keyProvider, settings, createIfMissing = false) ?: return false
         return runCatching {
             withHistoryLock {
-                val minReset = maxOf(readMinResetUnlocked(), readLatestResetGeneration().coerceAtLeast(0L))
-                if (expectedResetGeneration < minReset) return@withHistoryLock false
+                val currentMin = readMinResetUnlocked()
+                if (expectedResetGeneration < currentMin) return@withHistoryLock false
+                val existingFileGen = readHistoryFileGenerationUnlocked()
+                if (existingFileGen != null && existingFileGen > expectedResetGeneration) {
+                    return@withHistoryLock false
+                }
+                val minReset = maxOf(currentMin, expectedResetGeneration.coerceAtLeast(0L))
                 val nowMs = nowWallMs()
                 val history = loadUnlocked(nowMs, minReset)
                 val changed = history.recordConfirmedDoubleFailure(
@@ -822,6 +871,11 @@ internal class StrategyHistoryStore(
     companion object {
         const val MIN_RESET_FILE_NAME = "adaptive-history-v1.minreset"
         const val LOCK_FILE_NAME = ".adaptive-history.lock"
+
+        private val inProcessLocks = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+
+        private fun historyLockFor(file: File): java.util.concurrent.locks.ReentrantLock =
+            inProcessLocks.computeIfAbsent(file.canonicalPath) { java.util.concurrent.locks.ReentrantLock() }
     }
 }
 
