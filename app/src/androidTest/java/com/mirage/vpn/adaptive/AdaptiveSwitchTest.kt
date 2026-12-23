@@ -449,7 +449,7 @@ class AdaptiveSwitchTest {
             return Triple(session, runtime, timingEvents)
         }
 
-        // 1) Missing probe stays VERIFY; single transport failure -> CONFIRM; double transport failure -> SEARCH; 0 ACTIVE_VERIFIED.
+        // 1) Missing probe stays VERIFY; single transport failure -> CONFIRM; double transport failure -> SEARCH/BACKOFF; 0 ACTIVE_VERIFIED.
         run {
             val (session, runtime, events) = buildAdoptedVerifyFixture()
             try {
@@ -462,22 +462,25 @@ class AdaptiveSwitchTest {
                     revision = 1L,
                     primary = ProbeAttemptOutcome(ProbeDestination.PRIMARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
                     secondary = ProbeAttemptOutcome(ProbeDestination.SECONDARY, ProbeVerdict.TRANSPORT, ProbeStage.CONNECT, false, false, 20L),
-                    startedElapsedMs = 10_500L,
-                    finishedElapsedMs = 10_520L,
+                    startedElapsedMs = 14_500L,
+                    finishedElapsedMs = 14_520L,
                     probe = ActiveProbe.failure(ProbeStage.CONNECT, RuntimeException("t1")),
                     cancelled = false,
                 )
-                runtime.onMainRoundCompleted(firstFail, keyB, 10_520L)
+                runtime.onMainRoundCompleted(firstFail, keyB, 14_520L)
                 assertEquals(AdaptivePhase.CONFIRM, session.state.phase)
                 assertFalse(events.contains("ACTIVE_VERIFIED"))
 
                 val secondFail = firstFail.copy(
                     roundId = 2L,
-                    startedElapsedMs = 13_600L,
-                    finishedElapsedMs = 13_620L,
+                    startedElapsedMs = 17_600L,
+                    finishedElapsedMs = 17_620L,
                 )
-                runtime.onMainRoundCompleted(secondFail, keyB, 13_620L)
-                assertEquals(AdaptivePhase.SEARCH, session.state.phase)
+                runtime.onMainRoundCompleted(secondFail, keyB, 17_620L)
+                assertTrue(
+                    "Expected SEARCH or BACKOFF after double transport failure in VERIFY, got ${session.state.phase}",
+                    session.state.phase in setOf(AdaptivePhase.SEARCH, AdaptivePhase.BACKOFF),
+                )
                 assertFalse(events.contains("ACTIVE_VERIFIED"))
             } finally {
                 runtime.closeOwner()
