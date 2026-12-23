@@ -170,4 +170,40 @@ class VpnStateSyncTest {
         assertEquals(AdaptivePhase.OFF, dead.snapshot.adaptivePhase)
         assertFalse(dead.snapshot.trafficHeld)
     }
+
+    @Test
+    fun vpnStateConsumerOptimisticStopBlocksStaleSessionButAcceptsNewStart() {
+        val consumer = VpnStateConsumer()
+        val runningA = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = "A",
+            servicePid = 500,
+            operationId = 2L,
+            updatedAtMs = 1_000L,
+        )
+        consumer.onBroadcast(com.mirage.vpn.data.VpnIpc.ParsedVpnSnapshot(runningA, requiresRefresh = false))
+        consumer.applyOptimisticStop(runningA)
+        assertEquals(VpnConnectionState.STOPPING, consumer.snapshot.state)
+
+        // Late RUNNING from the same session A (same pid, opId <= 2) must be ignored
+        val staleOutcome = consumer.onBroadcast(
+            com.mirage.vpn.data.VpnIpc.ParsedVpnSnapshot(runningA.copy(updatedAtMs = 1_500L), requiresRefresh = false),
+        )
+        assertFalse(staleOutcome.changed)
+        assertEquals(VpnConnectionState.STOPPING, consumer.snapshot.state)
+
+        // New session C (same pid, opId = 3 > 2) must be accepted
+        val startingC = runningA.copy(
+            state = VpnConnectionState.STARTING,
+            profileId = "C",
+            operationId = 3L,
+            updatedAtMs = 1_600L,
+        )
+        val freshOutcome = consumer.onBroadcast(
+            com.mirage.vpn.data.VpnIpc.ParsedVpnSnapshot(startingC, requiresRefresh = false),
+        )
+        assertTrue(freshOutcome.changed)
+        assertEquals(VpnConnectionState.STARTING, consumer.snapshot.state)
+        assertEquals("C", consumer.snapshot.profileId)
+    }
 }

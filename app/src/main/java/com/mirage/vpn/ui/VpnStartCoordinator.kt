@@ -259,6 +259,9 @@ internal class VpnStartCoordinator(
                     isCurrentForCommit(intent)
                 }
             }
+            val stillCurrent = !closed &&
+                activeIntent?.generation == intent.generation &&
+                isStopStampCurrent(intent.stopStamp)
             if (activeIntent?.generation == intent.generation) {
                 activeIntent = null
                 activeGeneration = 0L
@@ -266,7 +269,7 @@ internal class VpnStartCoordinator(
                 preparationJob = null
             }
             intent.automatic?.let(finishAutomaticStart)
-            if (result is VpnStartDispatchResult.Failed) {
+            if (stillCurrent && result is VpnStartDispatchResult.Failed) {
                 onDispatchFailure(intent.profileId, result.error)
             }
         }

@@ -55,6 +55,7 @@ class VpnStartCoordinatorTest {
         var awaitSavedGate: CompletableDeferred<Boolean>? = null
         var tunPolicyGate: CompletableDeferred<Result<Unit>>? = null
         var beforeDispatchHook: (() -> Unit)? = null
+        var sendStartHook: ((String, Long) -> Unit)? = null
 
         val startedProfiles = mutableListOf<String>()
         val startedCommandIds = mutableListOf<Long>()
@@ -92,6 +93,7 @@ class VpnStartCoordinatorTest {
                     writeCommand = { commandFile.writeText(it) },
                     deleteCommand = { commandFile.delete() },
                     sendStart = { cmdId ->
+                        sendStartHook?.invoke(profileId, cmdId)
                         startedProfiles += profileId
                         startedCommandIds += cmdId
                     },
@@ -522,6 +524,82 @@ class VpnStartCoordinatorTest {
             h.drainAll()
 
             assertEquals(listOf("profile-C"), h.startedProfiles)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun lateDispatchFailureOfSupersededBDoesNotPublishOverStopOrC() {
+        val h = Harness(initialState = VpnConnectionState.STOPPED)
+        try {
+            h.sendStartHook = { profileId, _ ->
+                if (profileId == "profile-B") {
+                    h.externalStop()
+                    throw IllegalStateException("background start blocked")
+                }
+            }
+
+            h.coordinator.start("profile-B")
+            h.drainAll()
+
+            assertEquals(emptyList<String>(), h.startedProfiles)
+            assertTrue("Late failure after STOP must not be published", h.failures.isEmpty())
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun activityRotationClosesOldCoordinatorAndIgnoresStalePermissionCallbacks() {
+        val h = Harness(
+            initialState = VpnConnectionState.STOPPED,
+            hasNotificationPermission = false,
+            needsVpnPrepare = true,
+        )
+        try {
+            h.coordinator.start("profile-B")
+            h.drainAll()
+            assertEquals(1, h.notificationPromptCount)
+
+            // Simulate Activity recreation (rotation): old coordinator closes, new coordinator is created
+            h.coordinator.close()
+            val recreated = h.createCoordinator()
+            try {
+                // Late permission callbacks delivered to recreated Activity must not trigger old start
+                recreated.onNotificationPermissionResult(granted = true)
+                recreated.onVpnPermissionResult(granted = true)
+                h.drainAll()
+
+                assertEquals(emptyList<String>(), h.startedProfiles)
+            } finally {
+                recreated.close()
+            }
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun bootAutoStartSupersededWhenStopArrivesDuringLibraryRead() {
+        val h = Harness(initialState = VpnConnectionState.STOPPED)
+        try {
+            // BootCompletedReceiver captures stamp before reading library
+            val bootStamp = h.gate.captureStartStamp()
+            val stopId = h.externalStop()
+
+            val result = h.gate.dispatchStart(
+                stamp = bootStamp,
+                canCommit = { h.gate.isStampCurrentInMemory(bootStamp) },
+                readCommand = { h.commandFile.takeIf { it.exists() }?.readText() },
+                writeCommand = { h.commandFile.writeText(it) },
+                deleteCommand = { h.commandFile.delete() },
+                sendStart = { h.startedProfiles += "boot-profile" },
+            )
+
+            assertEquals(VpnStartDispatchResult.Superseded, result)
+            assertEquals(emptyList<String>(), h.startedProfiles)
+            assertEquals(stopId, VpnIpc.stopId(h.commandFile.readText()))
         } finally {
             h.close()
         }

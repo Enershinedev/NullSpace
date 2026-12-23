@@ -13,22 +13,150 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 
+internal data class PendingStartToken(
+    val pendingId: Long,
+    val startId: Int,
+    val dispatchedCommandId: Long,
+)
+
 /** Admission and final publication are ordered even when commands arrive from different threads. */
 internal class TunnelCommands(private val scope: CoroutineScope) {
     private var generation = 0L
+    private var pendingSequence = 0L
+    private var activePendingId = 0L
+    private var pendingJob: Job? = null
     private var closed = false
     private var job: Job? = null
     private var lastStartId = 0
+    private var highestCommandId = 0L
+    private var highestStopCommandId = 0L
+
+    @Synchronized
+    fun registerPendingStart(
+        startId: Int,
+        dispatchedCommandId: Long,
+        onRegistered: () -> Unit = {},
+        action: suspend (PendingStartToken) -> Unit,
+    ): PendingStartToken? {
+        if (closed) return null
+        lastStartId = startId
+        if (dispatchedCommandId > highestCommandId) {
+            highestCommandId = dispatchedCommandId
+        }
+        val pid = ++pendingSequence
+        activePendingId = pid
+        pendingJob?.cancel()
+        val token = PendingStartToken(pid, startId, dispatchedCommandId)
+        val next = scope.launch(start = CoroutineStart.LAZY) { action(token) }
+        pendingJob = next
+        onRegistered()
+        next.start()
+        return token
+    }
+
+    @Synchronized
+    fun isPendingCurrent(token: PendingStartToken): Boolean =
+        !closed && activePendingId == token.pendingId
+
+    @Synchronized
+    fun hasPendingStart(): Boolean = !closed && activePendingId != 0L
+
+    @Synchronized
+    fun isStaleCommandId(commandId: Long): Boolean =
+        commandId > 0L && commandId < highestCommandId
+
+    @Synchronized
+    fun isDuplicateStopCommandId(commandId: Long): Boolean =
+        commandId > 0L && commandId <= highestStopCommandId
+
+    @Synchronized
+    fun promotePending(
+        token: PendingStartToken,
+        commandId: Long? = null,
+        onAccepted: () -> Unit = {},
+        action: suspend (Long) -> Unit,
+    ): Boolean {
+        if (closed || activePendingId != token.pendingId) return false
+        activePendingId = 0L
+        pendingJob = null
+        if (commandId != null && commandId > highestCommandId) {
+            highestCommandId = commandId
+        }
+        val id = generation + 1
+        val next = scope.launch(start = CoroutineStart.LAZY) { action(id) }
+        accept(next, onAccepted)
+        next.start()
+        return true
+    }
+
+    @Synchronized
+    fun promotePendingToStop(
+        token: PendingStartToken,
+        stopCommandId: Long?,
+        onAccepted: () -> Unit = {},
+        action: suspend (Long) -> Unit,
+    ): Boolean {
+        if (closed || activePendingId != token.pendingId) return false
+        activePendingId = 0L
+        pendingJob = null
+        if (stopCommandId != null && stopCommandId > 0L) {
+            if (stopCommandId > highestCommandId) highestCommandId = stopCommandId
+            if (stopCommandId > highestStopCommandId) highestStopCommandId = stopCommandId
+        }
+        val id = generation + 1
+        val next = scope.launch(start = CoroutineStart.LAZY) { action(id) }
+        accept(next, onAccepted)
+        next.start()
+        return true
+    }
+
+    @Synchronized
+    fun finishPending(
+        token: PendingStartToken,
+        onStillCurrent: (latestStartId: Int, hasActiveOperation: Boolean) -> Unit,
+    ): Boolean {
+        if (closed || activePendingId != token.pendingId) return false
+        activePendingId = 0L
+        pendingJob = null
+        onStillCurrent(lastStartId, job?.isActive == true)
+        return true
+    }
+
+    @Synchronized
+    fun recordIgnoredStartId(
+        startId: Int,
+        onIdle: (latestStartId: Int) -> Unit,
+    ) {
+        if (closed) return
+        lastStartId = startId
+        if (activePendingId == 0L && job?.isActive != true) {
+            onIdle(lastStartId)
+        }
+    }
 
     @Synchronized
     fun submit(
         startId: Int? = null,
         expected: Long? = null,
+        commandId: Long? = null,
+        isStop: Boolean = false,
+        cancelPendingStarts: Boolean = (expected == null),
+        rejectIfPendingStart: Boolean = false,
         onAccepted: () -> Unit = {},
         action: suspend (Long) -> Unit,
     ): Boolean {
         if (closed || (expected != null && generation != expected)) return false
+        if (rejectIfPendingStart && activePendingId != 0L) return false
         if (startId != null) lastStartId = startId
+        if (commandId != null && commandId > 0L) {
+            if (commandId > highestCommandId) highestCommandId = commandId
+            if (isStop && commandId > highestStopCommandId) highestStopCommandId = commandId
+        }
+        if (cancelPendingStarts) {
+            activePendingId = 0L
+            pendingJob?.cancel()
+            pendingJob = null
+        }
         val id = generation + 1
         val next = scope.launch(start = CoroutineStart.LAZY) { action(id) }
         accept(next, onAccepted)
@@ -64,6 +192,9 @@ internal class TunnelCommands(private val scope: CoroutineScope) {
     @Synchronized
     fun close() {
         closed = true
+        activePendingId = 0L
+        pendingJob?.cancel()
+        pendingJob = null
         job?.cancel()
     }
 }

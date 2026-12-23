@@ -112,4 +112,80 @@ class TunnelLifecycleTest {
         commands.close()
         assertTrue(adoptedJob.isCancelled)
     }
+
+    @Test
+    fun pendingStartDoesNotCancelActiveTunnelAAndStopRevokesPendingImmediately() = runBlocking {
+        val commands = TunnelCommands(this)
+        val aStarted = CompletableDeferred<Long>()
+        val aCancelled = CompletableDeferred<Boolean>()
+        commands.submit(startId = 1, commandId = 100L) { opId ->
+            aStarted.complete(opId)
+            try {
+                awaitCancellation()
+            } finally {
+                aCancelled.complete(true)
+            }
+        }
+        val opA = aStarted.await()
+
+        val pendingEntered = CompletableDeferred<PendingStartToken>()
+        val pendingGate = CompletableDeferred<Unit>()
+        val pendingToken = commands.registerPendingStart(startId = 2, dispatchedCommandId = 200L) { token ->
+            pendingEntered.complete(token)
+            pendingGate.await()
+        }
+        assertNotNull(pendingToken)
+        pendingEntered.await()
+        assertTrue("Active tunnel A must remain current while B is verifying", commands.isCurrent(opA))
+        assertFalse("Active tunnel A must not be cancelled during B verification", aCancelled.isCompleted)
+        assertTrue(commands.hasPendingStart())
+
+        val stopOp = CompletableDeferred<Long>()
+        assertTrue(
+            commands.submit(startId = 3, commandId = 300L, isStop = true) { opId ->
+                stopOp.complete(opId)
+            },
+        )
+        assertFalse("Pending B must be invalidated immediately on STOP", commands.isPendingCurrent(pendingToken!!))
+        assertFalse(commands.hasPendingStart())
+        assertTrue("Active tunnel A must be cancelled by STOP", aCancelled.await())
+        assertFalse(
+            "Late promotePending for B must fail after STOP",
+            commands.promotePending(pendingToken, commandId = 200L) { fail("B must not start after STOP") },
+        )
+        assertTrue(commands.isCurrent(stopOp.await()))
+        commands.close()
+    }
+
+    @Test
+    fun conditionalStopWithRejectIfPendingStartDoesNotCancelNewPendingC() = runBlocking {
+        val commands = TunnelCommands(this)
+        val aStarted = CompletableDeferred<Long>()
+        commands.submit(startId = 1, commandId = 100L) { opId ->
+            aStarted.complete(opId)
+            awaitCancellation()
+        }
+        val opA = aStarted.await()
+
+        val cGate = CompletableDeferred<Unit>()
+        val cToken = commands.registerPendingStart(startId = 2, dispatchedCommandId = 200L) {
+            cGate.await()
+        }
+        assertNotNull(cToken)
+
+        val stoppedOldA = commands.submit(
+            expected = opA,
+            isStop = true,
+            cancelPendingStarts = false,
+            rejectIfPendingStart = true,
+        ) { fail("STOP_SESSION for A must not override pending C") }
+        assertFalse(stoppedOldA)
+        assertTrue(commands.isPendingCurrent(cToken!!))
+
+        val cStarted = CompletableDeferred<Long>()
+        assertTrue(commands.promotePending(cToken, commandId = 200L) { cStarted.complete(it) })
+        cGate.complete(Unit)
+        assertTrue(commands.isCurrent(cStarted.await()))
+        commands.close()
+    }
 }

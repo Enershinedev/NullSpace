@@ -310,25 +310,15 @@ class CoreVpnService : VpnService() {
                 }
                 VpnIpc.ACTION_CMD_STOP -> {
                     val id = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0)
-                    if (id == VpnIpc.pendingStop(applicationContext)) requestStop("IPC_CMD_STOP", commandId = id)
+                    commandAdmission.onCmdStop(id)
                 }
                 VpnIpc.ACTION_STOP_SESSION -> {
-                    val session = currentSnapshot.activeSession() ?: return
-                    if (session.profileId != intent.getStringExtra(VpnIpc.EXTRA_PROFILE_ID) ||
-                        session.servicePid != intent.getIntExtra(VpnIpc.EXTRA_SERVICE_PID, 0) ||
-                        session.operationId != intent.getLongExtra(VpnIpc.EXTRA_OPERATION_ID, 0L) ||
-                        session.commandId != intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L)
-                    ) return
-                    // A UI or tile start can be queued before STARTING is published.
-                    val lastStart = try {
-                        VpnIpc.lastStartId(applicationContext)
-                    } catch (error: IOException) {
-                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
-                        return
-                    }
-                    if (lastStart == null || lastStart <= session.commandId) {
-                        requestStop("PROFILE_REMOVED", expected = session.operationId)
-                    }
+                    commandAdmission.onStopSession(
+                        profileId = intent.getStringExtra(VpnIpc.EXTRA_PROFILE_ID),
+                        servicePid = intent.getIntExtra(VpnIpc.EXTRA_SERVICE_PID, 0),
+                        operationId = intent.getLongExtra(VpnIpc.EXTRA_OPERATION_ID, 0L),
+                        commandId = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L),
+                    )
                 }
             }
         }
@@ -396,32 +386,17 @@ class CoreVpnService : VpnService() {
         NullSpaceLogger.d(applicationContext, TAG, "onStartCommand", mapOf("action" to action, "startId" to startId, "state" to currentState.name))
         val commandId = intent?.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L) ?: 0L
         when (intent?.action) {
-            VpnIpc.ACTION_STOP -> requestStop("ACTION_STOP", startId = startId, commandId = commandId.takeIf { it != 0L })
+            VpnIpc.ACTION_STOP -> commandAdmission.onStopIntent(startId = startId, commandId = commandId)
             VpnIpc.ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
                 val profileId = intent?.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
                 val expectedConfigDigest = intent?.getStringExtra(VpnIpc.EXTRA_EXPECTED_CONFIG_DIGEST)?.ifBlank { null }
-                val pendingStop = if (commandId != 0L) VpnIpc.pendingStop(applicationContext) else null
-                if (pendingStop != null) {
-                    promoteToForeground("Отключение...")
-                    requestStop("STOP_BEFORE_START", startId = startId, commandId = pendingStop)
-                } else {
-                    // Always-on launches have no command ID. Carry the last UI command
-                    // forward so it cannot be confused with a newly queued START.
-                    val accepted = commandId.takeIf { it != 0L }
-                        ?: runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
-                    if (currentState == VpnConnectionState.STOPPED) {
-                        promoteToForeground("Подключение...")
-                    }
-                    verifyAndRequestStart(
-                        profileId = profileId,
-                        expectedConfigDigest = expectedConfigDigest,
-                        startId = startId,
-                        acceptedCommandId = accepted,
-                        receivedNs = receivedNs,
-                        dispatchedCommandId = commandId,
-                        automatic = expectedConfigDigest != null,
-                    )
-                }
+                commandAdmission.onStartIntent(
+                    profileId = profileId,
+                    expectedConfigDigest = expectedConfigDigest,
+                    startId = startId,
+                    commandId = commandId,
+                    receivedNs = receivedNs,
+                )
             }
         }
         return START_NOT_STICKY
@@ -434,7 +409,7 @@ class CoreVpnService : VpnService() {
 
     override fun onRevoke() {
         NullSpaceLogger.w(applicationContext, TAG, "Система отозвала разрешение VPN (onRevoke)", mapOf("state" to currentState.name))
-        requestStop(initiator = "ON_REVOKE")
+        commandAdmission.onRevoke()
     }
 
     override fun onDestroy() {
@@ -546,119 +521,138 @@ class CoreVpnService : VpnService() {
         adaptiveMonitorOperation = null
     }
 
-    private fun verifyAndRequestStart(
-        profileId: String?,
-        expectedConfigDigest: String?,
-        startId: Int,
-        acceptedCommandId: Long?,
-        receivedNs: Long,
-        dispatchedCommandId: Long,
-        automatic: Boolean,
-    ) {
-        serviceScope.launch {
-            val verified = stateMutex.withLock {
-                val pendingStop = if (dispatchedCommandId != 0L) VpnIpc.pendingStop(applicationContext) else null
-                if (pendingStop != null) {
-                    requestStop("STOP_BEFORE_START", startId = startId, commandId = pendingStop)
-                    return@withLock false
-                }
-                val lastStart = runCatching { VpnIpc.lastStartId(applicationContext) }.getOrNull()
-                if (dispatchedCommandId != 0L && lastStart != null && lastStart > dispatchedCommandId) {
-                    if (currentState == VpnConnectionState.STOPPED && !hasResources()) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelfResult(startId)
+    private val commandAdmission: ServiceCommandAdmission by lazy {
+        ServiceCommandAdmission(
+            commands = commands,
+            ioDispatcher = Dispatchers.IO,
+            myPid = { Process.myPid() },
+            currentSnapshot = { currentSnapshot },
+            hasActiveTunnel = { currentState != VpnConnectionState.STOPPED || hasResources() },
+            readLatestCommand = { runCatching { VpnIpc.readLatestCommand(applicationContext) } },
+            verifyTarget = { profileId, expectedConfigDigest ->
+                verifyStartTarget(profileId, expectedConfigDigest)
+            },
+            promoteToForeground = { text -> promoteToForeground(text) },
+            stopForegroundRemove = { stopForeground(STOP_FOREGROUND_REMOVE) },
+            stopSelfResult = { sid -> stopSelfResult(sid) },
+            publishIdleError = { opId, errorMessage ->
+                publishState(
+                    VpnStatusSnapshot(
+                        state = VpnConnectionState.STOPPED,
+                        operationId = opId,
+                        errorMessage = errorMessage,
+                    ),
+                )
+            },
+            onStartAccepted = { cmdId, _ -> onStartCommandAccepted(cmdId, resetExternalSession = true) },
+            runStart = { opId, request ->
+                if (request.receivedNs != 0L) {
+                    if (request.dispatchedCommandId != 0L) {
+                        VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = request.dispatchedCommandId)
                     }
-                    return@withLock false
+                    VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = request.receivedNs)
                 }
-                val hasActiveTunnel = currentState != VpnConnectionState.STOPPED || hasResources()
-                val checkResult = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
-                        ServiceStartTargetCheck.verifyTarget(
-                            profiles = profiles,
-                            settings = settings,
-                            requestedProfileId = profileId,
-                            expectedConfigDigest = expectedConfigDigest,
+                startRequestedProfile(
+                    expected = opId,
+                    profileId = request.profileId,
+                    triedIds = emptySet(),
+                    isInternalReconnect = false,
+                    retryFromHeldTun = false,
+                    automatic = request.automatic,
+                    previousOp = null,
+                    queuedNs = VpnTiming.now(),
+                    expectedConfigDigest = request.expectedConfigDigest,
+                )
+            },
+            onStopAccepted = { cmdId -> onStopCommandAccepted(cmdId) },
+            runStop = { opId, initiator, errorMessage ->
+                executeStopOperation(opId, initiator, errorMessage)
+            },
+            onVerificationRejected = { outcome, hasActive ->
+                when (outcome) {
+                    is ServiceStartVerificationOutcome.ReadFailure -> {
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            TAG,
+                            "Запуск отклонён: ошибка чтения библиотеки",
+                            mapOf("code" to LogSanitizer.classifyFailureCode(outcome.error)),
                         )
                     }
-                }
-                if (checkResult.isFailure) {
-                    val err = checkResult.exceptionOrNull()
-                    NullSpaceLogger.w(
-                        applicationContext,
-                        TAG,
-                        "Запуск отклонён: ошибка чтения библиотеки",
-                        mapOf("code" to LogSanitizer.classifyFailureCode(err ?: Exception())),
-                    )
-                    if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
-                        MissingTargetAction.STOP_IDLE_SERVICE
-                    ) {
-                        publishState(
-                            VpnStatusSnapshot(
-                                state = VpnConnectionState.STOPPED,
-                                operationId = currentSnapshot.operationId,
-                                errorMessage = "Не удалось прочитать библиотеку серверов",
-                            ),
-                        )
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelfResult(startId)
-                    }
-                    return@withLock false
-                }
-                when (val outcome = checkResult.getOrThrow()) {
-                    is StartTargetCheckResult.Valid -> true
-                    is StartTargetCheckResult.RejectedAutomatic -> {
+                    is ServiceStartVerificationOutcome.RejectedAutomatic -> {
                         NullSpaceLogger.w(
                             applicationContext,
                             TAG,
                             "Автоматический запуск отклонён: профиль устарел",
                             mapOf("reason" to outcome.reason.name),
                         )
-                        if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
-                            MissingTargetAction.STOP_IDLE_SERVICE
-                        ) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelfResult(startId)
-                        }
-                        false
                     }
-
-                    is StartTargetCheckResult.MissingTarget -> {
+                    is ServiceStartVerificationOutcome.MissingTarget -> {
                         NullSpaceLogger.w(
                             applicationContext,
                             TAG,
                             "Запуск отклонён: целевой профиль отсутствует",
-                            mapOf("hasActiveTunnel" to hasActiveTunnel),
+                            mapOf("hasActiveTunnel" to hasActive),
                         )
-                        if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
-                            MissingTargetAction.STOP_IDLE_SERVICE
-                        ) {
-                            publishState(
-                                VpnStatusSnapshot(
-                                    state = VpnConnectionState.STOPPED,
-                                    operationId = currentSnapshot.operationId,
-                                    errorMessage = outcome.message,
-                                ),
-                            )
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelfResult(startId)
-                        }
-                        false
                     }
+                    ServiceStartVerificationOutcome.Valid -> Unit
                 }
-            }
-            if (verified) {
-                requestStart(
-                    profileId = profileId,
-                    startId = startId,
-                    commandId = acceptedCommandId,
-                    receivedNs = receivedNs,
-                    dispatchedCommandId = dispatchedCommandId,
-                    automatic = automatic,
-                    expectedConfigDigest = expectedConfigDigest,
-                )
-            }
+            },
+            onStopSessionReadError = { error ->
+                NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", throwable = error)
+            },
+        )
+    }
+
+    private fun verifyStartTarget(
+        profileId: String?,
+        expectedConfigDigest: String?,
+    ): ServiceStartVerificationOutcome {
+        val checkResult = runCatching {
+            val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
+            ServiceStartTargetCheck.verifyTarget(
+                profiles = profiles,
+                settings = settings,
+                requestedProfileId = profileId,
+                expectedConfigDigest = expectedConfigDigest,
+            )
         }
+        if (checkResult.isFailure) {
+            return ServiceStartVerificationOutcome.ReadFailure(checkResult.exceptionOrNull() ?: Exception())
+        }
+        return when (val outcome = checkResult.getOrThrow()) {
+            is StartTargetCheckResult.Valid -> ServiceStartVerificationOutcome.Valid
+            is StartTargetCheckResult.RejectedAutomatic -> ServiceStartVerificationOutcome.RejectedAutomatic(outcome.reason)
+            is StartTargetCheckResult.MissingTarget -> ServiceStartVerificationOutcome.MissingTarget(outcome.message)
+        }
+    }
+
+    private fun onStartCommandAccepted(commandId: Long?, resetExternalSession: Boolean) {
+        commandId?.let { acceptedCommandId = it }
+        cancelReloads()
+        if (resetExternalSession) {
+            activeAdaptiveRuntime?.stopSession()
+            activeAdaptiveRuntime = null
+            adaptiveSession.terminate()
+            unregisterAdaptiveLinkTracker()
+            alerts.clear()
+            outage.recovered()
+            promoteToForeground("Подключение...")
+            budget = RecoveryBudget(SystemClock::elapsedRealtime)
+        }
+    }
+
+    private fun onStopCommandAccepted(commandId: Long?) {
+        commandId?.let { acceptedCommandId = it }
+        recoveryOwner.release()
+        heldSearchJob?.cancel()
+        heldSearchJob = null
+        activeAdaptiveRuntime?.stopSession()
+        activeAdaptiveRuntime = null
+        adaptiveSession.terminate()
+        unregisterAdaptiveLinkTracker()
+        cancelReloads()
+        alerts.clear()
+        outage.recovered()
     }
 
     private fun requestStart(
@@ -674,20 +668,12 @@ class CoreVpnService : VpnService() {
         dispatchedCommandId: Long = 0L,
         queuedNs: Long = VpnTiming.now(),
         expectedConfigDigest: String? = null,
-    ): Boolean = commands.submit(startId, expected, onAccepted = {
-        commandId?.let { acceptedCommandId = it }
-        cancelReloads()
-        if (startId != null) {
-            activeAdaptiveRuntime?.stopSession()
-            activeAdaptiveRuntime = null
-            adaptiveSession.terminate()
-            unregisterAdaptiveLinkTracker()
-            alerts.clear()
-            outage.recovered()
-            promoteToForeground("Подключение...")
-            budget = RecoveryBudget(SystemClock::elapsedRealtime)
-        }
-    }) { opId ->
+    ): Boolean = commands.submit(
+        startId = startId,
+        expected = expected,
+        commandId = commandId,
+        onAccepted = { onStartCommandAccepted(commandId, resetExternalSession = startId != null) },
+    ) { opId ->
         if (receivedNs != 0L) {
             if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
             VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
@@ -1344,19 +1330,21 @@ class CoreVpnService : VpnService() {
         startId: Int? = null,
         expected: Long? = null,
         commandId: Long? = null,
-    ) = commands.submit(startId, expected, onAccepted = {
-        commandId?.let { acceptedCommandId = it }
-        recoveryOwner.release()
-        heldSearchJob?.cancel()
-        heldSearchJob = null
-        activeAdaptiveRuntime?.stopSession()
-        activeAdaptiveRuntime = null
-        adaptiveSession.terminate()
-        unregisterAdaptiveLinkTracker()
-        cancelReloads()
-        alerts.clear()
-        outage.recovered()
-    }) { opId ->
+    ) = commands.submit(
+        startId = startId,
+        expected = expected,
+        commandId = commandId,
+        isStop = true,
+        onAccepted = { onStopCommandAccepted(commandId) },
+    ) { opId ->
+        executeStopOperation(opId, initiator, errorMessage)
+    }
+
+    private suspend fun executeStopOperation(
+        opId: Long,
+        initiator: String,
+        errorMessage: String?,
+    ) {
         var failure = errorMessage
         try {
             deadline(DISCONNECT_TIMEOUT_MS) {

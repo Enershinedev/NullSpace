@@ -13,6 +13,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         if (context == null || intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val appCtx = context.applicationContext
+        val stamp = VpnIpc.captureStartStamp()
         val (_, profiles, settings) = runCatching { NullSpaceStorage.readLibrary(appCtx) }.getOrElse {
             NullSpaceLogger.e(appCtx, "Boot", "Ошибка чтения библиотеки", throwable = it)
             return
@@ -33,8 +34,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
 
         NullSpaceLogger.i(appCtx, "Boot", "Автозапуск VPN после загрузки системы", mapOf("profile" to target.name))
-        VpnIpc.startVpn(appCtx, target.id).onFailure { err ->
-            NullSpaceLogger.e(appCtx, "Boot", "Ошибка автозапуска VPN", mapOf("profileId" to target.id), err)
+        when (val dispatch = VpnIpc.startVpnIfCurrent(appCtx, target.id, stamp = stamp)) {
+            is com.mirage.vpn.data.VpnStartDispatchResult.Dispatched -> Unit
+            com.mirage.vpn.data.VpnStartDispatchResult.Superseded -> {
+                NullSpaceLogger.i(appCtx, "Boot", "Автозапуск VPN отменён более новой командой")
+            }
+            is com.mirage.vpn.data.VpnStartDispatchResult.Failed -> {
+                NullSpaceLogger.e(appCtx, "Boot", "Ошибка автозапуска VPN", mapOf("profileId" to target.id), dispatch.error)
+            }
         }
     }
 }

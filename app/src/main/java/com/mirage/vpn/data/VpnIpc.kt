@@ -15,6 +15,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.CopyOnWriteArrayList
 
+internal data class VpnCommandRecord(
+    val isStop: Boolean,
+    val id: Long,
+)
+
 internal data class VpnStartStamp(
     val stopEpoch: Long,
     val stopCommandId: Long,
@@ -194,6 +199,18 @@ object VpnIpc {
 
     internal fun startId(command: String?): Long? =
         command?.takeIf { it.startsWith("start:") }?.substringAfter(':')?.trim()?.toLongOrNull()
+
+    internal fun parseCommandRecord(command: String?): VpnCommandRecord? {
+        stopId(command)?.let { return VpnCommandRecord(isStop = true, id = it) }
+        startId(command)?.let { return VpnCommandRecord(isStop = false, id = it) }
+        return null
+    }
+
+    internal fun readLatestCommand(context: Context): VpnCommandRecord? {
+        val file = commandFile(context)
+        if (!file.exists()) return null
+        return parseCommandRecord(file.readText())
+    }
 
     internal fun pendingStop(context: Context): Long? = runCatching {
         stopId(commandFile(context).takeIf { it.exists() }?.readText())
