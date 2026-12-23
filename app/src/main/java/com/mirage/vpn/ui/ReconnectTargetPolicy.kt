@@ -71,4 +71,18 @@ internal object ReconnectTargetPolicy {
         RestoreReconnectReason.EMPTY_LIBRARY ->
             "Список серверов пуст. Добавьте профиль или остановите текущий VPN."
     }
+
+    fun resolveAlertReconnect(
+        snapshot: VpnStatusSnapshot,
+        expectedSessionId: String?,
+        activeSessionId: String?,
+        expectedServicePid: Int,
+        profiles: List<VpnProfile>,
+        selectedProfileId: String?,
+    ): ReconnectPlan? {
+        if (expectedServicePid <= 0 || snapshot.servicePid != expectedServicePid) return null
+        if (expectedSessionId.isNullOrBlank() || expectedSessionId != activeSessionId) return null
+        if (snapshot.state != com.mirage.vpn.data.VpnConnectionState.RUNNING) return null
+        return resolve(snapshot, profiles, selectedProfileId)
+    }
 }

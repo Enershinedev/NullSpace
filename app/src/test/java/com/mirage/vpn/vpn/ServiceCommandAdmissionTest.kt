@@ -55,9 +55,11 @@ class ServiceCommandAdmissionTest {
         var readCommandFailure: Throwable? = null
 
         var verifyHandler: suspend (profileId: String?, expectedDigest: String?) -> ServiceStartVerificationOutcome = { _, _ ->
-            ServiceStartVerificationOutcome.Valid
+            ServiceStartVerificationOutcome.Valid()
         }
+        var reverifyHandler: (suspend (profileId: String?, expectedDigest: String?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null
         var beforePostReadHook: (() -> Unit)? = null
+        val reconciledRejections = mutableListOf<Pair<Long, Long?>>()
 
         val foregroundPromotions = mutableListOf<String>()
         var stopForegroundCount = 0
@@ -82,6 +84,16 @@ class ServiceCommandAdmissionTest {
                 val out = verifyHandler(profileId, digest)
                 beforePostReadHook?.invoke()
                 out
+            },
+            reverifyBeforePromote = { profileId, digest, initial ->
+                reverifyHandler?.invoke(profileId, digest, initial) ?: ServiceStartVerificationOutcome.Valid(initial)
+            },
+            reconcileRejectedStart = { rejectedId, activeId ->
+                reconciledRejections += rejectedId to activeId
+                val cur = diskCommand
+                if (cur != null && !cur.isStop && cur.id == rejectedId) {
+                    diskCommand = activeId?.takeIf { it > 0L }?.let { VpnCommandRecord(isStop = false, id = it) }
+                }
             },
             promoteToForeground = { foregroundPromotions += it },
             stopForegroundRemove = { stopForegroundCount++ },
@@ -174,7 +186,7 @@ class ServiceCommandAdmissionTest {
             h.admission.onStopIntent(startId = 2, commandId = 200L)
             h.drainAll()
 
-            ioGate.complete(ServiceStartVerificationOutcome.Valid)
+            ioGate.complete(ServiceStartVerificationOutcome.Valid())
             h.drainAll()
 
             assertEquals(0, h.startAcceptedCount)
@@ -211,7 +223,7 @@ class ServiceCommandAdmissionTest {
         try {
             val bGate = CompletableDeferred<ServiceStartVerificationOutcome>()
             h.verifyHandler = { profileId, _ ->
-                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid
+                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid()
             }
             h.diskCommand = VpnCommandRecord(isStop = false, id = 100L)
             h.admission.onStartIntent("B", null, startId = 1, commandId = 100L, receivedNs = 100L)
@@ -221,7 +233,7 @@ class ServiceCommandAdmissionTest {
             h.admission.onStartIntent("C", null, startId = 2, commandId = 200L, receivedNs = 200L)
             h.drainAll()
 
-            bGate.complete(ServiceStartVerificationOutcome.Valid)
+            bGate.complete(ServiceStartVerificationOutcome.Valid())
             h.drainAll()
 
             assertEquals(listOf("C"), h.startedRequests.map { it.profileId })
@@ -237,7 +249,7 @@ class ServiceCommandAdmissionTest {
         try {
             val bGate = CompletableDeferred<ServiceStartVerificationOutcome>()
             h.verifyHandler = { profileId, _ ->
-                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid
+                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid()
             }
             h.diskCommand = VpnCommandRecord(isStop = false, id = 100L)
             h.admission.onStartIntent("B", null, startId = 1, commandId = 100L, receivedNs = 100L)
@@ -251,7 +263,7 @@ class ServiceCommandAdmissionTest {
             h.admission.onStartIntent("C", null, startId = 3, commandId = 300L, receivedNs = 300L)
             h.drainAll()
 
-            bGate.complete(ServiceStartVerificationOutcome.Valid)
+            bGate.complete(ServiceStartVerificationOutcome.Valid())
             h.drainAll()
 
             assertEquals(listOf("C"), h.startedRequests.map { it.profileId })
@@ -268,7 +280,7 @@ class ServiceCommandAdmissionTest {
         try {
             val bGate = CompletableDeferred<ServiceStartVerificationOutcome>()
             h.verifyHandler = { profileId, _ ->
-                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid
+                if (profileId == "B") bGate.await() else ServiceStartVerificationOutcome.Valid()
             }
             h.diskCommand = VpnCommandRecord(isStop = false, id = 100L)
             h.admission.onStartIntent("B", null, startId = 1, commandId = 100L, receivedNs = 100L)
@@ -335,7 +347,7 @@ class ServiceCommandAdmissionTest {
 
             // Newer STOP written to disk while Always-on is verifying
             h.diskCommand = VpnCommandRecord(isStop = true, id = 150L)
-            gate.complete(ServiceStartVerificationOutcome.Valid)
+            gate.complete(ServiceStartVerificationOutcome.Valid())
             h.drainAll()
 
             assertEquals(0, h.startAcceptedCount)
@@ -392,6 +404,212 @@ class ServiceCommandAdmissionTest {
 
             assertEquals(1, h.stopAcceptedCount)
             assertEquals("PROFILE_REMOVED", h.stopRuns.single().second)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun coldAutoSelectFromStoppedWithDigestAndFreshRecoveryCoordinatorDoesNotRequireObservedNetwork() {
+        val h = Harness()
+        try {
+            val freshRecovery = RecoveryCoordinator { 1_000L }
+            assertFalse("Fresh RecoveryCoordinator has no observed link", freshRecovery.link.ready)
+
+            val profile = com.mirage.vpn.data.VpnProfile(
+                id = "fast-1",
+                name = "Fast 1",
+                protocol = com.mirage.vpn.data.ProfileProtocol.VLESS,
+                address = "example.net",
+                port = 443,
+                rawUri = "vless://11111111-1111-1111-1111-111111111111@example.net:443#Fast1",
+                configJson = """{"outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"example.net","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}""",
+                subscriptionId = com.mirage.vpn.data.SubscriptionGroup.MANUAL_GROUP_ID,
+                dedupKey = "fast-1",
+            )
+            val settings = com.mirage.vpn.data.AppSettings(selectedProfileId = profile.id, hy2ViaXray = false)
+            val digest = profile.connectionConfigDigest(settings.hy2ViaXray)
+            val dummyPolicy = TunPolicy(mtu = 1280, ipv6 = false, bypassLan = true, dns = listOf("1.1.1.1"), includeOnly = false, apps = emptyMap())
+
+            h.verifyHandler = { reqId, reqDigest ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(profile),
+                    settings = settings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = "stamp-1",
+                    resolveTunPolicy = { dummyPolicy },
+                )
+            }
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 100L)
+            h.admission.onStartIntent(profile.id, digest, startId = 1, commandId = 100L, receivedNs = 100L)
+            h.drainAll()
+
+            assertEquals(1, h.startAcceptedCount)
+            val req = h.startedRequests.single()
+            assertEquals(StartOrigin.USER_AUTO_SELECT, req.origin)
+            assertFalse("Cold USER_AUTO_SELECT must not require RecoveryCoordinator.link.ready", req.origin.requiresObservedNetworkReady)
+            assertTrue("Internal recovery must still require RecoveryCoordinator.link.ready", StartOrigin.INTERNAL_RECOVERY.requiresObservedNetworkReady)
+            assertEquals(profile.id, req.verifiedTarget?.profile?.id)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun switchAToBRejectionsBeforePromotePreserveRunningAAndReconcileCommandFile() {
+        val h = Harness()
+        try {
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val dummyPolicy = TunPolicy(mtu = 1280, ipv6 = false, bypassLan = true, dns = listOf("1.1.1.1"), includeOnly = false, apps = emptyMap())
+
+            val validHy2 = com.mirage.vpn.data.VpnProfile(
+                id = "B",
+                name = "Hy2 B",
+                protocol = com.mirage.vpn.data.ProfileProtocol.HYSTERIA2,
+                address = "hy2.example.net",
+                port = 443,
+                rawUri = "hysteria2://pass@hy2.example.net:443?sni=hy2.example.net#B",
+                configJson = """{"server":"hy2.example.net:443","auth":"pass","tls":{"sni":"hy2.example.net"}}""",
+                subscriptionId = com.mirage.vpn.data.SubscriptionGroup.MANUAL_GROUP_ID,
+                dedupKey = "hy2-b",
+            )
+            val brokenJson = validHy2.copy(protocol = com.mirage.vpn.data.ProfileProtocol.VLESS, configJson = "{broken-json")
+            val brokenHy2 = validHy2.copy(configJson = """{"server":"","auth":""}""")
+            val settings = com.mirage.vpn.data.AppSettings(selectedProfileId = "B", hy2ViaXray = true)
+
+            // 1. B missing, 2. B digest changed with same ID, 3. B corrupted JSON, 4. B broken Hy2, 5. TunPolicy error, 6. 2nd read fails
+            val scenarios: List<Pair<String, () -> Unit>> = listOf(
+                "missing" to {
+                    h.verifyHandler = { reqId, reqDigest ->
+                        ServiceStartTargetCheck.verifyForAdmission(emptyList(), settings, reqId, reqDigest, resolveTunPolicy = { dummyPolicy })
+                    }
+                    h.reverifyHandler = null
+                },
+                "changed_digest" to {
+                    h.verifyHandler = { reqId, _ ->
+                        ServiceStartTargetCheck.verifyForAdmission(listOf(validHy2), settings, reqId, "old-digest", resolveTunPolicy = { dummyPolicy })
+                    }
+                    h.reverifyHandler = null
+                },
+                "corrupted_json" to {
+                    h.verifyHandler = { reqId, reqDigest ->
+                        ServiceStartTargetCheck.verifyForAdmission(listOf(brokenJson), settings, reqId, reqDigest, resolveTunPolicy = { dummyPolicy })
+                    }
+                    h.reverifyHandler = null
+                },
+                "broken_hy2" to {
+                    h.verifyHandler = { reqId, reqDigest ->
+                        ServiceStartTargetCheck.verifyForAdmission(listOf(brokenHy2), settings, reqId, reqDigest, resolveTunPolicy = { dummyPolicy })
+                    }
+                    h.reverifyHandler = null
+                },
+                "tun_policy_error" to {
+                    h.verifyHandler = { reqId, reqDigest ->
+                        ServiceStartTargetCheck.verifyForAdmission(listOf(validHy2), settings, reqId, reqDigest, resolveTunPolicy = { error("Список приложений пуст") })
+                    }
+                    h.reverifyHandler = null
+                },
+                "second_read_failure" to {
+                    h.verifyHandler = { reqId, reqDigest ->
+                        ServiceStartTargetCheck.verifyForAdmission(listOf(validHy2), settings, reqId, reqDigest, resolveTunPolicy = { dummyPolicy })
+                    }
+                    h.reverifyHandler = { _, _, _ ->
+                        ServiceStartVerificationOutcome.ReadFailure(IOException("second read failed"))
+                    }
+                },
+            )
+
+            var startId = 2
+            var cmdId = 200L
+            for ((label, setup) in scenarios) {
+                setup()
+                h.diskCommand = VpnCommandRecord(isStop = false, id = cmdId)
+                h.admission.onStartIntent("B", null, startId = startId++, commandId = cmdId, receivedNs = cmdId)
+                h.drainAll()
+
+                assertTrue("A must stay current on $label", h.commands.isCurrent(opA))
+                assertEquals("A must have 0 cancellations on $label", 0, h.activeOwnerCancelledCount)
+                assertEquals("A must remain RUNNING on $label", VpnConnectionState.RUNNING, h.snapshot.state)
+                assertEquals("vpn.command must reconcile back to A commandId on $label", 100L, h.diskCommand?.id)
+                cmdId += 100L
+            }
+
+            // A is still fully stoppable
+            h.diskCommand = VpnCommandRecord(isStop = true, id = 9_999L)
+            h.admission.onStopIntent(startId = 99, commandId = 9_999L)
+            h.drainAll()
+            assertEquals(1, h.stopAcceptedCount)
+            assertEquals(VpnConnectionState.STOPPED, h.snapshot.state)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun reconcileRejectedStartNeverOverwritesNewerCommandInFile() {
+        val gate = com.mirage.vpn.data.VpnCommandGate { 1_000L }
+        var fileText: String? = "stop:300"
+        val changed = gate.reconcileRejectedStart(
+            rejectedCommandId = 200L,
+            activeCommandId = 100L,
+            readCommand = { fileText },
+            writeCommand = { fileText = it },
+            deleteCommand = { fileText = null },
+        )
+        assertFalse(changed)
+        assertEquals("stop:300", fileText)
+
+        fileText = "start:200"
+        assertTrue(
+            gate.reconcileRejectedStart(
+                rejectedCommandId = 200L,
+                activeCommandId = 100L,
+                readCommand = { fileText },
+                writeCommand = { fileText = it },
+                deleteCommand = { fileText = null },
+            ),
+        )
+        assertEquals("start:100", fileText)
+
+        // Cold start rejection clears start:200 so SubscriptionRoute does not see startPending forever
+        fileText = "start:200"
+        assertTrue(
+            gate.reconcileRejectedStart(
+                rejectedCommandId = 200L,
+                activeCommandId = null,
+                readCommand = { fileText },
+                writeCommand = { fileText = it },
+                deleteCommand = { fileText = null },
+            ),
+        )
+        assertEquals(null, fileText)
+    }
+
+    @Test
+    fun coldStartRejectionAlwaysPublishesTerminalStoppedStateAndRemovesForeground() {
+        val h = Harness()
+        try {
+            val outcomes = listOf(
+                ServiceStartVerificationOutcome.MissingTarget("Нет профиля"),
+                ServiceStartVerificationOutcome.RejectedAutomatic(CandidateRejectionReason.CONFIG_CHANGED),
+                ServiceStartVerificationOutcome.InvalidConfig("Битый конфиг", IllegalArgumentException("bad")),
+                ServiceStartVerificationOutcome.InvalidTunPolicy("Пустой список", IllegalStateException("empty")),
+                ServiceStartVerificationOutcome.ReadFailure(IOException("io")),
+            )
+            var sid = 1
+            var cmd = 100L
+            for (outcome in outcomes) {
+                h.verifyHandler = { _, _ -> outcome }
+                h.diskCommand = VpnCommandRecord(isStop = false, id = cmd)
+                h.admission.onStartIntent("B", null, startId = sid++, commandId = cmd, receivedNs = cmd)
+                h.drainAll()
+                cmd += 100L
+            }
+            assertEquals(outcomes.size, h.idleErrors.size)
+            assertEquals(outcomes.size, h.stopForegroundCount)
+            assertEquals(outcomes.size, h.stoppedSelfIds.size)
+            assertEquals(null, h.diskCommand)
         } finally {
             h.close()
         }

@@ -13,13 +13,16 @@ internal data class ServiceStartRequest(
     val acceptedCommandId: Long?,
     val receivedNs: Long,
     val dispatchedCommandId: Long,
-    val automatic: Boolean,
+    val origin: StartOrigin,
+    val verifiedTarget: VerifiedStartTarget? = null,
 )
 
 internal sealed interface ServiceStartVerificationOutcome {
-    data object Valid : ServiceStartVerificationOutcome
+    data class Valid(val target: VerifiedStartTarget? = null) : ServiceStartVerificationOutcome
     data class RejectedAutomatic(val reason: CandidateRejectionReason) : ServiceStartVerificationOutcome
     data class MissingTarget(val message: String) : ServiceStartVerificationOutcome
+    data class InvalidConfig(val message: String, val error: Throwable) : ServiceStartVerificationOutcome
+    data class InvalidTunPolicy(val message: String, val error: Throwable) : ServiceStartVerificationOutcome
     data class ReadFailure(val error: Throwable) : ServiceStartVerificationOutcome
 }
 
@@ -28,8 +31,8 @@ internal sealed interface ServiceStartVerificationOutcome {
  * внешних VPN-команд (START / STOP / CMD_STOP / STOP_SESSION / Always-on) в `:vpn`.
  *
  * Инварианты порядка замков:
- * - I/O ([verifyTarget], [readLatestCommand]) никогда не вызываются под монитором [TunnelCommands],
- *   `networkLock` или `stateMutex`.
+ * - I/O ([verifyTarget], [reverifyBeforePromote], [readLatestCommand], [reconcileRejectedStart])
+ *   никогда не вызываются под монитором [TunnelCommands], `networkLock` или `stateMutex`.
  * - Регистрация ожидающего START не отзывает работающий туннель A.
  * - STOP немедленно отзывает ожидающий START, не ожидая завершения I/O.
  */
@@ -49,6 +52,8 @@ internal class ServiceCommandAdmission(
     private val runStart: suspend (opId: Long, request: ServiceStartRequest) -> Unit,
     private val onStopAccepted: (commandId: Long?) -> Unit,
     private val runStop: suspend (opId: Long, initiator: String, errorMessage: String?) -> Unit,
+    private val reverifyBeforePromote: (suspend (profileId: String?, expectedConfigDigest: String?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
+    private val reconcileRejectedStart: (rejectedCommandId: Long, activeCommandId: Long?) -> Unit = { _, _ -> },
     private val onVerificationRejected: (outcome: ServiceStartVerificationOutcome, hasActiveTunnel: Boolean) -> Unit = { _, _ -> },
     private val onStopSessionReadError: (Throwable) -> Unit = {},
 ) {
@@ -93,8 +98,6 @@ internal class ServiceCommandAdmission(
 
         val baselineStopId = if (latestCmd?.isStop == true) latestCmd.id else 0L
         val baselineStartId = if (latestCmd?.isStop == false) latestCmd.id else 0L
-        // Always-on launches have no command ID. Carry the last UI start command forward
-        // so it cannot be confused with a newly queued START.
         val acceptedCommandId = commandId.takeIf { it != 0L } ?: baselineStartId.takeIf { it != 0L }
 
         commands.registerPendingStart(
@@ -106,7 +109,7 @@ internal class ServiceCommandAdmission(
                 }
             },
         ) { token ->
-            val verification = withContext(ioDispatcher) {
+            var verification = withContext(ioDispatcher) {
                 if (!commands.isPendingCurrent(token)) return@withContext null
                 verifyTarget(profileId, expectedConfigDigest)
             } ?: return@registerPendingStart
@@ -144,7 +147,15 @@ internal class ServiceCommandAdmission(
                 return@registerPendingStart
             }
 
-            when (verification) {
+            if (verification is ServiceStartVerificationOutcome.Valid && reverifyBeforePromote != null) {
+                verification = withContext(ioDispatcher) {
+                    if (!commands.isPendingCurrent(token)) return@withContext null
+                    reverifyBeforePromote.invoke(profileId, expectedConfigDigest, verification.target)
+                } ?: return@registerPendingStart
+                if (!commands.isPendingCurrent(token)) return@registerPendingStart
+            }
+
+            when (val finalOutcome = verification) {
                 is ServiceStartVerificationOutcome.Valid -> {
                     val request = ServiceStartRequest(
                         profileId = profileId,
@@ -153,7 +164,12 @@ internal class ServiceCommandAdmission(
                         acceptedCommandId = acceptedCommandId,
                         receivedNs = receivedNs,
                         dispatchedCommandId = commandId,
-                        automatic = expectedConfigDigest != null,
+                        origin = if (expectedConfigDigest != null) {
+                            StartOrigin.USER_AUTO_SELECT
+                        } else {
+                            StartOrigin.USER_MANUAL
+                        },
+                        verifiedTarget = finalOutcome.target,
                     )
                     commands.promotePending(
                         token = token,
@@ -165,39 +181,72 @@ internal class ServiceCommandAdmission(
                 }
 
                 is ServiceStartVerificationOutcome.ReadFailure -> {
-                    val active = hasActiveTunnel()
-                    onVerificationRejected(verification, active)
-                    commands.finishPending(token) { latestStartId, hasActiveOp ->
-                        if (!hasActiveOp && !hasActiveTunnel()) {
-                            publishIdleError(currentSnapshot().operationId, "Не удалось прочитать библиотеку серверов")
-                            stopForegroundRemove()
-                            stopSelfResult(latestStartId)
-                        }
-                    }
+                    handleRejectedVerification(
+                        token = token,
+                        commandId = commandId,
+                        outcome = finalOutcome,
+                        idleErrorMessage = "Не удалось прочитать библиотеку серверов",
+                    )
                 }
 
                 is ServiceStartVerificationOutcome.RejectedAutomatic -> {
-                    val active = hasActiveTunnel()
-                    onVerificationRejected(verification, active)
-                    commands.finishPending(token) { latestStartId, hasActiveOp ->
-                        if (!hasActiveOp && !hasActiveTunnel()) {
-                            stopForegroundRemove()
-                            stopSelfResult(latestStartId)
-                        }
-                    }
+                    handleRejectedVerification(
+                        token = token,
+                        commandId = commandId,
+                        outcome = finalOutcome,
+                        idleErrorMessage = "Выбранный сервер устарел или изменился",
+                    )
                 }
 
                 is ServiceStartVerificationOutcome.MissingTarget -> {
-                    val active = hasActiveTunnel()
-                    onVerificationRejected(verification, active)
-                    commands.finishPending(token) { latestStartId, hasActiveOp ->
-                        if (!hasActiveOp && !hasActiveTunnel()) {
-                            publishIdleError(currentSnapshot().operationId, verification.message)
-                            stopForegroundRemove()
-                            stopSelfResult(latestStartId)
-                        }
-                    }
+                    handleRejectedVerification(
+                        token = token,
+                        commandId = commandId,
+                        outcome = finalOutcome,
+                        idleErrorMessage = finalOutcome.message,
+                    )
                 }
+
+                is ServiceStartVerificationOutcome.InvalidConfig -> {
+                    handleRejectedVerification(
+                        token = token,
+                        commandId = commandId,
+                        outcome = finalOutcome,
+                        idleErrorMessage = finalOutcome.message,
+                    )
+                }
+
+                is ServiceStartVerificationOutcome.InvalidTunPolicy -> {
+                    handleRejectedVerification(
+                        token = token,
+                        commandId = commandId,
+                        outcome = finalOutcome,
+                        idleErrorMessage = finalOutcome.message,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun handleRejectedVerification(
+        token: PendingStartToken,
+        commandId: Long,
+        outcome: ServiceStartVerificationOutcome,
+        idleErrorMessage: String,
+    ) {
+        val active = hasActiveTunnel()
+        onVerificationRejected(outcome, active)
+        if (commandId != 0L && commands.isPendingCurrent(token)) {
+            val activeCmdId = if (active) currentSnapshot().commandId.takeIf { it > 0L } else null
+            withContext(ioDispatcher) {
+                reconcileRejectedStart(commandId, activeCmdId)
+            }
+        }
+        commands.finishPending(token) { latestStartId, hasActiveOp ->
+            if (!hasActiveOp && !hasActiveTunnel()) {
+                publishIdleError(currentSnapshot().operationId, idleErrorMessage)
+                stopForegroundRemove()
+                stopSelfResult(latestStartId)
             }
         }
     }

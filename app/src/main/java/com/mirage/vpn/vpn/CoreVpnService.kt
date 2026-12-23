@@ -278,15 +278,59 @@ class CoreVpnService : VpnService() {
                     if (!snapshot.acceptsAlertAction(intent.action, session, activeSessionId)) return
                     val profile = snapshot.profileId ?: return
                     val id = snapshot.operationId
+                    val expectedPid = Process.myPid()
                     if (intent.action == ConnectionAlerts.RECONNECT) {
-                        commands.commit(id) {
-                            if (currentSnapshot.acceptsAlertAction(ConnectionAlerts.RECONNECT, session, activeSessionId)) {
-                                // Spec 9.2: manual Reconnect from notification creates a regular manual START on BASE.
-                                requestStart(profile, expected = id, isInternalReconnect = false)
+                        serviceScope.launch {
+                            val library = withContext(Dispatchers.IO) {
+                                runCatching { NullSpaceStorage.readLibrary(applicationContext) }
+                            }.getOrElse { err ->
+                                NullSpaceLogger.w(
+                                    applicationContext,
+                                    TAG,
+                                    "Переподключение из уведомления отклонено: ошибка чтения библиотеки",
+                                    mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+                                )
+                                return@launch
+                            }
+                            commands.commit(id) {
+                                val current = currentSnapshot
+                                if (!current.acceptsAlertAction(ConnectionAlerts.RECONNECT, session, activeSessionId)) {
+                                    return@commit
+                                }
+                                when (
+                                    val plan = com.mirage.vpn.ui.ReconnectTargetPolicy.resolveAlertReconnect(
+                                        snapshot = current,
+                                        expectedSessionId = session,
+                                        activeSessionId = activeSessionId,
+                                        expectedServicePid = expectedPid,
+                                        profiles = library.second,
+                                        selectedProfileId = library.third.selectedProfileId,
+                                    )
+                                ) {
+                                    is com.mirage.vpn.ui.ReconnectPlan.StartExisting -> {
+                                        // Spec 9.2: manual Reconnect from notification creates a regular manual START on BASE.
+                                        requestStart(
+                                            plan.targetProfile.id,
+                                            expected = id,
+                                            isInternalReconnect = false,
+                                            origin = StartOrigin.USER_MANUAL,
+                                        )
+                                    }
+                                    com.mirage.vpn.ui.ReconnectPlan.EmptyLibrary -> {
+                                        NullSpaceLogger.w(
+                                            applicationContext,
+                                            TAG,
+                                            "Переподключение из уведомления пропущено: список серверов пуст",
+                                        )
+                                    }
+                                    null -> Unit
+                                }
                             }
                         }
                     } else serviceScope.launch {
-                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
+                        val (_, profiles, settings) = withContext(Dispatchers.IO) {
+                            NullSpaceStorage.readLibrary(applicationContext)
+                        }
                         commands.commit(id) {
                             if (!currentSnapshot.acceptsAlertAction(ConnectionAlerts.SWITCH, session, activeSessionId)) return@commit
                             val context = FailoverPingContext(recovery.link.pingNetworkType, settings.hy2ViaXray)
@@ -532,6 +576,17 @@ class CoreVpnService : VpnService() {
             verifyTarget = { profileId, expectedConfigDigest ->
                 verifyStartTarget(profileId, expectedConfigDigest)
             },
+            reverifyBeforePromote = { profileId, expectedConfigDigest, initial ->
+                val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
+                if (initial != null && initial.libraryStamp != null && currentStamp == initial.libraryStamp) {
+                    ServiceStartVerificationOutcome.Valid(initial)
+                } else {
+                    verifyStartTarget(profileId, expectedConfigDigest)
+                }
+            },
+            reconcileRejectedStart = { rejectedCommandId, activeCommandId ->
+                VpnIpc.reconcileRejectedStart(applicationContext, rejectedCommandId, activeCommandId)
+            },
             promoteToForeground = { text -> promoteToForeground(text) },
             stopForegroundRemove = { stopForeground(STOP_FOREGROUND_REMOVE) },
             stopSelfResult = { sid -> stopSelfResult(sid) },
@@ -558,10 +613,11 @@ class CoreVpnService : VpnService() {
                     triedIds = emptySet(),
                     isInternalReconnect = false,
                     retryFromHeldTun = false,
-                    automatic = request.automatic,
+                    origin = request.origin,
                     previousOp = null,
                     queuedNs = VpnTiming.now(),
                     expectedConfigDigest = request.expectedConfigDigest,
+                    verifiedTarget = request.verifiedTarget,
                 )
             },
             onStopAccepted = { cmdId -> onStopCommandAccepted(cmdId) },
@@ -594,7 +650,23 @@ class CoreVpnService : VpnService() {
                             mapOf("hasActiveTunnel" to hasActive),
                         )
                     }
-                    ServiceStartVerificationOutcome.Valid -> Unit
+                    is ServiceStartVerificationOutcome.InvalidConfig -> {
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            TAG,
+                            "Запуск отклонён: некорректная конфигурация профиля",
+                            mapOf("code" to LogSanitizer.classifyFailureCode(outcome.error), "hasActiveTunnel" to hasActive),
+                        )
+                    }
+                    is ServiceStartVerificationOutcome.InvalidTunPolicy -> {
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            TAG,
+                            "Запуск отклонён: некорректная политика TUN",
+                            mapOf("code" to LogSanitizer.classifyFailureCode(outcome.error), "hasActiveTunnel" to hasActive),
+                        )
+                    }
+                    is ServiceStartVerificationOutcome.Valid -> Unit
                 }
             },
             onStopSessionReadError = { error ->
@@ -603,27 +675,25 @@ class CoreVpnService : VpnService() {
         )
     }
 
-    private fun verifyStartTarget(
+    private suspend fun verifyStartTarget(
         profileId: String?,
         expectedConfigDigest: String?,
     ): ServiceStartVerificationOutcome {
-        val checkResult = runCatching {
-            val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
-            ServiceStartTargetCheck.verifyTarget(
-                profiles = profiles,
-                settings = settings,
-                requestedProfileId = profileId,
-                expectedConfigDigest = expectedConfigDigest,
-            )
+        val libraryResult = runCatching {
+            NullSpaceStorage.readLibraryWithStamp(applicationContext)
         }
-        if (checkResult.isFailure) {
-            return ServiceStartVerificationOutcome.ReadFailure(checkResult.exceptionOrNull() ?: Exception())
+        if (libraryResult.isFailure) {
+            return ServiceStartVerificationOutcome.ReadFailure(libraryResult.exceptionOrNull() ?: Exception())
         }
-        return when (val outcome = checkResult.getOrThrow()) {
-            is StartTargetCheckResult.Valid -> ServiceStartVerificationOutcome.Valid
-            is StartTargetCheckResult.RejectedAutomatic -> ServiceStartVerificationOutcome.RejectedAutomatic(outcome.reason)
-            is StartTargetCheckResult.MissingTarget -> ServiceStartVerificationOutcome.MissingTarget(outcome.message)
-        }
+        val library = libraryResult.getOrThrow()
+        return ServiceStartTargetCheck.verifyForAdmission(
+            profiles = library.profiles,
+            settings = library.settings,
+            requestedProfileId = profileId,
+            expectedConfigDigest = expectedConfigDigest,
+            libraryStamp = library.stamp,
+            resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
+        )
     }
 
     private fun onStartCommandAccepted(commandId: Long?, resetExternalSession: Boolean) {
@@ -663,6 +733,7 @@ class CoreVpnService : VpnService() {
         isInternalReconnect: Boolean = false,
         retryFromHeldTun: Boolean = false,
         automatic: Boolean = false,
+        origin: StartOrigin? = null,
         commandId: Long? = null,
         receivedNs: Long = 0L,
         dispatchedCommandId: Long = 0L,
@@ -678,9 +749,21 @@ class CoreVpnService : VpnService() {
             if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
             VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
         }
+        val resolvedOrigin = origin ?: when {
+            isInternalReconnect || retryFromHeldTun || automatic -> StartOrigin.INTERNAL_RECOVERY
+            expectedConfigDigest != null -> StartOrigin.USER_AUTO_SELECT
+            else -> StartOrigin.USER_MANUAL
+        }
         startRequestedProfile(
-            opId, profileId, failoverTriedIds, isInternalReconnect, retryFromHeldTun, automatic,
-            previousOp = expected, queuedNs = queuedNs, expectedConfigDigest = expectedConfigDigest,
+            expected = opId,
+            profileId = profileId,
+            triedIds = failoverTriedIds,
+            isInternalReconnect = isInternalReconnect,
+            retryFromHeldTun = retryFromHeldTun,
+            origin = resolvedOrigin,
+            previousOp = expected,
+            queuedNs = queuedNs,
+            expectedConfigDigest = expectedConfigDigest,
         )
     }
 
@@ -691,13 +774,21 @@ class CoreVpnService : VpnService() {
         isInternalReconnect: Boolean = false,
         retryFromHeldTun: Boolean = false,
         automatic: Boolean = false,
+        origin: StartOrigin? = null,
         failover: FailoverDecision? = null,
         adaptiveDecision: AdaptiveDecision? = null,
         previousOp: Long? = null,
         queuedNs: Long,
         expectedConfigDigest: String? = null,
+        verifiedTarget: VerifiedStartTarget? = null,
     ): Boolean {
         require(failover == null || adaptiveDecision == null) { "failover and adaptiveDecision are mutually exclusive" }
+        val effectiveOrigin = origin ?: when {
+            adaptiveDecision != null -> StartOrigin.ADAPTIVE_SWITCH
+            failover != null || isInternalReconnect || retryFromHeldTun || automatic -> StartOrigin.INTERNAL_RECOVERY
+            expectedConfigDigest != null -> StartOrigin.USER_AUTO_SELECT
+            else -> StartOrigin.USER_MANUAL
+        }
         val operation = checkNotNull(coroutineContext[Job])
         var opId = expected
         var admitted = failover == null && adaptiveDecision == null
@@ -826,60 +917,82 @@ class CoreVpnService : VpnService() {
                             connectStartMs = started,
                             failoverTriedIds = emptySet(),
                             isInternalReconnect = false,
-                            automatic = true,
+                            origin = StartOrigin.ADAPTIVE_SWITCH,
                             adaptiveAdmission = admission,
                         )
                         return@withLock
                     }
 
-                    val (_, profiles, settings) = NullSpaceStorage.readLibrary(applicationContext)
-                    val target = profileId ?: settings.selectedProfileId
+                    val profiles: List<VpnProfile>
+                    val settings: AppSettings
+                    val profile: VpnProfile?
+                    val policy: TunPolicy?
                     val observedNetwork = recovery.link.pingNetworkType
+                    if (verifiedTarget != null && failover == null) {
+                        profile = verifiedTarget.profile
+                        settings = verifiedTarget.settings
+                        policy = verifiedTarget.tunPolicy
+                        profiles = if (settings.autoFailoverEnabled && !isInternalReconnect) {
+                            runCatching { NullSpaceStorage.readLibrary(applicationContext).second }.getOrDefault(emptyList())
+                        } else {
+                            emptyList()
+                        }
+                    } else {
+                        val (_, loadedProfiles, loadedSettings) = NullSpaceStorage.readLibrary(applicationContext)
+                        profiles = loadedProfiles
+                        settings = loadedSettings
+                        val target = profileId ?: settings.selectedProfileId
+                        val localPingContext = FailoverPingContext(
+                            if (failover != null) failover.networkType
+                            else observedNetwork ?: currentPingNetworkType(applicationContext),
+                            settings.hy2ViaXray,
+                        )
+                        profile = when {
+                            failover != null -> Outage.next(profiles, failover.profileId, failover.tried, localPingContext)
+                            else -> when (
+                                val checked = ServiceStartTargetCheck.verifyTarget(
+                                    profiles = profiles,
+                                    settings = settings,
+                                    requestedProfileId = target,
+                                    expectedConfigDigest = expectedConfigDigest,
+                                )
+                            ) {
+                                is StartTargetCheckResult.Valid -> checked.profile
+                                is StartTargetCheckResult.RejectedAutomatic -> {
+                                    NullSpaceLogger.w(
+                                        applicationContext,
+                                        TAG,
+                                        "Автоматический запуск отклонён перед переключением",
+                                        mapOf("reason" to checked.reason.name),
+                                    )
+                                    return@withLock
+                                }
+
+                                is StartTargetCheckResult.MissingTarget -> {
+                                    val hasActiveTunnel = currentState == VpnConnectionState.RUNNING && hasResources()
+                                    if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                                        MissingTargetAction.KEEP_RUNNING_TUNNEL
+                                    ) {
+                                        NullSpaceLogger.w(
+                                            applicationContext,
+                                            TAG,
+                                            "Целевой профиль исчез во время подготовки; сохраняем текущий туннель",
+                                            mapOf("opId" to opId),
+                                        )
+                                        return@withLock
+                                    }
+                                    error(checked.message)
+                                }
+                            }
+                        }
+                        policy = profile?.let { TunPolicy.resolve(applicationContext, settings) }
+                    }
                     val pingContext by lazy(LazyThreadSafetyMode.NONE) {
                         val networkType = if (failover != null) failover.networkType
                             else observedNetwork ?: currentPingNetworkType(applicationContext)
                         FailoverPingContext(networkType, settings.hy2ViaXray)
                     }
-                    val profile = when {
-                        failover != null -> Outage.next(profiles, failover.profileId, failover.tried, pingContext)
-                        else -> when (
-                            val checked = ServiceStartTargetCheck.verifyTarget(
-                                profiles = profiles,
-                                settings = settings,
-                                requestedProfileId = target,
-                                expectedConfigDigest = expectedConfigDigest,
-                            )
-                        ) {
-                            is StartTargetCheckResult.Valid -> checked.profile
-                            is StartTargetCheckResult.RejectedAutomatic -> {
-                                NullSpaceLogger.w(
-                                    applicationContext,
-                                    TAG,
-                                    "Автоматический запуск отклонён перед переключением",
-                                    mapOf("reason" to checked.reason.name),
-                                )
-                                return@withLock
-                            }
-
-                            is StartTargetCheckResult.MissingTarget -> {
-                                val hasActiveTunnel = currentState == VpnConnectionState.RUNNING && hasResources()
-                                if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
-                                    MissingTargetAction.KEEP_RUNNING_TUNNEL
-                                ) {
-                                    NullSpaceLogger.w(
-                                        applicationContext,
-                                        TAG,
-                                        "Целевой профиль исчез во время подготовки; сохраняем текущий туннель",
-                                        mapOf("opId" to opId),
-                                    )
-                                    return@withLock
-                                }
-                                error(checked.message)
-                            }
-                        }
-                    }
                     if (admitted) selected = profile
-                    val policy = profile?.let { TunPolicy.resolve(applicationContext, settings) }
                     coroutineContext.ensureActive()
                     if (failover != null) {
                         // Admit immediately before switching, with the tunnel mutex already held.
@@ -929,7 +1042,7 @@ class CoreVpnService : VpnService() {
                         }
                         if (!switching) return@withLock
                         VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPING)
-                        stopInternalLocked(keepTun = true, observeNetwork = automatic)
+                        stopInternalLocked(keepTun = true, observeNetwork = effectiveOrigin.preservesNetworkObserverOnReplace)
                         VpnTiming.mark(opId, TimingStage.PREVIOUS_STOPPED)
                         replacing = false
                     }
@@ -943,7 +1056,7 @@ class CoreVpnService : VpnService() {
                     if (settings.autoFailoverEnabled && !isInternalReconnect && !adaptiveColdStartWithoutTun) {
                         next = Outage.next(profiles, profile.id, failoverTriedIds, pingContext)
                     }
-                    connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, automatic)
+                    connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, effectiveOrigin)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -1006,10 +1119,19 @@ class CoreVpnService : VpnService() {
                 hasLiveTun = hasLiveTunNow,
             )
             if (allowCascade && backup != null && failed != null) {
-                requestStart(backup.id, expected = opId, failoverTriedIds = failoverTriedIds + failed.id, automatic = automatic)
+                requestStart(
+                    backup.id,
+                    expected = opId,
+                    failoverTriedIds = failoverTriedIds + failed.id,
+                    origin = if (effectiveOrigin == StartOrigin.INTERNAL_RECOVERY) {
+                        StartOrigin.INTERNAL_RECOVERY
+                    } else {
+                        StartOrigin.USER_MANUAL
+                    },
+                )
             } else {
                 val temporary = !adaptiveColdStartWithoutTun &&
-                    (isInternalReconnect || (automatic && !recovery.link.ready)) &&
+                    (isInternalReconnect || (effectiveOrigin.allowsHeldTunRecoveryOnFailure && !recovery.link.ready)) &&
                     !retryFromHeldTun && !badProfile && failed != null &&
                     !replacing && err !is IllegalArgumentException
                 holdOrStop(
@@ -1078,7 +1200,7 @@ class CoreVpnService : VpnService() {
         connectStartMs: Long,
         failoverTriedIds: Set<String>,
         isInternalReconnect: Boolean,
-        automatic: Boolean,
+        origin: StartOrigin,
         adaptiveAdmission: AdaptiveAdmission<ParcelFileDescriptor>? = null,
     ) {
         val sid = generateSessionId()
@@ -1153,10 +1275,10 @@ class CoreVpnService : VpnService() {
         val tEngine = SystemClock.elapsedRealtime()
         VpnTiming.mark(opId, TimingStage.SOCKS_PORT_SELECTING)
         val (plan, socksAuth) = withSocksPort(rollback = {
-            stopInternalLocked(keepTun = true, observeNetwork = automatic)
+            stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
         }) { auth ->
             if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
-            else if (automatic) ensureReady(opId)
+            else if (origin.requiresObservedNetworkReady) ensureReady(opId)
             VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
             var prepared = prepareEngineAndConfig(projectedProfile, auth, settings, isolateControlTargets)
             if (adaptiveAdmission != null && prepared.nativeHy2 && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) {
@@ -1170,19 +1292,19 @@ class CoreVpnService : VpnService() {
             VpnTiming.mark(opId, TimingStage.CONFIG_READY)
             try {
                 if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
-                else if (automatic) ensureReady(opId)
+                else if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
                 if (adaptiveAdmission != null && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) throw e
                 if (adaptiveAdmission != null && adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE) throw e
-                stopInternalLocked(keepTun = true, observeNetwork = automatic)
+                stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
                 VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
                 prepared = prepareEngineAndConfig(projectedProfile, auth, settings.copy(hy2ViaXray = false), isolateControlTargets)
                     .copy(fallbackReason = e.message)
                 VpnTiming.mark(opId, TimingStage.CONFIG_READY)
                 if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
-                else if (automatic) ensureReady(opId)
+                else if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(hysteriaEngine, prepared.config, auth.port, opId)
             }
             waitForSocksPort(auth, checkNotNull(activeEngine), timeoutMs = 4_000)

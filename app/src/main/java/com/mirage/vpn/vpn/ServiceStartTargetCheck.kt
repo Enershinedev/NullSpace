@@ -1,7 +1,44 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.CoreValidationResult
+import com.mirage.vpn.core.planEngine
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
+
+/**
+ * Происхождение запуска VPN: разделяет внешний ручной/автовыбор и внутреннее восстановление.
+ */
+internal enum class StartOrigin {
+    /** Ручной запуск, переключение профиля, кнопка RECONNECT, Always-on, автозапуск после загрузки. */
+    USER_MANUAL,
+
+    /** Пользовательский «Подключить самый быстрый» с expectedConfigDigest. */
+    USER_AUTO_SELECT,
+
+    /** Внутреннее восстановление живой сессии (reconnect / failover / HeldTunRecovery). */
+    INTERNAL_RECOVERY,
+
+    /** Адаптивное переключение кандидата в живой сессии. */
+    ADAPTIVE_SWITCH,
+    ;
+
+    val requiresObservedNetworkReady: Boolean
+        get() = this == INTERNAL_RECOVERY
+
+    val preservesNetworkObserverOnReplace: Boolean
+        get() = this == INTERNAL_RECOVERY || this == ADAPTIVE_SWITCH
+
+    val allowsHeldTunRecoveryOnFailure: Boolean
+        get() = this == INTERNAL_RECOVERY
+}
+
+internal data class VerifiedStartTarget(
+    val profile: VpnProfile,
+    val settings: AppSettings,
+    val tunPolicy: TunPolicy,
+    val libraryStamp: String? = null,
+)
 
 internal sealed class StartTargetCheckResult {
     data class Valid(
@@ -55,6 +92,68 @@ internal object ServiceStartTargetCheck {
                 ?: return StartTargetCheckResult.MissingTarget("Выбранный профиль больше недоступен")
         }
         return StartTargetCheckResult.Valid(profile, settings)
+    }
+
+    /**
+     * Полная предпроверка целевого профиля до отзыва работающего A:
+     * наличие и digest, применимость конфигурации и Hy2 через [planEngine], и [TunPolicy].
+     */
+    suspend fun verifyForAdmission(
+        profiles: List<VpnProfile>,
+        settings: AppSettings,
+        requestedProfileId: String?,
+        expectedConfigDigest: String?,
+        libraryStamp: String? = null,
+        resolveTunPolicy: (AppSettings) -> TunPolicy,
+    ): ServiceStartVerificationOutcome {
+        val target = when (
+            val basic = verifyTarget(
+                profiles = profiles,
+                settings = settings,
+                requestedProfileId = requestedProfileId,
+                expectedConfigDigest = expectedConfigDigest,
+            )
+        ) {
+            is StartTargetCheckResult.Valid -> basic
+            is StartTargetCheckResult.MissingTarget ->
+                return ServiceStartVerificationOutcome.MissingTarget(basic.message)
+            is StartTargetCheckResult.RejectedAutomatic ->
+                return ServiceStartVerificationOutcome.RejectedAutomatic(basic.reason)
+        }
+
+        val configCheck = runCatching {
+            planEngine(
+                profile = target.profile,
+                settings = target.settings,
+                auth = SocksCredentials(port = 10808, username = "v", password = "v"),
+                validate = { CoreValidationResult(ok = true, message = "") },
+            )
+        }
+        if (configCheck.isFailure) {
+            val err = configCheck.exceptionOrNull() ?: IllegalStateException("Некорректная конфигурация профиля")
+            return ServiceStartVerificationOutcome.InvalidConfig(
+                message = err.message?.ifBlank { null } ?: "Некорректная конфигурация профиля",
+                error = err,
+            )
+        }
+
+        val policyCheck = runCatching { resolveTunPolicy(target.settings) }
+        if (policyCheck.isFailure) {
+            val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
+            return ServiceStartVerificationOutcome.InvalidTunPolicy(
+                message = err.message?.ifBlank { null } ?: "Проверьте список приложений",
+                error = err,
+            )
+        }
+
+        return ServiceStartVerificationOutcome.Valid(
+            VerifiedStartTarget(
+                profile = target.profile,
+                settings = target.settings,
+                tunPolicy = policyCheck.getOrThrow(),
+                libraryStamp = libraryStamp,
+            ),
+        )
     }
 
     fun decideMissingTargetAction(

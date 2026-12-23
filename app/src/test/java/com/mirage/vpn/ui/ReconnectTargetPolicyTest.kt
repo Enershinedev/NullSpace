@@ -218,4 +218,57 @@ class ReconnectTargetPolicyTest {
         assertEquals(edit.after.profiles, reopenedProfiles)
         assertEquals(edit.committedSettings, reopenedSettings)
     }
+
+    @Test
+    fun alertReconnectFollowsReconnectTargetPolicyAndRejectsStalePidOrSession() {
+        val b = profile("B")
+        val vpnA = runningSnapshot("A").copy(servicePid = 700)
+
+        // Stale PID from old process is rejected
+        assertNull(
+            ReconnectTargetPolicy.resolveAlertReconnect(
+                snapshot = vpnA,
+                expectedSessionId = "sid-1",
+                activeSessionId = "sid-1",
+                expectedServicePid = 701,
+                profiles = listOf(b),
+                selectedProfileId = b.id,
+            ),
+        )
+
+        // Stale sessionId is rejected
+        assertNull(
+            ReconnectTargetPolicy.resolveAlertReconnect(
+                snapshot = vpnA,
+                expectedSessionId = "sid-old",
+                activeSessionId = "sid-new",
+                expectedServicePid = 700,
+                profiles = listOf(b),
+                selectedProfileId = b.id,
+            ),
+        )
+
+        // Missing A falls back to confirmed B according to ReconnectTargetPolicy
+        val plan = ReconnectTargetPolicy.resolveAlertReconnect(
+            snapshot = vpnA,
+            expectedSessionId = "sid-1",
+            activeSessionId = "sid-1",
+            expectedServicePid = 700,
+            profiles = listOf(b),
+            selectedProfileId = b.id,
+        )
+        assertTrue(plan is ReconnectPlan.StartExisting)
+        assertEquals("B", (plan as ReconnectPlan.StartExisting).targetProfile.id)
+
+        // Empty library returns EmptyLibrary instead of starting a nonexistent profile
+        val emptyPlan = ReconnectTargetPolicy.resolveAlertReconnect(
+            snapshot = vpnA,
+            expectedSessionId = "sid-1",
+            activeSessionId = "sid-1",
+            expectedServicePid = 700,
+            profiles = emptyList(),
+            selectedProfileId = null,
+        )
+        assertEquals(ReconnectPlan.EmptyLibrary, emptyPlan)
+    }
 }

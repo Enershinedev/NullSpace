@@ -132,6 +132,30 @@ internal class VpnCommandGate(
 
     @Synchronized
     fun <T> synchronizedCommand(block: () -> T): T = block()
+
+    /**
+     * Согласует файл vpn.command после отклонения START [rejectedCommandId]:
+     * меняет запись ТОЛЬКО если файл всё ещё содержит ровно `start:<rejectedCommandId>`,
+     * никогда не перезаписывая более новый STOP или START поверх.
+     */
+    @Synchronized
+    fun reconcileRejectedStart(
+        rejectedCommandId: Long,
+        activeCommandId: Long?,
+        readCommand: () -> String?,
+        writeCommand: (String) -> Unit,
+        deleteCommand: () -> Unit,
+    ): Boolean {
+        if (rejectedCommandId <= 0L) return false
+        val current = runCatching { readCommand() }.getOrNull() ?: return false
+        if (VpnIpc.startId(current) != rejectedCommandId) return false
+        if (activeCommandId != null && activeCommandId > 0L) {
+            writeCommand("start:$activeCommandId")
+        } else {
+            deleteCommand()
+        }
+        return true
+    }
 }
 
 object VpnIpc {
@@ -223,12 +247,46 @@ object VpnIpc {
         startId(file.readText())
     }
 
-    private fun remember(context: Context, command: String) {
+    private fun commandLockFile(context: Context) = File(context.noBackupFilesDir, "vpn.command.lock")
+
+    private fun <T> withCommandFileLock(context: Context, block: () -> T): T {
+        val lockFile = commandLockFile(context)
+        lockFile.parentFile?.mkdirs()
+        java.io.RandomAccessFile(lockFile, "rw").use { raf ->
+            raf.channel.lock().use {
+                return block()
+            }
+        }
+    }
+
+    private fun rememberUnlocked(context: Context, command: String) {
         val file = commandFile(context)
-        val temp = File(file.parentFile, "vpn.command.tmp")
+        val temp = File(file.parentFile, "vpn.command.tmp.${android.os.Process.myPid()}")
         temp.writeText(command)
         Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
+
+    private fun remember(context: Context, command: String) {
+        withCommandFileLock(context) {
+            rememberUnlocked(context, command)
+        }
+    }
+
+    internal fun reconcileRejectedStart(
+        context: Context,
+        rejectedCommandId: Long,
+        activeCommandId: Long?,
+    ): Boolean = runCatching {
+        withCommandFileLock(context) {
+            commandGate.reconcileRejectedStart(
+                rejectedCommandId = rejectedCommandId,
+                activeCommandId = activeCommandId,
+                readCommand = { commandFile(context).takeIf { it.exists() }?.readText() },
+                writeCommand = { rememberUnlocked(context, it) },
+                deleteCommand = { commandFile(context).delete() },
+            )
+        }
+    }.getOrDefault(false)
 
     internal fun startVpnIfCurrent(
         context: Context,
