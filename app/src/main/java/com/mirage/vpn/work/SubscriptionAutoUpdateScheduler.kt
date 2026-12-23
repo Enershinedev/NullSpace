@@ -30,11 +30,19 @@ object SubscriptionAutoUpdateScheduler {
         appendDaily: Boolean = false,
     ): AppSettings = schedule(context, settings, forceReschedule, appendDaily).first
 
-    suspend fun syncRestoredSchedule(context: Context, settings: AppSettings): AppSettings {
-        val (updated, operations) = schedule(context, settings, forceReschedule = true, appendDaily = false)
+    suspend fun syncScheduleAwaiting(
+        context: Context,
+        settings: AppSettings,
+        forceReschedule: Boolean = true,
+        appendDaily: Boolean = false,
+    ): AppSettings {
+        val (updated, operations) = schedule(context, settings, forceReschedule = forceReschedule, appendDaily = appendDaily)
         for (operation in operations) operation.await()
         return updated
     }
+
+    suspend fun syncRestoredSchedule(context: Context, settings: AppSettings): AppSettings =
+        syncScheduleAwaiting(context, settings, forceReschedule = true, appendDaily = false)
 
     private fun schedule(
         context: Context,

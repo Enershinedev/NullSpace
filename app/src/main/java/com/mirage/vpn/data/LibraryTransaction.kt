@@ -330,7 +330,19 @@ internal class LibraryFileStore(
         internal fun scheduleFingerprint(settings: AppSettings): String =
             "${settings.autoUpdateEnabled}:${settings.autoUpdateMode.name}:" +
                 "${settings.autoUpdateIntervalMinutes}:${settings.autoUpdateDailyHour}:" +
-                "${settings.autoUpdateDailyMinute}:${settings.adaptiveResetGeneration}"
+                "${settings.autoUpdateDailyMinute}"
+
+        internal fun scheduleFingerprintMatches(expectedFp: String?, currentSettings: AppSettings): Boolean {
+            if (expectedFp == null) return true
+            val currentFp = scheduleFingerprint(currentSettings)
+            if (expectedFp == currentFp) return true
+            // Совместимость с прежним 6-польным форматом (включавшим :adaptiveResetGeneration в конце).
+            val parts = expectedFp.split(':')
+            if (parts.size == 6) {
+                return parts.take(5).joinToString(":") == currentFp
+            }
+            return false
+        }
 
         internal fun formatCommitMarker(operationId: String): String =
             JSONObject()
@@ -755,14 +767,17 @@ internal class LibraryEffectsReconciler(
         var notifyFailed = false
         var effectsReadFailed = false
         var effectsReadErrorReason: PendingEffectsErrorReason? = null
+        var maxClearedHistoryGen = 0L
+        var lastSyncedScheduleFp: String? = null
 
         for (effect in effects) {
             var remaining = effect
 
             val resetGen = remaining.historyResetGeneration
-            if (resetGen != null) {
+            if (resetGen != null && resetGen > maxClearedHistoryGen) {
                 val ok = runNonCancelling { resetHistory(resetGen) }
                 if (ok) {
+                    maxClearedHistoryGen = maxOf(maxClearedHistoryGen, resetGen)
                     remaining = remaining.copy(historyResetGeneration = null)
                     try {
                         store.updatePendingEffects(filesDir, noBackupDir) { list ->
@@ -788,9 +803,9 @@ internal class LibraryEffectsReconciler(
 
             if (remaining.syncSchedule) {
                 val currentSettings = store.readLibrary(filesDir, noBackupDir).third
+                val currentFp = LibraryFileStore.scheduleFingerprint(currentSettings)
                 val expectedFp = remaining.scheduleFingerprint
-                val isStale = expectedFp != null &&
-                    LibraryFileStore.scheduleFingerprint(currentSettings) != expectedFp
+                val isStale = !LibraryFileStore.scheduleFingerprintMatches(expectedFp, currentSettings)
                 if (isStale) {
                     remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
                     try {
@@ -802,13 +817,25 @@ internal class LibraryEffectsReconciler(
                         effectsReadErrorReason = err.reason
                         break
                     }
+                } else if (lastSyncedScheduleFp == currentFp) {
+                    remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
                 } else {
                     val ok = runNonCancelling { syncSchedule(currentSettings) }
                     if (ok) {
+                        lastSyncedScheduleFp = currentFp
                         remaining = remaining.copy(syncSchedule = false, scheduleFingerprint = null)
                         try {
-                            persistUpdate(effect.operationId) {
-                                it.copy(syncSchedule = false, scheduleFingerprint = null)
+                            store.updatePendingEffects(filesDir, noBackupDir) { list ->
+                                list.map { item ->
+                                    if (item.operationId == effect.operationId ||
+                                        (item.syncSchedule &&
+                                            LibraryFileStore.scheduleFingerprintMatches(item.scheduleFingerprint, currentSettings))
+                                    ) {
+                                        item.copy(syncSchedule = false, scheduleFingerprint = null)
+                                    } else {
+                                        item
+                                    }
+                                }
                             }
                         } catch (err: PendingEffectsReadException) {
                             effectsReadFailed = true

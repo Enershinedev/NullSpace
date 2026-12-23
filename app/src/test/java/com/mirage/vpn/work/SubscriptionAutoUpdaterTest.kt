@@ -522,4 +522,197 @@ class SubscriptionAutoUpdaterTest {
             assertTrue(freshStore.readPendingEffects(dir, nb).isEmpty())
         }
     }
+
+    @Test
+    fun k08_parallelLibraryReadDoesNotWaitForDailyScheduleSyncUnderFileLock() = runBlocking {
+        withTempStore { dir, nb, store ->
+            val url = "https://sub.example.test/k08-lock"
+            seedInitialLibrary(store, dir, nb, url = url, lastUpdatedMs = 100L)
+            updateStoreSettings(store, dir, nb) {
+                it.copy(
+                    autoUpdateEnabled = true,
+                    autoUpdateMode = com.mirage.vpn.data.AutoUpdateMode.DAILY_TIME,
+                    autoUpdateDailyHour = 5,
+                    autoUpdateDailyMinute = 30,
+                )
+            }
+
+            val enteredScheduler = java.util.concurrent.CountDownLatch(1)
+            val releaseScheduler = java.util.concurrent.CountDownLatch(1)
+            val parallelReadDone = java.util.concurrent.CountDownLatch(1)
+            val parallelReadError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+
+            val workerJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+                SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                    trigger = "workmanager",
+                    allowRetry = false,
+                    readSettings = { store.readLibrary(dir, nb).third },
+                    readSubscriptions = { store.readLibrary(dir, nb).first },
+                    fetchSubscription = { sub ->
+                        FetchedSubscriptionProfiles(
+                            FetchedSubscription("", SubscriptionInfo(url = sub.url, lastUpdatedMs = 500L)),
+                            listOf(makeProfile("vless://44444444-4444-4444-4444-444444444444@198.51.100.4:443?security=tls#K08Node")),
+                            SubscriptionFetcher.DEFAULT_USER_AGENT,
+                        )
+                    },
+                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
+                    syncDailySchedule = { s, _ ->
+                        enteredScheduler.countDown()
+                        releaseScheduler.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        s.copy(nextAutoUpdateMs = 99_999L)
+                    },
+                    notifyLibraryUpdated = {},
+                    nowMs = { 5_000L },
+                )
+            }
+
+            assertTrue("Scheduler did not start", enteredScheduler.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Параллельное чтение вторым экземпляром store должно завершиться ДО освобождения планировщика!
+            val readerThread = Thread {
+                try {
+                    val (_, profiles, _) = LibraryFileStore().readLibrary(dir, nb)
+                    assertEquals("K08Node", profiles.single().name)
+                    parallelReadDone.countDown()
+                } catch (t: Throwable) {
+                    parallelReadError.set(t)
+                }
+            }
+            readerThread.start()
+
+            val readCompletedWhileSchedulerBlocked = parallelReadDone.await(1, java.util.concurrent.TimeUnit.SECONDS)
+            releaseScheduler.countDown()
+            readerThread.join(5000)
+            workerJob.join()
+
+            assertTrue("Parallel read error: ${parallelReadError.get()}", parallelReadError.get() == null)
+            assertTrue(
+                "Parallel library read was blocked by syncDailySchedule holding the library file lock",
+                readCompletedWhileSchedulerBlocked,
+            )
+            assertEquals(99_999L, LibraryFileStore().readLibrary(dir, nb).third.nextAutoUpdateMs)
+        }
+    }
+
+    @Test
+    fun k08_staleDailyScheduleCallbackDoesNotOverwriteDisabledScheduleAndResyncs() = runBlocking {
+        withTempStore { dir, nb, store ->
+            val url = "https://sub.example.test/k08-stale"
+            seedInitialLibrary(store, dir, nb, url = url, lastUpdatedMs = 100L)
+            updateStoreSettings(store, dir, nb) {
+                it.copy(
+                    autoUpdateEnabled = true,
+                    autoUpdateMode = com.mirage.vpn.data.AutoUpdateMode.DAILY_TIME,
+                    autoUpdateDailyHour = 4,
+                    autoUpdateDailyMinute = 0,
+                )
+            }
+
+            val schedulerStarted = CompletableDeferred<Unit>()
+            val allowSchedulerFinish = CompletableDeferred<Unit>()
+            val scheduleCalls = mutableListOf<Pair<Boolean, Int>>()
+
+            val workerJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+                SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                    trigger = "workmanager",
+                    allowRetry = false,
+                    readSettings = { store.readLibrary(dir, nb).third },
+                    readSubscriptions = { store.readLibrary(dir, nb).first },
+                    fetchSubscription = { sub ->
+                        FetchedSubscriptionProfiles(
+                            FetchedSubscription("", SubscriptionInfo(url = sub.url, lastUpdatedMs = 500L)),
+                            listOf(makeProfile("vless://55555555-5555-5555-5555-555555555555@198.51.100.5:443?security=tls#K08Stale")),
+                            SubscriptionFetcher.DEFAULT_USER_AGENT,
+                        )
+                    },
+                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
+                    syncDailySchedule = { s, _ ->
+                        scheduleCalls += (s.autoUpdateEnabled to s.autoUpdateDailyHour)
+                        if (scheduleCalls.size == 1) {
+                            schedulerStarted.complete(Unit)
+                            allowSchedulerFinish.await()
+                        }
+                        s.copy(nextAutoUpdateMs = if (s.autoUpdateEnabled) 88_888L else 0L)
+                    },
+                    notifyLibraryUpdated = {},
+                    nowMs = { 5_000L },
+                )
+            }
+
+            schedulerStarted.await()
+            // Пока планировщик работал, пользователь выключил автообновление и поменял DNS.
+            updateStoreSettings(store, dir, nb) {
+                it.copy(autoUpdateEnabled = false, nextAutoUpdateMs = 0L, dnsServer = "9.9.9.9")
+            }
+            allowSchedulerFinish.complete(Unit)
+            workerJob.join()
+
+            val finalSettings = LibraryFileStore().readLibrary(dir, nb).third
+            assertFalse(finalSettings.autoUpdateEnabled)
+            assertEquals(0L, finalSettings.nextAutoUpdateMs)
+            assertEquals("9.9.9.9", finalSettings.dnsServer)
+            // Второй (компенсационный) вызов синхронизировал выключенное расписание, не воскресив старую работу.
+            assertEquals(listOf(true to 4, false to 4), scheduleCalls)
+        }
+    }
+
+    @Test
+    fun k08_concurrentDnsOrThemeEditDoesNotBlockValidDailyScheduleAcceptance() = runBlocking {
+        withTempStore { dir, nb, store ->
+            val url = "https://sub.example.test/k08-dns"
+            seedInitialLibrary(store, dir, nb, url = url, lastUpdatedMs = 100L)
+            updateStoreSettings(store, dir, nb) {
+                it.copy(
+                    autoUpdateEnabled = true,
+                    autoUpdateMode = com.mirage.vpn.data.AutoUpdateMode.DAILY_TIME,
+                    autoUpdateDailyHour = 6,
+                    autoUpdateDailyMinute = 15,
+                )
+            }
+
+            val schedulerStarted = CompletableDeferred<Unit>()
+            val allowSchedulerFinish = CompletableDeferred<Unit>()
+
+            val workerJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+                SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                    trigger = "workmanager",
+                    allowRetry = false,
+                    readSettings = { store.readLibrary(dir, nb).third },
+                    readSubscriptions = { store.readLibrary(dir, nb).first },
+                    fetchSubscription = { sub ->
+                        FetchedSubscriptionProfiles(
+                            FetchedSubscription("", SubscriptionInfo(url = sub.url, lastUpdatedMs = 500L)),
+                            listOf(makeProfile("vless://66666666-6666-6666-6666-666666666666@198.51.100.6:443?security=tls#K08Dns")),
+                            SubscriptionFetcher.DEFAULT_USER_AGENT,
+                        )
+                    },
+                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
+                    syncDailySchedule = { s, _ ->
+                        schedulerStarted.complete(Unit)
+                        allowSchedulerFinish.await()
+                        s.copy(nextAutoUpdateMs = 77_777L)
+                    },
+                    notifyLibraryUpdated = {},
+                    nowMs = { 5_000L },
+                )
+            }
+
+            schedulerStarted.await()
+            // Параллельная правка DNS и темы не меняет график автообновления.
+            updateStoreSettings(store, dir, nb) {
+                it.copy(dnsServer = "8.8.4.4", accent = 2, amoled = true)
+            }
+            allowSchedulerFinish.complete(Unit)
+            workerJob.join()
+
+            val finalSettings = LibraryFileStore().readLibrary(dir, nb).third
+            assertEquals("8.8.4.4", finalSettings.dnsServer)
+            assertEquals(2, finalSettings.accent)
+            assertTrue(finalSettings.amoled)
+            assertEquals(77_777L, finalSettings.nextAutoUpdateMs)
+        }
+    }
 }

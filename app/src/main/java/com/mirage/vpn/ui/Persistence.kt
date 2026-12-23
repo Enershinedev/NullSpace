@@ -266,3 +266,48 @@ internal class AutomaticSelectionPersister(
         }
     }
 }
+
+/**
+ * Применяет к авторитетному состоянию [latest] только осознанно изменённые пользователем поля
+ * (разница между [updated] и исходным снимком экрана [base]). Если за время ожидания
+ * изменилось поколение сброса ([AppSettings.adaptiveResetGeneration], например после restore),
+ * устаревшее намерение целиком отбрасывается.
+ */
+internal object SettingsMergePolicy {
+    fun applyIntent(base: AppSettings, updated: AppSettings, latest: AppSettings): AppSettings {
+        if (latest.adaptiveResetGeneration != base.adaptiveResetGeneration) {
+            return latest
+        }
+        return latest.copy(
+            mtu = if (updated.mtu != base.mtu) updated.mtu else latest.mtu,
+            dnsServer = if (updated.dnsServer != base.dnsServer) updated.dnsServer else latest.dnsServer,
+            dnsCustomSet = if (updated.dnsCustomSet != base.dnsCustomSet) updated.dnsCustomSet else latest.dnsCustomSet,
+            ipv6Enabled = if (updated.ipv6Enabled != base.ipv6Enabled) updated.ipv6Enabled else latest.ipv6Enabled,
+            bypassLan = if (updated.bypassLan != base.bypassLan) updated.bypassLan else latest.bypassLan,
+            hy2ViaXray = if (updated.hy2ViaXray != base.hy2ViaXray) updated.hy2ViaXray else latest.hy2ViaXray,
+            excludedApps = if (updated.excludedApps != base.excludedApps) updated.excludedApps else latest.excludedApps,
+            splitTunnelMode = if (updated.splitTunnelMode != base.splitTunnelMode) updated.splitTunnelMode else latest.splitTunnelMode,
+            allowedApps = if (updated.allowedApps != base.allowedApps) updated.allowedApps else latest.allowedApps,
+            autoConnectOnBoot = if (updated.autoConnectOnBoot != base.autoConnectOnBoot) updated.autoConnectOnBoot else latest.autoConnectOnBoot,
+            monitorEnabled = if (updated.monitorEnabled != base.monitorEnabled) updated.monitorEnabled else latest.monitorEnabled,
+            notifyLoss = if (updated.notifyLoss != base.notifyLoss) updated.notifyLoss else latest.notifyLoss,
+            notifyRecovery = if (updated.notifyRecovery != base.notifyRecovery) updated.notifyRecovery else latest.notifyRecovery,
+            checkIntervalSec = if (updated.checkIntervalSec != base.checkIntervalSec) updated.checkIntervalSec else latest.checkIntervalSec,
+            adaptiveMonitoring = if (updated.adaptiveMonitoring != base.adaptiveMonitoring) updated.adaptiveMonitoring else latest.adaptiveMonitoring,
+            qualityDiagnosticsEnabled = if (updated.qualityDiagnosticsEnabled != base.qualityDiagnosticsEnabled) updated.qualityDiagnosticsEnabled else latest.qualityDiagnosticsEnabled,
+            autoFailoverEnabled = if (updated.autoFailoverEnabled != base.autoFailoverEnabled) updated.autoFailoverEnabled else latest.autoFailoverEnabled,
+            adaptiveRecovery = if (updated.adaptiveRecovery != base.adaptiveRecovery) updated.adaptiveRecovery else latest.adaptiveRecovery,
+            adaptiveRemember = if (updated.adaptiveRemember != base.adaptiveRemember) updated.adaptiveRemember else latest.adaptiveRemember,
+            adaptiveOtherGroups = if (updated.adaptiveOtherGroups != base.adaptiveOtherGroups) updated.adaptiveOtherGroups else latest.adaptiveOtherGroups,
+            adaptiveCarrierHint = if (updated.adaptiveCarrierHint != base.adaptiveCarrierHint) updated.adaptiveCarrierHint else latest.adaptiveCarrierHint,
+            adaptiveExperiments = if (updated.adaptiveExperiments != base.adaptiveExperiments) updated.adaptiveExperiments else latest.adaptiveExperiments,
+            autoUpdateEnabled = if (updated.autoUpdateEnabled != base.autoUpdateEnabled) updated.autoUpdateEnabled else latest.autoUpdateEnabled,
+            autoUpdateMode = if (updated.autoUpdateMode != base.autoUpdateMode) updated.autoUpdateMode else latest.autoUpdateMode,
+            autoUpdateIntervalMinutes = if (updated.autoUpdateIntervalMinutes != base.autoUpdateIntervalMinutes) updated.autoUpdateIntervalMinutes else latest.autoUpdateIntervalMinutes,
+            autoUpdateDailyHour = if (updated.autoUpdateDailyHour != base.autoUpdateDailyHour) updated.autoUpdateDailyHour else latest.autoUpdateDailyHour,
+            autoUpdateDailyMinute = if (updated.autoUpdateDailyMinute != base.autoUpdateDailyMinute) updated.autoUpdateDailyMinute else latest.autoUpdateDailyMinute,
+            accent = if (updated.accent != base.accent) updated.accent else latest.accent,
+            amoled = if (updated.amoled != base.amoled) updated.amoled else latest.amoled,
+        )
+    }
+}

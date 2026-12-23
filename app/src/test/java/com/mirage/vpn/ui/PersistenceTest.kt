@@ -227,4 +227,69 @@ class PersistenceTest {
     private fun profile(id: String, groupId: String = SubscriptionGroup.MANUAL_GROUP_ID) = VpnProfile(
         id, id, ProfileProtocol.VLESS, "example.org", 443, "", "{}", subscriptionId = groupId,
     )
+
+    @Test fun k02_delayedSingleFieldEditDoesNotResurrectStaleAdaptiveOrScheduleOverRestore() {
+        val staleScreenBase = AppSettings(
+            selectedProfileId = "old_prof",
+            dnsServer = "1.1.1.1",
+            accent = 0,
+            adaptiveRecovery = true,
+            adaptiveOtherGroups = true,
+            adaptiveCarrierHint = true,
+            adaptiveExperiments = true,
+            autoUpdateEnabled = true,
+            autoUpdateIntervalMinutes = 120,
+            adaptiveResetGeneration = 1L,
+        )
+        // Пользователь поменял только тему на старом экране
+        val delayedIntent = staleScreenBase.copy(accent = 3)
+
+        // За время задержки произошёл restore с новым поколением и выключенными адаптивными флагами
+        val restoredLatest = AppSettings(
+            selectedProfileId = "restored_prof",
+            dnsServer = "9.9.9.9",
+            accent = 1,
+            adaptiveRecovery = false,
+            adaptiveOtherGroups = false,
+            adaptiveCarrierHint = false,
+            adaptiveExperiments = false,
+            autoUpdateEnabled = false,
+            autoUpdateIntervalMinutes = 360,
+            adaptiveResetGeneration = 2L,
+        )
+
+        val mergedAfterRestore = SettingsMergePolicy.applyIntent(
+            base = staleScreenBase,
+            updated = delayedIntent,
+            latest = restoredLatest,
+        )
+        // При смене поколения устаревшее намерение отбрасывается целиком
+        assertEquals(restoredLatest, mergedAfterRestore)
+
+        // На том же поколении (фоновое изменение других полей без restore) применяется ТОЛЬКО изменённое поле accent
+        val concurrentLatestSameGen = staleScreenBase.copy(
+            selectedProfileId = "concurrent_prof",
+            dnsServer = "8.8.8.8",
+            adaptiveRecovery = false,
+            adaptiveOtherGroups = false,
+            adaptiveCarrierHint = false,
+            adaptiveExperiments = false,
+            autoUpdateEnabled = false,
+            nextAutoUpdateMs = 55_000L,
+        )
+        val mergedSameGen = SettingsMergePolicy.applyIntent(
+            base = staleScreenBase,
+            updated = delayedIntent,
+            latest = concurrentLatestSameGen,
+        )
+        assertEquals(3, mergedSameGen.accent)
+        assertEquals("8.8.8.8", mergedSameGen.dnsServer)
+        assertEquals("concurrent_prof", mergedSameGen.selectedProfileId)
+        assertFalse(mergedSameGen.adaptiveRecovery)
+        assertFalse(mergedSameGen.adaptiveOtherGroups)
+        assertFalse(mergedSameGen.adaptiveCarrierHint)
+        assertFalse(mergedSameGen.adaptiveExperiments)
+        assertFalse(mergedSameGen.autoUpdateEnabled)
+        assertEquals(55_000L, mergedSameGen.nextAutoUpdateMs)
+    }
 }

@@ -406,4 +406,106 @@ class LibraryEffectsAndHistoryTest {
         ).reconcile()
         assertEquals(listOf(sessionA), stoppedExact)
     }
+
+    @Test
+    fun d09_independentHistoryResetDoesNotCancelPendingScheduleSyncAfterRestore() = runBlocking {
+        val filesDir = folder.newFolder("files_d09_history_reset")
+        val noBackupDir = folder.newFolder("nobackup_d09_history_reset")
+        val store = LibraryFileStore()
+        val profile = testProfile("prof_d09")
+
+        // Восстановление с отключённым автообновлением поверх включённого
+        store.editLibrary(
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            replacementSettings = AppSettings(
+                selectedProfileId = profile.id,
+                autoUpdateEnabled = false,
+            ),
+        ) {
+            LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+        }
+
+        // Первый reconcile: планировщик падает (отмена старой работы не удалась)
+        val firstReport = LibraryEffectsReconciler(
+            store = store,
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            resetHistory = { true },
+            syncSchedule = { false },
+            notifyLibraryUpdated = { true },
+            notifyMonitorChanged = { true },
+        ).reconcile()
+        assertTrue(firstReport.scheduleSyncFailed)
+        assertEquals(1, firstReport.remainingEffects)
+
+        // Независимый сброс истории увеличивает adaptiveResetGeneration без изменения графика
+        store.withFileLock(filesDir, noBackupDir, "library") {
+            val current = store.readSettingsUnlocked(filesDir, noBackupDir, strict = true)
+            store.saveSettingsUnlocked(
+                filesDir,
+                noBackupDir,
+                current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration)),
+            )
+        }
+
+        // Повторный reconcile ОБЯЗАН всё равно вызвать syncSchedule(autoUpdateEnabled=false), а не считать его устаревшим!
+        val syncedSnapshots = mutableListOf<AppSettings>()
+        val secondReport = LibraryEffectsReconciler(
+            store = LibraryFileStore(),
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            syncSchedule = { settings ->
+                syncedSnapshots += settings
+                true
+            },
+        ).reconcile()
+        assertTrue(secondReport.allSucceeded)
+        assertEquals(1, syncedSnapshots.size)
+        assertFalse(syncedSnapshots.single().autoUpdateEnabled)
+    }
+
+    @Test
+    fun d09_legacySixPartScheduleFingerprintIsCompatibleAndTwoBackupsDeduplicate() = runBlocking {
+        val filesDir = folder.newFolder("files_d09_legacy_fp")
+        val noBackupDir = folder.newFolder("nobackup_d09_legacy_fp")
+        val store = LibraryFileStore()
+        val profile = testProfile("prof_d09_legacy")
+
+        // Два последовательных restore с одинаковым графиком
+        val restoredSettings = AppSettings(
+            selectedProfileId = profile.id,
+            autoUpdateEnabled = true,
+            autoUpdateMode = AutoUpdateMode.INTERVAL,
+            autoUpdateIntervalMinutes = 180,
+        )
+        store.editLibrary(filesDir, noBackupDir, replacementSettings = restoredSettings) {
+            LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+        }
+        store.editLibrary(filesDir, noBackupDir, replacementSettings = restoredSettings) {
+            LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+        }
+        // Симулируем прежний 6-польный формат отпечатка с другим поколением в первой записи
+        store.updatePendingEffects(filesDir, noBackupDir) { list ->
+            list.mapIndexed { idx, eff ->
+                if (idx == 0) eff.copy(scheduleFingerprint = "true:INTERVAL:180:4:0:1") else eff
+            }
+        }
+        assertTrue(LibraryFileStore.scheduleFingerprintMatches("true:INTERVAL:180:4:0:1", restoredSettings))
+        assertFalse(LibraryFileStore.scheduleFingerprintMatches("false:INTERVAL:180:4:0:1", restoredSettings))
+
+        var scheduleCalls = 0
+        val report = LibraryEffectsReconciler(
+            store = LibraryFileStore(),
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            syncSchedule = {
+                scheduleCalls++
+                true
+            },
+        ).reconcile()
+        assertTrue(report.allSucceeded)
+        assertEquals(1, scheduleCalls)
+        assertTrue(LibraryFileStore().readPendingEffects(filesDir, noBackupDir).isEmpty())
+    }
 }

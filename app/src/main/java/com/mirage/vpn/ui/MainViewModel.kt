@@ -445,11 +445,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             val freshSettings = writes.withLock {
                 withContext(Dispatchers.IO) {
-                    val saved = NullSpaceStorage.readSettings(appCtx)
-                    if (saved.autoUpdateEnabled) {
-                        SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, saved, forceReschedule = false)
-                    }
-                    saved
+                    NullSpaceStorage.readSettings(appCtx)
+                }
+            }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    SubscriptionAutoUpdateScheduler.syncScheduleAwaiting(
+                        context = appCtx,
+                        settings = freshSettings,
+                        forceReschedule = false,
+                    )
                 }
             }
             if (freshSettings.autoUpdateEnabled) {
@@ -648,15 +653,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(updated: AppSettings) {
+        val base = settings
         saveChange(updated, onSaved = ::applySavedSettings) {
             NullSpaceStorage.updateSettings(appCtx) { latest ->
-                updated.copy(
-                    selectedProfileId = latest.selectedProfileId,
-                    favoritesCollapsed = latest.favoritesCollapsed,
-                    lastAutoUpdateMs = latest.lastAutoUpdateMs,
-                    nextAutoUpdateMs = latest.nextAutoUpdateMs,
-                    adaptiveResetGeneration = latest.adaptiveResetGeneration,
-                )
+                SettingsMergePolicy.applyIntent(base = base, updated = updated, latest = latest)
             }
         }
     }
@@ -730,10 +730,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
         }
         if (autoUpdateChanged) {
+            val expectedFp = LibraryFileStore.scheduleFingerprint(updated)
             operationResult {
                 withContext(Dispatchers.IO) {
-                    val scheduled = SubscriptionAutoUpdateScheduler.syncSchedule(appCtx, updated)
-                    NullSpaceStorage.updateSettings(appCtx) { it.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs) }
+                    val scheduled = SubscriptionAutoUpdateScheduler.syncScheduleAwaiting(appCtx, updated)
+                    NullSpaceStorage.updateSettings(appCtx) { latest ->
+                        if (LibraryFileStore.scheduleFingerprint(latest) == expectedFp) {
+                            latest.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs)
+                        } else {
+                            latest
+                        }
+                    }
                 }
             }.onSuccess(settingsEdits::confirm).onFailure {
                 NullSpaceLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", mapOf("code" to LogSanitizer.classifyFailureCode(it)))

@@ -213,7 +213,9 @@ object NullSpaceStorage {
         withFileLock(context, "settings") {
             val current = readSettingsUnlocked(context, strict = true)
             val updated = transform(current)
-            saveSettingsUnlocked(context, updated)
+            if (updated != current) {
+                saveSettingsUnlocked(context, updated)
+            }
             updated
         }
 
