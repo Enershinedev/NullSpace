@@ -2769,28 +2769,18 @@ class CoreVpnService : VpnService() {
             }
         },
         onConfirmedDoubleFailure = {
-            val active = activeProfile
-            val activeKey = adaptiveSession.state.activeKey
-            if (active != null && activeKey != null) {
-                val currentSettings = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
-                if (currentSettings != null && currentSettings.adaptiveRemember) {
-                    val hint = NetworkHint.fromLinkSnapshot(
-                        snapshot = currentLinkSnapshot(),
-                        allowCarrierHint = currentSettings.adaptiveCarrierHint,
-                        carrierSource = carrierHintSource,
-                    )
-                    if (hint != null) {
-                        strategyHistoryWriter.recordConfirmedDoubleFailure(
-                            profile = active,
-                            settings = currentSettings,
-                            hint = hint,
-                            engine = activeKey.engineKind,
-                            strategy = activeKey.strategyId,
-                            expectedResetGeneration = currentSettings.adaptiveResetGeneration,
-                        )
-                    }
-                }
-            }
+            com.mirage.vpn.vpn.adaptive.AdaptiveHistoryDispatch.dispatchConfirmedDoubleFailure(
+                adaptiveSession = adaptiveSession,
+                sessionEpoch = sessionEpoch,
+                ownerEpoch = ownerEpoch,
+                activeProfile = activeProfile,
+                activeKey = adaptiveSession.state.activeKey,
+                linkSnapshot = currentLinkSnapshot(),
+                carrierSource = carrierHintSource,
+                readLiveSettings = { runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull() },
+                isCommandCurrent = { commands.isCurrent(id) },
+                writer = strategyHistoryWriter,
+            )
         },
         memoryPressure = ::queryMemoryPressure,
         probeCleanupState = { adaptiveProbePoolHolder.getOrNull()?.cleanupState() ?: ProbeCleanupState.CLEAN },

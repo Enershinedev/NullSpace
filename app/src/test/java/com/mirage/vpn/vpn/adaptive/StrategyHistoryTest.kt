@@ -689,4 +689,288 @@ class StrategyHistoryTest {
         )
         assertTrue(store.readRawEntriesForTest().isEmpty())
     }
+
+    @Test
+    fun d18_stableConfirmationTracker_boundariesResetGenerationBackupCopyOwnerAndPolicyIsolation() {
+        val profileB = sampleProfile(id = "B", address = "node-b.example.org")
+        val settingsGen1 = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true, adaptiveResetGeneration = 1L)
+        val settingsGen2 = settingsGen1.copy(adaptiveResetGeneration = 2L)
+        val keyB = CandidateKey(AdaptiveHmac.profileFingerprint(profileB), StrategyId.BASE, EngineKind.XRAY)
+        val digest1 = AttemptToken.settingsDigest(settingsGen1)
+        val digest2 = AttemptToken.settingsDigest(settingsGen2)
+
+        // 1. Exact boundaries: 9999ms -> false, 10000ms -> true, 11000ms -> true
+        run {
+            val tracker = StableConfirmationTracker()
+            val token = StablePathToken(
+                sessionEpoch = 1L,
+                opId = 10L,
+                linkEpoch = 1L,
+                candidateKey = keyB,
+                ownerEpoch = 1L,
+                resetGeneration = 1L,
+                policyDigest = digest1,
+            )
+            assertFalse(tracker.onSuccess(token, 0L))
+            assertFalse(tracker.onSuccess(token, 9_999L))
+            assertTrue(tracker.onSuccess(token, 10_000L))
+            assertTrue(tracker.onSuccess(token, 11_000L))
+        }
+
+        // 2. Scenario B (D18): success at t=0 (gen 1), history reset (gen 2), success at t=11s -> FALSE;
+        //    then second new success at t=21s (gen 2) -> TRUE, allowing exactly one promotion.
+        run {
+            val tracker = StableConfirmationTracker()
+            val tokenGen1 = StablePathToken(
+                sessionEpoch = 1L,
+                opId = 10L,
+                linkEpoch = 1L,
+                candidateKey = keyB,
+                ownerEpoch = 1L,
+                resetGeneration = 1L,
+                policyDigest = digest1,
+            )
+            val tokenGen2 = tokenGen1.copy(resetGeneration = 2L, policyDigest = digest2)
+            assertFalse(tracker.onSuccess(tokenGen1, 0L))
+            assertFalse("First success after reset MUST NOT confirm or promote", tracker.onSuccess(tokenGen2, 11_000L))
+            assertFalse(tracker.onSuccess(tokenGen2, 20_999L))
+            assertTrue("Second success >= 10s after reset MUST confirm", tracker.onSuccess(tokenGen2, 21_000L))
+            assertTrue(tracker.markPromoted(10L))
+            assertFalse("Must allow at most one promotion per opId", tracker.markPromoted(10L))
+        }
+
+        // 3. Restoring another backup copy with the SAME profile IDs (different fingerprint or resetGen),
+        //    turning off mode (policyDigest), owner transfer, or link change MUST NOT combine rounds.
+        run {
+            val tracker = StableConfirmationTracker()
+            val base = StablePathToken(
+                sessionEpoch = 1L,
+                opId = 10L,
+                linkEpoch = 1L,
+                candidateKey = keyB,
+                ownerEpoch = 1L,
+                resetGeneration = 1L,
+                policyDigest = digest1,
+            )
+            assertFalse(tracker.onSuccess(base, 0L))
+
+            // Same ID "B" but restored backup copy has different host -> different fingerprint in candidateKey
+            val restoredB = sampleProfile(id = "B", address = "restored-b.example.org")
+            val restoredKeyB = CandidateKey(AdaptiveHmac.profileFingerprint(restoredB), StrategyId.BASE, EngineKind.XRAY)
+            assertFalse(tracker.onSuccess(base.copy(candidateKey = restoredKeyB), 11_000L))
+
+            // Owner transfer
+            assertFalse(tracker.onSuccess(base.copy(ownerEpoch = 2L), 22_000L))
+
+            // Policy narrowing / mode disabled
+            val offDigest = AttemptToken.settingsDigest(settingsGen1.copy(adaptiveRecovery = false))
+            assertFalse(tracker.onSuccess(base.copy(policyDigest = offDigest), 33_000L))
+
+            // Link change
+            assertFalse(tracker.onSuccess(base.copy(linkEpoch = 2L), 44_000L))
+        }
+    }
+
+    @Test
+    fun k07_confirmedDoubleFailure_barrierBeforeWriteRespectsRememberRecoveryGenerationAndOwner(): Unit = kotlinx.coroutines.runBlocking {
+        val profile = sampleProfile(id = "A", address = "node-a.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val hint = NetworkHint.fromLinkSnapshot(wifiLinkSnapshot(), allowCarrierHint = false)!!
+        val carrierSource = object : CarrierHintSource {
+            override fun resolveSingleSimOperator(): String? = null
+        }
+
+        fun createSeededStore(name: String, gen: Long = 1L): StrategyHistoryStore {
+            val dir = tempFolder.newFolder(name)
+            val store = StrategyHistoryStore(
+                noBackupDir = dir,
+                keyProvider = InMemoryHistoryKeyProvider(ByteArray(32) { 23 }),
+                fileIo = JvmHistoryFileIO,
+                nowWallMs = { 1_790_000_000_000L },
+                nowElapsedMs = { 1_000L },
+            )
+            val s = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = gen)
+            assertTrue(
+                store.recordConfirmedSuccess(
+                    profile = profile,
+                    settings = s,
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    latencyMs = 120L,
+                    expectedResetGeneration = gen,
+                    readLatestResetGeneration = { gen },
+                    readRememberEnabled = { true },
+                    isAuthorized = { true },
+                ),
+            )
+            assertEquals(1, store.readRawEntriesForTest().size)
+            assertEquals(0, store.readRawEntriesForTest().single().recentFailures)
+            return store
+        }
+
+        // Case 1: Barrier between dispatch and disk write -> adaptiveRemember disabled before write
+        run {
+            val store = createSeededStore("k07_remember_off")
+            val settings = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = 1L)
+            val key = AdaptiveRuntime.buildActiveCandidateKey(profile, settings)
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profile.id,
+                rootGroupId = group.id,
+                activeProfileId = profile.id,
+                activeKey = key,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+            )
+            val writeGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var rememberEnabled = true
+            val writerJob = kotlinx.coroutines.Job()
+            val writer = StrategyHistoryWriter(
+                store = store,
+                scope = kotlinx.coroutines.CoroutineScope(coroutineContext + writerJob),
+                readLatestResetGeneration = { 1L },
+                readRememberEnabled = {
+                    kotlinx.coroutines.runBlocking { writeGate.await() }
+                    rememberEnabled
+                },
+            )
+            assertTrue(
+                AdaptiveHistoryDispatch.dispatchConfirmedDoubleFailure(
+                    adaptiveSession = session,
+                    sessionEpoch = session.sessionEpoch,
+                    ownerEpoch = session.ownerEpoch,
+                    activeProfile = profile,
+                    activeKey = key,
+                    linkSnapshot = wifiLinkSnapshot(),
+                    carrierSource = carrierSource,
+                    readLiveSettings = { settings },
+                    isCommandCurrent = { true },
+                    writer = writer,
+                ),
+            )
+            // Revoke adaptiveRemember at barrier before writer executes
+            rememberEnabled = false
+            writeGate.complete(Unit)
+            kotlinx.coroutines.yield()
+            kotlinx.coroutines.yield()
+            assertEquals(0, store.readRawEntriesForTest().single().recentFailures)
+            writerJob.cancel()
+        }
+
+        // Case 2: adaptiveRecovery disabled or owner changed at barrier -> must NOT mutate history
+        run {
+            val store = createSeededStore("k07_recovery_and_owner_off")
+            val settings = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = 1L)
+            val key = AdaptiveRuntime.buildActiveCandidateKey(profile, settings)
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profile.id,
+                rootGroupId = group.id,
+                activeProfileId = profile.id,
+                activeKey = key,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+            )
+            assertFalse(
+                store.recordConfirmedDoubleFailure(
+                    profile = profile,
+                    settings = settings,
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    expectedResetGeneration = 1L,
+                    readLatestResetGeneration = { 1L },
+                    readRememberEnabled = { true },
+                    isAuthorized = { false },
+                ),
+            )
+            assertEquals(0, store.readRawEntriesForTest().single().recentFailures)
+
+            // Generation bumped (1 -> 2) between event and dispatch: MUST NOT substitute gen=2 for old event!
+            val bumpedSettings = settings.copy(adaptiveResetGeneration = 2L)
+            val writerJob = kotlinx.coroutines.Job()
+            val writer = StrategyHistoryWriter(
+                store = store,
+                scope = kotlinx.coroutines.CoroutineScope(coroutineContext + writerJob),
+                readLatestResetGeneration = { 2L },
+                readRememberEnabled = { true },
+            )
+            assertFalse(
+                AdaptiveHistoryDispatch.dispatchConfirmedDoubleFailure(
+                    adaptiveSession = session,
+                    sessionEpoch = session.sessionEpoch,
+                    ownerEpoch = session.ownerEpoch,
+                    activeProfile = profile,
+                    activeKey = key,
+                    linkSnapshot = wifiLinkSnapshot(),
+                    carrierSource = carrierSource,
+                    readLiveSettings = { bumpedSettings },
+                    isCommandCurrent = { true },
+                    writer = writer,
+                ),
+            )
+            assertEquals(0, store.readRawEntriesForTest().single().recentFailures)
+
+            // Owner transferred before dispatch -> rejected
+            session.transferOwnership()
+            assertFalse(
+                AdaptiveHistoryDispatch.dispatchConfirmedDoubleFailure(
+                    adaptiveSession = session,
+                    sessionEpoch = session.sessionEpoch,
+                    ownerEpoch = session.ownerEpoch - 1L,
+                    activeProfile = profile,
+                    activeKey = key,
+                    linkSnapshot = wifiLinkSnapshot(),
+                    carrierSource = carrierSource,
+                    readLiveSettings = { settings },
+                    isCommandCurrent = { true },
+                    writer = writer,
+                ),
+            )
+            assertEquals(0, store.readRawEntriesForTest().single().recentFailures)
+            writerJob.cancel()
+        }
+
+        // Case 3: Authorized double failures update recentFailures=1, then remove entry on 2nd failure
+        run {
+            val store = createSeededStore("k07_authorized_failures")
+            val settings = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = 1L)
+            assertTrue(
+                store.recordConfirmedDoubleFailure(
+                    profile = profile,
+                    settings = settings,
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    expectedResetGeneration = 1L,
+                    readLatestResetGeneration = { 1L },
+                    readRememberEnabled = { true },
+                    isAuthorized = { true },
+                ),
+            )
+            assertEquals(1, store.readRawEntriesForTest().single().recentFailures)
+
+            assertTrue(
+                store.recordConfirmedDoubleFailure(
+                    profile = profile,
+                    settings = settings,
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    expectedResetGeneration = 1L,
+                    readLatestResetGeneration = { 1L },
+                    readRememberEnabled = { true },
+                    isAuthorized = { true },
+                ),
+            )
+            assertTrue(store.readRawEntriesForTest().isEmpty())
+        }
+    }
 }

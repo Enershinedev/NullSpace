@@ -348,7 +348,7 @@ internal object MonitorRoundAdmission {
                     adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
                     isRoundCurrent()
 
-                if (sessionAuthorized && liveSettings != null && liveSettings.adaptiveRemember) {
+                if (sessionAuthorized && liveSettings.adaptiveRemember) {
                     val historyAuth: () -> Boolean = {
                         val p = adaptiveSession.policy
                         p != null &&
@@ -361,7 +361,6 @@ internal object MonitorRoundAdmission {
                 }
 
                 if (sessionAuthorized &&
-                    liveSettings != null &&
                     currentPolicy.autoFailoverEnabled &&
                     liveSettings.autoFailoverEnabled &&
                     profileId != adaptiveSession.state.rootProfileId &&

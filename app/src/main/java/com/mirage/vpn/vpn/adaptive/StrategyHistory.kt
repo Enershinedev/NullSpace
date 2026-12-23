@@ -821,6 +821,8 @@ internal class StrategyHistoryStore(
 
     /**
      * Records a confirmed double failure. Not throttled (reset and removal have priority).
+     * Re-checks remember flag, reset generation, and live session/owner authorization without
+     * nesting library locks inside the history lock (K07).
      */
     fun recordConfirmedDoubleFailure(
         profile: VpnProfile,
@@ -830,14 +832,17 @@ internal class StrategyHistoryStore(
         strategy: StrategyId,
         expectedResetGeneration: Long,
         readLatestResetGeneration: () -> Long,
+        readRememberEnabled: () -> Boolean = { true },
+        isAuthorized: () -> Boolean = { true },
     ): Boolean {
-        if (!settings.adaptiveRemember) return false
+        if (!settings.adaptiveRemember || !readRememberEnabled() || !isAuthorized()) return false
         if (readLatestResetGeneration() != expectedResetGeneration) return false
         val networkKey = StrategyHistory.networkKey(keyProvider, hint, createIfMissing = false) ?: return false
         val profileKey = StrategyHistory.profileKey(keyProvider, profile, createIfMissing = false) ?: return false
         val policyKey = StrategyHistory.policyKey(keyProvider, settings, createIfMissing = false) ?: return false
         return runCatching {
             withHistoryLock {
+                if (!isAuthorized()) return@withHistoryLock false
                 val currentMin = readMinResetUnlocked()
                 if (expectedResetGeneration < currentMin) return@withHistoryLock false
                 val existingFileGen = readHistoryFileGenerationUnlocked()
@@ -910,6 +915,7 @@ internal class StrategyHistoryWriter(
             val engine: EngineKind,
             val strategy: StrategyId,
             val expectedResetGeneration: Long,
+            val isAuthorized: () -> Boolean = { true },
         ) : Op()
 
         data class Clear(val newResetGeneration: Long) : Op()
@@ -941,6 +947,8 @@ internal class StrategyHistoryWriter(
                         strategy = op.strategy,
                         expectedResetGeneration = op.expectedResetGeneration,
                         readLatestResetGeneration = readLatestResetGeneration,
+                        readRememberEnabled = readRememberEnabled,
+                        isAuthorized = op.isAuthorized,
                     )
                     is Op.Clear -> store.clearAndAdvanceReset(op.newResetGeneration)
                 }
@@ -968,11 +976,69 @@ internal class StrategyHistoryWriter(
         engine: EngineKind,
         strategy: StrategyId,
         expectedResetGeneration: Long,
+        isAuthorized: () -> Boolean = { true },
     ) {
-        queue.trySend(Op.DoubleFailure(profile, settings, hint, engine, strategy, expectedResetGeneration))
+        queue.trySend(Op.DoubleFailure(profile, settings, hint, engine, strategy, expectedResetGeneration, isAuthorized))
     }
 
     fun clear(newResetGeneration: Long) {
         queue.trySend(Op.Clear(newResetGeneration))
+    }
+}
+
+/**
+ * Production guard for dispatching a confirmed double failure to [StrategyHistoryWriter] (K07).
+ * Binds the failure strictly to the session policy's reset generation (never substituting a newer
+ * settings generation) and enforces live authorization on both enqueue and final write.
+ */
+internal object AdaptiveHistoryDispatch {
+    fun dispatchConfirmedDoubleFailure(
+        adaptiveSession: AdaptiveSession,
+        sessionEpoch: Long,
+        ownerEpoch: Long,
+        activeProfile: VpnProfile?,
+        activeKey: CandidateKey?,
+        linkSnapshot: AdaptiveLinkSnapshot,
+        carrierSource: CarrierHintSource,
+        readLiveSettings: () -> AppSettings?,
+        isCommandCurrent: () -> Boolean,
+        writer: StrategyHistoryWriter,
+    ): Boolean {
+        if (activeProfile == null || activeKey == null) return false
+        val currentPolicy = adaptiveSession.policy ?: return false
+        if (!currentPolicy.adaptiveRecovery) return false
+        if (!adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) || !isCommandCurrent()) return false
+        val expectedGen = currentPolicy.resetGeneration
+        val liveSettings = readLiveSettings() ?: return false
+        if (!liveSettings.adaptiveRecovery ||
+            !liveSettings.adaptiveRemember ||
+            liveSettings.adaptiveResetGeneration != expectedGen
+        ) {
+            return false
+        }
+        val hint = NetworkHint.fromLinkSnapshot(
+            snapshot = linkSnapshot,
+            allowCarrierHint = liveSettings.adaptiveCarrierHint,
+            carrierSource = carrierSource,
+        ) ?: return false
+        val authGate: () -> Boolean = {
+            val p = adaptiveSession.policy
+            p != null &&
+                p.adaptiveRecovery &&
+                p.resetGeneration == expectedGen &&
+                adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) &&
+                isCommandCurrent()
+        }
+        if (!authGate()) return false
+        writer.recordConfirmedDoubleFailure(
+            profile = activeProfile,
+            settings = liveSettings,
+            hint = hint,
+            engine = activeKey.engineKind,
+            strategy = activeKey.strategyId,
+            expectedResetGeneration = expectedGen,
+            isAuthorized = authGate,
+        )
+        return true
     }
 }
