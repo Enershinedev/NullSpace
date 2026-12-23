@@ -241,10 +241,27 @@ internal class AutomaticSelectionPersister(
                     // Never roll back over a newer manual selection staged while IO was in flight.
                     settingsEdits.confirm(outcome.settings)
                     if (!isStillCurrentOnMain(generation)) return@withLock outcome
+                    val postBoundary = (readCurrentBoundary ?: readCurrentBoundaryOnMain)()
+                    val committedCandidate = candidate.copy(profile = outcome.profile)
+                    val postCheck = com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
+                        profiles = listOf(outcome.profile),
+                        settings = outcome.settings,
+                        candidate = committedCandidate,
+                        currentBoundary = postBoundary,
+                    )
+                    if (postCheck is com.mirage.vpn.vpn.CandidateVerificationResult.Rejected) {
+                        return@withLock AutomaticSelectOutcome.Rejected(postCheck.reason)
+                    }
+                    val expectation = com.mirage.vpn.vpn.AutomaticStartExpectation.fromCandidate(
+                        candidate = committedCandidate,
+                        configDigest = outcome.configDigest,
+                    )
                     val published = automaticConnection.publish(
                         id = generation,
                         profileId = outcome.profile.id,
                         expectedConfigDigest = outcome.configDigest,
+                        candidate = committedCandidate,
+                        expectation = expectation,
                     )
                     if (published) {
                         onMessage("Выбран быстрейший: ${outcome.profile.name} (${candidate.profile.latencyMs} мс)")

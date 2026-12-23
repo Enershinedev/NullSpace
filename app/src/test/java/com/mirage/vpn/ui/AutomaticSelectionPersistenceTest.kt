@@ -466,30 +466,169 @@ class AutomaticSelectionPersistenceTest {
         val renamed = profileB.copy(name = "Other Name", isFavorite = true, latencyMs = 15L)
         assertTrue(
             AutomaticStartVerification.verifyForServiceStart(
-                listOf(renamed), settings, "B", digest,
+                listOf(renamed), settings, "B", digest, nowMs = 1_000L,
             ) is CandidateVerificationResult.Valid,
+        )
+
+        // REACHABLE -> INCONCLUSIVE must be rejected
+        val inconclusive = profileB.copy(pingStatus = PingStatus.INCONCLUSIVE, latencyMs = null)
+        assertEquals(
+            CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE),
+            AutomaticStartVerification.verifyForServiceStart(
+                listOf(inconclusive), settings, "B", digest, nowMs = 1_000L,
+            ),
+        )
+
+        // Replaced by another manual selection -> Rejected
+        assertEquals(
+            CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED),
+            AutomaticStartVerification.verifyForServiceStart(
+                listOf(profileB), settings.copy(selectedProfileId = "A"), "B", digest, nowMs = 1_000L,
+            ),
+        )
+
+        // Freshness boundary: 30m - 1ms valid, exactly 30m stale, future timestamp stale
+        val freshBoundaryMs = 950L + 30L * 60L * 1000L
+        assertTrue(
+            AutomaticStartVerification.verifyForServiceStart(
+                listOf(profileB), settings, "B", digest, nowMs = freshBoundaryMs - 1L,
+            ) is CandidateVerificationResult.Valid,
+        )
+        assertEquals(
+            CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE),
+            AutomaticStartVerification.verifyForServiceStart(
+                listOf(profileB), settings, "B", digest, nowMs = freshBoundaryMs,
+            ),
+        )
+        assertEquals(
+            CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE),
+            AutomaticStartVerification.verifyForServiceStart(
+                listOf(profileB), settings, "B", digest, nowMs = 949L,
+            ),
+        )
+
+        // Network changed in :vpn process (WIFI -> CELLULAR) without comparing raw UI revisions
+        val wifiExpectation = com.mirage.vpn.vpn.AutomaticStartExpectation(
+            expectedConfigDigest = digest,
+            expectedNetworkType = PingNetworkType.WIFI,
+            fromCurrentRun = false,
+            expectedMeasuredAtMs = 950L,
+            hasNetworkExpectation = true,
+        )
+        assertEquals(
+            CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED),
+            AutomaticStartVerification.verifyForServiceStart(
+                profiles = listOf(profileB),
+                settings = settings,
+                profileId = "B",
+                expectedConfigDigest = digest,
+                expectation = wifiExpectation,
+                currentNetworkType = PingNetworkType.CELLULAR,
+                checkCurrentNetwork = true,
+                nowMs = 1_000L,
+            ),
         )
 
         // Substituted configJson with same ID -> Rejected
         val substituted = profileB.copy(configJson = """{"v":2}""")
         assertEquals(
             CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED),
-            AutomaticStartVerification.verifyForServiceStart(listOf(substituted), settings, "B", digest),
+            AutomaticStartVerification.verifyForServiceStart(listOf(substituted), settings, "B", digest, nowMs = 1_000L),
         )
 
         // Hy2 mode flipped -> Rejected
         assertEquals(
             CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED),
             AutomaticStartVerification.verifyForServiceStart(
-                listOf(profileB), settings.copy(hy2ViaXray = true), "B", digest,
+                listOf(profileB), settings.copy(hy2ViaXray = true), "B", digest, nowMs = 1_000L,
             ),
         )
 
         // Deleted profile -> Rejected
         assertEquals(
             CandidateVerificationResult.Rejected(CandidateRejectionReason.PROFILE_MISSING),
-            AutomaticStartVerification.verifyForServiceStart(emptyList(), settings, "B", digest),
+            AutomaticStartVerification.verifyForServiceStart(emptyList(), settings, "B", digest, nowMs = 1_000L),
         )
+    }
+
+    @Test
+    fun routeChangeOrExpiryWhileWaitingForPermissionBlocksStartAndClosesTracker() {
+        var nowMs = 1_000L
+        var active = com.mirage.vpn.core.PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        val monitor = com.mirage.vpn.core.PingRouteMonitor(readActive = { active })
+        var trackerClosed = 0
+        val profileB = profile("B", latencyMs = 20L, network = PingNetworkType.WIFI)
+        val digest = profileB.connectionConfigDigest(hy2ViaXray = false)
+        val settings = AppSettings(selectedProfileId = "B", hy2ViaXray = false)
+
+        val automatic = AutomaticConnection()
+        val gen = automatic.begin(VpnConnectionState.RUNNING, stopId = 0L)
+        assertTrue(automatic.attachRouteTracker(gen, monitor, AutoCloseable { trackerClosed++ }))
+        val initialBoundary = NetworkMeasurementBoundary.fromSnapshot(monitor.observe(), hy2ViaXray = false, nowMs = nowMs)
+        val candidate = AutomaticCandidate(profileB, fromCurrentRun = true, boundary = initialBoundary)
+        val expectation = com.mirage.vpn.vpn.AutomaticStartExpectation.fromCandidate(candidate, digest)
+        assertTrue(automatic.publish(gen, "B", digest, candidate, expectation))
+        val request = checkNotNull(automatic.pending)
+        assertTrue(automatic.claim(request))
+
+        val main = ManualDispatcher()
+        val io = ManualDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + main)
+        var dispatchedStarts = 0
+        val messages = mutableListOf<String>()
+        val coordinator = VpnStartCoordinator(
+            scope = scope,
+            ioDispatcher = io,
+            captureStopStamp = { com.mirage.vpn.data.VpnStartStamp(0L, 0L, 1L) },
+            isStopStampCurrent = { true },
+            subscribeStop = { { } },
+            currentVpnState = { VpnConnectionState.RUNNING },
+            cancelAutoSelection = { automatic.cancel() },
+            currentAutomaticStart = { automatic.claimed },
+            finishAutomaticStart = { automatic.finishStart(it) },
+            awaitSaved = { true },
+            validateTunPolicy = { Result.success(Unit) },
+            hasNotificationPermission = { true },
+            needsVpnPrepare = { true },
+            launchNotificationPermission = {},
+            launchVpnPermission = {},
+            dispatchStart = { _, _, _, _ ->
+                dispatchedStarts++
+                com.mirage.vpn.data.VpnStartDispatchResult.Dispatched(10L)
+            },
+            onMessage = { messages.add(it) },
+            verifyAutomaticCandidate = { req ->
+                val obs = automatic.currentRouteObserver(req.generation)
+                    ?: return@VpnStartCoordinator CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                val cur = NetworkMeasurementBoundary.fromSnapshot(obs.observe(), hy2ViaXray = false, nowMs = nowMs)
+                AutomaticStartVerification.verifyForSelection(listOf(profileB), settings, req.candidate!!, cur)
+            },
+        )
+
+        coordinator.start("B", automatic = request)
+        main.drain()
+        assertEquals(0, dispatchedStarts)
+        assertEquals(0, trackerClosed)
+
+        // Пока ждём разрешение VPN, происходит A -> B -> A
+        monitor.onNetworkLost("wifi-a")
+        active = com.mirage.vpn.core.PingRouteMonitor.RawRouteState("wifi-b", PingNetworkType.WIFI, validated = true)
+        monitor.onNetworkAvailable("wifi-b")
+        monitor.onNetworkLost("wifi-b")
+        active = com.mirage.vpn.core.PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        monitor.onNetworkAvailable("wifi-a")
+        monitor.onCapabilitiesChanged("wifi-a", PingNetworkType.WIFI, validated = true)
+
+        coordinator.onVpnPermissionResult(granted = true)
+        main.drain()
+        io.drain()
+        main.drain()
+
+        assertEquals(0, dispatchedStarts)
+        assertEquals(1, trackerClosed)
+        assertTrue(messages.any { it.contains("Сеть изменилась") })
+        coordinator.close()
+        scope.cancel()
     }
 
     @Test

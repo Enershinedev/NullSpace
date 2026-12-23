@@ -426,6 +426,12 @@ class ServiceCommandAdmissionTest {
                 configJson = """{"outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"example.net","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}""",
                 subscriptionId = com.mirage.vpn.data.SubscriptionGroup.MANUAL_GROUP_ID,
                 dedupKey = "fast-1",
+                latencyMs = 24L,
+                pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+                pingMeasurement = com.mirage.vpn.data.PingMeasurement(
+                    measuredAtMs = System.currentTimeMillis(),
+                    networkType = com.mirage.vpn.data.PingNetworkType.WIFI,
+                ),
             )
             val settings = com.mirage.vpn.data.AppSettings(selectedProfileId = profile.id, hy2ViaXray = false)
             val digest = profile.connectionConfigDigest(settings.hy2ViaXray)

@@ -117,12 +117,18 @@ class MainActivity : ComponentActivity() {
             },
             canShowPermissionPrompt = { lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
             dispatchStart = { profileId, stamp, expectedConfigDigest, canCommit ->
+                val expectation = if (expectedConfigDigest != null) {
+                    viewModel.currentAutomaticStart()?.expectation
+                } else {
+                    null
+                }
                 VpnIpc.startVpnIfCurrent(
                     context = applicationContext,
                     profileId = profileId,
                     stamp = stamp,
                     canCommit = canCommit,
                     expectedConfigDigest = expectedConfigDigest,
+                    automaticExpectation = expectation,
                 )
             },
             onMessage = { msg -> pendingUiNotice.value = msg },
@@ -139,6 +145,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.profiles.firstOrNull { it.id == profileId }
                     ?.connectionConfigDigest(viewModel.settings.hy2ViaXray)
             },
+            verifyAutomaticCandidate = viewModel::verifyAutomaticRequest,
         )
     }
 

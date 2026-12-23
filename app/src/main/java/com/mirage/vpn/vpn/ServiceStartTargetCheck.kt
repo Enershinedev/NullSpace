@@ -70,15 +70,24 @@ internal object ServiceStartTargetCheck {
         settings: AppSettings,
         requestedProfileId: String?,
         expectedConfigDigest: String? = null,
+        automaticExpectation: AutomaticStartExpectation? = null,
+        currentNetworkType: com.mirage.vpn.data.PingNetworkType? = null,
+        checkCurrentNetwork: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
     ): StartTargetCheckResult {
         val targetId = requestedProfileId ?: settings.selectedProfileId
-        if (expectedConfigDigest != null) {
+        val digest = automaticExpectation?.expectedConfigDigest ?: expectedConfigDigest
+        if (digest != null) {
             return when (
                 val automatic = AutomaticStartVerification.verifyForServiceStart(
                     profiles = profiles,
                     settings = settings,
                     profileId = targetId,
-                    expectedConfigDigest = expectedConfigDigest,
+                    expectedConfigDigest = digest,
+                    expectation = automaticExpectation,
+                    currentNetworkType = currentNetworkType,
+                    checkCurrentNetwork = checkCurrentNetwork,
+                    nowMs = nowMs,
                 )
             ) {
                 is CandidateVerificationResult.Valid -> StartTargetCheckResult.Valid(automatic.profile, settings)
@@ -104,6 +113,10 @@ internal object ServiceStartTargetCheck {
         requestedProfileId: String?,
         expectedConfigDigest: String?,
         libraryStamp: String? = null,
+        automaticExpectation: AutomaticStartExpectation? = null,
+        currentNetworkType: com.mirage.vpn.data.PingNetworkType? = null,
+        checkCurrentNetwork: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
         resolveTunPolicy: (AppSettings) -> TunPolicy,
     ): ServiceStartVerificationOutcome {
         val target = when (
@@ -112,6 +125,10 @@ internal object ServiceStartTargetCheck {
                 settings = settings,
                 requestedProfileId = requestedProfileId,
                 expectedConfigDigest = expectedConfigDigest,
+                automaticExpectation = automaticExpectation,
+                currentNetworkType = currentNetworkType,
+                checkCurrentNetwork = checkCurrentNetwork,
+                nowMs = nowMs,
             )
         ) {
             is StartTargetCheckResult.Valid -> basic

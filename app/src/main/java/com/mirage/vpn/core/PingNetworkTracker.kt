@@ -26,8 +26,12 @@ data class PingRouteSnapshot(
 ) {
     fun compareWith(end: PingRouteSnapshot): PingRouteStability {
         if (!tracked || !end.tracked) {
+            if (tracked != end.tracked || networkKey != end.networkKey) {
+                return PingRouteStability.ROUTE_CHANGED
+            }
             return when {
-                type != null && type == end.type && validated && end.validated -> PingRouteStability.STABLE_KNOWN
+                type != null && type == end.type && validated && end.validated ->
+                    if (networkKey != null) PingRouteStability.STABLE_KNOWN else PingRouteStability.STABLE_UNKNOWN
                 type == null && end.type == null && validated == end.validated -> PingRouteStability.STABLE_UNKNOWN
                 else -> PingRouteStability.ROUTE_CHANGED
             }
@@ -52,7 +56,7 @@ data class PingRouteSnapshot(
     /** Эфемерный маркер маршрута в памяти (не сохраняется в библиотеке и не пишется на диск). */
     val ephemeralToken: String
         get() = if (!tracked) {
-            "untracked:${type?.name ?: "UNKNOWN"}:$validated"
+            "untracked:key=${networkKey?.hashCode() ?: 0}:${type?.name ?: "UNKNOWN"}:$validated"
         } else {
             "rev=$revision:key=${networkKey?.hashCode() ?: 0}:type=${type?.name ?: "UNKNOWN"}:v=$validated"
         }
@@ -82,9 +86,27 @@ internal class PingRouteMonitor(
     private var lastObservedKey: Any? = null
     private var lastObservedType: PingNetworkType? = null
     private var lastObservedValidated = false
+    private var initialCallbackPending = true
+    private var awaitingInitialCapsKey: Any? = null
 
     fun onNetworkAvailable(networkKey: Any?) {
         synchronized(lock) {
+            if (initialCallbackPending) {
+                initialCallbackPending = false
+                if (hasLastObserved && lastObservedKey == networkKey) {
+                    // Начальная доставка onAvailable для уже прочитанной активной сети не рвёт стабильность.
+                    awaitingInitialCapsKey = networkKey
+                    return
+                }
+                awaitingInitialCapsKey = networkKey
+                revision++
+                hasLastObserved = true
+                lastObservedKey = networkKey
+                lastObservedType = null
+                lastObservedValidated = false
+                return
+            }
+            awaitingInitialCapsKey = null
             revision++
             hasLastObserved = true
             lastObservedKey = networkKey
@@ -95,6 +117,8 @@ internal class PingRouteMonitor(
 
     fun onNetworkLost(networkKey: Any?) {
         synchronized(lock) {
+            initialCallbackPending = false
+            awaitingInitialCapsKey = null
             revision++
             if (lastObservedKey == networkKey) {
                 lastObservedKey = null
@@ -107,6 +131,17 @@ internal class PingRouteMonitor(
 
     fun onCapabilitiesChanged(networkKey: Any?, type: PingNetworkType?, validated: Boolean) {
         synchronized(lock) {
+            initialCallbackPending = false
+            val isInitialCaps = awaitingInitialCapsKey != null && awaitingInitialCapsKey == networkKey
+            awaitingInitialCapsKey = null
+            if (isInitialCaps &&
+                hasLastObserved &&
+                lastObservedKey == networkKey &&
+                lastObservedType == type &&
+                lastObservedValidated == validated
+            ) {
+                return
+            }
             if (!hasLastObserved ||
                 lastObservedKey != networkKey ||
                 lastObservedType != type ||

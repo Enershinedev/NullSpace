@@ -1134,6 +1134,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return automaticConnection.finishStart(request)
     }
 
+    internal fun verifyAutomaticRequest(
+        request: AutomaticConnection.Request,
+    ): com.mirage.vpn.vpn.CandidateVerificationResult {
+        val candidate = request.candidate
+            ?: return com.mirage.vpn.vpn.CandidateVerificationResult.Rejected(
+                com.mirage.vpn.vpn.CandidateRejectionReason.RESULT_STALE,
+            )
+        val observer = automaticConnection.currentRouteObserver(request.generation)
+            ?: return com.mirage.vpn.vpn.CandidateVerificationResult.Rejected(
+                com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED,
+            )
+        val currentBoundary = NetworkMeasurementBoundary.fromSnapshot(
+            snapshot = observer.observe(),
+            hy2ViaXray = settings.hy2ViaXray,
+        )
+        return com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
+            profiles = profiles,
+            settings = settings,
+            candidate = candidate,
+            currentBoundary = currentBoundary,
+        )
+    }
+
     fun autoSelectFastest() {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
         val currentProfiles = profiles
@@ -1146,85 +1169,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             var batchSession: PingBatchWriter.Session? = null
             try {
-                com.mirage.vpn.core.PingNetworkTracker(appCtx).use { routeTracker ->
-                    val currentBoundary: () -> NetworkMeasurementBoundary = {
-                        NetworkMeasurementBoundary.fromSnapshot(
-                            snapshot = routeTracker.observe(),
-                            hy2ViaXray = settings.hy2ViaXray,
-                        )
-                    }
-                    val findResult = automaticConnection.findFastestResult(
-                        id = generation,
-                        profiles = currentProfiles,
-                        boundary = currentBoundary,
-                        test = { candidates ->
-                            val session = pingBatchWriter.openSession(candidates.associateBy { it.id })
-                            batchSession = session
-                            activeAutoPingSession = session
-                            LatencyTester.testProfilesInternal(
-                                context = appCtx,
-                                xrayEngine = xrayEngine,
-                                profiles = candidates,
-                                settings = settings,
-                                maxConcurrency = 5,
-                                timeoutSec = 4,
-                                onProfileStarting = { ids ->
-                                    automaticConnection.updateTestingProfiles(generation, started = ids)
-                                },
-                                onBatchResult = { batch ->
-                                    if (automaticConnection.isCurrent(generation)) {
-                                        automaticConnection.updateTestingProfiles(generation, finished = batch.keys)
-                                        session.accept(batch)
-                                    }
-                                },
-                                routeObserver = routeTracker,
-                            )
-                        },
-                        apply = { results, tested ->
-                            cancelAutoSelectionIfStopped()
-                            coroutineContext.ensureActive()
-                            val session = batchSession
-                            if (session != null) {
-                                session.finishAndFlush(results) ?: profiles
-                            } else {
-                                editLibrary {
-                                    SubscriptionManager.applyPingResults(
-                                        state = it,
-                                        results = results,
-                                        testedProfiles = tested,
-                                        expectedHy2ViaXray = settings.hy2ViaXray,
-                                    )
-                                }.after.profiles
-                            }
-                        },
+                val routeTracker = com.mirage.vpn.core.PingNetworkTracker(appCtx)
+                if (!automaticConnection.attachRouteTracker(generation, routeTracker, routeTracker)) {
+                    return@launch
+                }
+                val currentBoundary: () -> NetworkMeasurementBoundary = {
+                    NetworkMeasurementBoundary.fromSnapshot(
+                        snapshot = routeTracker.observe(),
+                        hy2ViaXray = settings.hy2ViaXray,
                     )
-                    coroutineContext.ensureActive()
-                    cancelAutoSelectionIfStopped()
-                    if (!automaticConnection.isCurrent(generation)) return@launch
-                    when (findResult) {
-                        is AutomaticFindResult.Selected -> {
-                            val outcome = automaticSelectionPersister.commitAndPublish(
-                                generation = generation,
-                                candidate = findResult.candidate,
-                                readCurrentBoundary = currentBoundary,
-                            )
-                            if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
-                                val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
-                                    "Сеть изменилась во время проверки, повторите автовыбор"
-                                } else {
-                                    "Выбранный сервер изменился, повторите автовыбор"
+                }
+                val findResult = automaticConnection.findFastestResult(
+                    id = generation,
+                    profiles = currentProfiles,
+                    boundary = currentBoundary,
+                    test = { candidates ->
+                        val session = pingBatchWriter.openSession(candidates.associateBy { it.id })
+                        batchSession = session
+                        activeAutoPingSession = session
+                        LatencyTester.testProfilesInternal(
+                            context = appCtx,
+                            xrayEngine = xrayEngine,
+                            profiles = candidates,
+                            settings = settings,
+                            maxConcurrency = 5,
+                            timeoutSec = 4,
+                            onProfileStarting = { ids ->
+                                automaticConnection.updateTestingProfiles(generation, started = ids)
+                            },
+                            onBatchResult = { batch ->
+                                if (automaticConnection.isCurrent(generation)) {
+                                    automaticConnection.updateTestingProfiles(generation, finished = batch.keys)
+                                    session.accept(batch)
                                 }
-                                showMessage(msg)
+                            },
+                            routeObserver = routeTracker,
+                        )
+                    },
+                    apply = { results, tested ->
+                        cancelAutoSelectionIfStopped()
+                        coroutineContext.ensureActive()
+                        val session = batchSession
+                        if (session != null) {
+                            session.finishAndFlush(results) ?: profiles
+                        } else {
+                            editLibrary {
+                                SubscriptionManager.applyPingResults(
+                                    state = it,
+                                    results = results,
+                                    testedProfiles = tested,
+                                    expectedHy2ViaXray = settings.hy2ViaXray,
+                                )
+                            }.after.profiles
+                        }
+                    },
+                )
+                coroutineContext.ensureActive()
+                cancelAutoSelectionIfStopped()
+                if (!automaticConnection.isCurrent(generation)) return@launch
+                when (findResult) {
+                    is AutomaticFindResult.Selected -> {
+                        val outcome = automaticSelectionPersister.commitAndPublish(
+                            generation = generation,
+                            candidate = findResult.candidate,
+                            readCurrentBoundary = currentBoundary,
+                        )
+                        if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
+                            val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
+                                "Сеть изменилась во время проверки, повторите автовыбор"
+                            } else {
+                                "Выбранный сервер изменился, повторите автовыбор"
                             }
+                            showMessage(msg)
                         }
-                        AutomaticFindResult.NetworkChanged -> {
-                            showMessage("Сеть изменилась во время проверки, повторите автовыбор")
-                        }
-                        AutomaticFindResult.NoReachable -> {
-                            showMessage("Доступность серверов не подтверждена")
-                        }
-                        AutomaticFindResult.Cancelled -> Unit
                     }
+                    AutomaticFindResult.NetworkChanged -> {
+                        showMessage("Сеть изменилась во время проверки, повторите автовыбор")
+                    }
+                    AutomaticFindResult.NoReachable -> {
+                        showMessage("Доступность серверов не подтверждена")
+                    }
+                    AutomaticFindResult.Cancelled -> Unit
                 }
             } catch (error: CancellationException) {
                 batchSession?.stopAcceptingAndFlushAsync()
@@ -1414,6 +1439,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        cancelAutoSelection()
         pingJob?.cancel()
         logReloadJob?.cancel()
         super.onCleared()

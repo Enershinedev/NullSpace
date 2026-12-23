@@ -3,6 +3,8 @@ package com.mirage.vpn.vpn
 import com.mirage.vpn.core.PingRouteSnapshot
 import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.PingMethod
+import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
@@ -55,6 +57,31 @@ internal data class AutomaticCandidate(
     val boundary: NetworkMeasurementBoundary,
 )
 
+/**
+ * Минимальные безопасные ожидания автовыбора для проверки в `:vpn` без передачи
+ * физических идентификаторов сети и без сравнения ревизий независимых процессов.
+ */
+internal data class AutomaticStartExpectation(
+    val expectedConfigDigest: String,
+    val expectedNetworkType: PingNetworkType? = null,
+    val fromCurrentRun: Boolean = false,
+    val expectedMeasuredAtMs: Long? = null,
+    val expectedMethod: PingMethod? = null,
+    val hasNetworkExpectation: Boolean = false,
+) {
+    companion object {
+        fun fromCandidate(candidate: AutomaticCandidate, configDigest: String): AutomaticStartExpectation =
+            AutomaticStartExpectation(
+                expectedConfigDigest = configDigest,
+                expectedNetworkType = candidate.boundary.pingContext.networkType,
+                fromCurrentRun = candidate.fromCurrentRun,
+                expectedMeasuredAtMs = candidate.profile.pingMeasurement?.measuredAtMs,
+                expectedMethod = candidate.profile.pingMeasurement?.method,
+                hasNetworkExpectation = true,
+            )
+    }
+}
+
 internal enum class CandidateRejectionReason {
     PROFILE_MISSING,
     CONFIG_CHANGED,
@@ -106,25 +133,20 @@ internal object AutomaticStartVerification {
         ) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
         }
-        if (!candidate.fromCurrentRun) {
-            val stillValid = FailoverSelector.pickFastestReachable(
-                listOf(current),
-                currentBoundary.pingContext,
-                fromCurrentRun = false,
-            ) != null
-            if (!stillValid) {
-                return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
-            }
-        } else {
-            val hy2Compatible = current.protocol != ProfileProtocol.HYSTERIA2 ||
-                current.pingMeasurement?.hy2ViaXray == settings.hy2ViaXray
-            val reachable = current.pingStatus == PingStatus.REACHABLE &&
-                current.latencyMs != null &&
-                current.latencyMs >= 0L &&
-                hy2Compatible
-            if (!reachable) {
-                return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
-            }
+        val expectedMeasuredAt = candidate.profile.pingMeasurement?.measuredAtMs
+        val currentMeasuredAt = current.pingMeasurement?.measuredAtMs
+        if (expectedMeasuredAt != null && expectedMeasuredAt > 0L &&
+            (currentMeasuredAt == null || currentMeasuredAt < expectedMeasuredAt)
+        ) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
+        }
+        val stillValid = FailoverSelector.pickFastestReachable(
+            listOf(current),
+            currentBoundary.pingContext,
+            fromCurrentRun = candidate.fromCurrentRun,
+        ) != null
+        if (!stillValid) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
         }
         return CandidateVerificationResult.Valid(
             profile = current,
@@ -137,16 +159,64 @@ internal object AutomaticStartVerification {
         settings: AppSettings,
         profileId: String?,
         expectedConfigDigest: String,
+        expectation: AutomaticStartExpectation? = null,
+        currentNetworkType: PingNetworkType? = null,
+        checkCurrentNetwork: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
     ): CandidateVerificationResult {
         val target = profileId ?: settings.selectedProfileId
             ?: return CandidateVerificationResult.Rejected(CandidateRejectionReason.PROFILE_MISSING)
         val current = profiles.firstOrNull { it.id == target }
             ?: return CandidateVerificationResult.Rejected(CandidateRejectionReason.PROFILE_MISSING)
+        if (profileId != null && settings.selectedProfileId != null && settings.selectedProfileId != current.id) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
+        }
         if (current.pingStatus == PingStatus.CONFIG_ERROR) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_ERROR)
         }
         if (current.connectionConfigDigest(settings.hy2ViaXray) != expectedConfigDigest) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
+        }
+        if (current.pingStatus != PingStatus.REACHABLE || current.latencyMs == null || current.latencyMs < 0L) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
+        }
+        val measurement = current.pingMeasurement
+        if (current.protocol == ProfileProtocol.HYSTERIA2 && measurement?.hy2ViaXray != settings.hy2ViaXray) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.HY2_MODE_CHANGED)
+        }
+        if (measurement == null) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
+        }
+        if (measurement.measuredAtMs <= 0L ||
+            measurement.measuredAtMs > nowMs ||
+            nowMs - measurement.measuredAtMs >= FailoverSelector.PING_FRESH_MS
+        ) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
+        }
+        val minMeasuredAt = expectation?.expectedMeasuredAtMs
+        if (minMeasuredAt != null && minMeasuredAt > 0L && measurement.measuredAtMs < minMeasuredAt) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.RESULT_STALE)
+        }
+        if (expectation != null && expectation.hasNetworkExpectation) {
+            val expectedNet = expectation.expectedNetworkType
+            if (expectedNet != null) {
+                if (measurement.networkType != expectedNet) {
+                    return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                }
+                if (checkCurrentNetwork && currentNetworkType != expectedNet) {
+                    return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                }
+            } else {
+                if (!expectation.fromCurrentRun) {
+                    return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                }
+                if (measurement.networkType != null) {
+                    return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                }
+                if (checkCurrentNetwork && currentNetworkType != null) {
+                    return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
+                }
+            }
         }
         return CandidateVerificationResult.Valid(current, expectedConfigDigest)
     }

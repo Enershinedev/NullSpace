@@ -113,4 +113,88 @@ class PingRouteMonitorTest {
         assertNull(stableUnknown.measurement?.networkType)
         assertEquals(PingMethod.SOCKS_HTTPS, stableUnknown.measurement?.method)
     }
+
+    @Test
+    fun initialAvailableAndMatchingCapabilitiesDoNotFalseBreakRouteWhileRealLossAndChangesDo() {
+        var active: PingRouteMonitor.RawRouteState? =
+            PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        val monitor = PingRouteMonitor(readActive = { active })
+
+        val s1 = monitor.observe()
+        // Первичная доставка onAvailable(A) + capabilities(A) после регистрации callback
+        monitor.onNetworkAvailable("wifi-a")
+        monitor.onCapabilitiesChanged("wifi-a", PingNetworkType.WIFI, validated = true)
+        val s2 = monitor.observe()
+        assertEquals(PingRouteStability.STABLE_KNOWN, s1.compareWith(s2))
+        assertEquals(s1.revision, s2.revision)
+
+        // Реальная потеря A и возврат A обязаны разорвать стабильность
+        monitor.onNetworkLost("wifi-a")
+        monitor.onNetworkAvailable("wifi-a")
+        monitor.onCapabilitiesChanged("wifi-a", PingNetworkType.WIFI, validated = true)
+        val s3 = monitor.observe()
+        assertEquals(PingRouteStability.ROUTE_CHANGED, s2.compareWith(s3))
+        assertTrue(s3.revision > s2.revision)
+
+        // Повторный onAvailable(A) без onLost тоже означает новую доставку
+        monitor.onNetworkAvailable("wifi-a")
+        monitor.onCapabilitiesChanged("wifi-a", PingNetworkType.WIFI, validated = true)
+        val s4 = monitor.observe()
+        assertEquals(PingRouteStability.ROUTE_CHANGED, s3.compareWith(s4))
+
+        // Смена валидации в начальном capabilities(A) при новом мониторе тоже ловится
+        val monitor2 = PingRouteMonitor(readActive = { active })
+        val m1 = monitor2.observe()
+        monitor2.onNetworkAvailable("wifi-a")
+        active = PingRouteMonitor.RawRouteState("wifi-a", null, validated = false)
+        monitor2.onCapabilitiesChanged("wifi-a", null, validated = false)
+        val m2 = monitor2.observe()
+        assertEquals(PingRouteStability.ROUTE_CHANGED, m1.compareWith(m2))
+    }
+
+    @Test
+    fun untrackedModeDistinguishesTwoWifiNetworksAndAllowsStableUnknown() {
+        var active: PingRouteMonitor.RawRouteState? =
+            PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        val monitor = PingRouteMonitor(readActive = { active }, isTracked = { false })
+
+        val a1 = monitor.observe()
+        val a2 = monitor.observe()
+        assertFalse(a1.tracked)
+        assertEquals(PingRouteStability.STABLE_KNOWN, a1.compareWith(a2))
+
+        // Два различимых Wi-Fi при tracked=false не должны считаться одной сетью
+        active = PingRouteMonitor.RawRouteState("wifi-b", PingNetworkType.WIFI, validated = true)
+        val b = monitor.observe()
+        assertEquals(PingRouteStability.ROUTE_CHANGED, a1.compareWith(b))
+        assertNotEquals(a1.ephemeralToken, b.ephemeralToken)
+
+        // Стабильно неизвестная сеть без валидации
+        active = PingRouteMonitor.RawRouteState(null, null, validated = false)
+        val u1 = monitor.observe()
+        val u2 = monitor.observe()
+        assertEquals(PingRouteStability.ROUTE_CHANGED, b.compareWith(u1))
+        assertEquals(PingRouteStability.STABLE_UNKNOWN, u1.compareWith(u2))
+    }
+
+    @Test
+    fun callbackDuringObserveReadInvalidatesSnapshot() {
+        var reads = 0
+        var active = PingRouteMonitor.RawRouteState("wifi-a", PingNetworkType.WIFI, validated = true)
+        lateinit var monitor: PingRouteMonitor
+        monitor = PingRouteMonitor(readActive = {
+            reads++
+            if (reads == 3) {
+                // Имитация смены сети прямо между первым и вторым чтением внутри observe()
+                monitor.onNetworkLost("wifi-a")
+                active = PingRouteMonitor.RawRouteState("lte-1", PingNetworkType.CELLULAR, validated = true)
+                monitor.onNetworkAvailable("lte-1")
+            }
+            active
+        })
+
+        val s1 = monitor.observe() // reads 1, 2
+        val s2 = monitor.observe() // reads 3 (callback fires), 4
+        assertEquals(PingRouteStability.ROUTE_CHANGED, s1.compareWith(s2))
+    }
 }

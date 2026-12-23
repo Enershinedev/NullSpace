@@ -3,6 +3,8 @@ package com.mirage.vpn.ui
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStartDispatchResult
 import com.mirage.vpn.data.VpnStartStamp
+import com.mirage.vpn.vpn.CandidateRejectionReason
+import com.mirage.vpn.vpn.CandidateVerificationResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -40,6 +42,7 @@ internal class VpnStartCoordinator(
     private val onDispatchFailure: (profileId: String, error: Throwable) -> Unit = { _, _ -> },
     private val persistSelectionBeforeStart: (suspend (profileId: String, canCommit: () -> Boolean) -> Boolean)? = null,
     private val resolveProfileConfigDigest: (profileId: String) -> String? = { null },
+    private val verifyAutomaticCandidate: ((AutomaticConnection.Request) -> CandidateVerificationResult)? = null,
 ) {
     private enum class PermissionKind {
         NOTIFICATION,
@@ -225,8 +228,26 @@ internal class VpnStartCoordinator(
         }
     }
 
+    private fun verifyAutomaticOrInvalidate(intent: StartIntent): Boolean {
+        val automatic = intent.automatic ?: return true
+        val verifier = verifyAutomaticCandidate ?: return true
+        val verdict = verifier(automatic)
+        if (verdict is CandidateVerificationResult.Rejected) {
+            invalidateIntent(intent)
+            val msg = if (verdict.reason == CandidateRejectionReason.NETWORK_CHANGED) {
+                "Сеть изменилась во время проверки, повторите автовыбор"
+            } else {
+                "Выбранный сервер изменился, повторите автовыбор"
+            }
+            onMessage(msg)
+            return false
+        }
+        return true
+    }
+
     private fun proceedToPermissionsOrDispatch(intent: StartIntent): Boolean {
         if (!isCurrent(intent)) return false
+        if (!verifyAutomaticOrInvalidate(intent)) return false
 
         if (!intent.notificationStepHandled && !hasNotificationPermission()) {
             if (!canShowPermissionPrompt()) {
@@ -275,6 +296,7 @@ internal class VpnStartCoordinator(
             invalidateIntent(intent)
             return
         }
+        if (!verifyAutomaticOrInvalidate(intent)) return
         preparationJob = scope.launch {
             val result = withContext(ioDispatcher) {
                 dispatchStart(

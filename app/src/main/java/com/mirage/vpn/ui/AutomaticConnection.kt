@@ -4,11 +4,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.core.PingRouteObserver
 import com.mirage.vpn.core.PingRouteStability
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.AutomaticCandidate
+import com.mirage.vpn.vpn.AutomaticStartExpectation
 import com.mirage.vpn.vpn.FailoverPingContext
 import com.mirage.vpn.vpn.FailoverSelector
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
@@ -28,6 +30,8 @@ internal class AutomaticConnection {
         val generation: Long,
         val profileId: String,
         val expectedConfigDigest: String? = null,
+        val candidate: AutomaticCandidate? = null,
+        val expectation: AutomaticStartExpectation? = null,
     )
 
     @Volatile
@@ -36,6 +40,29 @@ internal class AutomaticConnection {
     @Volatile
     private var stopIdAtStart: Long? = null
     private var startedWithVpn = false
+    private var activeRouteObserver: PingRouteObserver? = null
+    private var activeRouteCloser: AutoCloseable? = null
+
+    fun attachRouteTracker(id: Long, observer: PingRouteObserver, closer: AutoCloseable): Boolean {
+        if (!isCurrent(id)) {
+            runCatching { closer.close() }
+            return false
+        }
+        closeRouteTracker()
+        activeRouteObserver = observer
+        activeRouteCloser = closer
+        return true
+    }
+
+    fun currentRouteObserver(id: Long): PingRouteObserver? =
+        if (isCurrent(id)) activeRouteObserver else null
+
+    private fun closeRouteTracker() {
+        val closer = activeRouteCloser
+        activeRouteObserver = null
+        activeRouteCloser = null
+        if (closer != null) runCatching { closer.close() }
+    }
 
     var pending by mutableStateOf<Request?>(null)
         private set
@@ -164,11 +191,13 @@ internal class AutomaticConnection {
         id: Long,
         profileId: String,
         expectedConfigDigest: String? = null,
+        candidate: AutomaticCandidate? = null,
+        expectation: AutomaticStartExpectation? = null,
         selectProfile: () -> Unit = {},
     ): Boolean {
         if (!isCurrent(id) || pending != null || claimed != null) return false
         selectProfile()
-        pending = Request(id, profileId, expectedConfigDigest)
+        pending = Request(id, profileId, expectedConfigDigest, candidate, expectation)
         return true
     }
 
@@ -198,6 +227,7 @@ internal class AutomaticConnection {
         pending = null
         claimed = null
         clearProgress()
+        closeRouteTracker()
         return wasActive
     }
 

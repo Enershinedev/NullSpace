@@ -53,6 +53,8 @@ internal class ServiceCommandAdmission(
     private val onStopAccepted: (commandId: Long?) -> Unit,
     private val runStop: suspend (opId: Long, initiator: String, errorMessage: String?) -> Unit,
     private val reverifyBeforePromote: (suspend (profileId: String?, expectedConfigDigest: String?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
+    private val verifyTargetWithExpectation: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?) -> ServiceStartVerificationOutcome)? = null,
+    private val reverifyBeforePromoteWithExpectation: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
     private val reconcileRejectedStart: (rejectedCommandId: Long, activeCommandId: Long?) -> Unit = { _, _ -> },
     private val onVerificationRejected: (outcome: ServiceStartVerificationOutcome, hasActiveTunnel: Boolean) -> Unit = { _, _ -> },
     private val onStopSessionReadError: (Throwable) -> Unit = {},
@@ -64,6 +66,7 @@ internal class ServiceCommandAdmission(
         startId: Int,
         commandId: Long,
         receivedNs: Long,
+        automaticExpectation: AutomaticStartExpectation? = null,
     ) {
         val latestCmd = readLatestCommand().getOrNull()
         if (commandId != 0L) {
@@ -111,7 +114,8 @@ internal class ServiceCommandAdmission(
         ) { token ->
             var verification = withContext(ioDispatcher) {
                 if (!commands.isPendingCurrent(token)) return@withContext null
-                verifyTarget(profileId, expectedConfigDigest)
+                verifyTargetWithExpectation?.invoke(profileId, expectedConfigDigest, automaticExpectation)
+                    ?: verifyTarget(profileId, expectedConfigDigest)
             } ?: return@registerPendingStart
 
             if (!commands.isPendingCurrent(token)) return@registerPendingStart
@@ -147,10 +151,17 @@ internal class ServiceCommandAdmission(
                 return@registerPendingStart
             }
 
-            if (verification is ServiceStartVerificationOutcome.Valid && reverifyBeforePromote != null) {
+            if (verification is ServiceStartVerificationOutcome.Valid &&
+                (reverifyBeforePromoteWithExpectation != null || reverifyBeforePromote != null)
+            ) {
                 verification = withContext(ioDispatcher) {
                     if (!commands.isPendingCurrent(token)) return@withContext null
-                    reverifyBeforePromote.invoke(profileId, expectedConfigDigest, verification.target)
+                    reverifyBeforePromoteWithExpectation?.invoke(
+                        profileId,
+                        expectedConfigDigest,
+                        automaticExpectation,
+                        verification.target,
+                    ) ?: reverifyBeforePromote?.invoke(profileId, expectedConfigDigest, verification.target)
                 } ?: return@registerPendingStart
                 if (!commands.isPendingCurrent(token)) return@registerPendingStart
             }

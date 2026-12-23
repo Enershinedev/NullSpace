@@ -14,7 +14,7 @@ internal data class FailoverPingContext(
 )
 
 object FailoverSelector {
-    private const val PING_FRESH_MS = 30L * 60L * 1000L
+    internal const val PING_FRESH_MS = 30L * 60L * 1000L
 
     internal fun pickFastestReachable(
         profiles: List<VpnProfile>,

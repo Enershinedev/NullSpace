@@ -434,12 +434,14 @@ class CoreVpnService : VpnService() {
             VpnIpc.ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
                 val profileId = intent?.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
                 val expectedConfigDigest = intent?.getStringExtra(VpnIpc.EXTRA_EXPECTED_CONFIG_DIGEST)?.ifBlank { null }
+                val automaticExpectation = VpnIpc.parseAutomaticExpectation(intent)
                 commandAdmission.onStartIntent(
                     profileId = profileId,
                     expectedConfigDigest = expectedConfigDigest,
                     startId = startId,
                     commandId = commandId,
                     receivedNs = receivedNs,
+                    automaticExpectation = automaticExpectation,
                 )
             }
         }
@@ -574,14 +576,25 @@ class CoreVpnService : VpnService() {
             hasActiveTunnel = { currentState != VpnConnectionState.STOPPED || hasResources() },
             readLatestCommand = { runCatching { VpnIpc.readLatestCommand(applicationContext) } },
             verifyTarget = { profileId, expectedConfigDigest ->
-                verifyStartTarget(profileId, expectedConfigDigest)
+                verifyStartTarget(profileId, expectedConfigDigest, null)
+            },
+            verifyTargetWithExpectation = { profileId, expectedConfigDigest, expectation ->
+                verifyStartTarget(profileId, expectedConfigDigest, expectation)
             },
             reverifyBeforePromote = { profileId, expectedConfigDigest, initial ->
                 val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
                 if (initial != null && initial.libraryStamp != null && currentStamp == initial.libraryStamp) {
                     ServiceStartVerificationOutcome.Valid(initial)
                 } else {
-                    verifyStartTarget(profileId, expectedConfigDigest)
+                    verifyStartTarget(profileId, expectedConfigDigest, null)
+                }
+            },
+            reverifyBeforePromoteWithExpectation = { profileId, expectedConfigDigest, expectation, initial ->
+                val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
+                if (expectation == null && initial != null && initial.libraryStamp != null && currentStamp == initial.libraryStamp) {
+                    ServiceStartVerificationOutcome.Valid(initial)
+                } else {
+                    verifyStartTarget(profileId, expectedConfigDigest, expectation)
                 }
             },
             reconcileRejectedStart = { rejectedCommandId, activeCommandId ->
@@ -678,6 +691,7 @@ class CoreVpnService : VpnService() {
     private suspend fun verifyStartTarget(
         profileId: String?,
         expectedConfigDigest: String?,
+        automaticExpectation: AutomaticStartExpectation? = null,
     ): ServiceStartVerificationOutcome {
         val libraryResult = runCatching {
             NullSpaceStorage.readLibraryWithStamp(applicationContext)
@@ -686,12 +700,20 @@ class CoreVpnService : VpnService() {
             return ServiceStartVerificationOutcome.ReadFailure(libraryResult.exceptionOrNull() ?: Exception())
         }
         val library = libraryResult.getOrThrow()
+        val currentNet = if (automaticExpectation?.hasNetworkExpectation == true) {
+            com.mirage.vpn.core.currentPingNetworkType(applicationContext)
+        } else {
+            null
+        }
         return ServiceStartTargetCheck.verifyForAdmission(
             profiles = library.profiles,
             settings = library.settings,
             requestedProfileId = profileId,
             expectedConfigDigest = expectedConfigDigest,
             libraryStamp = library.stamp,
+            automaticExpectation = automaticExpectation,
+            currentNetworkType = currentNet,
+            checkCurrentNetwork = automaticExpectation?.hasNetworkExpectation == true,
             resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
         )
     }
