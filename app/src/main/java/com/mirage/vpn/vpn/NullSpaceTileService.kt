@@ -57,9 +57,13 @@ internal class NullSpaceTileController(
     private val onStartReadError: (Throwable) -> Unit = {},
     private val onStartDispatchFailure: (String, Throwable) -> Unit = { _, _ -> },
     private val onClickObserved: (VpnConnectionState) -> Unit = {},
+    private val dispatchStopDetached: (() -> Unit)? = null,
+    private val stopDispatchTimeoutMs: Long = 5_000L,
 ) {
     private val consumer = VpnStateConsumer()
+    private val detachedStopScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private var listening = false
+    private var freshInListeningPeriod = false
     private var destroyed = false
     private var reconcileJob: Job? = null
     private var actionJob: Job? = null
@@ -72,6 +76,7 @@ internal class NullSpaceTileController(
     fun onStartListening() {
         if (destroyed) return
         listening = true
+        freshInListeningPeriod = false
         if (consumer.hasAuthoritativeState) {
             renderCurrentIfListening()
         }
@@ -81,6 +86,7 @@ internal class NullSpaceTileController(
 
     fun onStopListening() {
         listening = false
+        freshInListeningPeriod = false
         reconcileJob?.cancel()
         reconcileJob = null
     }
@@ -88,6 +94,7 @@ internal class NullSpaceTileController(
     fun onDestroy() {
         destroyed = true
         listening = false
+        freshInListeningPeriod = false
         startGeneration++
         reconcileJob?.cancel()
         reconcileJob = null
@@ -112,6 +119,9 @@ internal class NullSpaceTileController(
     fun onStateChangedBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?) {
         if (destroyed) return
         val outcome = consumer.onBroadcast(parsed)
+        if (parsed != null && (outcome.changed || outcome.snapshot == parsed.snapshot)) {
+            if (listening) freshInListeningPeriod = true
+        }
         if (outcome.changed) {
             renderCurrentIfListening()
         }
@@ -122,7 +132,7 @@ internal class NullSpaceTileController(
 
     fun onClick() {
         if (destroyed) return
-        if (consumer.hasAuthoritativeState) {
+        if (consumer.hasAuthoritativeState && freshInListeningPeriod) {
             handleClickWithSnapshot(consumer.snapshot)
             return
         }
@@ -136,6 +146,7 @@ internal class NullSpaceTileController(
                 val reconciled = withContext(ioDispatcher) { reconcile() }
                 if (destroyed) return@launch
                 consumer.onReconcileResult(startedRevision, reconciled)
+                if (listening) freshInListeningPeriod = true
                 renderCurrentIfListening()
                 val status = consumer.snapshot
                 onClickObserved(status.state)
@@ -166,14 +177,13 @@ internal class NullSpaceTileController(
         if (status.state.canStopFromTile()) {
             startGeneration++
             actionJob?.cancel()
+            actionJob = null
             activeActionIsStart = false
             val stopping = consumer.applyOptimisticStop(status)
             if (listening && !destroyed) {
                 renderTile(stopping.quickSettingsAt(nowMs()))
             }
-            actionJob = scope.launch {
-                withContext(ioDispatcher) { stopVpn() }
-            }
+            submitDetachedStop()
             return
         }
         if (status.state == VpnConnectionState.STOPPING) return
@@ -200,13 +210,28 @@ internal class NullSpaceTileController(
         }
     }
 
-    private suspend fun dispatchStopFromClick(status: VpnStatusSnapshot) {
+    private fun dispatchStopFromClick(status: VpnStatusSnapshot) {
+        startGeneration++
         activeActionIsStart = false
         val stopping = consumer.applyOptimisticStop(status)
         if (listening && !destroyed) {
             renderTile(stopping.quickSettingsAt(nowMs()))
         }
-        withContext(ioDispatcher) { stopVpn() }
+        submitDetachedStop()
+    }
+
+    private fun submitDetachedStop() {
+        val detached = dispatchStopDetached
+        if (detached != null) {
+            detached()
+            return
+        }
+        val stopAction = stopVpn
+        detachedStopScope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(stopDispatchTimeoutMs) {
+                stopAction()
+            }
+        }
     }
 
     private suspend fun runStartAfterPrepare(generation: Long, stamp: VpnStartStamp) {
@@ -259,6 +284,9 @@ internal class NullSpaceTileController(
             val reconciled = withContext(ioDispatcher) { reconcile() }
             if (destroyed) return@launch
             val outcome = consumer.onReconcileResult(startedRevision, reconciled)
+            if (listening && (outcome.changed || startedRevision == consumer.revision)) {
+                freshInListeningPeriod = true
+            }
             if (outcome.changed) {
                 renderCurrentIfListening()
             }
@@ -290,6 +318,7 @@ class NullSpaceTileService : TileService() {
                 VpnIpc.startVpnIfCurrent(applicationContext, profileId, stamp, canCommit = canCommit)
             },
             stopVpn = { VpnIpc.stopVpn(applicationContext) },
+            dispatchStopDetached = { VpnIpc.stopVpnAsync(applicationContext) },
             requestStateSync = { VpnIpc.requestStateSync(applicationContext) },
             openMainActivity = { openMainActivity() },
             renderTile = { presentation -> applyTilePresentation(presentation) },

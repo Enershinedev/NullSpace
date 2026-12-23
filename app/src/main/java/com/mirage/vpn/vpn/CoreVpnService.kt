@@ -1989,6 +1989,7 @@ class CoreVpnService : VpnService() {
             var socksSuccessRecorded = false
             var roundSequence = 0L
             var lastVerifiedProbeStart: Long? = null
+            var lastKnownSettings = initial
             var lastAdaptive = initial.adaptiveMonitoring
             var lastInterval = initial.checkIntervalSec
             var seenDozeExits = dozeExits
@@ -2040,7 +2041,17 @@ class CoreVpnService : VpnService() {
                     if (wait in 1 until Long.MAX_VALUE) null else recovery.take()
                 } ?: continue
                 if (!commands.isCurrent(id)) break
-                val settings = NullSpaceStorage.readSettings(applicationContext)
+                val settings = runCatching { NullSpaceStorage.readSettings(applicationContext) }
+                    .onFailure { err ->
+                        NullSpaceLogger.w(
+                            applicationContext,
+                            "Monitor",
+                            "Не удалось прочитать настройки монитора, сохранены предыдущие",
+                            mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+                        )
+                    }
+                    .getOrElse { lastKnownSettings }
+                lastKnownSettings = settings
                 if (adaptiveRuntime != null) {
                     val nowSync = SystemClock.elapsedRealtime()
                     val tracker = adaptiveLinkTracker
@@ -2051,7 +2062,7 @@ class CoreVpnService : VpnService() {
                     latestAdaptiveLinkSnapshot = linkSnapshot
                     latestAdaptiveLinkEligibility = linkEligibility
                     val powerSave = powerManager?.isPowerSaveMode == true || powerManager?.isInteractive == false
-                    val libStamp = NullSpaceStorage.readLibraryStamp(applicationContext)
+                    val libStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
                     adaptiveRuntime.syncEnvironment(
                         AdaptiveEnvironmentSnapshot(
                             settings = settings,
@@ -3227,6 +3238,10 @@ class CoreVpnService : VpnService() {
         )
     }
 
+    private val stateDiskExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ns-vpn-state-disk").apply { isDaemon = true }
+    }
+
     private fun publishState(snapshot: VpnStatusSnapshot) {
         val normalized = snapshot.copy(
             commandId = acceptedCommandId,
@@ -3237,11 +3252,16 @@ class CoreVpnService : VpnService() {
             updatedAtMs = maxOf(System.currentTimeMillis(), currentSnapshot.updatedAtMs + 1L),
         )
         currentSnapshot = normalized
-        runCatching {
-            statePersistence.saveIfChanged(normalized) { NullSpaceStorage.saveVpnState(applicationContext, it) }
-        }
-            .onFailure { NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", mapOf("code" to LogSanitizer.classifyFailureCode(it))) }
         VpnIpc.notifyStateChanged(applicationContext, normalized)
+        runCatching {
+            stateDiskExecutor.execute {
+                runCatching {
+                    statePersistence.saveIfChanged(normalized) { NullSpaceStorage.saveVpnState(applicationContext, it) }
+                }.onFailure {
+                    NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
+                }
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {

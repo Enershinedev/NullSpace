@@ -18,20 +18,30 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (context == null || intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val appCtx = context.applicationContext
         val stamp = VpnIpc.captureStartStamp()
-        handleBoot(
-            readLibrary = {
-                val (_, profiles, settings) = NullSpaceStorage.readLibrary(appCtx)
-                profiles to settings
-            },
-            hasVpnPermission = { runCatching { VpnService.prepare(appCtx) }.getOrNull() == null },
-            dispatchStart = { profileId -> VpnIpc.startVpnIfCurrent(appCtx, profileId, stamp = stamp) },
-            logInfo = { msg, params -> NullSpaceLogger.i(appCtx, "Boot", msg, params) },
-            logWarn = { msg, params -> NullSpaceLogger.w(appCtx, "Boot", msg, params) },
-            logError = { msg, params -> NullSpaceLogger.e(appCtx, "Boot", msg, params) },
-        )
+        val pending = goAsync()
+        bootExecutor.execute {
+            try {
+                handleBoot(
+                    readLibrary = {
+                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(appCtx)
+                        profiles to settings
+                    },
+                    hasVpnPermission = { runCatching { VpnService.prepare(appCtx) }.getOrNull() == null },
+                    dispatchStart = { profileId -> VpnIpc.startVpnIfCurrent(appCtx, profileId, stamp = stamp) },
+                    logInfo = { msg, params -> NullSpaceLogger.i(appCtx, "Boot", msg, params) },
+                    logWarn = { msg, params -> NullSpaceLogger.w(appCtx, "Boot", msg, params) },
+                    logError = { msg, params -> NullSpaceLogger.e(appCtx, "Boot", msg, params) },
+                )
+            } finally {
+                pending.finish()
+            }
+        }
     }
 
     companion object {
+        private val bootExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "ns-boot-start").apply { isDaemon = true }
+        }
         internal fun handleBoot(
             readLibrary: () -> Pair<List<VpnProfile>, AppSettings>,
             hasVpnPermission: () -> Boolean,

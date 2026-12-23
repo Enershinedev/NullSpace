@@ -459,6 +459,209 @@ class NullSpaceTileAndIpcTest {
         assertFalse(xml.contains("""android:name=".vpn.MirageTileService""""))
     }
 
+    @Test
+    fun d13_acceptedStopSurvivesOnStopListeningAndOnDestroyBeforeIoRunsAndNeverTouchesUiAfterDestroy() = runBlocking {
+        val pausedIo = java.util.ArrayDeque<Runnable>()
+        val manualIo = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                synchronized(pausedIo) { pausedIo.addLast(block) }
+            }
+        }
+        val mainExecutor = Executors.newSingleThreadExecutor { Thread(it, "tile-d13-main") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val stopDelivered = AtomicInteger(0)
+            val startDelivered = AtomicInteger(0)
+            val uiCallsAfterDestroy = AtomicInteger(0)
+            var destroyedFlag = false
+            val gate = VpnCommandGate { 100L }
+
+            val controller = NullSpaceTileController(
+                scope = scope,
+                ioDispatcher = manualIo,
+                reconcile = {
+                    VpnStatusSnapshot(
+                        state = VpnConnectionState.RUNNING,
+                        socksPort = 10808,
+                        servicePid = 10,
+                        operationId = 5,
+                        updatedAtMs = 1_000L,
+                    )
+                },
+                readStartProfileId = { Result.success("p1") },
+                needsVpnPrepare = { false },
+                captureStartStamp = gate::captureStartStamp,
+                isStartStampCurrent = gate::isStampCurrentInMemory,
+                startVpnIfCurrent = { _, _, _ ->
+                    startDelivered.incrementAndGet()
+                    VpnStartDispatchResult.Dispatched(1L)
+                },
+                stopVpn = {
+                    gate.registerStopInMemory()
+                    stopDelivered.incrementAndGet()
+                },
+                requestStateSync = {},
+                openMainActivity = { if (destroyedFlag) uiCallsAfterDestroy.incrementAndGet() },
+                renderTile = { if (destroyedFlag) uiCallsAfterDestroy.incrementAndGet() },
+            )
+
+            runOn(mainDispatcher) {
+                controller.onStartListening()
+                controller.onStateChangedBroadcast(
+                    VpnIpc.ParsedVpnSnapshot(
+                        VpnStatusSnapshot(
+                            state = VpnConnectionState.RUNNING,
+                            socksPort = 10808,
+                            servicePid = 10,
+                            operationId = 5,
+                            updatedAtMs = 1_000L,
+                        ),
+                        requiresRefresh = false,
+                    ),
+                )
+                // Принимаем STOP по достоверному RUNNING (и быстрый повторный клик не должен дублировать STOP)
+                controller.onClick()
+                controller.onClick()
+                // Уничтожаем плитку ДО того, как IO успеет запуститься
+                controller.onStopListening()
+                destroyedFlag = true
+                controller.onDestroy()
+            }
+            scope.cancel()
+
+            // Только сейчас освобождаем IO-очередь
+            while (true) {
+                val task = synchronized(pausedIo) { pausedIo.pollFirst() } ?: break
+                task.run()
+            }
+
+            assertEquals("Accepted STOP must be delivered exactly once even after onDestroy", 1, stopDelivered.get())
+            assertEquals("No START may be dispatched after STOP/destroy", 0, startDelivered.get())
+            assertEquals("Destroyed tile must never touch UI", 0, uiCallsAfterDestroy.get())
+        } finally {
+            scope.cancel()
+            mainDispatcher.close()
+        }
+    }
+
+    @Test
+    fun k10_staleSnapshotFromPreviousListeningPeriodNeverInvertsClickIntentBeforeFreshAnswer() = runBlocking {
+        val mainExecutor = Executors.newSingleThreadExecutor { Thread(it, "tile-k10-main") }
+        val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "tile-k10-io") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        try {
+            val stopCalls = AtomicInteger(0)
+            val startCalls = AtomicInteger(0)
+            val stopDone = CountDownLatch(1)
+            var currentDiskState = VpnStatusSnapshot(
+                state = VpnConnectionState.STOPPED,
+                servicePid = 10,
+                operationId = 1,
+                updatedAtMs = 1_000L,
+            )
+            val controller = NullSpaceTileController(
+                scope = scope,
+                ioDispatcher = ioDispatcher,
+                reconcile = { currentDiskState },
+                readStartProfileId = { Result.success("p1") },
+                needsVpnPrepare = { false },
+                captureStartStamp = { com.mirage.vpn.data.VpnStartStamp(0L, 0L, 1L) },
+                isStartStampCurrent = { true },
+                startVpnIfCurrent = { _, _, _ ->
+                    startCalls.incrementAndGet()
+                    VpnStartDispatchResult.Dispatched(2L)
+                },
+                stopVpn = {
+                    stopCalls.incrementAndGet()
+                    stopDone.countDown()
+                },
+                requestStateSync = {},
+                openMainActivity = {},
+                renderTile = {},
+            )
+
+            // Период 1: плитка знает STOPPED
+            runOn(mainDispatcher) {
+                controller.onStartListening()
+                controller.onStateChangedBroadcast(VpnIpc.ParsedVpnSnapshot(currentDiskState, requiresRefresh = false))
+                controller.onStopListening()
+            }
+
+            // Пока плитка не слушала, VPN запустился в другом месте
+            currentDiskState = VpnStatusSnapshot(
+                state = VpnConnectionState.RUNNING,
+                socksPort = 10808,
+                servicePid = 10,
+                operationId = 2,
+                updatedAtMs = 2_000L,
+            )
+
+            // Период 2: открыли шторку и кликнули ДО первого свежего ответа
+            runOn(mainDispatcher) {
+                controller.onStartListening()
+                controller.onClick()
+            }
+
+            assertTrue("Expected STOP after fresh reconcile, not inverted START", stopDone.await(3, TimeUnit.SECONDS))
+            assertEquals(1, stopCalls.get())
+            assertEquals(0, startCalls.get())
+        } finally {
+            scope.cancel()
+            mainDispatcher.close()
+            ioDispatcher.close()
+        }
+    }
+
+    @Test
+    fun k09_sameTimestampRejectsOlderOpSamePidWhileRecreatedServiceAndNewPidAreAccepted() {
+        val current = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            servicePid = 42,
+            operationId = 5,
+            updatedAtMs = 1_000L,
+        )
+        // При равном updatedAtMs старая операция того же PID отклоняется
+        assertFalse(VpnStateSync.accepts(current, current.copy(operationId = 4, updatedAtMs = 1_000L)))
+        // Более старый updatedAtMs отклоняется независимо от operationId и PID
+        assertFalse(VpnStateSync.accepts(current, current.copy(operationId = 6, updatedAtMs = 999L)))
+        assertFalse(VpnStateSync.accepts(current, current.copy(servicePid = 99, operationId = 10, updatedAtMs = 999L)))
+        // Пересозданный CoreVpnService в том же процессе (operationId сбрасывается к 1) с большим updatedAtMs принимается
+        assertTrue(VpnStateSync.accepts(current, current.copy(operationId = 1, updatedAtMs = 1_001L)))
+        // Новый PID с переиспользованным operationId = 1 и свежим updatedAtMs принимается
+        assertTrue(VpnStateSync.accepts(current, current.copy(servicePid = 99, operationId = 1, updatedAtMs = 2_000L)))
+
+        // Неизвестный enum допускает ровно один запрос обновления на (pid, opId), без цикла
+        val consumer = VpnStateConsumer()
+        val unknown = VpnIpc.ParsedVpnSnapshot(current, requiresRefresh = true)
+        assertTrue(consumer.onBroadcast(unknown).shouldRequestSync)
+        assertFalse(consumer.onBroadcast(unknown).shouldRequestSync)
+
+        // Состояния плитки: оба удержания и RUNNING с socksPort=0 -> STATE_INACTIVE, но STOP доступен
+        val heldAdaptive = current.copy(trafficHeld = true, socksPort = 0)
+        assertEquals(Tile.STATE_INACTIVE, heldAdaptive.quickSettingsAt(2_000L).state)
+        assertTrue(heldAdaptive.state.canStopFromTile())
+
+        val heldZeroPort = current.copy(trafficHeld = false, socksPort = 0)
+        assertEquals(Tile.STATE_INACTIVE, heldZeroPort.quickSettingsAt(2_000L).state)
+        assertTrue(heldZeroPort.state.canStopFromTile())
+
+        // Работающий SOCKS и одиночная неудачная проба -> STATE_ACTIVE и STOP доступен
+        val singleProbeFailure = current.copy(socksPort = 10808, health = com.mirage.vpn.data.ConnectionHealth.PROBE_ERROR)
+        assertEquals(Tile.STATE_ACTIVE, singleProbeFailure.quickSettingsAt(2_000L).state)
+        assertTrue(singleProbeFailure.state.canStopFromTile())
+
+        // STARTING -> STATE_ACTIVE + STOP; STOPPING -> STATE_INACTIVE + !STOP
+        val starting = current.copy(state = VpnConnectionState.STARTING, socksPort = 0)
+        assertEquals(Tile.STATE_ACTIVE, starting.quickSettingsAt(2_000L).state)
+        assertTrue(starting.state.canStopFromTile())
+        val stopping = current.copy(state = VpnConnectionState.STOPPING, socksPort = 0)
+        assertEquals(Tile.STATE_INACTIVE, stopping.quickSettingsAt(2_000L).state)
+        assertFalse(stopping.state.canStopFromTile())
+    }
+
     private suspend fun runOn(dispatcher: CoroutineDispatcher, block: () -> Unit) {
         val done = CompletableDeferred<Unit>()
         kotlinx.coroutines.withContext(dispatcher) {

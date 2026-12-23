@@ -92,6 +92,25 @@ internal class VpnCommandGate(
         return id
     }
 
+    /**
+     * Немедленно регистрирует STOP в памяти (отзывая любой ожидающий START в этом процессе)
+     * без дискового I/O на вызывающем потоке. Фактическая запись и отправка выполняются
+     * отдельно с выданным [id].
+     */
+    fun registerStopInMemory(): Long {
+        val id: Long
+        synchronized(this) {
+            id = nextId()
+            stopEpoch++
+            latestStopId = id
+            stopRequestsFlow.value = id
+        }
+        for (listener in stopListeners) {
+            runCatching { listener() }
+        }
+        return id
+    }
+
     @Synchronized
     fun dispatchStart(
         stamp: VpnStartStamp?,
@@ -355,24 +374,54 @@ object VpnIpc {
             is VpnStartDispatchResult.Failed -> Result.failure(result.error)
         }
 
+    private val stopDispatchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ns-stop-dispatch").apply { isDaemon = true }
+    }
+
     fun stopVpn(context: Context) {
+        val appCtx = context.applicationContext
         commandGate.recordStop(
             writeCommand = { command ->
-                runCatching { remember(context, command) }.onFailure {
-                    NullSpaceLogger.w(context, "IPC", "Не удалось сохранить STOP", throwable = it)
+                runCatching { remember(appCtx, command) }.onFailure {
+                    NullSpaceLogger.w(appCtx, "IPC", "Не удалось сохранить STOP", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
                 }
             },
-            dispatch = { id ->
-                val intent = Intent(context, CoreVpnService::class.java)
-                    .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
-                runCatching { checkNotNull(context.startService(intent)) }.onFailure {
-                    NullSpaceLogger.w(context, "IPC", "Android отклонил startService(STOP)", throwable = it)
-                    context.sendBroadcast(
-                        Intent(ACTION_CMD_STOP).setPackage(context.packageName).putExtra(EXTRA_COMMAND_ID, id),
-                    )
-                }
-            },
+            dispatch = { id -> dispatchStopCommand(appCtx, id) },
         )
+    }
+
+    /**
+     * Принимает STOP синхронно (немедленно отзывая ожидающий START в памяти) и доставляет
+     * запись/команду в фоновом исполнителе процесса без привязки к жизненному циклу TileService/Activity.
+     */
+    fun stopVpnAsync(context: Context): Long {
+        val appCtx = context.applicationContext
+        val id = commandGate.registerStopInMemory()
+        stopDispatchExecutor.execute {
+            commandGate.synchronizedCommand {
+                val current = runCatching { commandFile(appCtx).takeIf { it.exists() }?.readText() }.getOrNull()
+                val existingStop = stopId(current)
+                val existingStart = startId(current)
+                if ((existingStop == null || existingStop < id) && (existingStart == null || existingStart < id)) {
+                    runCatching { remember(appCtx, "stop:$id") }.onFailure {
+                        NullSpaceLogger.w(appCtx, "IPC", "Не удалось сохранить STOP", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
+                    }
+                }
+                dispatchStopCommand(appCtx, id)
+            }
+        }
+        return id
+    }
+
+    private fun dispatchStopCommand(appCtx: Context, id: Long) {
+        val intent = Intent(appCtx, CoreVpnService::class.java)
+            .setAction(ACTION_STOP).putExtra(EXTRA_COMMAND_ID, id)
+        runCatching { checkNotNull(appCtx.startService(intent)) }.onFailure {
+            NullSpaceLogger.w(appCtx, "IPC", "Android отклонил startService(STOP)", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
+            appCtx.sendBroadcast(
+                Intent(ACTION_CMD_STOP).setPackage(appCtx.packageName).putExtra(EXTRA_COMMAND_ID, id),
+            )
+        }
     }
 
     internal fun stopVpnSession(context: Context, session: VpnSession) {
