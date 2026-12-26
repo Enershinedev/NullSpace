@@ -725,4 +725,400 @@ class MonitorRoundAdmissionTest {
             runtime.stopSession(now + 100L)
         }
     }
+
+    @Test
+    fun a12_waitLinkAndDisallowedPhases_rejectMainRound204WithZeroSideEffects(): Unit = runBlocking {
+        var now = 60_000L
+        val coordinator = RecoveryCoordinator { now }
+        coordinator.update(PhysicalLink("wifi1", "WIFI", validated = true, signature = "s1"))
+        now += coordinator.delayMs()
+        val ticket = coordinator.take()
+
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val settings = AppSettings(
+            monitorEnabled = true,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveRemember = true,
+        )
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
+
+        val commands = TunnelCommands(this)
+        val opReady = CompletableDeferred<Long>()
+        val opHold = CompletableDeferred<Unit>()
+        assertTrue(commands.submit { id ->
+            opReady.complete(id)
+            opHold.await()
+        })
+        val opId = opReady.await()
+
+        val session = AdaptiveSession()
+        session.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileB.id,
+            activeKey = activeKey,
+            settings = settings,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 1_000L,
+            nowElapsedMs = now,
+        )
+        val runtime = AdaptiveRuntime(
+            session = session,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = session.ownerEpoch,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+            runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+            runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+            onPublish = {},
+            nowElapsedMs = { now },
+        )
+
+        val context = MonitorRoundContext(
+            opId = opId,
+            ticket = ticket,
+            coordinatorIdentity = CoordinatorIdentity(coordinator),
+            bridgeGeneration = 10L,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = session.ownerEpoch,
+            linkEpoch = 1L,
+            policyDigest = session.policy?.effectiveSettingsDigest,
+            adaptiveActive = true,
+        )
+
+        // Transition session to WAIT_LINK (e.g. excluded-UID link ineligible/captive portal while physical network still present).
+        runtime.syncEnvironment(
+            AdaptiveEnvironmentSnapshot(
+                settings = settings,
+                linkEligibility = AdaptiveLinkEligibility.Ineligible(AdaptiveReason.PORTAL),
+                linkSnapshot = AdaptiveLinkSnapshot(registrationEpoch = 1L, linkEpoch = 1L, networkHandle = 100L, changedAtElapsedMs = 1_000L),
+                dozing = false,
+                screenOffOrPowerSave = false,
+                libraryStamp = "s1",
+            ),
+            now,
+        )
+        assertEquals(AdaptivePhase.WAIT_LINK, session.state.phase)
+
+        // 1. checkLocked rejects WAIT_LINK with PHASE_DISALLOWED.
+        assertEquals(
+            MonitorRoundCheck.Rejected(MonitorRoundRejection.PHASE_DISALLOWED),
+            MonitorRoundAdmission.checkLocked(context, coordinator, 10L, 1L, session),
+        )
+
+        // 2. All non-main-round phases are disallowed; WATCH/CONFIRM/VERIFY/BACKOFF are allowed.
+        for (disallowed in listOf(
+            AdaptivePhase.OFF,
+            AdaptivePhase.WAIT_LINK,
+            AdaptivePhase.REPAIR,
+            AdaptivePhase.BLOCKED_LOCAL,
+            AdaptivePhase.HELD,
+            AdaptivePhase.SWITCH,
+            AdaptivePhase.SEARCH,
+        )) {
+            assertFalse("Phase $disallowed must be disallowed", MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(disallowed))
+        }
+        for (allowed in listOf(
+            AdaptivePhase.WATCH,
+            AdaptivePhase.CONFIRM,
+            AdaptivePhase.VERIFY,
+            AdaptivePhase.BACKOFF,
+        )) {
+            assertTrue("Phase $allowed must be allowed", MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(allowed))
+        }
+
+        // 3. WAIT_LINK + 204 through applyAdaptiveFollowUp produces zero side effects and does NOT leave WAIT_LINK.
+        val stableTracker = StableConfirmationTracker()
+        val seedToken = StablePathToken(
+            sessionEpoch = session.sessionEpoch,
+            opId = opId,
+            linkEpoch = 1L,
+            candidateKey = activeKey,
+            ownerEpoch = session.ownerEpoch,
+            resetGeneration = settings.adaptiveResetGeneration,
+            policyDigest = session.policy!!.effectiveSettingsDigest,
+        )
+        assertFalse(stableTracker.onSuccess(seedToken, now - 11_000L))
+        var historyWrites = 0
+        var promotions = 0
+        val nextWait = MonitorRoundAdmission.applyAdaptiveFollowUp(
+            context = context,
+            evidence = successEvidence(1L, ticket.revision, now, now + 30L),
+            activeKey = activeKey,
+            profileId = profileB.id,
+            nowRoundMs = now + 30L,
+            fallbackWaitMs = 15_000L,
+            adaptiveSession = session,
+            adaptiveRuntime = runtime,
+            stableTracker = stableTracker,
+            isRoundCurrent = {
+                commands.isCurrent(opId) && MonitorRoundAdmission.checkLocked(context, coordinator, 10L, 1L, session) is MonitorRoundCheck.Admitted
+            },
+            readLiveSettings = { settings },
+            onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+            onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+        )
+        assertNull(nextWait)
+        assertEquals(0, historyWrites)
+        assertEquals(0, promotions)
+        assertFalse(stableTracker.isPromoted(opId))
+        assertEquals(AdaptivePhase.WAIT_LINK, session.state.phase)
+
+        // 4. Even direct AdaptiveController.MainRoundCompleted(204) in WAIT_LINK keeps WAIT_LINK.
+        runtime.onMainRoundCompleted(successEvidence(2L, ticket.revision, now, now + 40L), activeKey, now + 40L)
+        assertEquals(AdaptivePhase.WAIT_LINK, session.state.phase)
+
+        opHold.complete(Unit)
+        runtime.stopSession(now + 100L)
+    }
+
+    @Test
+    fun a12_offToOnBetweenRounds_policyNarrowing_andPendingStart_blockEffectsWhileValidControlAccepted(): Unit = runBlocking {
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val onSettings = AppSettings(
+            monitorEnabled = true,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveOtherGroups = true,
+            adaptiveRemember = true,
+        )
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileB, onSettings)
+        val wifi = PhysicalLink("wifi1", "WIFI", validated = true, signature = "s1")
+
+        // Case 1: OFF during round 1 (204), then OFF->ON between rounds -> 0 promotions, 0 history writes, stays OFF.
+        run {
+            var now = 70_000L
+            val coordinator = RecoveryCoordinator { now }
+            coordinator.update(wifi)
+            now += coordinator.delayMs()
+            val commands = TunnelCommands(this)
+            val opReady = CompletableDeferred<Long>()
+            val opHold = CompletableDeferred<Unit>()
+            assertTrue(commands.submit { id -> opReady.complete(id); opHold.await() })
+            val opId = opReady.await()
+
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profileA.id,
+                rootGroupId = group.id,
+                activeProfileId = profileB.id,
+                activeKey = activeKey,
+                settings = onSettings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 1_000L,
+                nowElapsedMs = now,
+            )
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                scope = this,
+                onWake = {},
+                readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), onSettings, "s1") },
+                runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+                runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+                onPublish = {},
+                nowElapsedMs = { now },
+            )
+            val stableTracker = StableConfirmationTracker()
+            val ticket = coordinator.take()
+            val ctx = MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = 10L,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = 1L,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = true,
+            )
+            var historyWrites = 0
+            var promotions = 0
+            val isRoundCurrent: () -> Boolean = {
+                commands.isCurrent(opId) && !commands.hasPendingStart() &&
+                    MonitorRoundAdmission.checkLocked(ctx, coordinator, 10L, 1L, session) is MonitorRoundCheck.Admitted
+            }
+
+            // Round 1 completes 204 while disk settings were flipped OFF (adaptiveRecovery = false).
+            val r1 = MonitorRoundAdmission.applyAdaptiveFollowUp(
+                context = ctx,
+                evidence = successEvidence(1L, ticket.revision, now, now + 30L),
+                activeKey = activeKey,
+                profileId = profileB.id,
+                nowRoundMs = now + 30L,
+                fallbackWaitMs = 15_000L,
+                adaptiveSession = session,
+                adaptiveRuntime = runtime,
+                stableTracker = stableTracker,
+                isRoundCurrent = isRoundCurrent,
+                readLiveSettings = { onSettings.copy(adaptiveRecovery = false) },
+                onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+            )
+            assertNull(r1)
+            assertEquals(AdaptivePhase.OFF, session.state.phase)
+            assertFalse(session.isSearchAuthorized)
+
+            // User flips OFF -> ON between rounds! Session must stay OFF and reject Round 2.
+            now += 15_000L
+            runtime.syncEnvironment(
+                AdaptiveEnvironmentSnapshot(
+                    settings = onSettings, // adaptiveRecovery = true again!
+                    linkEligibility = AdaptiveLinkEligibility.Eligible(true, AdaptiveReason.NONE, 100L, PingNetworkType.WIFI, false),
+                    linkSnapshot = AdaptiveLinkSnapshot(registrationEpoch = 1L, linkEpoch = 1L, networkHandle = 100L, changedAtElapsedMs = 1_000L),
+                    dozing = false,
+                    screenOffOrPowerSave = false,
+                    libraryStamp = "s2",
+                ),
+                now,
+            )
+            assertEquals(AdaptivePhase.OFF, session.state.phase)
+            assertFalse(session.isSearchAuthorized)
+            val r2 = MonitorRoundAdmission.applyAdaptiveFollowUp(
+                context = ctx,
+                evidence = successEvidence(2L, ticket.revision, now, now + 30L),
+                activeKey = activeKey,
+                profileId = profileB.id,
+                nowRoundMs = now + 30L,
+                fallbackWaitMs = 15_000L,
+                adaptiveSession = session,
+                adaptiveRuntime = runtime,
+                stableTracker = stableTracker,
+                isRoundCurrent = isRoundCurrent,
+                readLiveSettings = { onSettings },
+                onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+            )
+            assertNull(r2)
+            assertEquals(0, historyWrites)
+            assertEquals(0, promotions)
+            assertFalse(stableTracker.isPromoted(opId))
+
+            opHold.complete(Unit)
+            runtime.stopSession(now + 100L)
+        }
+
+        // Case 2: Non-SUCCESS (TRANSPORT) round sees narrowed policy on disk -> rejected before onMainRoundCompleted (no CONFIRM/SEARCH/SWITCH).
+        run {
+            var now = 80_000L
+            val coordinator = RecoveryCoordinator { now }
+            coordinator.update(wifi)
+            now += coordinator.delayMs()
+            val commands = TunnelCommands(this)
+            val opReady = CompletableDeferred<Long>()
+            val opHold = CompletableDeferred<Unit>()
+            assertTrue(commands.submit { id -> opReady.complete(id); opHold.await() })
+            val opId = opReady.await()
+
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profileA.id,
+                rootGroupId = group.id,
+                activeProfileId = profileB.id,
+                activeKey = activeKey,
+                settings = onSettings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 1_000L,
+                nowElapsedMs = now,
+            )
+            var trialRuns = 0
+            val runtime = AdaptiveRuntime(
+                session = session,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                scope = this,
+                onWake = {},
+                readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), onSettings, "s1") },
+                runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+                runTrial = { _, _, _, _ -> trialRuns++; CompletableDeferred<TrialExecutionResult>().await() },
+                onPublish = {},
+                nowElapsedMs = { now },
+            )
+            val stableTracker = StableConfirmationTracker()
+            val ticket = coordinator.take()
+            val ctx = MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = 10L,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = 1L,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = true,
+            )
+            val rFail = MonitorRoundAdmission.applyAdaptiveFollowUp(
+                context = ctx,
+                evidence = bothTransportEvidence(1L, ticket.revision, now, now + 30L),
+                activeKey = activeKey,
+                profileId = profileB.id,
+                nowRoundMs = now + 30L,
+                fallbackWaitMs = 15_000L,
+                adaptiveSession = session,
+                adaptiveRuntime = runtime,
+                stableTracker = stableTracker,
+                isRoundCurrent = {
+                    commands.isCurrent(opId) && !commands.hasPendingStart() &&
+                        MonitorRoundAdmission.checkLocked(ctx, coordinator, 10L, 1L, session) is MonitorRoundCheck.Admitted
+                },
+                readLiveSettings = { onSettings.copy(autoFailoverEnabled = false) },
+                onRecordHistorySuccess = { _, _, _ -> },
+                onPromoteProfile = { _, _, _ -> false },
+            )
+            assertNull(rFail)
+            assertNull(session.state.firstFailure)
+            assertEquals(AdaptivePhase.WATCH, session.state.phase)
+            assertFalse(session.policy!!.autoFailoverEnabled)
+            assertEquals(0, trialRuns)
+
+            // Pending START registered -> applyLocked suppresses adaptiveFollowUpAllowed.
+            val pendingHold = CompletableDeferred<Unit>()
+            commands.registerPendingStart(startId = 2, dispatchedCommandId = 50L) { pendingHold.await() }
+            assertTrue(commands.hasPendingStart())
+            val monitor = ConnectionMonitor()
+            val outage = Outage()
+            val budget = RecoveryBudget({ now }, { 0L })
+            val ctxAfterNarrow = ctx.copy(policyDigest = session.policy?.effectiveSettingsDigest)
+            val appliedWithPending = MonitorRoundAdmission.applyLocked(
+                context = ctxAfterNarrow,
+                recovery = coordinator,
+                currentBridgeGeneration = 10L,
+                currentLinkEpoch = 1L,
+                adaptiveSession = session,
+                monitor = monitor,
+                outage = outage,
+                budget = budget,
+                commands = commands,
+                verdict = ProbeVerdict.SUCCESS,
+                revision = ticket.revision,
+                regular = true,
+                initialAutoFailoverEnabled = true,
+                initialSelectedProfileId = profileA.id,
+                profileId = profileB.id,
+                startedAsAdaptive = true,
+                stall = false,
+                attempted = false,
+                isRunning = { true },
+                currentHealth = { ConnectionHealth.CHECKING },
+            ) as MonitorRoundApplyResult.Applied
+            assertFalse("Pending START must suppress adaptive follow-up", appliedWithPending.adaptiveFollowUpAllowed)
+
+            pendingHold.complete(Unit)
+            opHold.complete(Unit)
+            runtime.stopSession(now + 100L)
+        }
+    }
 }

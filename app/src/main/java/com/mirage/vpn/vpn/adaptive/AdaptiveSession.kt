@@ -41,13 +41,19 @@ internal data class AdaptivePolicySnapshot(
         )
     }
 
-    fun toEffectiveSettings(current: AppSettings): AppSettings = current.copy(
-        adaptiveRecovery = adaptiveRecovery,
-        autoFailoverEnabled = autoFailoverEnabled,
-        adaptiveOtherGroups = adaptiveOtherGroups,
-        adaptiveExperiments = adaptiveExperiments,
-        hy2ViaXray = hy2ViaXray,
-    )
+    fun toEffectiveSettings(current: AppSettings): AppSettings {
+        val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
+        val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
+        val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
+        val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        return current.copy(
+            adaptiveRecovery = nextRecovery,
+            autoFailoverEnabled = nextFailover,
+            adaptiveOtherGroups = nextOtherGroups,
+            adaptiveExperiments = nextExperiments,
+            hy2ViaXray = hy2ViaXray,
+        )
+    }
 
     companion object {
         fun capture(settings: AppSettings): AdaptivePolicySnapshot {
@@ -462,10 +468,16 @@ internal class AdaptiveSession {
                 preSwitchLedger = null,
             )
             else -> {
-                val nextPhase = if (prev.linkUsable && !prev.dozing) AdaptivePhase.HELD else AdaptivePhase.WAIT_LINK
+                val searchAllowed = policySnapshot?.adaptiveRecovery == true && prev.phase != AdaptivePhase.OFF
+                val nextPhase = when {
+                    !searchAllowed -> AdaptivePhase.OFF
+                    prev.linkUsable && !prev.dozing -> AdaptivePhase.HELD
+                    else -> AdaptivePhase.WAIT_LINK
+                }
+                val nextReason = if (!searchAllowed) AdaptiveReason.POLICY_CHANGED else AdaptiveReason.CLEANUP
                 prev.copy(
                     phase = nextPhase,
-                    reason = AdaptiveReason.CLEANUP,
+                    reason = nextReason,
                     held = true,
                     trafficHeld = true,
                     firstFailure = null,

@@ -197,8 +197,10 @@ internal class AdaptiveRuntime(
         // 1. Policy narrowing (spec 5.2): revoke authority synchronously through a single state event,
         // then cancel stale control/trial tasks and wake the monitor.
         val narrowed = session.narrowPolicy(env.settings)
-        if (narrowed != null && narrowed.narrowed) {
-            if (narrowed.disabledNow) {
+        if (narrowed != null &&
+            (narrowed.narrowed || (!narrowed.policy.adaptiveRecovery && session.state.phase != AdaptivePhase.OFF))
+        ) {
+            if (narrowed.disabledNow || !narrowed.policy.adaptiveRecovery) {
                 dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
                 onWake()
                 return
@@ -284,6 +286,33 @@ internal class AdaptiveRuntime(
                 dispatch(AdaptiveEvent.SearchInvalidated, nowMs)
             }
         }
+    }
+
+    /**
+     * Synchronously narrows session policy against fresh settings read from disk (outside `networkLock`)
+     * before applying monitor round effects. Ensures an OFF or scope narrowing observed during a round
+     * is persisted into [AdaptiveSession] immediately so a subsequent OFF->ON toggle cannot resurrect it.
+     */
+    fun applyLivePolicyNarrowing(liveSettings: AppSettings, nowMs: Long = nowElapsedMs()): Boolean {
+        if (!isOwnerActive()) return true
+        val narrowed = session.narrowPolicy(liveSettings) ?: return true
+        if (narrowed.narrowed || (!narrowed.policy.adaptiveRecovery && session.state.phase != AdaptivePhase.OFF)) {
+            if (narrowed.disabledNow || !narrowed.policy.adaptiveRecovery) {
+                dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
+                onWake()
+                return true
+            }
+            dispatch(
+                AdaptiveEvent.PolicyNarrowed(
+                    adaptiveAllowed = true,
+                    resetHistory = narrowed.resetChanged,
+                ),
+                nowMs,
+            )
+            onWake()
+            return true
+        }
+        return !narrowed.policy.adaptiveRecovery
     }
 
     /**
@@ -450,6 +479,17 @@ internal class AdaptiveRuntime(
         val transition = controller.reduce(prev, event, nowMs)
         if (!session.updateState(sessionEpoch, ownerEpoch, transition.state)) return
 
+        // If planNextWave detected live adaptiveRecovery=false on disk and narrowed session policy,
+        // immediately transition the state machine to OFF and suppress stale effects.
+        if (event !is AdaptiveEvent.PolicyNarrowed &&
+            session.policy?.adaptiveRecovery == false &&
+            transition.state.phase != AdaptivePhase.OFF
+        ) {
+            dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
+            onWake()
+            return
+        }
+
         // Revoke any superseded control probe job after state authority has been updated
         // and before executing new effects.
         if (prev.controlProbeRequestId != null &&
@@ -493,6 +533,7 @@ internal class AdaptiveRuntime(
                 is AdaptiveEffect.LaunchTrial -> launchCandidateTrial(effect.candidate, effect.requestId, effect.delayMs)
                 is AdaptiveEffect.CancelTrial -> cancelTrialJob(effect.requestId)
                 is AdaptiveEffect.WouldSwitch -> {
+                    if (session.policy?.adaptiveRecovery != true) return
                     val cleanup = probeCleanupState()
                     if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
                         val capturedOwner = ownerEpoch
@@ -518,6 +559,12 @@ internal class AdaptiveRuntime(
                     }
                 }
                 is AdaptiveEffect.Admit -> {
+                    if (session.policy?.adaptiveRecovery != true) {
+                        if (!dryRunSwitch) {
+                            notifyAdmitRejected(AdaptiveReason.POLICY_CHANGED)
+                        }
+                        return
+                    }
                     val cleanup = probeCleanupState()
                     if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
                         val capturedOwner = ownerEpoch
@@ -674,9 +721,17 @@ internal class AdaptiveRuntime(
                 TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
             } else {
                 val policy = session.policy
-                val effectiveSettings = policy?.toEffectiveSettings(lib.settings) ?: lib.settings
+                val narrowed = policy?.narrowWith(lib.settings)
+                val effectiveSettings = narrowed?.toEffectiveSettings(lib.settings) ?: lib.settings
                 val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
-                if (profile == null) {
+                if (policy == null ||
+                    narrowed == null ||
+                    !narrowed.adaptiveRecovery ||
+                    narrowed.resetGeneration != policy.resetGeneration ||
+                    narrowed.effectiveSettingsDigest != policy.effectiveSettingsDigest
+                ) {
+                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                } else if (profile == null) {
                     TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
                     TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
@@ -871,14 +926,34 @@ internal class AdaptiveRuntime(
             )
         }
         lastLibraryStamp = lib.stamp
-        val policy = session.policy ?: return PlannedWave(
-            candidates = emptyList(),
-            nextGroupIndex = state.ledger.nextGroupIndex,
-            passExhausted = false,
-            earliestUnblockAtMs = null,
-            anyEligibleInScope = false,
-        )
-        val effectiveSettings = policy.toEffectiveSettings(lib.settings)
+        val policy = session.policy
+        if (policy == null || !policy.adaptiveRecovery) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = null,
+                anyEligibleInScope = false,
+                failureReason = AdaptiveReason.POLICY_CHANGED,
+            )
+        }
+        val narrowed = policy.narrowWith(lib.settings)
+        if (!narrowed.adaptiveRecovery ||
+            narrowed.resetGeneration != policy.resetGeneration ||
+            narrowed.effectiveSettingsDigest != policy.effectiveSettingsDigest
+        ) {
+            session.narrowPolicy(lib.settings)
+            onWake()
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = null,
+                anyEligibleInScope = false,
+                failureReason = AdaptiveReason.POLICY_CHANGED,
+            )
+        }
+        val effectiveSettings = narrowed.toEffectiveSettings(lib.settings)
         val maxSlots = when {
             pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave || state.dozing -> 1
             else -> maxProbeSlots().coerceIn(1, 2)

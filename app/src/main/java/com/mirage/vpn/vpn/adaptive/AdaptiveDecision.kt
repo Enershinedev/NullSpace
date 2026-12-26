@@ -57,6 +57,7 @@ internal data class AdaptivePreAdoptInput(
     val nowElapsedMs: Long,
     val nowEpochSec: Long,
     val nativeHy2Allowed: Boolean,
+    val hasPendingStart: Boolean = false,
 )
 
 internal sealed class AdaptivePreAdoptResult {
@@ -85,9 +86,26 @@ internal data class AdaptiveCommitCheckInput(
 )
 
 internal sealed class AdaptiveAdoptResult {
-    data class Adopted(val newOpId: Long) : AdaptiveAdoptResult()
+    data class Adopted(
+        val newOpId: Long,
+        val adoptedOwnerEpoch: Long = 0L,
+    ) : AdaptiveAdoptResult()
+
     data class Rejected(val rejection: AdaptiveSwitchRejection) : AdaptiveAdoptResult()
 }
+
+internal data class AdaptivePostAdoptInput(
+    val hasPendingStart: Boolean,
+    val pendingStopId: Long?,
+    val lastStartId: Long?,
+    val liveSettings: AppSettings?,
+    val session: AdaptiveSession,
+    val adoptedOwnerEpoch: Long,
+    val tunMatchesCurrent: Boolean,
+    val trackerSnapshot: AdaptiveLinkSnapshot,
+    val physicalNetworkMatches: Boolean,
+    val liveLinkEligibility: AdaptiveLinkEligibility,
+)
 
 /**
  * Immutable decision to switch the active VPN session to a verified adaptive candidate (spec 8.2).
@@ -120,6 +138,9 @@ internal data class AdaptiveDecision(
     fun validateBeforeNetworkLock(input: AdaptivePreAdoptInput): AdaptivePreAdoptResult {
         if (!input.allProbeSlotsClean) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROBE_SLOTS_UNCLEAN)
+        }
+        if (input.hasPendingStart) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
         }
         if (input.pendingStopId != null) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
@@ -159,7 +180,9 @@ internal data class AdaptiveDecision(
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
         }
         val effectiveSettings = narrowed.toEffectiveSettings(library.settings)
-        if (AttemptToken.settingsDigest(effectiveSettings) != token.settingsDigest) {
+        if (narrowed.effectiveSettingsDigest != token.settingsDigest ||
+            AttemptToken.settingsDigest(effectiveSettings) != token.settingsDigest
+        ) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
         }
 
@@ -276,6 +299,20 @@ internal data class AdaptiveDecision(
 
         var result: AdaptiveAdoptResult = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
         val committed = commands.commit(expected) {
+            if (commands.hasPendingStart()) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
+                return@commit
+            }
+            val ageMs = commitInput.nowElapsedMs - trialFinishedElapsedMs
+            if (ageMs < 0L || ageMs > AdaptiveController.WINNER_FRESHNESS_MS) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.TRIAL_STALE)
+                return@commit
+            }
+            val expiresAt = candidate.expiresElapsedMs
+            if (expiresAt != null && commitInput.nowElapsedMs >= expiresAt) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.TRIAL_STALE)
+                return@commit
+            }
             if (!commitInput.currentStateRunning || (!fromHeld && commitInput.runningProfileId != activeProfileId)) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.RUNTIME_STATE_CHANGED)
                 return@commit
@@ -283,6 +320,15 @@ internal data class AdaptiveDecision(
             val session = commitInput.session
             if (!session.isOwnerCurrent(token.sessionEpoch, token.ownerEpoch)) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.OWNER_CHANGED)
+                return@commit
+            }
+            val livePolicy = session.policy
+            if (livePolicy == null ||
+                !livePolicy.adaptiveRecovery ||
+                livePolicy.resetGeneration != expectedPolicy.resetGeneration ||
+                livePolicy.effectiveSettingsDigest != token.settingsDigest
+            ) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
                 return@commit
             }
             val state = session.state
@@ -306,19 +352,102 @@ internal data class AdaptiveDecision(
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.BUDGET_EXHAUSTED)
                 return@commit
             }
-            val newOpId = commands.adopt(expected, operation, onAccepted)
+            val newOpId = commands.adopt(
+                expected = expected,
+                operation = operation,
+                rejectIfPendingStart = true,
+                onAccepted = onAccepted,
+            )
             if (newOpId == null) {
-                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.ADOPT_FAILED)
+                result = AdaptiveAdoptResult.Rejected(
+                    if (commands.hasPendingStart()) AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING
+                    else AdaptiveSwitchRejection.ADOPT_FAILED,
+                )
                 return@commit
             }
             // Debit budget (already reflected in SWITCH state) and transfer ownership so late callbacks are dropped.
-            session.markSwitchAdopted(token.sessionEpoch, token.ownerEpoch, commitInput.nowElapsedMs)
-            result = AdaptiveAdoptResult.Adopted(newOpId)
+            val adoptedOwnerEpoch = session.markSwitchAdopted(
+                token.sessionEpoch,
+                token.ownerEpoch,
+                commitInput.nowElapsedMs,
+            ) ?: token.ownerEpoch
+            result = AdaptiveAdoptResult.Adopted(newOpId, adoptedOwnerEpoch)
         }
         if (!committed) {
             return AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.COMMAND_SUPERSEDED)
         }
         return result
+    }
+
+    /**
+     * Step 3 (post-adopt readiness guard during `connectLocked`, invoked outside `networkLock`):
+     * re-checks pending START/STOP, live disk settings & policy narrowing, owner/session/phase,
+     * live TUN match, excluded-UID tracker snapshot, physical network + coordinator/ticket (LOCAL),
+     * and live link eligibility. Returns `null` when valid, or the rejection reason otherwise.
+     */
+    fun validatePostAdopt(input: AdaptivePostAdoptInput): AdaptiveSwitchRejection? {
+        if (input.hasPendingStart ||
+            input.pendingStopId != null ||
+            (input.lastStartId != null && input.lastStartId > acceptedCommandId)
+        ) {
+            return AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING
+        }
+        val session = input.session
+        if (!session.isSessionAdaptive || !session.isOwnerCurrent(token.sessionEpoch, input.adoptedOwnerEpoch)) {
+            return AdaptiveSwitchRejection.OWNER_CHANGED
+        }
+        if (session.state.phase != AdaptivePhase.SWITCH) {
+            return AdaptiveSwitchRejection.OWNER_CHANGED
+        }
+        val memPolicy = session.policy
+        if (memPolicy == null ||
+            !memPolicy.adaptiveRecovery ||
+            memPolicy.resetGeneration != expectedPolicy.resetGeneration ||
+            memPolicy.effectiveSettingsDigest != token.settingsDigest
+        ) {
+            return AdaptiveSwitchRejection.POLICY_CHANGED
+        }
+        val liveSettings = input.liveSettings ?: return AdaptiveSwitchRejection.LIBRARY_READ_FAILED
+        if (liveSettings.selectedProfileId != token.selectedAtPlan) {
+            return AdaptiveSwitchRejection.USER_SELECTION_CHANGED
+        }
+        val narrowed = expectedPolicy.narrowWith(liveSettings)
+        if (!narrowed.adaptiveRecovery || narrowed.resetGeneration != expectedPolicy.resetGeneration) {
+            return AdaptiveSwitchRejection.POLICY_CHANGED
+        }
+        val effectiveSettings = narrowed.toEffectiveSettings(liveSettings)
+        if (narrowed.effectiveSettingsDigest != token.settingsDigest ||
+            AttemptToken.settingsDigest(effectiveSettings) != token.settingsDigest
+        ) {
+            return AdaptiveSwitchRejection.POLICY_CHANGED
+        }
+        if (candidate.profileId != activeProfileId) {
+            if (!narrowed.autoFailoverEnabled) {
+                return AdaptiveSwitchRejection.SCOPE_VIOLATION
+            }
+            if (candidate.groupId != rootGroupId && !narrowed.adaptiveOtherGroups) {
+                return AdaptiveSwitchRejection.SCOPE_VIOLATION
+            }
+        }
+        if (!input.tunMatchesCurrent) {
+            return AdaptiveSwitchRejection.TUN_POLICY_CHANGED
+        }
+        val snap = input.trackerSnapshot
+        if (snap.registrationEpoch != token.registrationEpoch ||
+            snap.linkEpoch != token.linkEpoch ||
+            snap.networkHandle != expectedNetworkHandle ||
+            snap.uidBlocked
+        ) {
+            return AdaptiveSwitchRejection.LINK_CHANGED
+        }
+        if (!input.physicalNetworkMatches) {
+            return AdaptiveSwitchRejection.TICKET_INVALID
+        }
+        val liveLink = input.liveLinkEligibility
+        if (liveLink !is AdaptiveLinkEligibility.Eligible || liveLink.networkHandle != expectedNetworkHandle) {
+            return AdaptiveSwitchRejection.LINK_INELIGIBLE
+        }
+        return null
     }
 
     override fun toString(): String =
@@ -473,4 +602,5 @@ internal data class AdaptiveAdmission<T>(
     val expectedTunPolicy: TunPolicy,
     val effectivePolicy: AdaptivePolicySnapshot,
     val effectiveSettings: AppSettings,
+    val adoptedOwnerEpoch: Long = decision.token.ownerEpoch,
 )

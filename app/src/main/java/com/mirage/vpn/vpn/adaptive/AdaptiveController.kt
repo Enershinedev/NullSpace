@@ -644,6 +644,13 @@ internal class AdaptiveController(
         event: AdaptiveEvent.MainRoundCompleted,
         nowElapsedMs: Long,
     ): AdaptiveTransition {
+        if (state.phase != AdaptivePhase.WATCH &&
+            state.phase != AdaptivePhase.CONFIRM &&
+            state.phase != AdaptivePhase.VERIFY &&
+            state.phase != AdaptivePhase.BACKOFF
+        ) {
+            return AdaptiveTransition(state, emptyList())
+        }
         val evidence = event.evidence
         if (evidence.cancelled) return AdaptiveTransition(state, emptyList())
 

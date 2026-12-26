@@ -105,6 +105,17 @@ internal object MonitorRoundAdmission {
     )
 
     /**
+     * Phases in which a main-monitor HTTPS round is allowed to advance adaptive state,
+     * confirmation tracking, strategy history, or profile promotion.
+     * Excludes `OFF`, `WAIT_LINK`, `REPAIR`, `BLOCKED_LOCAL`, `HELD`, `SWITCH`, and `SEARCH`.
+     */
+    fun isAdaptivePhaseAllowedForMainRound(phase: AdaptivePhase): Boolean =
+        phase == AdaptivePhase.WATCH ||
+            phase == AdaptivePhase.CONFIRM ||
+            phase == AdaptivePhase.VERIFY ||
+            phase == AdaptivePhase.BACKOFF
+
+    /**
      * Must be invoked under `networkLock` with no network or disk I/O.
      */
     fun checkLocked(
@@ -130,15 +141,14 @@ internal object MonitorRoundAdmission {
             if (currentLinkEpoch != context.linkEpoch) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.LINK_EPOCH_CHANGED)
             }
-            val currentDigest = adaptiveSession.policy?.effectiveSettingsDigest
-            if (currentDigest != context.policyDigest) {
+            val currentPolicy = adaptiveSession.policy
+            if (currentPolicy == null ||
+                !currentPolicy.adaptiveRecovery ||
+                currentPolicy.effectiveSettingsDigest != context.policyDigest
+            ) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.POLICY_CHANGED)
             }
-            val phase = adaptiveSession.state.phase
-            if (phase == AdaptivePhase.OFF ||
-                phase == AdaptivePhase.BLOCKED_LOCAL ||
-                phase == AdaptivePhase.REPAIR
-            ) {
+            if (!isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.PHASE_DISALLOWED)
             }
         }
@@ -285,7 +295,7 @@ internal object MonitorRoundAdmission {
                 markAttempted = markAttempted,
                 resetStall = resetStall,
                 resetVerify = resetVerify,
-                adaptiveFollowUpAllowed = context.adaptiveActive && fault == null,
+                adaptiveFollowUpAllowed = context.adaptiveActive && fault == null && !commands.hasPendingStart(),
             )
         }
         return appliedResult ?: MonitorRoundApplyResult.Skipped
@@ -323,13 +333,27 @@ internal object MonitorRoundAdmission {
         if (!context.adaptiveActive || !isRoundCurrent()) {
             return null
         }
+        val currentPolicy = adaptiveSession.policy ?: return null
+        if (!currentPolicy.adaptiveRecovery || currentPolicy.effectiveSettingsDigest != context.policyDigest) {
+            return null
+        }
+        // Always read live settings from disk (outside networkLock) BEFORE any side effects
+        // on both SUCCESS and failure rounds, failing closed on unreadable settings or policy narrowing.
+        val liveSettings = readLiveSettings() ?: return null
+        val liveNarrowed = currentPolicy.narrowWith(liveSettings)
+        if (!liveNarrowed.adaptiveRecovery ||
+            liveNarrowed.resetGeneration != currentPolicy.resetGeneration ||
+            liveNarrowed.effectiveSettingsDigest != context.policyDigest
+        ) {
+            adaptiveRuntime.applyLivePolicyNarrowing(liveSettings, nowRoundMs)
+            return null
+        }
+        // Re-verify AFTER disk read and BEFORE mutating stableTracker or AdaptiveRuntime (K03/A-12 barrier).
+        if (!isRoundCurrent()) {
+            return null
+        }
+        val effectiveLiveSettings = liveNarrowed.toEffectiveSettings(liveSettings)
         if (evidence.verdict == ProbeVerdict.SUCCESS) {
-            val currentPolicy = adaptiveSession.policy ?: return null
-            val liveSettings = readLiveSettings()
-            // Re-verify AFTER disk read and BEFORE mutating stableTracker (K03 barrier).
-            if (!isRoundCurrent()) {
-                return null
-            }
             val stableToken = StablePathToken(
                 sessionEpoch = context.sessionEpoch,
                 opId = context.opId,
@@ -342,27 +366,27 @@ internal object MonitorRoundAdmission {
             if (stableTracker.onSuccess(stableToken, nowRoundMs)) {
                 val expectedGen = currentPolicy.resetGeneration
                 val sessionAuthorized = currentPolicy.adaptiveRecovery &&
-                    liveSettings != null &&
-                    liveSettings.adaptiveRecovery &&
-                    liveSettings.adaptiveResetGeneration == expectedGen &&
+                    effectiveLiveSettings.adaptiveRecovery &&
+                    effectiveLiveSettings.adaptiveResetGeneration == expectedGen &&
                     adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
                     isRoundCurrent()
 
-                if (sessionAuthorized && liveSettings.adaptiveRemember) {
+                if (sessionAuthorized && effectiveLiveSettings.adaptiveRemember) {
                     val historyAuth: () -> Boolean = {
                         val p = adaptiveSession.policy
                         p != null &&
                             p.adaptiveRecovery &&
                             p.resetGeneration == expectedGen &&
+                            p.effectiveSettingsDigest == context.policyDigest &&
                             adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
                             isRoundCurrent()
                     }
-                    onRecordHistorySuccess(liveSettings, expectedGen, historyAuth)
+                    onRecordHistorySuccess(effectiveLiveSettings, expectedGen, historyAuth)
                 }
 
                 if (sessionAuthorized &&
                     currentPolicy.autoFailoverEnabled &&
-                    liveSettings.autoFailoverEnabled &&
+                    effectiveLiveSettings.autoFailoverEnabled &&
                     profileId != adaptiveSession.state.rootProfileId &&
                     !stableTracker.isPromoted(context.opId)
                 ) {
@@ -372,11 +396,12 @@ internal object MonitorRoundAdmission {
                             p.adaptiveRecovery &&
                             p.autoFailoverEnabled &&
                             p.resetGeneration == expectedGen &&
+                            p.effectiveSettingsDigest == context.policyDigest &&
                             adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&
                             isRoundCurrent()
                     }
                     if (promoteAuth()) {
-                        val promoted = onPromoteProfile(liveSettings, expectedGen, promoteAuth)
+                        val promoted = onPromoteProfile(effectiveLiveSettings, expectedGen, promoteAuth)
                         if (promoted && promoteAuth()) {
                             stableTracker.markPromoted(context.opId)
                             if (adaptiveSession.recordOwnPromotion(
@@ -393,13 +418,10 @@ internal object MonitorRoundAdmission {
                 }
             }
         } else {
-            if (!isRoundCurrent()) {
-                return null
-            }
             stableTracker.onFailure()
         }
 
-        // Final re-check immediately before feeding AdaptiveRuntime (K03 barrier).
+        // Final re-check immediately before feeding AdaptiveRuntime (K03/A-12 barrier).
         if (!isRoundCurrent()) {
             return null
         }

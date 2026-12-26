@@ -1496,4 +1496,90 @@ class AdaptiveRuntimeTest {
         opHold.complete(Unit)
         runtime.stopSession(now + 300L)
     }
+
+    @Test
+    fun a12_toEffectiveSettingsAndPlanNextWave_enforceLiveNarrowingWithoutReEnablingFlags(): Unit = runBlocking {
+        // 1. AdaptivePolicySnapshot.toEffectiveSettings never widens narrowed live flags.
+        val broadSettings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveOtherGroups = true,
+            adaptiveExperiments = true,
+            hy2ViaXray = true,
+        )
+        val broadPolicy = AdaptivePolicySnapshot.capture(broadSettings)
+        val narrowedDisk = broadSettings.copy(
+            adaptiveRecovery = false,
+            autoFailoverEnabled = false,
+            adaptiveOtherGroups = true,
+            adaptiveExperiments = false,
+        )
+        val effective = broadPolicy.toEffectiveSettings(narrowedDisk)
+        assertFalse(effective.adaptiveRecovery)
+        assertFalse(effective.autoFailoverEnabled)
+        assertFalse(effective.adaptiveOtherGroups)
+        assertFalse(effective.adaptiveExperiments)
+        assertTrue(effective.hy2ViaXray)
+
+        // 2. planNextWave sees live adaptiveRecovery=false on disk before syncEnvironment -> transitions to OFF, 0 trials/admits.
+        var now = 20_000L
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val initial = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, initial)
+        val session = AdaptiveSession()
+        session.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileA.id,
+            activeKey = activeKey,
+            settings = initial,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 1_000L,
+            nowElapsedMs = now,
+        )
+        var diskSettings = initial
+        var controlCalls = 0
+        var trialCalls = 0
+        var admits = 0
+        val runtime = AdaptiveRuntime(
+            session = session,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = session.ownerEpoch,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), diskSettings, "s1") },
+            runControlProbe = { controlCalls++; bothTransportEvidence(99L, now, now + 10L) },
+            runTrial = { _, _, _, _ -> trialCalls++; TrialExecutionResult(AdaptiveOutcome.VERIFIED, now + 10L) },
+            onPublish = {},
+            onAdmitSwitch = { _, _, _ -> admits++ },
+            nowElapsedMs = { now },
+            dryRunSwitch = false,
+        )
+        runtime.syncEnvironment(unvalidatedEnv(initial), now)
+        runtime.onMainRoundCompleted(bothTransportEvidence(1L, now - 50L, now), activeKey, now)
+        assertEquals(AdaptivePhase.CONFIRM, runtime.currentState.phase)
+
+        // Disk narrows adaptiveRecovery=false BEFORE 2nd failure triggers planNextWave.
+        diskSettings = initial.copy(adaptiveRecovery = false)
+        now += 3_100L
+        runtime.onMainRoundCompleted(bothTransportEvidence(2L, now, now + 50L), activeKey, now + 50L)
+        pumpCoroutines()
+        assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
+        assertFalse(session.isSearchAuthorized)
+        assertEquals(0, controlCalls)
+        assertEquals(0, trialCalls)
+        assertEquals(0, admits)
+
+        // Subsequent OFF->ON on disk must NOT re-enable adaptive search in this session.
+        diskSettings = initial.copy(adaptiveRecovery = true)
+        now += 5_000L
+        runtime.syncEnvironment(unvalidatedEnv(diskSettings), now)
+        assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
+        assertFalse(session.isSearchAuthorized)
+        runtime.stopSession(now + 100L)
+    }
 }

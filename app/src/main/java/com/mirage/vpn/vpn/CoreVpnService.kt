@@ -70,6 +70,7 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
+import com.mirage.vpn.vpn.adaptive.AdaptivePostAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptResult
 import com.mirage.vpn.vpn.adaptive.AdaptiveProbeService0
@@ -78,6 +79,7 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveProfilePromoter
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import com.mirage.vpn.vpn.adaptive.AdaptiveSession
+import com.mirage.vpn.vpn.adaptive.AdaptiveSwitchRejection
 import com.mirage.vpn.vpn.adaptive.AndroidCarrierHintSource
 import com.mirage.vpn.vpn.adaptive.AttemptToken
 import com.mirage.vpn.vpn.adaptive.CandidateProbePool
@@ -878,9 +880,12 @@ class CoreVpnService : VpnService() {
                     val started = SystemClock.elapsedRealtime()
                     val lockedNs = VpnTiming.now()
                     if (adaptiveDecision != null) {
-                        val preAdoptInput = buildAdaptivePreAdoptInput(adaptiveDecision, started)
+                        val preAdoptInput = buildAdaptivePreAdoptInput(adaptiveDecision)
                         val preAdopt = adaptiveDecision.validateBeforeNetworkLock(preAdoptInput)
                         if (preAdopt is AdaptivePreAdoptResult.Rejected) {
+                            if (preAdopt.rejection == AdaptiveSwitchRejection.POLICY_CHANGED) {
+                                preAdoptInput.library?.settings?.let { adaptiveSession.narrowPolicy(it) }
+                            }
                             NullSpaceLogger.d(
                                 applicationContext,
                                 TAG,
@@ -922,7 +927,8 @@ class CoreVpnService : VpnService() {
                             )
                             return@withLock
                         }
-                        opId = (adoptResult as AdaptiveAdoptResult.Adopted).newOpId
+                        val adopted = adoptResult as AdaptiveAdoptResult.Adopted
+                        opId = adopted.newOpId
                         admitted = true
                         VpnTiming.mark(opId, TimingStage.ADAPTIVE_ADOPT, recovery.revision, roundId = adaptiveDecision.token.requestId)
                         VpnTiming.mark(opId, TimingStage.START_QUEUED, atNs = queuedNs, previousOp = expected)
@@ -937,6 +943,7 @@ class CoreVpnService : VpnService() {
                             expectedTunPolicy = validPreAdopt.resolvedTunPolicy,
                             effectivePolicy = validPreAdopt.effectivePolicy,
                             effectiveSettings = validPreAdopt.effectiveSettings,
+                            adoptedOwnerEpoch = adopted.adoptedOwnerEpoch,
                         )
                         adaptiveAdmission = admission
                         val profile = validPreAdopt.targetProfile
@@ -1218,15 +1225,7 @@ class CoreVpnService : VpnService() {
 
     private fun buildAdaptivePreAdoptInput(
         decision: AdaptiveDecision,
-        nowElapsedMs: Long,
     ): AdaptivePreAdoptInput {
-        val allClean = adaptiveProbePoolHolder.isAllSlotsClean()
-        val pendingStopId = runCatching { VpnIpc.pendingStop(applicationContext) }.getOrElse { -1L }
-        val lastStartId = try {
-            VpnIpc.lastStartId(applicationContext)
-        } catch (_: IOException) {
-            Long.MAX_VALUE
-        }
         val library = runCatching { NullSpaceStorage.readLibraryWithStamp(applicationContext) }.getOrNull()
         val resolvedTunPolicy = library?.let {
             runCatching { TunPolicy.resolve(applicationContext, it.settings) }.getOrNull()
@@ -1237,6 +1236,13 @@ class CoreVpnService : VpnService() {
         val recheckedStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
         val liveLinkEligibility = adaptiveLinkTracker?.evaluateLiveEligibility(observedPhysicalNetwork, decision.ticket)
             ?: AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
+        // Re-check cleanliness, pending START, disk command queue, and monotonic clock AFTER all disk/IPC I/O.
+        val allClean = adaptiveProbePoolHolder.isAllSlotsClean()
+        val hasPendingStart = commands.hasPendingStart()
+        val latestCmdResult = runCatching { VpnIpc.readLatestCommand(applicationContext) }
+        val latestCmd = latestCmdResult.getOrNull()
+        val pendingStopId = if (latestCmdResult.isFailure) -1L else latestCmd?.takeIf { it.isStop }?.id
+        val lastStartId = if (latestCmdResult.isFailure) Long.MAX_VALUE else latestCmd?.takeIf { !it.isStop }?.id
         val runtimeRunningWithSocks = currentState == VpnConnectionState.RUNNING &&
             currentSnapshot.socksPort > 0 &&
             activeEngine != null &&
@@ -1247,6 +1253,8 @@ class CoreVpnService : VpnService() {
             activeEngine == null &&
             hevSession == null &&
             tunInterface?.fileDescriptor?.valid() == true
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val nowEpochSec = System.currentTimeMillis() / 1000L
         return AdaptivePreAdoptInput(
             allProbeSlotsClean = allClean,
             pendingStopId = pendingStopId,
@@ -1259,8 +1267,9 @@ class CoreVpnService : VpnService() {
             runtimeHeldWithValidTun = runtimeHeldWithValidTun,
             liveLinkEligibility = liveLinkEligibility,
             nowElapsedMs = nowElapsedMs,
-            nowEpochSec = System.currentTimeMillis() / 1000L,
+            nowEpochSec = nowEpochSec,
             nativeHy2Allowed = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+            hasPendingStart = hasPendingStart,
         )
     }
 
@@ -2123,7 +2132,7 @@ class CoreVpnService : VpnService() {
                 if (effectiveWait == Long.MAX_VALUE) monitorWake.receive()
                 else if (effectiveWait > 0) withTimeoutOrNull(effectiveWait) { monitorWake.receive() }
                 ensureActive()
-                val ticket = synchronized(networkLock) {
+                val (ticket, peekTicket) = synchronized(networkLock) {
                     if (!commands.isCurrent(id)) return@launch
                     if (revision != recovery.revision) {
                         revision = recovery.revision
@@ -2133,10 +2142,15 @@ class CoreVpnService : VpnService() {
                         lastVerifiedProbeStart = null
                     }
                     wait = recovery.delayMs()
-                    if (wait in 1 until Long.MAX_VALUE) null else recovery.take()
-                } ?: continue
+                    if (wait in 1 until Long.MAX_VALUE) {
+                        null to recovery.peek()
+                    } else {
+                        val taken = recovery.take()
+                        taken to taken
+                    }
+                }
                 if (!commands.isCurrent(id)) break
-                val settings = runCatching { NullSpaceStorage.readSettings(applicationContext) }
+                val settingsResult = runCatching { NullSpaceStorage.readSettings(applicationContext) }
                     .onFailure { err ->
                         NullSpaceLogger.w(
                             applicationContext,
@@ -2145,15 +2159,18 @@ class CoreVpnService : VpnService() {
                             mapOf("code" to LogSanitizer.classifyFailureCode(err)),
                         )
                     }
-                    .getOrElse { lastKnownSettings }
-                lastKnownSettings = settings
-                if (adaptiveRuntime != null) {
+                val settingsReadOk = settingsResult.isSuccess
+                val settings = settingsResult.getOrElse { lastKnownSettings }
+                if (settingsReadOk) {
+                    lastKnownSettings = settings
+                }
+                if (adaptiveRuntime != null && settingsReadOk) {
                     val nowSync = SystemClock.elapsedRealtime()
                     val tracker = adaptiveLinkTracker
                     val linkSnapshot = tracker?.snapshot() ?: AdaptiveLinkSnapshot()
-                    val linkEligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
+                    val linkEligibility = tracker?.evaluateLiveEligibility(observedPhysicalNetwork, peekTicket)
                         ?: AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
-                    latestAdaptiveTicket = ticket
+                    latestAdaptiveTicket = peekTicket
                     latestAdaptiveLinkSnapshot = linkSnapshot
                     latestAdaptiveLinkEligibility = linkEligibility
                     val powerSave = powerManager?.isPowerSaveMode == true || powerManager?.isInteractive == false
@@ -2171,8 +2188,12 @@ class CoreVpnService : VpnService() {
                     )
                     adaptiveRuntime.drainEvents(nowSync)
                 }
+                if (ticket == null) continue
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
-                val adaptiveSearchActive = adaptiveRuntime != null && adaptiveSession.isSearchAuthorized
+                val adaptiveSearchActive = settingsReadOk &&
+                    adaptiveRuntime != null &&
+                    adaptiveSession.isSearchAuthorized &&
+                    MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)
                 val regular = MonitorRoundAdmission.shouldRunRegularProbes(
                     settings = settings,
                     initialAutoFailoverEnabled = initial.autoFailoverEnabled,
@@ -2272,7 +2293,12 @@ class CoreVpnService : VpnService() {
                 }
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
-                val adaptiveSearchAtStart = adaptiveRuntime != null && adaptiveSession.isSearchAuthorized
+                val liveLinkEpochAtStart = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: latestAdaptiveLinkSnapshot.linkEpoch
+                val adaptiveSearchAtStart = settingsReadOk &&
+                    adaptiveRuntime != null &&
+                    adaptiveSession.isSearchAuthorized &&
+                    MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase) &&
+                    liveLinkEpochAtStart == latestAdaptiveLinkSnapshot.linkEpoch
                 val roundContext = synchronized(networkLock) {
                     MonitorRoundContext(
                         opId = id,
@@ -2281,7 +2307,7 @@ class CoreVpnService : VpnService() {
                         bridgeGeneration = bridgeGeneration,
                         sessionEpoch = adaptiveSession.sessionEpoch,
                         ownerEpoch = claimedOwnerEpoch,
-                        linkEpoch = latestAdaptiveLinkSnapshot.linkEpoch,
+                        linkEpoch = liveLinkEpochAtStart,
                         policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
                         adaptiveActive = adaptiveSearchAtStart,
                     )
@@ -2494,7 +2520,7 @@ class CoreVpnService : VpnService() {
                     }
                 } else if (applied.adaptiveFollowUpAllowed && adaptiveRuntime != null && admittedEvidence != null && activeKey != null) {
                     val isRoundCurrent: () -> Boolean = {
-                        commands.isCurrent(id) && synchronized(networkLock) {
+                        commands.isCurrent(id) && !commands.hasPendingStart() && synchronized(networkLock) {
                             val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
                             MonitorRoundAdmission.checkLocked(
                                 context = roundContext,
@@ -2698,8 +2724,10 @@ class CoreVpnService : VpnService() {
         readLibrary = { NullSpaceStorage.readLibraryWithStamp(applicationContext) },
         runControlProbe = { requestId ->
             val startedMs = SystemClock.elapsedRealtime()
-            val startTicket = synchronized(networkLock) { recovery.peek() }
-            val startCoordinator = CoordinatorIdentity(recovery)
+            val (startCoord, startTicket, startBridgeGen) = synchronized(networkLock) {
+                Triple(recovery, recovery.peek(), bridgeGeneration)
+            }
+            val startCoordinator = CoordinatorIdentity(startCoord)
             val startLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch
             val collector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
                 roundId = requestId,
@@ -2713,9 +2741,15 @@ class CoreVpnService : VpnService() {
                     onAttempt = collector::onAttemptEvent,
                     onOutcome = collector::recordOutcome,
                 )
-                val stillValid = commands.isCurrent(id) && synchronized(networkLock) {
-                    startCoordinator.matches(recovery) && recovery.valid(startTicket)
-                } && adaptiveLinkTracker?.snapshot()?.linkEpoch == startLinkEpoch
+                val stillValid = commands.isCurrent(id) &&
+                    !commands.hasPendingStart() &&
+                    adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) &&
+                    synchronized(networkLock) {
+                        startCoordinator.matches(recovery) &&
+                            recovery.valid(startTicket) &&
+                            bridgeGeneration == startBridgeGen
+                    } &&
+                    adaptiveLinkTracker?.snapshot()?.linkEpoch == startLinkEpoch
                 if (stillValid) {
                     collector.finish(res)
                 } else {
@@ -3244,47 +3278,56 @@ class CoreVpnService : VpnService() {
     }
 
     /**
-     * Readiness guard for adaptive internal switches (spec 8.2):
-     * requires current command, unchanged eligible excluded-UID link (without mandatory VALIDATED),
-     * unchanged valid TUN descriptor & policy, and intact adaptive permissions.
+     * Readiness guard for adaptive internal switches (spec 8.2, A-12):
+     * requires current command, no pending START/STOP, unchanged owner/session/live policy,
+     * unchanged valid TUN descriptor & policy, unchanged eligible excluded-UID link,
+     * and unchanged coordinator/ticket without LOCAL fault. Never reads disk under `networkLock`.
      */
     private fun ensureAdaptiveReady(id: Long, admission: AdaptiveAdmission<ParcelFileDescriptor>) {
         if (!commands.isCurrent(id)) throw CancellationException()
-        check(adaptiveSession.sessionEpoch == admission.decision.token.sessionEpoch && adaptiveSession.isSessionAdaptive) {
-            "Адаптивная сессия завершена"
-        }
-        check(adaptiveSession.policy?.adaptiveRecovery == true) {
-            "Адаптивное восстановление отключено"
-        }
-        check(
-            tunInterface === admission.expectedTun &&
-                tun.matchesCurrent(admission.expectedTunPolicy) { it.fileDescriptor.valid() },
-        ) {
-            "Изменился TUN-интерфейс или политика"
-        }
+        val decision = admission.decision
+        // All disk and ConnectivityManager I/O strictly outside networkLock.
+        val hasPendingStart = commands.hasPendingStart()
+        val latestCmdResult = runCatching { VpnIpc.readLatestCommand(applicationContext) }
+        val latestCmd = latestCmdResult.getOrNull()
+        val pendingStopId = if (latestCmdResult.isFailure) -1L else latestCmd?.takeIf { it.isStop }?.id
+        val lastStartId = if (latestCmdResult.isFailure) Long.MAX_VALUE else latestCmd?.takeIf { !it.isStop }?.id
+        val liveSettings = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
+        val tunMatches = tunInterface === admission.expectedTun &&
+            tun.matchesCurrent(admission.expectedTunPolicy) { it.fileDescriptor.valid() }
         val tracker = checkNotNull(adaptiveLinkTracker) { "Отсутствует трекер сети UID" }
         val snap = tracker.snapshot()
-        val decision = admission.decision
-        check(
-            snap.registrationEpoch == decision.token.registrationEpoch &&
-                snap.linkEpoch == decision.token.linkEpoch &&
-                snap.networkHandle == decision.expectedNetworkHandle &&
-                !snap.uidBlocked,
-        ) {
-            "Изменилась сеть исключённого UID"
-        }
-        val physicalMatches = synchronized(networkLock) {
-            recovery === decision.coordinator &&
+        val physicalNetwork = synchronized(networkLock) {
+            val matches = recovery === decision.coordinator &&
                 recovery.valid(decision.ticket) &&
+                recovery.revision == decision.token.ticketRevision &&
                 observedPhysicalNetwork?.networkHandle == decision.expectedNetworkHandle
+            if (matches) observedPhysicalNetwork else null
         }
-        check(physicalMatches) { "Изменилась физическая сеть" }
-        val liveEligibility = tracker.evaluateLiveEligibility(observedPhysicalNetwork, decision.ticket)
-        check(
-            liveEligibility is AdaptiveLinkEligibility.Eligible &&
-                liveEligibility.networkHandle == decision.expectedNetworkHandle,
-        ) {
-            "Сеть недоступна для адаптивного переключения"
+        val liveEligibility = if (physicalNetwork != null) {
+            tracker.evaluateLiveEligibility(physicalNetwork, decision.ticket)
+        } else {
+            AdaptiveLinkEligibility.Ineligible(AdaptiveReason.ROUTE_UNKNOWN)
+        }
+        val rejection = decision.validatePostAdopt(
+            AdaptivePostAdoptInput(
+                hasPendingStart = hasPendingStart,
+                pendingStopId = pendingStopId,
+                lastStartId = lastStartId,
+                liveSettings = liveSettings,
+                session = adaptiveSession,
+                adoptedOwnerEpoch = admission.adoptedOwnerEpoch,
+                tunMatchesCurrent = tunMatches,
+                trackerSnapshot = snap,
+                physicalNetworkMatches = physicalNetwork != null,
+                liveLinkEligibility = liveEligibility,
+            ),
+        )
+        if (rejection != null) {
+            if (rejection == AdaptiveSwitchRejection.POLICY_CHANGED) {
+                liveSettings?.let { adaptiveSession.narrowPolicy(it) }
+            }
+            error("Адаптивное переключение прервано: ${rejection.name}")
         }
     }
 

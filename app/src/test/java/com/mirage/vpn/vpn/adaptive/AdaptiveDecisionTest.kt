@@ -830,4 +830,144 @@ class AdaptiveDecisionTest {
         verifyMode(fromHeld = false)
         verifyMode(fromHeld = true)
     }
+
+    @Test
+    fun a12_stale8001msAfterIo_pendingStart_stop_local_policyNarrowing_andPostAdoptGuard(): Unit = runBlocking {
+        // 1. Trial passes pre-adopt at 7900ms, then I/O advances clock to 8001ms -> commitIfCurrentLocked rejects TRIAL_STALE!
+        run {
+            val f = createFixture(nowElapsedMs = 18_500L + 7_900L)
+            val commands = TunnelCommands(this)
+            commands.submit(startId = 1) {}
+            assertTrue(f.decision.validateBeforeNetworkLock(f.preAdoptInput) is AdaptivePreAdoptResult.Valid)
+
+            var acceptedCalled = false
+            val staleAdopt = f.decision.commitIfCurrentLocked(
+                commands = commands,
+                expected = 1L,
+                operation = Job(),
+                onAccepted = { acceptedCalled = true },
+                networkInput = f.networkInput,
+                commitInput = AdaptiveCommitCheckInput(true, "A", f.session, 18_500L + 8_001L),
+            )
+            assertEquals(AdaptiveSwitchRejection.TRIAL_STALE, (staleAdopt as AdaptiveAdoptResult.Rejected).rejection)
+            assertFalse(acceptedCalled)
+            assertTrue("Stale 8001ms winner must not displace opId=1", commands.isCurrent(1L))
+            commands.close()
+        }
+
+        // 2. Pending START registered -> rejected in both validateBeforeNetworkLock and commitIfCurrentLocked!
+        run {
+            val f = createFixture()
+            val commands = TunnelCommands(this)
+            commands.submit(startId = 1) {}
+            val pendingHold = kotlinx.coroutines.CompletableDeferred<Unit>()
+            commands.registerPendingStart(startId = 2, dispatchedCommandId = 11L) { pendingHold.await() }
+            assertTrue(commands.hasPendingStart())
+
+            val prePending = f.decision.validateBeforeNetworkLock(f.preAdoptInput.copy(hasPendingStart = true))
+            assertEquals(
+                AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING,
+                (prePending as AdaptivePreAdoptResult.Rejected).rejection,
+            )
+
+            var acceptedCalled = false
+            val adoptPending = f.decision.commitIfCurrentLocked(
+                commands = commands,
+                expected = 1L,
+                operation = Job(),
+                onAccepted = { acceptedCalled = true },
+                networkInput = f.networkInput,
+                commitInput = AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
+            )
+            assertEquals(
+                AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING,
+                (adoptPending as AdaptiveAdoptResult.Rejected).rejection,
+            )
+            assertFalse(acceptedCalled)
+            assertTrue("Pending START must prevent adopt from displacing opId=1", commands.isCurrent(1L))
+            pendingHold.complete(Unit)
+            commands.close()
+        }
+
+        // 3. Policy narrowing (hy2ViaXray in pre-adopt, and in-memory session narrowing while in SWITCH before adopt) -> POLICY_CHANGED.
+        run {
+            val f = createFixture()
+            val libHy2Changed = f.preAdoptInput.library!!.copy(settings = f.settings.copy(hy2ViaXray = !f.settings.hy2ViaXray))
+            assertEquals(
+                AdaptiveSwitchRejection.POLICY_CHANGED,
+                (f.decision.validateBeforeNetworkLock(f.preAdoptInput.copy(library = libHy2Changed)) as AdaptivePreAdoptResult.Rejected).rejection,
+            )
+
+            val commands = TunnelCommands(this)
+            commands.submit(startId = 1) {}
+            // Narrow autoFailoverEnabled while session.state.phase is still SWITCH.
+            f.session.narrowPolicy(f.settings.copy(autoFailoverEnabled = false))
+            assertEquals(AdaptivePhase.SWITCH, f.session.state.phase)
+            val adoptNarrowed = f.decision.commitIfCurrentLocked(
+                commands = commands,
+                expected = 1L,
+                operation = Job(),
+                onAccepted = {},
+                networkInput = f.networkInput,
+                commitInput = AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
+            )
+            assertEquals(
+                AdaptiveSwitchRejection.POLICY_CHANGED,
+                (adoptNarrowed as AdaptiveAdoptResult.Rejected).rejection,
+            )
+            assertTrue(commands.isCurrent(1L))
+            commands.close()
+        }
+
+        // 4. Valid control at exact 8000ms boundary -> accepted, and post-adopt guard (ensureAdaptiveReady logic) checks every mutation.
+        run {
+            val f = createFixture(nowElapsedMs = 18_500L + 8_000L)
+            val commands = TunnelCommands(this)
+            commands.submit(startId = 1) {}
+            assertTrue(f.decision.validateBeforeNetworkLock(f.preAdoptInput) is AdaptivePreAdoptResult.Valid)
+
+            val adoptOk = f.decision.commitIfCurrentLocked(
+                commands = commands,
+                expected = 1L,
+                operation = Job(),
+                onAccepted = {},
+                networkInput = f.networkInput,
+                commitInput = AdaptiveCommitCheckInput(true, "A", f.session, 18_500L + 8_000L),
+            ) as AdaptiveAdoptResult.Adopted
+            assertEquals(2L, adoptOk.newOpId)
+            assertTrue(adoptOk.adoptedOwnerEpoch > f.decision.token.ownerEpoch)
+
+            val basePost = AdaptivePostAdoptInput(
+                hasPendingStart = false,
+                pendingStopId = null,
+                lastStartId = 10L,
+                liveSettings = f.settings,
+                session = f.session,
+                adoptedOwnerEpoch = adoptOk.adoptedOwnerEpoch,
+                tunMatchesCurrent = true,
+                trackerSnapshot = f.linkSnapshot,
+                physicalNetworkMatches = true,
+                liveLinkEligibility = f.linkEligibility,
+            )
+            // Valid control accepted
+            assertEquals(null, f.decision.validatePostAdopt(basePost))
+
+            // Post-adopt mutations all rejected
+            assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, f.decision.validatePostAdopt(basePost.copy(hasPendingStart = true)))
+            assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, f.decision.validatePostAdopt(basePost.copy(pendingStopId = 12L)))
+            assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, f.decision.validatePostAdopt(basePost.copy(lastStartId = 11L)))
+            assertEquals(AdaptiveSwitchRejection.LIBRARY_READ_FAILED, f.decision.validatePostAdopt(basePost.copy(liveSettings = null)))
+            assertEquals(AdaptiveSwitchRejection.USER_SELECTION_CHANGED, f.decision.validatePostAdopt(basePost.copy(liveSettings = f.settings.copy(selectedProfileId = "C"))))
+            assertEquals(AdaptiveSwitchRejection.POLICY_CHANGED, f.decision.validatePostAdopt(basePost.copy(liveSettings = f.settings.copy(adaptiveRecovery = false))))
+            assertEquals(AdaptiveSwitchRejection.POLICY_CHANGED, f.decision.validatePostAdopt(basePost.copy(liveSettings = f.settings.copy(autoFailoverEnabled = false))))
+            assertEquals(AdaptiveSwitchRejection.POLICY_CHANGED, f.decision.validatePostAdopt(basePost.copy(liveSettings = f.settings.copy(hy2ViaXray = !f.settings.hy2ViaXray))))
+            assertEquals(AdaptiveSwitchRejection.TUN_POLICY_CHANGED, f.decision.validatePostAdopt(basePost.copy(tunMatchesCurrent = false)))
+            assertEquals(AdaptiveSwitchRejection.LINK_CHANGED, f.decision.validatePostAdopt(basePost.copy(trackerSnapshot = f.linkSnapshot.copy(linkEpoch = f.linkSnapshot.linkEpoch + 1L))))
+            assertEquals(AdaptiveSwitchRejection.TICKET_INVALID, f.decision.validatePostAdopt(basePost.copy(physicalNetworkMatches = false)))
+            assertEquals(AdaptiveSwitchRejection.LINK_INELIGIBLE, f.decision.validatePostAdopt(basePost.copy(liveLinkEligibility = AdaptiveLinkEligibility.Ineligible(AdaptiveReason.NO_LINK))))
+            assertEquals(AdaptiveSwitchRejection.OWNER_CHANGED, f.decision.validatePostAdopt(basePost.copy(adoptedOwnerEpoch = adoptOk.adoptedOwnerEpoch - 1L)))
+
+            commands.close()
+        }
+    }
 }
