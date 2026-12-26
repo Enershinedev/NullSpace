@@ -55,6 +55,7 @@ internal data class PlannerInput(
     val historyRanks: Map<CandidateKey, Int> = emptyMap(),
     val allowCandidate: (VpnProfile, StrategyId) -> Boolean = { _, _ -> true },
     val effectivePolicy: AdaptiveEffectivePolicy? = null,
+    val activeKey: CandidateKey? = null,
 )
 
 /**
@@ -245,15 +246,30 @@ internal object CandidatePlanner {
                     policy.isStrategyAllowed(strategyId, requireAdaptiveRecovery = true)
             }
             val candidates = strategiesToConsider.mapNotNull { strategyId ->
-                val engine = if (strategyId == StrategyId.BASE) baseEngine else preferredEngine
-                if (!policy.isEngineAllowed(engine)) return@mapNotNull null
+                if (!input.isHeld && profile.id == input.activeProfileId && strategyId == StrategyId.BASE) {
+                    return@mapNotNull null
+                }
+                val engine = when (strategyId) {
+                    StrategyId.BASE -> baseEngine
+                    else -> ProfileCapabilities.resolveEngineForStrategy(
+                        profile = profile,
+                        strategy = strategyId,
+                        settings = effectiveSettings,
+                        preferredEngine = preferredEngine,
+                    ) ?: return@mapNotNull null
+                }
+                if (!policy.isEngineAllowedForStrategy(engine, strategyId)) return@mapNotNull null
+                val candidateKey = CandidateKey(
+                    fingerprint = fingerprint,
+                    strategyId = strategyId,
+                    engineKind = engine,
+                )
+                if (!input.isHeld && input.activeKey != null && candidateKey == input.activeKey) {
+                    return@mapNotNull null
+                }
                 if (!input.allowCandidate(profile, strategyId)) return@mapNotNull null
                 PlannedCandidate(
-                    key = CandidateKey(
-                        fingerprint = fingerprint,
-                        strategyId = strategyId,
-                        engineKind = engine,
-                    ),
+                    key = candidateKey,
                     profileId = profile.id,
                     groupId = profile.subscriptionId,
                     outer = inspection.outerTransport,

@@ -245,7 +245,7 @@ internal data class AdaptiveDecision(
         val effectivePolicy = narrowed.toEffectivePolicy(
             nativeHy2GateEnabled = input.nativeHy2Allowed,
         )
-        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+        if (!effectivePolicy.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
         }
         val isDifferentProfile = targetProfile.id != activeProfileId
@@ -340,7 +340,8 @@ internal data class AdaptiveDecision(
                         built.reason == "gecko_xray_fallback_rejected" ||
                         built.reason == "hy2_no_parrot_xh_fallback_rejected" -> AdaptiveSwitchRejection.ENGINE_MISMATCH
                     built.reason == "candidate_key_mismatch" -> AdaptiveSwitchRejection.KEY_MISMATCH
-                    built.reason == "native_hy2_disabled" -> AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
+                    built.reason == "native_hy2_disabled" ||
+                        built.reason == "native_non_base_disabled" -> AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
                     else -> AdaptiveSwitchRejection.PROJECTION_MISMATCH
                 }
                 AdaptivePreAdoptPlanResult.Rejected(rejection, built.reason)
@@ -435,7 +436,7 @@ internal data class AdaptiveDecision(
             val liveEffective = livePolicy.toEffectivePolicy(
                 nativeHy2GateEnabled = commitInput.nativeHy2Allowed,
             )
-            if (!liveEffective.isEngineAllowed(candidate.key.engineKind)) {
+            if (!liveEffective.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
                 return@commit
             }
@@ -546,7 +547,7 @@ internal data class AdaptiveDecision(
         val effectivePolicy = narrowed.toEffectivePolicy(
             nativeHy2GateEnabled = input.nativeHy2Allowed,
         )
-        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+        if (!effectivePolicy.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
             return AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
         }
         if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true)) {

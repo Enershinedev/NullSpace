@@ -69,6 +69,14 @@ internal object StrategyProjector {
             return ProjectionResult.Rejected("profile_ineligible_for_hy2_no_parrot")
         }
         if (settings.hy2ViaXray) {
+            if (Hysteria2XrayConverter.toXrayOutboundConfig(
+                    hy2ConfigJson = profile.configJson,
+                    allowGecko = false,
+                    disableChromeParrot = true,
+                ).isFailure
+            ) {
+                return ProjectionResult.Rejected("profile_ineligible_for_hy2_no_parrot")
+            }
             // Spec 6.3: for XH mode, pass typed option to converter instead of mutating native JSON.
             return ProjectionResult.Accepted(
                 profile = profile,

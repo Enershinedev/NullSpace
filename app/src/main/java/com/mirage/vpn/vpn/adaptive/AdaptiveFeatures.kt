@@ -30,11 +30,21 @@ internal object AdaptiveRuntimeFeatures {
     @Volatile
     private var debugAutoNativeHy2Override: Boolean? = null
 
+    @Volatile
+    private var debugAutoNativeNonBaseOverride: Boolean? = null
+
     val automaticNativeHy2Enabled: Boolean
         get() = if (BuildConfig.DEBUG) {
             debugAutoNativeHy2Override ?: AdaptiveFeatures.automaticNativeHy2Enabled
         } else {
             AdaptiveFeatures.automaticNativeHy2Enabled
+        }
+
+    val automaticNativeNonBaseEnabled: Boolean
+        get() = if (BuildConfig.DEBUG) {
+            debugAutoNativeNonBaseOverride ?: AdaptiveFeatures.automaticNativeNonBaseEnabled
+        } else {
+            AdaptiveFeatures.automaticNativeNonBaseEnabled
         }
 
     @Volatile
@@ -246,6 +256,12 @@ internal object AdaptiveRuntimeFeatures {
         }
     }
 
+    fun setAutomaticNativeNonBaseForTest(enabled: Boolean?) {
+        if (BuildConfig.DEBUG) {
+            debugAutoNativeNonBaseOverride = enabled
+        }
+    }
+
     fun setTlsRecordForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugTlsRecordEnabled = enabled
@@ -317,6 +333,7 @@ internal data class AdaptiveEffectivePolicy(
     val experimentsAllowed: Boolean,
     val dualSlotAllowed: Boolean,
     val autoNativeHy2Allowed: Boolean,
+    val autoNativeNonBaseAllowed: Boolean = false,
     val hy2ViaXray: Boolean,
     val resetGeneration: Long,
     val maxProbeSlots: Int,
@@ -341,6 +358,12 @@ internal data class AdaptiveEffectivePolicy(
 
     fun isEngineAllowed(engineKind: EngineKind): Boolean =
         engineKind != EngineKind.NATIVE_HY2 || autoNativeHy2Allowed
+
+    fun isEngineAllowedForStrategy(engineKind: EngineKind, strategy: StrategyId): Boolean {
+        if (engineKind != EngineKind.NATIVE_HY2) return true
+        if (!autoNativeHy2Allowed) return false
+        return strategy == StrategyId.BASE || autoNativeNonBaseAllowed
+    }
 
     fun isProfileScopeAllowed(
         targetProfileId: String,
@@ -377,6 +400,7 @@ internal data class AdaptiveEffectivePolicy(
             isDebugBuild: Boolean = BuildConfig.DEBUG,
             configuredMaxSlots: Int = AdaptiveRuntimeFeatures.maxProbeSlots,
             nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+            nativeNonBaseGateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeNonBaseEnabled,
         ): AdaptiveEffectivePolicy {
             val recoveryAllowed = AdaptiveRuntimeFeatures.isUserAdaptiveAllowed(isDebugBuild, settings)
             val failover = settings.autoFailoverEnabled
@@ -394,6 +418,7 @@ internal data class AdaptiveEffectivePolicy(
                 settings = settings,
                 gateEnabled = nativeHy2GateEnabled,
             )
+            val autoNativeNonBase = autoNativeHy2 && isDebugBuild && nativeNonBaseGateEnabled
             val effectiveMaxSlots = if (dualSlot) configuredMaxSlots.coerceIn(1, 2) else 1
             return AdaptiveEffectivePolicy(
                 adaptiveRecovery = recoveryAllowed,
@@ -404,6 +429,7 @@ internal data class AdaptiveEffectivePolicy(
                 experimentsAllowed = experiments,
                 dualSlotAllowed = dualSlot,
                 autoNativeHy2Allowed = autoNativeHy2,
+                autoNativeNonBaseAllowed = autoNativeNonBase,
                 hy2ViaXray = settings.hy2ViaXray,
                 resetGeneration = settings.adaptiveResetGeneration,
                 maxProbeSlots = effectiveMaxSlots,

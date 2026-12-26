@@ -1275,12 +1275,19 @@ internal class CandidateProbePool(
 
     companion object {
         /**
-         * Determines whether a BASE candidate must route directly to native Hysteria 2
-         * without invoking an Xray (`:adaptive0`) probe (e.g., `hy2ViaXray=false`, Gecko, or ECH).
+         * Determines whether a candidate must route directly to native Hysteria 2
+         * without invoking an Xray (`:adaptive0`) probe (e.g., `hy2ViaXray=false`, Gecko BASE, or ECH).
+         * Strategy-specific Xray projections (`GECKO_XRAY`, XH `HY2_NO_PARROT`) never route directly to native.
          */
-        fun shouldRouteDirectlyToNativeHy2(profile: VpnProfile, settings: AppSettings): Boolean {
+        fun shouldRouteDirectlyToNativeHy2(
+            profile: VpnProfile,
+            settings: AppSettings,
+            strategy: com.mirage.vpn.data.StrategyId = com.mirage.vpn.data.StrategyId.BASE,
+        ): Boolean {
             if (profile.protocol != ProfileProtocol.HYSTERIA2) return false
+            if (strategy == com.mirage.vpn.data.StrategyId.GECKO_XRAY) return false
             if (!settings.hy2ViaXray) return true
+            if (strategy == com.mirage.vpn.data.StrategyId.HY2_NO_PARROT) return false
             return Hysteria2XrayConverter.toXrayOutboundConfig(profile.configJson).isFailure
         }
     }

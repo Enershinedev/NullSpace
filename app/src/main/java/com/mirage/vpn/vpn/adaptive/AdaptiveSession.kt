@@ -94,6 +94,7 @@ internal data class AdaptivePolicySnapshot(
         isDebugBuild: Boolean = BuildConfig.DEBUG,
         configuredMaxSlots: Int = AdaptiveRuntimeFeatures.maxProbeSlots,
         nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+        nativeNonBaseGateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeNonBaseEnabled,
     ): AdaptiveEffectivePolicy {
         val recoveryAllowed = isDebugBuild && adaptiveRecovery
         val failover = autoFailoverEnabled
@@ -103,6 +104,7 @@ internal data class AdaptivePolicySnapshot(
         val experiments = recoveryAllowed && adaptiveExperiments
         val dualSlot = recoveryAllowed && configuredMaxSlots >= 2 && dualSlotConsent
         val autoNativeHy2 = recoveryAllowed && nativeHy2GateEnabled && autoNativeHy2Consent
+        val autoNativeNonBase = autoNativeHy2 && isDebugBuild && nativeNonBaseGateEnabled
         val effectiveMaxSlots = if (dualSlot) configuredMaxSlots.coerceIn(1, 2) else 1
         return AdaptiveEffectivePolicy(
             adaptiveRecovery = recoveryAllowed,
@@ -113,6 +115,7 @@ internal data class AdaptivePolicySnapshot(
             experimentsAllowed = experiments,
             dualSlotAllowed = dualSlot,
             autoNativeHy2Allowed = autoNativeHy2,
+            autoNativeNonBaseAllowed = autoNativeNonBase,
             hy2ViaXray = hy2ViaXray,
             resetGeneration = resetGeneration,
             maxProbeSlots = effectiveMaxSlots,

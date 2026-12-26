@@ -804,7 +804,7 @@ internal class AdaptiveRuntime(
                             configuredMaxSlots = configuredLimit,
                             nativeHy2GateEnabled = nativeHy2Allowed(),
                         )
-                        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+                        if (!effectivePolicy.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
                             TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                         } else if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true) ||
                             !effectivePolicy.isProfileScopeAllowed(
@@ -1250,14 +1250,15 @@ internal class AdaptiveRuntime(
                 waveIndex = state.waveIndex,
                 inFlight = state.inFlight.values.map { it.candidate },
                 historyRanks = historyRanks,
-                allowCandidate = { profile, _ ->
-                    if (!allowNative && CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, effectiveSettings)) {
+                allowCandidate = { profile, strategyId ->
+                    if (!allowNative && CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, effectiveSettings, strategyId)) {
                         false
                     } else {
                         true
                     }
                 },
                 effectivePolicy = effectivePolicy,
+                activeKey = state.activeKey,
             ),
             ledger = state.ledger,
         )

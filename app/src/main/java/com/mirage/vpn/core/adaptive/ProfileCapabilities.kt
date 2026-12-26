@@ -286,7 +286,14 @@ internal object ProfileCapabilities {
                 add(StrategyId.GECKO_XRAY)
             }
             if (AdaptiveRuntimeFeatures.isStrategyEnabled(StrategyId.HY2_NO_PARROT, settings) &&
-                Hysteria2XrayConverter.isEligibleForHy2NoParrot(copy)
+                Hysteria2XrayConverter.isEligibleForHy2NoParrot(copy) &&
+                (!settings.hy2ViaXray ||
+                    (preferredEngine == EngineKind.XRAY_HY2 &&
+                        Hysteria2XrayConverter.toXrayOutboundConfig(
+                            hy2ConfigJson = profile.configJson,
+                            allowGecko = false,
+                            disableChromeParrot = true,
+                        ).isSuccess))
             ) {
                 add(StrategyId.HY2_NO_PARROT)
             }
@@ -433,6 +440,29 @@ internal object ProfileCapabilities {
             endpointKey = AdaptiveHmac.macHex("ep", CandidatePlanner.normalizeEndpointHost(profile.address), profile.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", profile.protocol.name.lowercase(), normalizedCred),
         )
+    }
+
+    fun resolveEngineForStrategy(
+        profile: VpnProfile,
+        strategy: StrategyId,
+        settings: AppSettings,
+        preferredEngine: EngineKind,
+    ): EngineKind? = when (strategy) {
+        StrategyId.BASE -> preferredEngine
+        StrategyId.GECKO_XRAY ->
+            if (profile.protocol == ProfileProtocol.HYSTERIA2 && settings.hy2ViaXray) EngineKind.XRAY_HY2 else null
+        StrategyId.HY2_NO_PARROT -> when {
+            profile.protocol != ProfileProtocol.HYSTERIA2 -> null
+            settings.hy2ViaXray -> if (preferredEngine == EngineKind.XRAY_HY2) EngineKind.XRAY_HY2 else null
+            else -> EngineKind.NATIVE_HY2
+        }
+        StrategyId.TLS_RECORD_1,
+        StrategyId.TCP_WRITE_1,
+        StrategyId.TLS_FP_FIREFOX ->
+            if (preferredEngine == EngineKind.XRAY) EngineKind.XRAY else null
+        StrategyId.DNS_V4,
+        StrategyId.DNS_V6 -> preferredEngine
+        StrategyId.CHAIN_LAB -> null
     }
 
     internal fun isEligibleForFirefoxFingerprint(root: JSONObject): Boolean {

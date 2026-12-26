@@ -81,6 +81,9 @@ internal object AdaptiveNativeTrialPlanHelper {
         if (!effectivePolicy.adaptiveRecovery || !effectivePolicy.autoNativeHy2Allowed) {
             return NativeTrialPlanResult.Rejected(AdaptiveOutcome.REJECTED, "native_hy2_disabled")
         }
+        if (!effectivePolicy.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
+            return NativeTrialPlanResult.Rejected(AdaptiveOutcome.REJECTED, "native_non_base_disabled")
+        }
         if (profile.protocol != ProfileProtocol.HYSTERIA2) {
             return NativeTrialPlanResult.Rejected(AdaptiveOutcome.REJECTED, "non_hy2_profile")
         }

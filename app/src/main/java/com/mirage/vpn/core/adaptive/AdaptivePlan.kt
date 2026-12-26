@@ -66,8 +66,16 @@ internal object AdaptivePlan {
             if (expectedKey.strategyId != strategy || expectedKey.fingerprint != profileFingerprint) {
                 return AdaptivePlanResult.Rejected("candidate_key_mismatch")
             }
-            if (!policy.isEngineAllowed(expectedKey.engineKind)) {
-                return AdaptivePlanResult.Rejected("native_hy2_disabled")
+            if (!policy.isEngineAllowedForStrategy(expectedKey.engineKind, strategy)) {
+                val reason = if (expectedKey.engineKind == EngineKind.NATIVE_HY2 &&
+                    strategy != StrategyId.BASE &&
+                    policy.autoNativeHy2Allowed
+                ) {
+                    "native_non_base_disabled"
+                } else {
+                    "native_hy2_disabled"
+                }
+                return AdaptivePlanResult.Rejected(reason)
             }
         }
         val inspection = ProfileCapabilities.inspect(profile, effectiveSettings, group, nowEpochSec)
@@ -91,6 +99,16 @@ internal object AdaptivePlan {
             is ProjectionResult.Rejected -> return AdaptivePlanResult.Rejected(res.reason)
         }
 
+        if (strategy == StrategyId.GECKO_XRAY && !projection.allowGeckoInXray) {
+            return AdaptivePlanResult.Rejected("gecko_xray_projection_mismatch")
+        }
+        if (strategy == StrategyId.HY2_NO_PARROT &&
+            projection.disableChromeParrotInXray != effectiveSettings.hy2ViaXray
+        ) {
+            return AdaptivePlanResult.Rejected("hy2_no_parrot_projection_mismatch")
+        }
+
+        val allowNativeFallback = strategy == StrategyId.BASE
         val plan = try {
             planEngine(
                 profile = projection.profile,
@@ -99,10 +117,17 @@ internal object AdaptivePlan {
                 isolateControlTargets = isolateControlTargets,
                 allowGeckoInXray = projection.allowGeckoInXray,
                 disableChromeParrotInXray = projection.disableChromeParrotInXray,
+                allowNativeFallback = allowNativeFallback,
                 validate = validate,
             )
         } catch (e: ProfileConfigException) {
-            return AdaptivePlanResult.Rejected("config_error")
+            return when {
+                strategy == StrategyId.GECKO_XRAY ->
+                    AdaptivePlanResult.Rejected("gecko_xray_fallback_rejected")
+                strategy == StrategyId.HY2_NO_PARROT && effectiveSettings.hy2ViaXray ->
+                    AdaptivePlanResult.Rejected("hy2_no_parrot_xh_fallback_rejected")
+                else -> AdaptivePlanResult.Rejected("config_error")
+            }
         }
 
         if (strategy == StrategyId.GECKO_XRAY && plan.nativeHy2) {
@@ -116,8 +141,18 @@ internal object AdaptivePlan {
         if (expectedKey != null && actualEngine != expectedKey.engineKind) {
             return AdaptivePlanResult.Rejected("engine_mismatch:${actualEngine.name}!=${expectedKey.engineKind.name}")
         }
-        if (expectedKey != null && !policy.isEngineAllowed(actualEngine)) {
-            return AdaptivePlanResult.Rejected("native_hy2_disabled")
+        if ((requireAdaptiveRecovery || expectedKey != null) &&
+            !policy.isEngineAllowedForStrategy(actualEngine, strategy)
+        ) {
+            val reason = if (actualEngine == EngineKind.NATIVE_HY2 &&
+                strategy != StrategyId.BASE &&
+                policy.autoNativeHy2Allowed
+            ) {
+                "native_non_base_disabled"
+            } else {
+                "native_hy2_disabled"
+            }
+            return AdaptivePlanResult.Rejected(reason)
         }
 
         var primaryTag: String? = null

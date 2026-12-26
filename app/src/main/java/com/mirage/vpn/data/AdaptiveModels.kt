@@ -34,6 +34,12 @@ internal object AdaptiveFeatures {
      * termination on parent death is verified on the target arm64 device stand (spec 8.1, 14).
      */
     const val automaticNativeHy2Enabled: Boolean = false
+
+    /**
+     * Separate gate for non-BASE strategies running on native Hysteria 2 (e.g. native HY2_NO_PARROT).
+     * Stays disabled even if automatic native BASE is enabled.
+     */
+    const val automaticNativeNonBaseEnabled: Boolean = false
 }
 
 internal const val ADAPTIVE_CONSENT_SCHEMA_VERSION: Int = 1

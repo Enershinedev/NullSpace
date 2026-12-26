@@ -1664,7 +1664,8 @@ class CoreVpnService : VpnService() {
                 !origin.resetsExternalSession &&
                 adaptiveSession.isSessionAdaptive &&
                 existingKey != null &&
-                existingKey.fingerprint == profileFp
+                existingKey.fingerprint == profileFp &&
+                existingKey.strategyId == StrategyId.BASE
             ) {
                 existingKey.copy(engineKind = actualEngineKind)
             } else {
@@ -3164,7 +3165,7 @@ class CoreVpnService : VpnService() {
                         configuredMaxSlots = effectiveMaxProbeSlots(),
                         nativeHy2GateEnabled = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
                     )
-                    if (!startEffectivePolicy.autoNativeHy2Allowed) {
+                    if (!startEffectivePolicy.isEngineAllowedForStrategy(candidate.key.engineKind, candidate.key.strategyId)) {
                         TrialExecutionResult(
                             outcome = AdaptiveOutcome.REJECTED,
                             finishedElapsedMs = SystemClock.elapsedRealtime(),
