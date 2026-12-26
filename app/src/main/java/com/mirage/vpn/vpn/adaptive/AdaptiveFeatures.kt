@@ -142,6 +142,22 @@ internal object AdaptiveRuntimeFeatures {
         StrategyId.TLS_FP_FIREFOX,
     )
 
+    /**
+     * Exact strategy list surfaced in DEBUG settings (B-14): E1, E2, E3, E5, E5b.
+     * Explicitly excludes E4 (DNS_V4/DNS_V6), E4b, E6, E7 (CHAIN_LAB), and REALITY.
+     * Note: E5/E5b still enforce B-13 runtime/engine gates when projected or admitted.
+     */
+    val debugUiExperimentalStrategies: Set<StrategyId> = setOf(
+        StrategyId.TLS_RECORD_1,
+        StrategyId.TCP_WRITE_1,
+        StrategyId.TLS_FP_FIREFOX,
+        StrategyId.GECKO_XRAY,
+        StrategyId.HY2_NO_PARROT,
+    )
+
+    fun canShowDebugControls(isDebugBuild: Boolean, settings: AppSettings): Boolean =
+        isDebugBuild && settings.adaptiveRecovery
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)

@@ -78,8 +78,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.hasAutoNativeHy2Consent
+import com.mirage.vpn.data.hasDualSlotConsent
 import com.mirage.vpn.data.hasExperimentsConsent
+import com.mirage.vpn.data.withAutoNativeHy2Consent
+import com.mirage.vpn.data.withDualSlotConsent
 import com.mirage.vpn.data.withExperimentsConsent
+import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupRestorePreview
@@ -376,7 +381,27 @@ fun SettingsScreen(
                     enabled = settings.autoFailoverEnabled,
                     onCheckedChange = { onUpdateSettings(settings.copy(adaptiveOtherGroups = it)) },
                 )
-                if (AdaptiveFeatures.showExperimentsSetting) {
+                val showDebugControls = AdaptiveRuntimeFeatures.canShowDebugControls(BuildConfig.DEBUG, settings)
+                if (showDebugControls) {
+                    SwitchRow(
+                        title = "Второй слот проверки (DEBUG)",
+                        subtitle = "Независимое согласие на дополнительный слот :adaptive1. Лимит сборки: ${AdaptiveFeatures.maxProbeSlots}",
+                        checked = settings.hasDualSlotConsent(),
+                        onCheckedChange = { onUpdateSettings(settings.withDualSlotConsent(it)) },
+                    )
+                    SwitchRow(
+                        title = "Автопроверка нативной Hysteria 2 (DEBUG)",
+                        subtitle = "Независимое согласие для BASE через нативный процесс. Гейт сборки: ${if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) "открыт" else "закрыт"}",
+                        checked = settings.hasAutoNativeHy2Consent(),
+                        onCheckedChange = { onUpdateSettings(settings.withAutoNativeHy2Consent(it)) },
+                    )
+                    SwitchRow(
+                        title = "Экспериментальные стратегии (DEBUG)",
+                        subtitle = "Список: E1 (TLS_RECORD_1), E2 (TCP_WRITE_1), E3 (TLS_FP_FIREFOX), E5 (GECKO_XRAY), E5b (HY2_NO_PARROT). Исключены: E4, E4b, E6, E7 и REALITY.",
+                        checked = settings.hasExperimentsConsent(),
+                        onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
+                    )
+                } else if (AdaptiveFeatures.showExperimentsSetting) {
                     SwitchRow(
                         title = "Экспериментальные стратегии",
                         subtitle = "Только утверждённые варианты",

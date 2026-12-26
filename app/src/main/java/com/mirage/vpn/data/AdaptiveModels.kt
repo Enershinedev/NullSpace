@@ -56,6 +56,28 @@ internal fun AppSettings.hasAutoNativeHy2Consent(): Boolean =
 internal fun AppSettings.hasExperimentsConsent(): Boolean =
     hasValidAdaptiveConsentVersion() && adaptiveExperimentsConsent
 
+internal fun AppSettings.withDualSlotConsent(enabled: Boolean): AppSettings {
+    val valid = hasValidAdaptiveConsentVersion()
+    return copy(
+        adaptiveConsentVersion = ADAPTIVE_CONSENT_SCHEMA_VERSION,
+        adaptiveDualSlotConsent = enabled,
+        adaptiveAutoNativeHy2Consent = if (valid) adaptiveAutoNativeHy2Consent else false,
+        adaptiveExperimentsConsent = if (valid) adaptiveExperimentsConsent else false,
+        adaptiveExperiments = if (valid) adaptiveExperimentsConsent else false,
+    )
+}
+
+internal fun AppSettings.withAutoNativeHy2Consent(enabled: Boolean): AppSettings {
+    val valid = hasValidAdaptiveConsentVersion()
+    return copy(
+        adaptiveConsentVersion = ADAPTIVE_CONSENT_SCHEMA_VERSION,
+        adaptiveDualSlotConsent = if (valid) adaptiveDualSlotConsent else false,
+        adaptiveAutoNativeHy2Consent = enabled,
+        adaptiveExperimentsConsent = if (valid) adaptiveExperimentsConsent else false,
+        adaptiveExperiments = if (valid) adaptiveExperimentsConsent else false,
+    )
+}
+
 internal fun AppSettings.withExperimentsConsent(enabled: Boolean): AppSettings {
     val valid = hasValidAdaptiveConsentVersion()
     return copy(
