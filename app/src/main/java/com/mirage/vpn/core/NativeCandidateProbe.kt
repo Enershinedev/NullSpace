@@ -212,6 +212,20 @@ internal class NativeCandidateProbe(
                         val prepared = Hysteria2ConfigHelper.prepareConfig(rawConfigJson, auth.port, auth)
                         file.writeText(prepared, Charsets.UTF_8)
                         onPhase?.invoke(NativeProbePhase.CONFIG_WRITTEN, file, null)
+                        // Preparing the config and retrying a busy port both take time.
+                        // Recheck each attempt immediately before creating a child.
+                        currentCoroutineContext().ensureActive()
+                        requireDirectRoute()
+                        currentCoroutineContext().ensureActive()
+                        if (remainingMs() == 0L) {
+                            val fin = nowElapsedMs()
+                            return@openPort NativeProbeTypedResult(
+                                outcome = AdaptiveOutcome.TIMEOUT,
+                                elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                                finishedElapsedMs = fin,
+                                errorMessage = "Таймаут проверки Hysteria 2",
+                            )
+                        }
                         val child = startProcess(binaryFile, file)
                         proc = child
                         onPhase?.invoke(NativeProbePhase.PROCESS_STARTED, file, child)

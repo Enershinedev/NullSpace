@@ -122,6 +122,78 @@ class AdaptiveNativeProbeTest {
     }
 
     @Test
+    fun revocationAfterConfigWritePreventsNativeLaunch() = runBlocking {
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+        var stale = false
+        var launches = 0
+        var config: File? = null
+        val result = probe.runTyped(
+            binaryFile = fakeBinary(), cacheDir = tempFolder.root, rawConfigJson = validHy2Config(),
+            onPhase = { phase, file, _ ->
+                if (phase == NativeProbePhase.CONFIG_WRITTEN) {
+                    config = file
+                    stale = true
+                }
+            },
+            requireDirectRoute = { if (stale) throw AdaptiveRouteStaleException() },
+            startProcess = { _, _ -> launches++; FakeChildProcess() },
+            checkSocksReady = {},
+        )
+        assertEquals(AdaptiveOutcome.STALE, result.outcome)
+        assertEquals(0, launches)
+        assertFalse(checkNotNull(config).exists())
+        assertFalse(probe.hasPendingStops())
+    }
+
+    @Test
+    fun deadlineAfterConfigWritePreventsNativeLaunch() = runBlocking {
+        var now = 0L
+        var launches = 0
+        var config: File? = null
+        val result = NativeCandidateProbe(ownerPrefix = "adaptive").runTyped(
+            binaryFile = fakeBinary(), cacheDir = tempFolder.root, rawConfigJson = validHy2Config(),
+            totalTimeoutMs = 8_000L, nowElapsedMs = { now },
+            onPhase = { phase, file, _ ->
+                if (phase == NativeProbePhase.CONFIG_WRITTEN) {
+                    config = file
+                    now = 8_000L
+                }
+            },
+            startProcess = { _, _ -> launches++; FakeChildProcess() },
+            checkSocksReady = {},
+        )
+        assertEquals(AdaptiveOutcome.TIMEOUT, result.outcome)
+        assertEquals(0, launches)
+        assertFalse(checkNotNull(config).exists())
+    }
+
+    @Test
+    fun cancellationAfterConfigWritePreventsNativeLaunch() = runBlocking {
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+        var launches = 0
+        var config: File? = null
+        val task = async {
+            val job = checkNotNull(coroutineContext[kotlinx.coroutines.Job])
+            probe.runTyped(
+                binaryFile = fakeBinary(), cacheDir = tempFolder.root, rawConfigJson = validHy2Config(),
+                onPhase = { phase, file, _ ->
+                    if (phase == NativeProbePhase.CONFIG_WRITTEN) {
+                        config = file
+                        job.cancel()
+                    }
+                },
+                startProcess = { _, _ -> launches++; FakeChildProcess() },
+                checkSocksReady = {},
+            )
+        }
+        task.join()
+        assertTrue(task.isCancelled)
+        assertEquals(0, launches)
+        assertFalse(checkNotNull(config).exists())
+        assertFalse(probe.hasPendingStops())
+    }
+
+    @Test
     fun bindConflictRetriesWithDifferentPortAndCredentials() = runBlocking {
         val cacheDir = File(tempFolder.root, "cache").apply { mkdirs() }
         val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
