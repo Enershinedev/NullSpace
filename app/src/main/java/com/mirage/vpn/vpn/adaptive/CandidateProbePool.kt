@@ -936,8 +936,8 @@ internal class CandidateProbePool(
         if (external == ProbeCleanupState.BUSY) {
             return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
         }
-        val limit = maxConcurrentSlots().coerceIn(1, xrayBackends.size.coerceAtMost(2))
-        if (activeCount >= limit) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        val limit = maxConcurrentSlots().coerceIn(0, xrayBackends.size.coerceAtMost(2))
+        if (limit <= 0 || activeCount >= limit) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
         val freeIdx = (0 until minOf(limit, xrayBackends.size)).firstOrNull { !xraySlotBusy[it] }
             ?: return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
         if (requireLease && sharedLease == null) {
@@ -996,8 +996,8 @@ internal class CandidateProbePool(
         if (external == ProbeCleanupState.BUSY) {
             return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
         }
-        val limit = maxConcurrentSlots().coerceIn(1, 2)
-        if (activeCount >= limit || nativeSlotBusy) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        val limit = maxConcurrentSlots().coerceIn(0, 2)
+        if (limit <= 0 || activeCount >= limit || nativeSlotBusy) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
         if (requireLease && sharedLease == null) {
             val lease = admission.tryAcquire() ?: return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
             sharedLease = lease

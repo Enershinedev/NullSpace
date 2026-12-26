@@ -313,10 +313,7 @@ internal class AdaptiveController(
 
         // 5. Power state update (screen off / battery saver).
         if (event is AdaptiveEvent.PowerStateChanged) {
-            return AdaptiveTransition(
-                state.copy(screenOffOrPowerSave = event.screenOffOrPowerSave),
-                emptyList(),
-            )
+            return handlePowerStateChanged(state, event.screenOffOrPowerSave, nowElapsedMs)
         }
 
         // 6. Doze transition.
@@ -714,7 +711,7 @@ internal class AdaptiveController(
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
                 nextRetryAtElapsedMs = 0L,
-                ledger = updatedLedger.copy(consecutiveEmptyWaves = 0, nextWaveAtElapsedMs = 0L),
+                ledger = updatedLedger.clearWaveBackoff(),
             )
             return AdaptiveTransition(next, cancels + publishEffect(next), activeVerified = verifiedNow)
         }
@@ -829,7 +826,7 @@ internal class AdaptiveController(
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
                 nextRetryAtElapsedMs = 0L,
-                ledger = updatedLedger.copy(consecutiveEmptyWaves = 0, nextWaveAtElapsedMs = 0L),
+                ledger = updatedLedger.clearWaveBackoff(),
             )
             return AdaptiveTransition(next, cancels + publishEffect(next))
         }
@@ -1107,17 +1104,108 @@ internal class AdaptiveController(
         return AdaptiveTransition(next, effects)
     }
 
+    private fun handlePowerStateChanged(
+        state: AdaptiveState,
+        screenOffOrPowerSave: Boolean,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        val waveDue = state.ledger.nextWaveAllowedAt(screenOffOrPowerSave)
+        val updatedLedger = if (waveDue != state.ledger.nextWaveAtElapsedMs) {
+            state.ledger.copy(nextWaveAtElapsedMs = waveDue)
+        } else {
+            state.ledger
+        }
+        if (state.phase != AdaptivePhase.BACKOFF) {
+            return AdaptiveTransition(
+                state.copy(
+                    screenOffOrPowerSave = screenOffOrPowerSave,
+                    ledger = updatedLedger,
+                ),
+                emptyList(),
+            )
+        }
+        val prevWaveDue = state.ledger.nextWaveAllowedAt(state.screenOffOrPowerSave)
+        val prevProbeDue = state.ledger.nextProbeAllowedAt(nowElapsedMs, state.screenOffOrPowerSave)
+        val switchDue = state.ledger.nextSwitchAllowedAt(nowElapsedMs)
+        val probeDue = state.ledger.nextProbeAllowedAt(nowElapsedMs, screenOffOrPowerSave)
+        val prevBaseline = maxOf(prevWaveDue, prevProbeDue, switchDue, state.linkStableAtElapsedMs)
+        val nextBaseline = maxOf(waveDue, probeDue, switchDue, state.linkStableAtElapsedMs)
+        val recomputedRetryAt = if (state.nextRetryAtElapsedMs <= prevBaseline) {
+            nextBaseline
+        } else {
+            maxOf(state.nextRetryAtElapsedMs, nextBaseline)
+        }
+        val nextReason = when {
+            switchDue > nowElapsedMs || probeDue > nowElapsedMs -> AdaptiveReason.BUDGET
+            state.reason == AdaptiveReason.BUDGET -> AdaptiveReason.PATH_FAILURE
+            else -> state.reason
+        }
+        val next = state.copy(
+            screenOffOrPowerSave = screenOffOrPowerSave,
+            reason = nextReason,
+            nextRetryAtElapsedMs = recomputedRetryAt,
+            ledger = updatedLedger,
+        )
+        val effects = if (recomputedRetryAt != state.nextRetryAtElapsedMs || nextReason != state.reason) {
+            buildList {
+                if (recomputedRetryAt > 0L) add(AdaptiveEffect.WakeAt(recomputedRetryAt))
+                add(publishEffect(next))
+            }
+        } else {
+            emptyList()
+        }
+        return AdaptiveTransition(next, effects)
+    }
+
     private fun handleTimerWake(
         state: AdaptiveState,
         nowElapsedMs: Long,
     ): AdaptiveTransition {
         if (!state.linkUsable || state.dozing) return AdaptiveTransition(state, emptyList())
         return when (state.phase) {
-            AdaptivePhase.HELD -> tryStartWaveOrWait(state, nowElapsedMs, emptyList())
+            AdaptivePhase.HELD -> {
+                if (state.nextRetryAtElapsedMs > 0L && nowElapsedMs < state.nextRetryAtElapsedMs) {
+                    AdaptiveTransition(state, listOf(AdaptiveEffect.WakeAt(state.nextRetryAtElapsedMs)))
+                } else {
+                    tryStartWaveOrWait(state.copy(nextRetryAtElapsedMs = 0L), nowElapsedMs, emptyList())
+                }
+            }
             AdaptivePhase.BACKOFF -> {
-                if (state.held) {
-                    tryStartWaveOrWait(state, nowElapsedMs, emptyList())
-                } else if (nowElapsedMs >= state.nextRetryAtElapsedMs) {
+                val waveDue = state.ledger.nextWaveAllowedAt(state.screenOffOrPowerSave)
+                val probeDue = state.ledger.nextProbeAllowedAt(nowElapsedMs, state.screenOffOrPowerSave)
+                val switchDue = state.ledger.nextSwitchAllowedAt(nowElapsedMs)
+                val effectiveDue = maxOf(
+                    state.nextRetryAtElapsedMs,
+                    waveDue,
+                    probeDue,
+                    switchDue,
+                    state.linkStableAtElapsedMs,
+                )
+                if (nowElapsedMs < effectiveDue) {
+                    val updatedLedger = if (waveDue != state.ledger.nextWaveAtElapsedMs) {
+                        state.ledger.copy(nextWaveAtElapsedMs = waveDue)
+                    } else {
+                        state.ledger
+                    }
+                    val nextReason = if (switchDue > nowElapsedMs || probeDue > nowElapsedMs) {
+                        AdaptiveReason.BUDGET
+                    } else {
+                        state.reason
+                    }
+                    val next = state.copy(
+                        reason = nextReason,
+                        nextRetryAtElapsedMs = effectiveDue,
+                        ledger = updatedLedger,
+                    )
+                    val effects = if (next != state) {
+                        listOf(AdaptiveEffect.WakeAt(effectiveDue), publishEffect(next))
+                    } else {
+                        listOf(AdaptiveEffect.WakeAt(effectiveDue))
+                    }
+                    AdaptiveTransition(next, effects)
+                } else if (state.held) {
+                    tryStartWaveOrWait(state.copy(nextRetryAtElapsedMs = 0L), nowElapsedMs, emptyList())
+                } else {
                     // On live path, after backoff must re-confirm failure via normal monitor.
                     val next = state.copy(
                         phase = AdaptivePhase.WATCH,
@@ -1125,8 +1213,6 @@ internal class AdaptiveController(
                         nextRetryAtElapsedMs = 0L,
                     )
                     AdaptiveTransition(next, listOf(publishEffect(next)))
-                } else {
-                    AdaptiveTransition(state, listOf(AdaptiveEffect.WakeAt(state.nextRetryAtElapsedMs)))
                 }
             }
             AdaptivePhase.SEARCH -> checkWinnerOrWaveCompletion(state, nowElapsedMs, emptyList())
@@ -1302,10 +1388,11 @@ internal class AdaptiveController(
             return AdaptiveTransition(next, prefixEffects + publishEffect(next))
         }
 
+        val waveDue = state.ledger.nextWaveAllowedAt(state.screenOffOrPowerSave)
         val probeDue = state.ledger.nextProbeAllowedAt(nowElapsedMs, state.screenOffOrPowerSave)
         val switchDue = state.ledger.nextSwitchAllowedAt(nowElapsedMs)
         val eligibleAt = maxOf(
-            state.ledger.nextWaveAtElapsedMs,
+            waveDue,
             probeDue,
             switchDue,
             state.linkStableAtElapsedMs,
@@ -1316,10 +1403,16 @@ internal class AdaptiveController(
             } else {
                 state.reason
             }
+            val updatedLedger = if (waveDue != state.ledger.nextWaveAtElapsedMs) {
+                state.ledger.copy(nextWaveAtElapsedMs = waveDue)
+            } else {
+                state.ledger
+            }
             val next = state.copy(
                 phase = AdaptivePhase.BACKOFF,
                 reason = reason,
                 nextRetryAtElapsedMs = eligibleAt,
+                ledger = updatedLedger,
             )
             return AdaptiveTransition(
                 next,
@@ -1338,11 +1431,12 @@ internal class AdaptiveController(
         }
 
         if (wave.candidates.isEmpty()) {
+            val workingWaveDue = workingLedger.nextWaveAllowedAt(state.screenOffOrPowerSave)
             val wakeAt = if (!wave.anyEligibleInScope) {
                 nowElapsedMs + SearchLedger.EMPTY_LIBRARY_RECHECK_MS
             } else {
                 val baseWait = wave.earliestUnblockAtMs ?: (nowElapsedMs + SearchLedger.EMPTY_LIBRARY_RECHECK_MS)
-                maxOf(baseWait, workingLedger.nextWaveAtElapsedMs, probeDue, switchDue)
+                maxOf(baseWait, workingWaveDue, probeDue, switchDue)
             }
             val reason = wave.failureReason
                 ?: if (!wave.anyEligibleInScope) AdaptiveReason.NO_CANDIDATES else AdaptiveReason.BUDGET
@@ -1370,7 +1464,8 @@ internal class AdaptiveController(
 
         val remainingBudget = workingLedger.remainingProbeBudget(nowElapsedMs, state.screenOffOrPowerSave)
         if (remainingBudget <= 0) {
-            val wakeAt = maxOf(probeDue, switchDue, workingLedger.nextWaveAtElapsedMs)
+            val workingWaveDue = workingLedger.nextWaveAllowedAt(state.screenOffOrPowerSave)
+            val wakeAt = maxOf(probeDue, switchDue, workingWaveDue)
             val next = state.copy(
                 phase = AdaptivePhase.BACKOFF,
                 reason = AdaptiveReason.BUDGET,

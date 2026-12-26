@@ -26,6 +26,8 @@ internal data class SearchLedger(
     val switchTimes: List<Long> = emptyList(),
     val consecutiveEmptyWaves: Int = 0,
     val nextWaveAtElapsedMs: Long = 0L,
+    val lastEmptyWaveAtElapsedMs: Long = 0L,
+    val lastEmptyWaveJitterFraction: Double = 0.0,
     val nextGroupIndex: Int = 0,
 ) {
     fun isAttemptedThisPass(key: CandidateKey): Boolean = key in attemptedThisPass
@@ -107,7 +109,8 @@ internal data class SearchLedger(
         if (requestId in committedLaunchIds) {
             return releaseProbeReservation(requestId)
         }
-        val pruned = probeStarts.filter { startedElapsedMs - it < PROBE_WINDOW_LONG_MS }
+        val cutoffBase = maxOf(startedElapsedMs, probeStarts.maxOrNull() ?: startedElapsedMs)
+        val pruned = probeStarts.filter { cutoffBase - it < PROBE_WINDOW_LONG_MS }
         return copy(
             attemptedThisPass = if (key != null) attemptedThisPass + key else attemptedThisPass,
             probeStarts = (pruned + startedElapsedMs).sorted(),
@@ -136,6 +139,8 @@ internal data class SearchLedger(
             switchTimes = pruned + nowElapsedMs,
             consecutiveEmptyWaves = 0,
             nextWaveAtElapsedMs = 0L,
+            lastEmptyWaveAtElapsedMs = 0L,
+            lastEmptyWaveJitterFraction = 0.0,
         )
     }
 
@@ -215,6 +220,24 @@ internal data class SearchLedger(
         )
     }
 
+    fun nextWaveAllowedAt(screenOffOrPowerSave: Boolean): Long {
+        if (consecutiveEmptyWaves <= 0 || lastEmptyWaveAtElapsedMs <= 0L) {
+            return nextWaveAtElapsedMs
+        }
+        val idx = (consecutiveEmptyWaves - 1).coerceIn(0, WAVE_BACKOFF_SCHEDULE_MS.lastIndex)
+        var base = WAVE_BACKOFF_SCHEDULE_MS[idx]
+        if (screenOffOrPowerSave) base = maxOf(base, SCREEN_OFF_MIN_BACKOFF_MS)
+        val jitterMs = (base * 0.10 * lastEmptyWaveJitterFraction.coerceIn(0.0, 1.0)).toLong()
+        return lastEmptyWaveAtElapsedMs + base + jitterMs
+    }
+
+    fun clearWaveBackoff(): SearchLedger = copy(
+        consecutiveEmptyWaves = 0,
+        nextWaveAtElapsedMs = 0L,
+        lastEmptyWaveAtElapsedMs = 0L,
+        lastEmptyWaveJitterFraction = 0.0,
+    )
+
     fun recordEmptyWave(
         nowElapsedMs: Long,
         screenOffOrPowerSave: Boolean,
@@ -228,6 +251,8 @@ internal data class SearchLedger(
         return copy(
             consecutiveEmptyWaves = (consecutiveEmptyWaves + 1).coerceAtMost(WAVE_BACKOFF_SCHEDULE_MS.size),
             nextWaveAtElapsedMs = nowElapsedMs + base + jitterMs,
+            lastEmptyWaveAtElapsedMs = nowElapsedMs,
+            lastEmptyWaveJitterFraction = clampedJitter,
         )
     }
 
@@ -241,6 +266,8 @@ internal data class SearchLedger(
         penalties = penalties.filterValues { !it.networkScoped },
         consecutiveEmptyWaves = 0,
         nextWaveAtElapsedMs = 0L,
+        lastEmptyWaveAtElapsedMs = 0L,
+        lastEmptyWaveJitterFraction = 0.0,
     )
 
     fun onLibraryChanged(changedFingerprints: Set<String>): SearchLedger {

@@ -163,12 +163,11 @@ class CoreVpnService : VpnService() {
                             MessengerProbeSlotBackend(ctx, AdaptiveProbeService0::class.java),
                             MessengerProbeSlotBackend(ctx, AdaptiveProbeService1::class.java),
                         ),
-                        maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
-                    ).also { pool ->
-                        pool.addOnSlotAcquiredListener { requestId, startedElapsedMs ->
-                            activeProbePoolService?.activeAdaptiveRuntime?.onTrialSlotAcquired(requestId, startedElapsedMs)
-                        }
-                    }
+                        maxConcurrentSlots = {
+                            activeProbePoolService?.effectiveMaxProbeSlots()
+                                ?: AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
+                        },
+                    )
                 }.also { holder ->
                     holder.addOnStateChangedListener {
                         activeProbePoolService?.let { svc ->
@@ -2759,7 +2758,9 @@ class CoreVpnService : VpnService() {
         currentTicket: () -> RecoveryCoordinator.Ticket?,
         currentLinkSnapshot: () -> AdaptiveLinkSnapshot,
         currentLinkEligibility: () -> AdaptiveLinkEligibility,
-    ): AdaptiveRuntime = AdaptiveRuntime(
+    ): AdaptiveRuntime {
+        var runtimeRef: AdaptiveRuntime? = null
+        val runtime = AdaptiveRuntime(
         session = adaptiveSession,
         sessionEpoch = sessionEpoch,
         ownerEpoch = ownerEpoch,
@@ -2854,12 +2855,23 @@ class CoreVpnService : VpnService() {
                     expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
                 )
                 val done = ensureAdaptiveProbePool().runSingleXrayProbe(request) { reqId, startedAtMs ->
-                    adaptiveSession.recordSlotAcquired(
-                        expectedSessionEpoch = sessionEpoch,
-                        requestId = reqId,
-                        candidateKey = candidate.key,
-                        startedElapsedMs = startedAtMs,
-                    )
+                    if (reqId == requestId) {
+                        val rt = runtimeRef
+                        if (rt != null) {
+                            rt.onTrialSlotAcquired(
+                                requestId = reqId,
+                                startedElapsedMs = startedAtMs,
+                                expectedOwnerEpoch = ownerEpoch,
+                            )
+                        } else {
+                            adaptiveSession.recordSlotAcquired(
+                                expectedSessionEpoch = sessionEpoch,
+                                requestId = reqId,
+                                candidateKey = candidate.key,
+                                startedElapsedMs = startedAtMs,
+                            )
+                        }
+                    }
                 }
                 TrialExecutionResult(
                     outcome = done.outcome,
@@ -2989,12 +3001,30 @@ class CoreVpnService : VpnService() {
             )
         },
         memoryPressure = ::queryMemoryPressure,
+        isScreenOffOrPowerSave = ::queryScreenOffOrPowerSave,
         probeCleanupState = { adaptiveProbePoolHolder.cleanupState() },
         nowElapsedMs = SystemClock::elapsedRealtime,
         dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSwitch,
-    )
+        )
+        runtimeRef = runtime
+        return runtime
+    }
 
     private fun ensureAdaptiveProbePool(): CandidateProbePool = adaptiveProbePoolHolder.getOrCreate()
+
+    private fun queryScreenOffOrPowerSave(): Boolean {
+        val powerManager = getSystemService(PowerManager::class.java)
+        return powerManager?.isPowerSaveMode == true || powerManager?.isInteractive == false
+    }
+
+    private fun effectiveMaxProbeSlots(): Int {
+        if (deviceIdle) return 0
+        val pressure = queryMemoryPressure()
+        if (pressure == MemoryPressure.CRITICAL) return 0
+        val screenOffOrPowerSave = queryScreenOffOrPowerSave() || adaptiveSession.state.screenOffOrPowerSave
+        if (pressure == MemoryPressure.CONSTRAINED || screenOffOrPowerSave) return 1
+        return AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
+    }
 
     private fun queryMemoryPressure(): MemoryPressure {
         val am = getSystemService(ActivityManager::class.java) ?: return MemoryPressure.NORMAL

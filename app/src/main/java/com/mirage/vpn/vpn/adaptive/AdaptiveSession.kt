@@ -141,6 +141,13 @@ internal class AdaptiveSession {
     @Volatile
     private var currentExpectedSourceFp: String = ""
 
+    private data class CommittedSlotLaunch(
+        val requestId: Long,
+        val startedElapsedMs: Long,
+    )
+
+    private val sessionCommittedLaunches = LinkedHashMap<Long, CommittedSlotLaunch>()
+
     val sessionEpoch: Long
         get() = currentSessionEpoch
 
@@ -207,6 +214,7 @@ internal class AdaptiveSession {
         startedAsAdaptive = captured.adaptiveRecovery
         policySnapshot = captured
         recordedWouldSwitches = emptyList()
+        sessionCommittedLaunches.clear()
         currentExpectedSelectedId = initialSelectedProfileId
         currentExpectedSourceFp = initialSourceFingerprint
         val transition = controller.reduce(
@@ -282,13 +290,42 @@ internal class AdaptiveSession {
     }
 
     fun updateState(expectedSessionEpoch: Long, expectedOwnerEpoch: Long, next: AdaptiveState): Boolean =
-        synchronized(lock) {
-            if (currentSessionEpoch != expectedSessionEpoch || currentOwnerEpoch != expectedOwnerEpoch) {
-                return false
-            }
-            currentState = next
-            true
+        commitState(expectedSessionEpoch, expectedOwnerEpoch, next) != null
+
+    /**
+     * Atomically commits [next] while preserving any physical slot acquisitions recorded
+     * concurrently between `reduce()` and `updateState()` under the same `sessionEpoch`.
+     * Returns the actually persisted state, or `null` if ownership/session changed.
+     */
+    fun commitState(
+        expectedSessionEpoch: Long,
+        expectedOwnerEpoch: Long,
+        next: AdaptiveState,
+    ): AdaptiveState? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch || currentOwnerEpoch != expectedOwnerEpoch) {
+            return null
         }
+        var merged = next
+        for ((reqId, launch) in sessionCommittedLaunches) {
+            if (reqId !in merged.ledger.committedLaunchIds) {
+                val trial = merged.inFlight[reqId]
+                merged = applyCommittedLaunchLocked(
+                    st = merged,
+                    requestId = reqId,
+                    key = trial?.candidate?.key,
+                    startedElapsedMs = launch.startedElapsedMs,
+                )
+            }
+        }
+        for (reqId in merged.ledger.committedLaunchIds) {
+            if (reqId !in sessionCommittedLaunches) {
+                val ts = merged.ledger.probeStarts.lastOrNull() ?: 0L
+                sessionCommittedLaunches[reqId] = CommittedSlotLaunch(reqId, ts)
+            }
+        }
+        currentState = merged
+        merged
+    }
 
     /**
      * Atomically records a confirmed physical slot acquisition for [requestId] in [expectedSessionEpoch].
@@ -298,6 +335,8 @@ internal class AdaptiveSession {
      *   never double-debit the budget.
      * - Preserves launch cost in the same session even if `inFlight` was already revoked by cancellation,
      *   policy narrowing, or `ownerEpoch` transfer, without assigning a false candidate penalty.
+     * - Serialized with [commitState] / [updateState] via [lock] and [sessionCommittedLaunches] so a
+     *   concurrent `reduce() -> updateState()` never overwrites a confirmed debit.
      */
     fun recordSlotAcquired(
         expectedSessionEpoch: Long,
@@ -307,13 +346,24 @@ internal class AdaptiveSession {
     ): Boolean = synchronized(lock) {
         if (currentSessionEpoch != expectedSessionEpoch) return false
         val st = currentState
-        if (requestId in st.ledger.committedLaunchIds) return false
-        val trial = st.inFlight[requestId]
-        val nextLedger = if (trial != null) {
-            st.ledger.commitProbeLaunch(requestId, trial.candidate.key, startedElapsedMs)
-        } else {
-            st.ledger.commitProbeLaunch(requestId, key = null, startedElapsedMs = startedElapsedMs)
+        if (requestId in sessionCommittedLaunches || requestId in st.ledger.committedLaunchIds) {
+            return false
         }
+        val trial = st.inFlight[requestId]
+        val effectiveKey = trial?.candidate?.key
+        sessionCommittedLaunches[requestId] = CommittedSlotLaunch(requestId, startedElapsedMs)
+        currentState = applyCommittedLaunchLocked(st, requestId, effectiveKey, startedElapsedMs)
+        true
+    }
+
+    private fun applyCommittedLaunchLocked(
+        st: AdaptiveState,
+        requestId: Long,
+        key: CandidateKey?,
+        startedElapsedMs: Long,
+    ): AdaptiveState {
+        val nextLedger = st.ledger.commitProbeLaunch(requestId, key, startedElapsedMs)
+        val trial = st.inFlight[requestId]
         val nextInFlight = if (trial != null && !trial.launchCommitted) {
             st.inFlight + (requestId to trial.copy(launchCommitted = true))
         } else {
@@ -324,12 +374,11 @@ internal class AdaptiveSession {
             key = null,
             startedElapsedMs = startedElapsedMs,
         )
-        currentState = st.copy(
+        return st.copy(
             inFlight = nextInFlight,
             ledger = nextLedger,
             preSwitchLedger = nextPreSwitchLedger,
         )
-        true
     }
 
     fun narrowPolicy(currentSettings: AppSettings): PolicyNarrowOutcome? = synchronized(lock) {
@@ -620,6 +669,7 @@ internal class AdaptiveSession {
         currentOwnerEpoch++
         startedAsAdaptive = false
         policySnapshot = null
+        sessionCommittedLaunches.clear()
         currentExpectedSelectedId = null
         currentExpectedSourceFp = ""
         currentState = AdaptiveState()

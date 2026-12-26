@@ -73,6 +73,7 @@ internal class AdaptiveRuntime(
     private val computeHistoryRanks: (profiles: List<VpnProfile>, settings: AppSettings) -> Map<CandidateKey, Int> = { _, _ -> emptyMap() },
     private val onConfirmedDoubleFailure: () -> Unit = {},
     private val memoryPressure: () -> MemoryPressure = { MemoryPressure.NORMAL },
+    private val isScreenOffOrPowerSave: (() -> Boolean)? = null,
     private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
     private val maxProbeSlots: () -> Int = { AdaptiveRuntimeFeatures.maxProbeSlots },
     private val probeCleanupState: () -> ProbeCleanupState = { ProbeCleanupState.CLEAN },
@@ -91,6 +92,7 @@ internal class AdaptiveRuntime(
     private val ownerScope = CoroutineScope(scope.coroutineContext + ownerJob)
     private val jobLock = Any()
     private val trialJobs = ConcurrentHashMap<Long, Job>()
+    private val ownedRequestIds = ConcurrentHashMap.newKeySet<Long>()
     private val activeRequestKeys = ConcurrentHashMap<Long, CandidateKey>()
     private val acquiredSlotStarts = ConcurrentHashMap<Long, Long>()
     private val closed = AtomicBoolean(false)
@@ -346,18 +348,25 @@ internal class AdaptiveRuntime(
     /**
      * Called immediately when [CandidateProbePool] acquires a physical slot for [requestId]
      * and hands execution to the backend (outside `poolLock`).
-     * Debits the session budget once with the actual monotonic timestamp even if the request
-     * is later cancelled, `inFlight` is revoked, or `ownerEpoch` changes within the same session.
+     * Bound to this runtime's [ownerEpoch] and launched [requestId] so foreign/stale callbacks
+     * are rejected and duplicates never double-debit.
      */
-    fun onTrialSlotAcquired(requestId: Long, startedElapsedMs: Long) {
-        acquiredSlotStarts.putIfAbsent(requestId, startedElapsedMs)
+    fun onTrialSlotAcquired(
+        requestId: Long,
+        startedElapsedMs: Long,
+        expectedOwnerEpoch: Long = ownerEpoch,
+    ): Boolean {
+        if (expectedOwnerEpoch != ownerEpoch) return false
+        if (requestId !in ownedRequestIds) return false
+        val firstSeen = acquiredSlotStarts.putIfAbsent(requestId, startedElapsedMs) == null
         val key = activeRequestKeys[requestId]
-        session.recordSlotAcquired(
+        val recorded = session.recordSlotAcquired(
             expectedSessionEpoch = sessionEpoch,
             requestId = requestId,
             candidateKey = key,
             startedElapsedMs = startedElapsedMs,
         )
+        return firstSeen && recorded
     }
 
     fun onMainRoundCompleted(
@@ -477,13 +486,13 @@ internal class AdaptiveRuntime(
         if (!isOwnerActive()) return
         val prev = session.state
         val transition = controller.reduce(prev, event, nowMs)
-        if (!session.updateState(sessionEpoch, ownerEpoch, transition.state)) return
+        val committedState = session.commitState(sessionEpoch, ownerEpoch, transition.state) ?: return
 
         // If planNextWave detected live adaptiveRecovery=false on disk and narrowed session policy,
         // immediately transition the state machine to OFF and suppress stale effects.
         if (event !is AdaptiveEvent.PolicyNarrowed &&
             session.policy?.adaptiveRecovery == false &&
-            transition.state.phase != AdaptivePhase.OFF
+            committedState.phase != AdaptivePhase.OFF
         ) {
             dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
             onWake()
@@ -493,32 +502,37 @@ internal class AdaptiveRuntime(
         // Revoke any superseded control probe job after state authority has been updated
         // and before executing new effects.
         if (prev.controlProbeRequestId != null &&
-            prev.controlProbeRequestId != transition.state.controlProbeRequestId
+            prev.controlProbeRequestId != committedState.controlProbeRequestId
         ) {
             cancelControlProbeJob()
         }
 
-        if (transition.state.phase != AdaptivePhase.REPAIR) {
+        if (committedState.phase != AdaptivePhase.REPAIR) {
             pendingLocalRepair = false
         }
-        if (transition.state.phase == AdaptivePhase.OFF ||
-            transition.state.phase == AdaptivePhase.WAIT_LINK ||
-            transition.state.phase == AdaptivePhase.BLOCKED_LOCAL ||
-            (transition.state.phase == AdaptivePhase.WATCH && transition.state.nextRetryAtElapsedMs == 0L)
+        if (committedState.phase == AdaptivePhase.OFF ||
+            committedState.phase == AdaptivePhase.WAIT_LINK ||
+            committedState.phase == AdaptivePhase.BLOCKED_LOCAL ||
+            (committedState.phase == AdaptivePhase.WATCH && committedState.nextRetryAtElapsedMs == 0L)
+        ) {
+            nextWakeAtElapsedMs = Long.MAX_VALUE
+        } else if (event is AdaptiveEvent.PowerStateChanged &&
+            committedState.phase == AdaptivePhase.BACKOFF &&
+            committedState.nextRetryAtElapsedMs != prev.nextRetryAtElapsedMs
         ) {
             nextWakeAtElapsedMs = Long.MAX_VALUE
         }
-        if (prev.phase != AdaptivePhase.SEARCH && transition.state.phase == AdaptivePhase.SEARCH) {
-            onTimingEvent("SEARCH_STARTED", transition.state.waveIndex.toLong())
+        if (prev.phase != AdaptivePhase.SEARCH && committedState.phase == AdaptivePhase.SEARCH) {
+            onTimingEvent("SEARCH_STARTED", committedState.waveIndex.toLong())
             if (event is AdaptiveEvent.MainRoundCompleted && prev.phase == AdaptivePhase.CONFIRM) {
                 onConfirmedDoubleFailure()
             }
         }
         if (transition.activeVerified) {
-            onTimingEvent("ACTIVE_VERIFIED", transition.state.attemptCount.toLong())
+            onTimingEvent("ACTIVE_VERIFIED", committedState.attemptCount.toLong())
         }
 
-        executeEffects(transition.effects, transition.state, nowMs)
+        executeEffects(transition.effects, committedState, nowMs)
     }
 
     private fun executeEffects(
@@ -738,36 +752,56 @@ internal class AdaptiveRuntime(
                 } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
                     TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else {
-                    activeRequestKeys[requestId] = candidate.key
-                    val trialDispatchMs = nowElapsedMs()
-                    try {
-                        val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                        val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
-                            raw.copy(outcome = AdaptiveOutcome.REJECTED)
-                        } else {
-                            raw
+                    val liveState = session.state
+                    val nowBeforeLaunch = nowElapsedMs()
+                    val liveScreenOff = (isScreenOffOrPowerSave?.invoke() == true) || liveState.screenOffOrPowerSave
+                    val livePressure = memoryPressure()
+                    val effectiveLimit = when {
+                        livePressure == MemoryPressure.CRITICAL || liveState.dozing -> 0
+                        livePressure == MemoryPressure.CONSTRAINED || liveScreenOff -> 1
+                        else -> maxProbeSlots().coerceIn(1, 2)
+                    }
+                    val otherTrialActive = synchronized(jobLock) { trialJobs.size > 1 }
+                    val blockedByPowerOrBudget = effectiveLimit <= 0 ||
+                        (effectiveLimit < 2 && delayMs > 0L && otherTrialActive) ||
+                        liveState.ledger.nextProbeAllowedAt(nowBeforeLaunch, liveScreenOff) > nowBeforeLaunch
+                    if (!isOwnerActive()) {
+                        TrialExecutionResult(AdaptiveOutcome.STALE, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                    } else if (blockedByPowerOrBudget) {
+                        TrialExecutionResult(AdaptiveOutcome.BUSY, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                    } else {
+                        ownedRequestIds.add(requestId)
+                        activeRequestKeys[requestId] = candidate.key
+                        val trialDispatchMs = nowElapsedMs()
+                        try {
+                            val raw = runTrial(candidate, profile, effectiveSettings, requestId)
+                            val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
+                                raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                            } else {
+                                raw
+                            }
+                            val observedStart = acquiredSlotStarts[requestId]
+                            if (observedStart != null) {
+                                normalized.copy(slotAcquired = true, startedElapsedMs = observedStart)
+                            } else if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
+                                normalized.copy(startedElapsedMs = trialDispatchMs)
+                            } else {
+                                normalized
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            val observedStart = acquiredSlotStarts[requestId]
+                            TrialExecutionResult(
+                                outcome = AdaptiveOutcome.LOCAL,
+                                finishedElapsedMs = nowElapsedMs(),
+                                slotAcquired = observedStart != null,
+                                startedElapsedMs = observedStart,
+                            )
+                        } finally {
+                            activeRequestKeys.remove(requestId)
+                            acquiredSlotStarts.remove(requestId)
                         }
-                        val observedStart = acquiredSlotStarts[requestId]
-                        if (observedStart != null) {
-                            normalized.copy(slotAcquired = true, startedElapsedMs = observedStart)
-                        } else if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
-                            normalized.copy(startedElapsedMs = trialDispatchMs)
-                        } else {
-                            normalized
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        val observedStart = acquiredSlotStarts[requestId]
-                        TrialExecutionResult(
-                            outcome = AdaptiveOutcome.LOCAL,
-                            finishedElapsedMs = nowElapsedMs(),
-                            slotAcquired = observedStart != null,
-                            startedElapsedMs = observedStart,
-                        )
-                    } finally {
-                        activeRequestKeys.remove(requestId)
-                        acquiredSlotStarts.remove(requestId)
                     }
                 }
             }
