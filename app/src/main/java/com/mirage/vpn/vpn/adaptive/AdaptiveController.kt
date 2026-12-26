@@ -26,6 +26,7 @@ internal data class ActiveTrial(
     val candidate: PlannedCandidate,
     val cancelling: Boolean = false,
     val launchCommitted: Boolean = false,
+    val cancelledByWinner: Boolean = false,
 )
 
 internal data class AdaptiveState(
@@ -794,7 +795,38 @@ internal class AdaptiveController(
         }
         val evidence = event.evidence
         if (evidence.cancelled) {
-            return AdaptiveTransition(state.copy(controlProbeRequestId = null), emptyList())
+            val cancels = cancelAllTrials(state, "control_probe_cancelled")
+            var updatedLedger = state.ledger
+            for (trial in state.inFlight.values) {
+                updatedLedger = updatedLedger.recordOutcome(
+                    key = trial.candidate.key,
+                    outcome = AdaptiveOutcome.CANCELLED,
+                    nowElapsedMs = nowElapsedMs,
+                    cancelledByWinner = true,
+                )
+            }
+            val nextPhase = when {
+                !state.linkUsable || state.dozing -> AdaptivePhase.WAIT_LINK
+                state.held -> AdaptivePhase.HELD
+                else -> AdaptivePhase.WATCH
+            }
+            val nextReason = when (nextPhase) {
+                AdaptivePhase.WAIT_LINK -> if (state.dozing) AdaptiveReason.IDLE else AdaptiveReason.NO_LINK
+                AdaptivePhase.WATCH -> if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED
+                else -> state.reason
+            }
+            val next = state.copy(
+                phase = nextPhase,
+                reason = nextReason,
+                controlProbeRequestId = null,
+                controlConfirmedFailure = false,
+                inFlight = emptyMap(),
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+                nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
+            )
+            return AdaptiveTransition(next, cancels + publishEffect(next))
         }
         val verdict = evidence.verdict
         if (verdict == ProbeVerdict.LOCAL) {
@@ -833,6 +865,15 @@ internal class AdaptiveController(
         if (!evidence.bothTransportFailures) {
             // TARGET or incomplete control probe: drop pending winner, cancel trials, return to WATCH.
             val cancels = cancelAllTrials(state, "control_probe_non_transport")
+            var updatedLedger = state.ledger
+            for (trial in state.inFlight.values) {
+                updatedLedger = updatedLedger.recordOutcome(
+                    key = trial.candidate.key,
+                    outcome = AdaptiveOutcome.CANCELLED,
+                    nowElapsedMs = nowElapsedMs,
+                    cancelledByWinner = true,
+                )
+            }
             val next = state.copy(
                 phase = AdaptivePhase.WATCH,
                 reason = if (verdict == ProbeVerdict.TARGET) AdaptiveReason.TARGET else AdaptiveReason.NONE,
@@ -842,6 +883,7 @@ internal class AdaptiveController(
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
                 nextRetryAtElapsedMs = 0L,
+                ledger = updatedLedger,
             )
             return AdaptiveTransition(next, cancels + publishEffect(next))
         }
@@ -902,7 +944,7 @@ internal class AdaptiveController(
     ): AdaptiveTransition {
         val trial = state.inFlight[event.requestId] ?: return AdaptiveTransition(state, emptyList())
         val remainingInFlight = state.inFlight - event.requestId
-        val cancelledByWinner = trial.cancelling && state.pendingWinner != null
+        val cancelledByWinner = trial.cancelledByWinner || (trial.cancelling && state.pendingWinner != null)
         val alreadyCommitted = trial.launchCommitted || event.requestId in state.ledger.committedLaunchIds
         val ledgerAfterLaunch = if (alreadyCommitted) {
             state.ledger.releaseProbeReservation(event.requestId)
@@ -922,7 +964,7 @@ internal class AdaptiveController(
             cancelledByWinner = cancelledByWinner,
         )
 
-        var winner = state.pendingWinner
+        var winner = state.pendingWinner?.takeIf { isWinnerFresh(it, nowElapsedMs) }
         if (event.outcome == AdaptiveOutcome.VERIFIED && state.phase == AdaptivePhase.SEARCH) {
             val fresh = nowElapsedMs - event.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
                 (trial.candidate.expiresElapsedMs == null || nowElapsedMs < trial.candidate.expiresElapsedMs)
@@ -976,7 +1018,22 @@ internal class AdaptiveController(
         if (event.waveIndex != null && event.waveIndex != state.waveIndex) {
             return AdaptiveTransition(state, emptyList())
         }
-        val cleaned = state.copy(inFlight = emptyMap(), awaitingCleanupForAdmit = false)
+        var updatedLedger = state.ledger
+        for ((reqId, trial) in state.inFlight) {
+            updatedLedger = updatedLedger
+                .releaseProbeReservation(reqId)
+                .recordOutcome(
+                    key = trial.candidate.key,
+                    outcome = AdaptiveOutcome.CANCELLED,
+                    nowElapsedMs = nowElapsedMs,
+                    cancelledByWinner = true,
+                )
+        }
+        val cleaned = state.copy(
+            inFlight = emptyMap(),
+            awaitingCleanupForAdmit = false,
+            ledger = updatedLedger,
+        )
         return tryAdmitPendingWinner(cleaned, nowElapsedMs, emptyList())
     }
 
@@ -1220,23 +1277,34 @@ internal class AdaptiveController(
         }
     }
 
+    private fun isWinnerFresh(winner: PendingWinner, nowElapsedMs: Long): Boolean =
+        nowElapsedMs - winner.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
+            (winner.candidate.expiresElapsedMs == null || nowElapsedMs < winner.candidate.expiresElapsedMs)
+
     private fun checkWinnerOrWaveCompletion(
         state: AdaptiveState,
         nowElapsedMs: Long,
         prefixEffects: List<AdaptiveEffect>,
     ): AdaptiveTransition {
-        // Drop expired winner.
-        val validWinner = state.pendingWinner?.takeIf { w ->
-            nowElapsedMs - w.finishedElapsedMs <= WINNER_FRESHNESS_MS &&
-                (w.candidate.expiresElapsedMs == null || nowElapsedMs < w.candidate.expiresElapsedMs)
+        // Drop expired winner and release stale admit-cleanup wait.
+        val validWinner = state.pendingWinner?.takeIf { isWinnerFresh(it, nowElapsedMs) }
+        val current = if (validWinner !== state.pendingWinner) {
+            state.copy(
+                pendingWinner = validWinner,
+                awaitingCleanupForAdmit = if (validWinner == null) false else state.awaitingCleanupForAdmit,
+            )
+        } else {
+            state
         }
-        val current = if (validWinner !== state.pendingWinner) state.copy(pendingWinner = validWinner) else state
 
         val canUseWinner = validWinner != null && (current.held || current.controlConfirmedFailure)
         if (canUseWinner) {
             if (current.inFlight.isNotEmpty()) {
-                val cancels = cancelAllTrials(current, "winner_ready")
-                val marked = current.inFlight.mapValues { (_, v) -> v.copy(cancelling = true) }
+                val toCancel = current.inFlight.filterValues { !it.cancelling }
+                val cancels = toCancel.keys.map { reqId -> AdaptiveEffect.CancelTrial(reqId, "winner_ready") }
+                val marked = current.inFlight.mapValues { (_, v) ->
+                    v.copy(cancelling = true, cancelledByWinner = true)
+                }
                 val waiting = current.copy(
                     inFlight = marked,
                     awaitingCleanupForAdmit = true,
@@ -1251,7 +1319,9 @@ internal class AdaptiveController(
         if (validWinner != null && current.inFlight.values.any { !it.cancelling }) {
             val toCancel = current.inFlight.filterValues { !it.cancelling }
             val cancels = toCancel.keys.map { reqId -> AdaptiveEffect.CancelTrial(reqId, "winner_ready") }
-            val marked = current.inFlight.mapValues { (_, v) -> v.copy(cancelling = true) }
+            val marked = current.inFlight.mapValues { (_, v) ->
+                v.copy(cancelling = true, cancelledByWinner = true)
+            }
             return AdaptiveTransition(current.copy(inFlight = marked), prefixEffects + cancels)
         }
 

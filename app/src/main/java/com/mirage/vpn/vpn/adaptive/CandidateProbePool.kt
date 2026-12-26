@@ -288,6 +288,15 @@ internal class BoundProbeSlotBackend(
                 finishedElapsedMs = startedMs,
             )
         }
+        if (startedMs >= request.expiresElapsedMs) {
+            return ProbeDoneResponse(
+                requestId = request.requestId,
+                outcome = AdaptiveOutcome.TIMEOUT,
+                actualEngine = null,
+                elapsedBucket = 0,
+                finishedElapsedMs = startedMs,
+            )
+        }
 
         val connected = CompletableDeferred<ProbeBoundEndpoint>()
         val bindFailed = CompletableDeferred<Unit>()
@@ -393,6 +402,17 @@ internal class BoundProbeSlotBackend(
                 )
             }
             deathUnlink.set(unlink)
+
+            if (nowElapsedMs() >= request.expiresElapsedMs) {
+                val fin = nowElapsedMs()
+                return ProbeDoneResponse(
+                    requestId = request.requestId,
+                    outcome = AdaptiveOutcome.TIMEOUT,
+                    actualEngine = null,
+                    elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                    finishedElapsedMs = fin,
+                )
+            }
 
             runDispatched.set(true)
             val sendRunError = runCatching { endpoint.sendRun(request) }.exceptionOrNull()

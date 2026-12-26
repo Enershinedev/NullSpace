@@ -13,6 +13,7 @@ import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.Hy2Config
 import com.mirage.vpn.parser.ShareLinkParsers
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
+import com.mirage.vpn.vpn.adaptive.CandidatePlanner
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet6Address
@@ -291,7 +292,7 @@ internal object ProfileCapabilities {
             outerTransport = OuterTransport.QUIC_UDP,
             preferredEngine = preferredEngine,
             allowedStrategies = strategies,
-            endpointKey = AdaptiveHmac.macHex("ep", endpoint.host.lowercase(), endpoint.port.toString()),
+            endpointKey = AdaptiveHmac.macHex("ep", CandidatePlanner.normalizeEndpointHost(endpoint.host), endpoint.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", "hy2", auth),
         )
     }
@@ -332,7 +333,7 @@ internal object ProfileCapabilities {
             outerTransport = OuterTransport.TCP,
             preferredEngine = EngineKind.XRAY,
             allowedStrategies = setOf(StrategyId.BASE),
-            endpointKey = AdaptiveHmac.macHex("ep", profile.address.lowercase(), profile.port.toString()),
+            endpointKey = AdaptiveHmac.macHex("ep", CandidatePlanner.normalizeEndpointHost(profile.address), profile.port.toString()),
             credentialKey = AdaptiveHmac.macHex("cred", "ss", password),
         )
     }
@@ -416,13 +417,17 @@ internal object ProfileCapabilities {
                 if (settings.ipv6Enabled) add(StrategyId.DNS_V6)
             }
         }
+        val normalizedCred = when (profile.protocol) {
+            ProfileProtocol.VLESS, ProfileProtocol.VMESS -> credSecret.trim().lowercase()
+            else -> credSecret
+        }
         return ProfileInspection(
             eligible = true,
             outerTransport = outer,
             preferredEngine = EngineKind.XRAY,
             allowedStrategies = strategies,
-            endpointKey = AdaptiveHmac.macHex("ep", profile.address.lowercase(), profile.port.toString()),
-            credentialKey = AdaptiveHmac.macHex("cred", profile.protocol.name.lowercase(), credSecret),
+            endpointKey = AdaptiveHmac.macHex("ep", CandidatePlanner.normalizeEndpointHost(profile.address), profile.port.toString()),
+            credentialKey = AdaptiveHmac.macHex("cred", profile.protocol.name.lowercase(), normalizedCred),
         )
     }
 

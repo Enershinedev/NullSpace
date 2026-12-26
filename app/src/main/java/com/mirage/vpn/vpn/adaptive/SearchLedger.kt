@@ -42,7 +42,7 @@ internal data class SearchLedger(
         }.minOrNull()
 
     fun nextProbeAllowedAt(nowElapsedMs: Long, screenOffOrPowerSave: Boolean): Long {
-        val pruned = probeStarts.filter { nowElapsedMs - it < PROBE_WINDOW_LONG_MS }
+        val pruned = probeStarts.filter { nowElapsedMs - it < PROBE_WINDOW_LONG_MS }.sorted()
         var due = nowElapsedMs
 
         val recent2m = pruned.filter { nowElapsedMs - it < PROBE_WINDOW_SHORT_MS }
@@ -62,7 +62,7 @@ internal data class SearchLedger(
     }
 
     fun nextSwitchAllowedAt(nowElapsedMs: Long): Long {
-        val pruned = switchTimes.filter { nowElapsedMs - it < SWITCH_WINDOW_LONG_MS }
+        val pruned = switchTimes.filter { nowElapsedMs - it < SWITCH_WINDOW_LONG_MS }.sorted()
         var due = nowElapsedMs
 
         pruned.lastOrNull()?.let { last ->

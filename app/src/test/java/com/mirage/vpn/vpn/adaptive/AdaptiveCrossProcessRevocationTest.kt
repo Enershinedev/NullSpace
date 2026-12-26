@@ -460,7 +460,7 @@ class AdaptiveCrossProcessRevocationTest {
         var currentSettings = initialSettings
         var now = 10_000L
         val trialStarted = CompletableDeferred<Unit>()
-        val trialCancelled = AtomicBoolean(false)
+        val trialCancelled = CompletableDeferred<Unit>()
         val trialLaunches = AtomicInteger(0)
         val admits = AtomicInteger(0)
 
@@ -494,7 +494,7 @@ class AdaptiveCrossProcessRevocationTest {
                     try {
                         CompletableDeferred<TrialExecutionResult>().await()
                     } catch (e: CancellationException) {
-                        trialCancelled.set(true)
+                        trialCancelled.complete(Unit)
                         throw e
                     }
                 },
@@ -540,7 +540,8 @@ class AdaptiveCrossProcessRevocationTest {
             assertTrue(session.state.inFlight.isEmpty())
             assertFalse(session.isSearchAuthorized)
             assertTrue("Session must remain adaptive-origin to suppress legacy failover", session.isSessionAdaptive)
-            assertTrue("Active trial must be cancelled on OFF", trialCancelled.get())
+            withTimeout(5_000L) { trialCancelled.await() }
+            assertTrue("Active trial must be cancelled on OFF", trialCancelled.isCompleted)
 
             // No new probes in OFF, and toggling OFF->ON mid-session must not resurrect search.
             runtime.onMainRoundCompleted(bothTransportEvidence(3L, now, now + 50L), activeKey, now + 50L)

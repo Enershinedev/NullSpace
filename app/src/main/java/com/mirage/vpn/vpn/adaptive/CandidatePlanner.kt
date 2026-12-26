@@ -80,7 +80,7 @@ internal object CandidatePlanner {
             )
         }
         val effectiveSettings = policy.applyTo(input.settings)
-        val rawMaxSlots = minOf(input.maxWaveSize, policy.maxProbeSlots).coerceIn(1, 2)
+        val rawMaxSlots = minOf(input.maxWaveSize, policy.maxProbeSlots).coerceIn(0, 2)
         val availableSlots = (rawMaxSlots - input.inFlight.size).coerceAtLeast(0)
         if (availableSlots == 0) {
             return PlannedWave(
@@ -97,6 +97,18 @@ internal object CandidatePlanner {
         val activeProfile = input.profiles.firstOrNull { it.id == input.activeProfileId }
         val activeEndpointHost = activeProfile?.address?.let(::normalizeEndpointHost)
         val activeOuter = activeProfile?.let(::cheapOuterTransport) ?: OuterTransport.UNKNOWN
+        val activeInspection = if (!input.isHeld && activeProfile != null) {
+            ProfileCapabilities.inspect(
+                profile = activeProfile,
+                settings = effectiveSettings,
+                group = groupById[activeProfile.subscriptionId],
+                nowEpochSec = input.nowEpochSec,
+            ).takeIf { it.eligible }
+        } else {
+            null
+        }
+        val activeLiveEndpointKey = activeInspection?.endpointKey
+        val activeLiveCredentialKey = activeInspection?.credentialKey
 
         val allowedGroups = resolveAllowedGroups(
             groups = input.groups,
@@ -224,7 +236,8 @@ internal object CandidatePlanner {
                 inspectedCache[profile.id] = emptyList()
                 return emptyList()
             }
-            val endpointKey = inspection.endpointKey ?: normalizeEndpointHost(profile.address)
+            val endpointKey = inspection.endpointKey
+                ?: AdaptiveHmac.macHex("ep", normalizeEndpointHost(profile.address), profile.port.toString())
             val credentialKey = inspection.credentialKey ?: AdaptiveHmac.macHex("cred_fallback", profile.id)
             val fingerprint = AdaptiveHmac.profileFingerprint(profile)
             val strategiesToConsider = strategyOrder.filter { strategyId ->
@@ -270,6 +283,15 @@ internal object CandidatePlanner {
                     }
                     if (ledger.isAttemptedThisPass(candidate.key)) {
                         anyAttemptedInPass = true
+                        continue
+                    }
+                    if (!input.isHeld &&
+                        candidate.key.strategyId == StrategyId.BASE &&
+                        activeLiveEndpointKey != null &&
+                        activeLiveCredentialKey != null &&
+                        candidate.endpointKey == activeLiveEndpointKey &&
+                        candidate.credentialKey == activeLiveCredentialKey
+                    ) {
                         continue
                     }
                     if (candidate.endpointKey in usedEndpoints || candidate.credentialKey in usedCredentials) {

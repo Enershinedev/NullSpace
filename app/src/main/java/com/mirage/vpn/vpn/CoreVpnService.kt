@@ -3182,6 +3182,7 @@ class CoreVpnService : VpnService() {
         },
         memoryPressure = ::queryMemoryPressure,
         isScreenOffOrPowerSave = ::queryScreenOffOrPowerSave,
+        maxProbeSlots = ::effectiveMaxProbeSlots,
         probeCleanupState = { adaptiveProbePoolHolder.cleanupState() },
         nowElapsedMs = SystemClock::elapsedRealtime,
         dryRunSwitch = AdaptiveRuntimeFeatures.isDryRunSwitch,
@@ -3199,11 +3200,18 @@ class CoreVpnService : VpnService() {
 
     private fun effectiveMaxProbeSlots(): Int {
         if (deviceIdle) return 0
+        val policy = adaptiveSession.policy
+        if (policy != null && !policy.adaptiveRecovery) return 0
+        val configuredMax = AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
+        val policyMax = policy?.toEffectivePolicy(
+            configuredMaxSlots = configuredMax,
+            nativeHy2GateEnabled = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+        )?.maxProbeSlots ?: configuredMax
         val pressure = queryMemoryPressure()
         if (pressure == MemoryPressure.CRITICAL) return 0
         val screenOffOrPowerSave = queryScreenOffOrPowerSave() || adaptiveSession.state.screenOffOrPowerSave
-        if (pressure == MemoryPressure.CONSTRAINED || screenOffOrPowerSave) return 1
-        return AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
+        if (pressure == MemoryPressure.CONSTRAINED || screenOffOrPowerSave) return minOf(1, policyMax)
+        return policyMax.coerceIn(1, 2)
     }
 
     private fun queryMemoryPressure(): MemoryPressure {

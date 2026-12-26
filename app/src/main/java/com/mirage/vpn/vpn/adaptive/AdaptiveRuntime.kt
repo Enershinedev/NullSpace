@@ -16,9 +16,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -92,6 +94,7 @@ internal class AdaptiveRuntime(
     private val ownerScope = CoroutineScope(scope.coroutineContext + ownerJob)
     private val jobLock = Any()
     private val trialJobs = ConcurrentHashMap<Long, Job>()
+    private val pendingTerminalRequests = HashSet<Long>()
     private val ownedRequestIds = ConcurrentHashMap.newKeySet<Long>()
     private val activeRequestKeys = ConcurrentHashMap<Long, CandidateKey>()
     private val acquiredSlotStarts = ConcurrentHashMap<Long, Long>()
@@ -101,6 +104,7 @@ internal class AdaptiveRuntime(
     private var invalidationEpoch: Long = 0L
     private var pendingInvalidation: Boolean = false
     private var pendingDozeInvalidation: Boolean = false
+    private var waveStaggerWaveIndex: Int = -1
 
     @Volatile
     private var pendingLocalRepair: Boolean = false
@@ -544,7 +548,7 @@ internal class AdaptiveRuntime(
             if (!isOwnerActive()) return
             when (effect) {
                 is AdaptiveEffect.ProbeCurrent -> launchControlProbe(effect.requestId)
-                is AdaptiveEffect.LaunchTrial -> launchCandidateTrial(effect.candidate, effect.requestId, effect.delayMs)
+                is AdaptiveEffect.LaunchTrial -> launchCandidateTrial(effect.candidate, effect.requestId, effect.delayMs, state.waveIndex)
                 is AdaptiveEffect.CancelTrial -> cancelTrialJob(effect.requestId)
                 is AdaptiveEffect.WouldSwitch -> {
                     if (session.policy?.adaptiveRecovery != true) return
@@ -664,9 +668,38 @@ internal class AdaptiveRuntime(
         previous?.cancel()
         val capturedOwner = ownerEpoch
         val job = ownerScope.launch {
+            val currentJob = coroutineContext[Job]
             val evidence = try {
                 runControlProbe(requestId)
             } catch (e: CancellationException) {
+                val reportInternalCancel = synchronized(jobLock) {
+                    val stillCurrent = !closed.get() &&
+                        isOwnerActive() &&
+                        invalidationEpoch == launchEpoch &&
+                        (controlProbeJob === currentJob || controlProbeJob == null) &&
+                        session.state.controlProbeRequestId == requestId
+                    if (controlProbeJob === currentJob) {
+                        controlProbeJob = null
+                    }
+                    stillCurrent
+                }
+                if (reportInternalCancel) {
+                    val now = nowElapsedMs()
+                    val cancelledEvidence = RoundEvidence(
+                        roundId = requestId,
+                        operationId = sessionEpoch,
+                        revision = 0L,
+                        primary = null,
+                        secondary = null,
+                        startedElapsedMs = now,
+                        finishedElapsedMs = now,
+                        probe = null,
+                        cancelled = true,
+                    )
+                    withContext(NonCancellable) {
+                        enqueueTerminal(capturedOwner, AdaptiveEvent.ControlProbeCompleted(requestId, cancelledEvidence))
+                    }
+                }
                 throw e
             } catch (_: Throwable) {
                 val now = nowElapsedMs()
@@ -688,7 +721,9 @@ internal class AdaptiveRuntime(
             if (closed.get() || !isOwnerActive() || invalidationEpoch != launchEpoch) {
                 true
             } else {
-                controlProbeJob = job
+                if (!job.isCompleted) {
+                    controlProbeJob = job
+                }
                 false
             }
         }
@@ -709,152 +744,229 @@ internal class AdaptiveRuntime(
         candidate: PlannedCandidate,
         requestId: Long,
         delayMs: Long,
+        waveIndex: Int,
     ) {
-        val launchEpoch = synchronized(jobLock) {
+        val (launchEpoch, staggerWake) = synchronized(jobLock) {
             if (closed.get() || !isOwnerActive()) return
-            invalidationEpoch
+            val wake = if (delayMs == 0L || waveStaggerWaveIndex != waveIndex || waveStaggerWake == null) {
+                waveStaggerWaveIndex = waveIndex
+                CompletableDeferred<Unit>().also { waveStaggerWake = it }
+            } else {
+                waveStaggerWake
+            }
+            invalidationEpoch to wake
         }
         val capturedOwner = ownerEpoch
-        val staggerWake = if (delayMs == 0L) {
-            CompletableDeferred<Unit>().also { waveStaggerWake = it }
-        } else {
-            waveStaggerWake
-        }
+        val terminalEnqueued = AtomicBoolean(false)
         val job = ownerScope.launch {
-            if (delayMs > 0L) {
-                if (staggerWake != null) {
-                    withTimeoutOrNull(delayMs) { staggerWake.await() }
-                } else {
-                    withTimeoutOrNull(delayMs) { CompletableDeferred<Unit>().await() }
+            val currentJob = coroutineContext[Job]
+            try {
+                if (delayMs > 0L) {
+                    if (staggerWake != null) {
+                        withTimeoutOrNull(delayMs) { staggerWake.await() }
+                    } else {
+                        withTimeoutOrNull(delayMs) { CompletableDeferred<Unit>().await() }
+                    }
                 }
-            }
-            onTimingEvent("TRIAL_STARTED", requestId)
-            val lib = try {
-                readLibrary()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            val result = if (lib == null) {
-                TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
-            } else {
-                val policy = session.policy
-                val narrowed = policy?.narrowWith(lib.settings)
-                val effectiveSettings = narrowed?.toEffectiveSettings(lib.settings) ?: lib.settings
-                val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
-                if (policy == null ||
-                    narrowed == null ||
-                    !narrowed.adaptiveRecovery ||
-                    narrowed.resetGeneration != policy.resetGeneration ||
-                    narrowed.effectiveSettingsDigest != policy.effectiveSettingsDigest
-                ) {
-                    session.narrowPolicy(lib.settings)
-                    onWake()
-                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
-                } else if (profile == null) {
-                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
-                } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
-                    TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                onTimingEvent("TRIAL_STARTED", requestId)
+                val lib = try {
+                    readLibrary()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                val result = if (lib == null) {
+                    TrialExecutionResult(AdaptiveOutcome.LOCAL, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else {
-                    val liveState = session.state
-                    val effectivePolicy = narrowed.toEffectivePolicy(
-                        configuredMaxSlots = maxProbeSlots(),
-                        nativeHy2GateEnabled = nativeHy2Allowed(),
-                    )
-                    if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
-                        TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
-                    } else if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true) ||
-                        !effectivePolicy.isProfileScopeAllowed(
-                            targetProfileId = candidate.profileId,
-                            targetGroupId = candidate.groupId,
-                            activeProfileId = liveState.activeProfileId,
-                            rootGroupId = liveState.rootGroupId,
-                        )
+                    val policy = session.policy
+                    val narrowed = policy?.narrowWith(lib.settings)
+                    val effectiveSettings = narrowed?.toEffectiveSettings(lib.settings) ?: lib.settings
+                    val profile = lib.profiles.firstOrNull { it.id == candidate.profileId }
+                    if (policy == null ||
+                        narrowed == null ||
+                        !narrowed.adaptiveRecovery ||
+                        narrowed.resetGeneration != policy.resetGeneration ||
+                        narrowed.effectiveSettingsDigest != policy.effectiveSettingsDigest
                     ) {
+                        session.narrowPolicy(lib.settings)
+                        onWake()
+                        TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                    } else if (profile == null) {
+                        TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                    } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
                         TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                     } else {
-                    val nowBeforeLaunch = nowElapsedMs()
-                    val liveScreenOff = (isScreenOffOrPowerSave?.invoke() == true) || liveState.screenOffOrPowerSave
-                    val livePressure = memoryPressure()
-                    val effectiveLimit = when {
-                        livePressure == MemoryPressure.CRITICAL || liveState.dozing -> 0
-                        livePressure == MemoryPressure.CONSTRAINED || liveScreenOff -> 1
-                        else -> effectivePolicy.maxProbeSlots.coerceIn(1, 2)
-                    }
-                    val otherTrialActive = synchronized(jobLock) { trialJobs.size > 1 }
-                    val blockedByPowerOrBudget = effectiveLimit <= 0 ||
-                        (effectiveLimit < 2 && delayMs > 0L && otherTrialActive) ||
-                        liveState.ledger.nextProbeAllowedAt(nowBeforeLaunch, liveScreenOff) > nowBeforeLaunch
-                    if (!isOwnerActive()) {
-                        TrialExecutionResult(AdaptiveOutcome.STALE, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
-                    } else if (blockedByPowerOrBudget) {
-                        TrialExecutionResult(AdaptiveOutcome.BUSY, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
-                    } else {
-                        ownedRequestIds.add(requestId)
-                        activeRequestKeys[requestId] = candidate.key
-                        val trialDispatchMs = nowElapsedMs()
-                        try {
-                            val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                            val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed) {
-                                raw.copy(outcome = AdaptiveOutcome.REJECTED)
-                            } else {
-                                raw
-                            }
-                            val observedStart = acquiredSlotStarts[requestId]
-                            if (observedStart != null) {
-                                normalized.copy(slotAcquired = true, startedElapsedMs = observedStart)
-                            } else if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
-                                normalized.copy(startedElapsedMs = trialDispatchMs)
-                            } else {
-                                normalized
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Throwable) {
-                            val observedStart = acquiredSlotStarts[requestId]
-                            TrialExecutionResult(
-                                outcome = AdaptiveOutcome.LOCAL,
-                                finishedElapsedMs = nowElapsedMs(),
-                                slotAcquired = observedStart != null,
-                                startedElapsedMs = observedStart,
+                        val liveState = session.state
+                        val configuredLimit = maxProbeSlots().coerceIn(0, 2)
+                        val effectivePolicy = narrowed.toEffectivePolicy(
+                            configuredMaxSlots = configuredLimit,
+                            nativeHy2GateEnabled = nativeHy2Allowed(),
+                        )
+                        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+                            TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                        } else if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true) ||
+                            !effectivePolicy.isProfileScopeAllowed(
+                                targetProfileId = candidate.profileId,
+                                targetGroupId = candidate.groupId,
+                                activeProfileId = liveState.activeProfileId,
+                                rootGroupId = liveState.rootGroupId,
                             )
-                        } finally {
-                            activeRequestKeys.remove(requestId)
-                            acquiredSlotStarts.remove(requestId)
+                        ) {
+                            TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                        } else {
+                            val nowBeforeLaunch = nowElapsedMs()
+                            val trialInState = liveState.inFlight[requestId]
+                            val liveScreenOff = (isScreenOffOrPowerSave?.invoke() == true) || liveState.screenOffOrPowerSave
+                            val livePressure = memoryPressure()
+                            val effectiveLimit = when {
+                                configuredLimit <= 0 || livePressure == MemoryPressure.CRITICAL || liveState.dozing -> 0
+                                livePressure == MemoryPressure.CONSTRAINED || liveScreenOff -> minOf(1, configuredLimit, effectivePolicy.maxProbeSlots)
+                                else -> minOf(configuredLimit, effectivePolicy.maxProbeSlots).coerceIn(1, 2)
+                            }
+                            val otherTrialActive = synchronized(jobLock) { trialJobs.size > 1 }
+                            val blockedByPowerOrBudget = effectiveLimit <= 0 ||
+                                (effectiveLimit < 2 && delayMs > 0L && otherTrialActive) ||
+                                liveState.ledger.nextProbeAllowedAt(nowBeforeLaunch, liveScreenOff) > nowBeforeLaunch
+                            if (!isOwnerActive()) {
+                                TrialExecutionResult(AdaptiveOutcome.STALE, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                            } else if (liveState.phase != AdaptivePhase.SEARCH ||
+                                trialInState == null ||
+                                trialInState.cancelling ||
+                                liveState.pendingWinner != null
+                            ) {
+                                TrialExecutionResult(AdaptiveOutcome.CANCELLED, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                            } else if (blockedByPowerOrBudget) {
+                                TrialExecutionResult(AdaptiveOutcome.BUSY, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                            } else {
+                                ownedRequestIds.add(requestId)
+                                activeRequestKeys[requestId] = candidate.key
+                                val trialDispatchMs = nowElapsedMs()
+                                try {
+                                    val raw = runTrial(candidate, profile, effectiveSettings, requestId)
+                                    val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed) {
+                                        raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                                    } else {
+                                        raw
+                                    }
+                                    val observedStart = acquiredSlotStarts[requestId]
+                                    if (observedStart != null) {
+                                        normalized.copy(slotAcquired = true, startedElapsedMs = observedStart)
+                                    } else if (normalized.slotAcquired && normalized.startedElapsedMs == null) {
+                                        normalized.copy(startedElapsedMs = trialDispatchMs)
+                                    } else {
+                                        normalized
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    val observedStart = acquiredSlotStarts[requestId]
+                                    TrialExecutionResult(
+                                        outcome = AdaptiveOutcome.LOCAL,
+                                        finishedElapsedMs = nowElapsedMs(),
+                                        slotAcquired = observedStart != null,
+                                        startedElapsedMs = observedStart,
+                                    )
+                                } finally {
+                                    activeRequestKeys.remove(requestId)
+                                }
+                            }
                         }
                     }
+                }
+                acquiredSlotStarts.remove(requestId)
+                // Spec 7.3(4): on fast failure of slot 0, wake staggered slot 1 immediately.
+                if (candidate.ordinal == 0 &&
+                    result.outcome != AdaptiveOutcome.VERIFIED &&
+                    result.outcome != AdaptiveOutcome.CANCELLED &&
+                    result.outcome != AdaptiveOutcome.CLEANUP_FAILED
+                ) {
+                    staggerWake?.complete(Unit)
+                }
+                onTimingEvent("TRIAL_FINISHED", requestId)
+                val shouldEnqueue = synchronized(jobLock) {
+                    if (currentJob != null) {
+                        trialJobs.remove(requestId, currentJob)
+                    }
+                    val active = !closed.get() && isOwnerActive() && invalidationEpoch == launchEpoch
+                    if (active && terminalEnqueued.compareAndSet(false, true)) {
+                        pendingTerminalRequests.add(requestId)
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
-            // Spec 7.3(4): on fast failure of slot 0, wake staggered slot 1 immediately.
-            if (candidate.ordinal == 0 && result.outcome != AdaptiveOutcome.VERIFIED) {
-                staggerWake?.complete(Unit)
-            }
-            onTimingEvent("TRIAL_FINISHED", requestId)
-            val currentJob = coroutineContext[Job]
-            if (currentJob != null) {
-                synchronized(jobLock) {
-                    trialJobs.remove(requestId, currentJob)
+                if (shouldEnqueue) {
+                    try {
+                        enqueueTerminal(
+                            capturedOwner,
+                            AdaptiveEvent.TrialCompleted(
+                                requestId = requestId,
+                                outcome = result.outcome,
+                                finishedElapsedMs = result.finishedElapsedMs,
+                                slotAcquired = result.slotAcquired,
+                                startedElapsedMs = result.startedElapsedMs,
+                                launchContext = result.launchContext,
+                            ),
+                        )
+                    } finally {
+                        synchronized(jobLock) {
+                            pendingTerminalRequests.remove(requestId)
+                        }
+                        maybeNotifyCleanupForAdmit(capturedOwner)
+                    }
                 }
+            } catch (e: CancellationException) {
+                activeRequestKeys.remove(requestId)
+                val observedStart = acquiredSlotStarts.remove(requestId)
+                val shouldReportCancel = synchronized(jobLock) {
+                    if (currentJob != null) {
+                        trialJobs.remove(requestId, currentJob)
+                    }
+                    val active = !closed.get() && isOwnerActive() && invalidationEpoch == launchEpoch
+                    if (active && terminalEnqueued.compareAndSet(false, true)) {
+                        pendingTerminalRequests.add(requestId)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldReportCancel) {
+                    val cancelOutcome = if (probeCleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                        AdaptiveOutcome.CLEANUP_FAILED
+                    } else {
+                        AdaptiveOutcome.CANCELLED
+                    }
+                    withContext(NonCancellable) {
+                        try {
+                            enqueueTerminal(
+                                capturedOwner,
+                                AdaptiveEvent.TrialCompleted(
+                                    requestId = requestId,
+                                    outcome = cancelOutcome,
+                                    finishedElapsedMs = nowElapsedMs(),
+                                    slotAcquired = observedStart != null,
+                                    startedElapsedMs = observedStart,
+                                ),
+                            )
+                        } finally {
+                            synchronized(jobLock) {
+                                pendingTerminalRequests.remove(requestId)
+                            }
+                            maybeNotifyCleanupForAdmit(capturedOwner)
+                        }
+                    }
+                }
+                throw e
             }
-            enqueueTerminal(
-                capturedOwner,
-                AdaptiveEvent.TrialCompleted(
-                    requestId = requestId,
-                    outcome = result.outcome,
-                    finishedElapsedMs = result.finishedElapsedMs,
-                    slotAcquired = result.slotAcquired,
-                    startedElapsedMs = result.startedElapsedMs,
-                    launchContext = result.launchContext,
-                ),
-            )
         }
         val cancelImmediately = synchronized(jobLock) {
             if (closed.get() || !isOwnerActive() || invalidationEpoch != launchEpoch) {
                 true
             } else {
-                trialJobs[requestId] = job
+                if (!job.isCompleted) {
+                    trialJobs[requestId] = job
+                }
                 false
             }
         }
@@ -863,10 +975,54 @@ internal class AdaptiveRuntime(
             return
         }
         job.invokeOnCompletion {
-            synchronized(jobLock) {
+            val reportUnstartedCancel = synchronized(jobLock) {
                 trialJobs.remove(requestId, job)
+                val active = !closed.get() && isOwnerActive() && invalidationEpoch == launchEpoch
+                if (active && terminalEnqueued.compareAndSet(false, true)) {
+                    pendingTerminalRequests.add(requestId)
+                    true
+                } else {
+                    false
+                }
             }
-            maybeNotifyCleanupForAdmit(capturedOwner)
+            if (reportUnstartedCancel) {
+                activeRequestKeys.remove(requestId)
+                val observedStart = acquiredSlotStarts.remove(requestId)
+                val cancelOutcome = if (probeCleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                    AdaptiveOutcome.CLEANUP_FAILED
+                } else {
+                    AdaptiveOutcome.CANCELLED
+                }
+                val launched = runCatching {
+                    ownerScope.launch {
+                        try {
+                            enqueueTerminal(
+                                capturedOwner,
+                                AdaptiveEvent.TrialCompleted(
+                                    requestId = requestId,
+                                    outcome = cancelOutcome,
+                                    finishedElapsedMs = nowElapsedMs(),
+                                    slotAcquired = observedStart != null,
+                                    startedElapsedMs = observedStart,
+                                ),
+                            )
+                        } finally {
+                            synchronized(jobLock) {
+                                pendingTerminalRequests.remove(requestId)
+                            }
+                            maybeNotifyCleanupForAdmit(capturedOwner)
+                        }
+                    }
+                }.isSuccess
+                if (!launched) {
+                    synchronized(jobLock) {
+                        pendingTerminalRequests.remove(requestId)
+                    }
+                    maybeNotifyCleanupForAdmit(capturedOwner)
+                }
+            } else {
+                maybeNotifyCleanupForAdmit(capturedOwner)
+            }
         }
     }
 
@@ -885,8 +1041,11 @@ internal class AdaptiveRuntime(
     private fun maybeNotifyCleanupForAdmit(capturedOwner: Long) {
         if (!isOwnerActive() || capturedOwner != ownerEpoch) return
         val state = session.state
-        if (state.phase != AdaptivePhase.SEARCH || !state.awaitingCleanupForAdmit) return
-        if (trialJobs.isNotEmpty()) return
+        if (state.phase != AdaptivePhase.SEARCH) return
+        val hasActiveOrPendingTrials = synchronized(jobLock) {
+            trialJobs.isNotEmpty() || pendingTerminalRequests.isNotEmpty()
+        }
+        if (hasActiveOrPendingTrials) return
         val wave = state.waveIndex
         when (probeCleanupState()) {
             ProbeCleanupState.BUSY -> return
@@ -898,6 +1057,7 @@ internal class AdaptiveRuntime(
                 }
             }
             ProbeCleanupState.CLEAN -> {
+                if (!state.awaitingCleanupForAdmit) return
                 if (markCleanupWaveSignalled(wave)) {
                     ownerScope.launch {
                         enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned(wave))
@@ -1010,14 +1170,40 @@ internal class AdaptiveRuntime(
             )
         }
         val effectiveSettings = narrowed.toEffectiveSettings(lib.settings)
+        val liveScreenOff = (isScreenOffOrPowerSave?.invoke() == true) || state.screenOffOrPowerSave
+        val configuredLimit = maxProbeSlots().coerceIn(0, 2)
+        if (state.dozing || configuredLimit <= 0) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = nowMs + CRITICAL_MEMORY_RETRY_MS,
+                anyEligibleInScope = true,
+            )
+        }
         val rawMaxSlots = when {
-            pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave || state.dozing -> 1
-            else -> maxProbeSlots().coerceIn(1, 2)
+            pressure == MemoryPressure.CONSTRAINED || liveScreenOff -> minOf(1, configuredLimit)
+            else -> configuredLimit
         }
         val effectivePolicy = narrowed.toEffectivePolicy(
             configuredMaxSlots = rawMaxSlots,
             nativeHy2GateEnabled = nativeHy2Allowed(),
         )
+        val remainingBudget = state.ledger.remainingProbeBudget(nowMs, liveScreenOff)
+        val effectiveWaveSize = minOf(effectivePolicy.maxProbeSlots, rawMaxSlots, remainingBudget).coerceIn(0, 2)
+        if (effectiveWaveSize <= 0) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = maxOf(
+                    state.ledger.nextProbeAllowedAt(nowMs, liveScreenOff),
+                    state.ledger.nextSwitchAllowedAt(nowMs),
+                ),
+                anyEligibleInScope = true,
+                failureReason = AdaptiveReason.BUDGET,
+            )
+        }
         val allowNative = effectivePolicy.autoNativeHy2Allowed
         val historyRanks = if (effectiveSettings.adaptiveRemember) {
             runCatching { computeHistoryRanks(lib.profiles, effectiveSettings) }.getOrDefault(emptyMap())
@@ -1035,7 +1221,7 @@ internal class AdaptiveRuntime(
                 pingContext = FailoverPingContext(lastPingNetworkType, effectiveSettings.hy2ViaXray),
                 nowEpochSec = nowEpochSec(),
                 nowElapsedMs = nowMs,
-                maxWaveSize = effectivePolicy.maxProbeSlots,
+                maxWaveSize = effectiveWaveSize,
                 isHeld = state.held,
                 waveIndex = state.waveIndex,
                 inFlight = state.inFlight.values.map { it.candidate },
