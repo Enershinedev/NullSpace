@@ -8,6 +8,7 @@ import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.hasExperimentsConsent
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.StrategyId
@@ -250,7 +251,7 @@ object VpnStateSync {
         settings: AppSettings,
     ): Boolean = snapshot.state == VpnConnectionState.RUNNING &&
         snapshot.strategy != StrategyId.BASE &&
-        (!settings.adaptiveRecovery || !settings.adaptiveExperiments)
+        (!settings.adaptiveRecovery || !settings.hasExperimentsConsent())
 
     internal fun accepts(current: VpnStatusSnapshot, incoming: VpnStatusSnapshot): Boolean {
         if (incoming.updatedAtMs != current.updatedAtMs) return incoming.updatedAtMs > current.updatedAtMs

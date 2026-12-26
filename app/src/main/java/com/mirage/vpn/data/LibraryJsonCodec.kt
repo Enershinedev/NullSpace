@@ -61,6 +61,10 @@ internal object LibraryJsonCodec {
             json.put("adaptiveOtherGroups", clamped.adaptiveOtherGroups)
             json.put("adaptiveCarrierHint", clamped.adaptiveCarrierHint)
             json.put("adaptiveExperiments", clamped.adaptiveExperiments)
+            json.put("adaptiveConsentVersion", clamped.adaptiveConsentVersion.coerceAtLeast(0))
+            json.put("adaptiveDualSlotConsent", clamped.adaptiveDualSlotConsent)
+            json.put("adaptiveAutoNativeHy2Consent", clamped.adaptiveAutoNativeHy2Consent)
+            json.put("adaptiveExperimentsConsent", clamped.adaptiveExperimentsConsent)
             json.put("adaptiveResetGeneration", clamped.adaptiveResetGeneration.coerceAtLeast(0L))
         }
         return json
@@ -95,6 +99,12 @@ internal object LibraryJsonCodec {
             AutoUpdateMode.valueOf(obj.optString("autoUpdateMode", AutoUpdateMode.INTERVAL.name))
         }.getOrDefault(AutoUpdateMode.INTERVAL)
 
+        val rawConsentVersion = if (includeRuntimeTimestamps) {
+            strictExactInt(obj, "adaptiveConsentVersion", 0)
+        } else {
+            0
+        }
+        val consentVersionValid = rawConsentVersion == ADAPTIVE_CONSENT_SCHEMA_VERSION
         val settings = AppSettings(
             mtu = obj.optInt("mtu", 1240).coerceIn(1200, 1500),
             dnsServer = effectiveDns,
@@ -118,6 +128,10 @@ internal object LibraryJsonCodec {
             adaptiveOtherGroups = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveOtherGroups", false) else false,
             adaptiveCarrierHint = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveCarrierHint", false) else false,
             adaptiveExperiments = if (includeRuntimeTimestamps) strictBoolean(obj, "adaptiveExperiments", false) else false,
+            adaptiveConsentVersion = if (consentVersionValid) ADAPTIVE_CONSENT_SCHEMA_VERSION else 0,
+            adaptiveDualSlotConsent = consentVersionValid && strictBoolean(obj, "adaptiveDualSlotConsent", false),
+            adaptiveAutoNativeHy2Consent = consentVersionValid && strictBoolean(obj, "adaptiveAutoNativeHy2Consent", false),
+            adaptiveExperimentsConsent = consentVersionValid && strictBoolean(obj, "adaptiveExperimentsConsent", false),
             adaptiveResetGeneration = if (includeRuntimeTimestamps) strictNonNegativeLong(obj, "adaptiveResetGeneration", 0L) else 0L,
             selectedProfileId = obj.optString("selectedProfileId", "").ifBlank { null },
             favoritesCollapsed = obj.optBoolean("favoritesCollapsed", false),
@@ -473,6 +487,15 @@ internal object LibraryJsonCodec {
         return obj.opt(key) as? Boolean ?: default
     }
 
+    private fun strictExactInt(obj: JSONObject, key: String, default: Int): Int {
+        if (!obj.has(key)) return default
+        return when (val v = obj.opt(key)) {
+            is Int -> v
+            is Long -> if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else default
+            else -> default
+        }
+    }
+
     private fun strictNonNegativeInt(obj: JSONObject, key: String, default: Int): Int {
         if (!obj.has(key)) return default
         val raw = when (val v = obj.opt(key)) {
@@ -542,6 +565,10 @@ internal object LibraryJsonCodec {
             adaptiveOtherGroups = false,
             adaptiveCarrierHint = false,
             adaptiveExperiments = false,
+            adaptiveConsentVersion = 0,
+            adaptiveDualSlotConsent = false,
+            adaptiveAutoNativeHy2Consent = false,
+            adaptiveExperimentsConsent = false,
             adaptiveResetGeneration = 0L,
             selectedProfileId = selectedProfileId,
             favoritesCollapsed = backupBoolean(obj, "favoritesCollapsed", false),

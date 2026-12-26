@@ -36,6 +36,31 @@ internal object AdaptiveFeatures {
     const val automaticNativeHy2Enabled: Boolean = false
 }
 
+internal const val ADAPTIVE_CONSENT_SCHEMA_VERSION: Int = 1
+
+internal fun AppSettings.hasValidAdaptiveConsentVersion(): Boolean =
+    adaptiveConsentVersion == ADAPTIVE_CONSENT_SCHEMA_VERSION
+
+internal fun AppSettings.hasDualSlotConsent(): Boolean =
+    hasValidAdaptiveConsentVersion() && adaptiveDualSlotConsent
+
+internal fun AppSettings.hasAutoNativeHy2Consent(): Boolean =
+    hasValidAdaptiveConsentVersion() && adaptiveAutoNativeHy2Consent
+
+internal fun AppSettings.hasExperimentsConsent(): Boolean =
+    hasValidAdaptiveConsentVersion() && adaptiveExperimentsConsent
+
+internal fun AppSettings.withExperimentsConsent(enabled: Boolean): AppSettings {
+    val valid = hasValidAdaptiveConsentVersion()
+    return copy(
+        adaptiveConsentVersion = ADAPTIVE_CONSENT_SCHEMA_VERSION,
+        adaptiveDualSlotConsent = if (valid) adaptiveDualSlotConsent else false,
+        adaptiveAutoNativeHy2Consent = if (valid) adaptiveAutoNativeHy2Consent else false,
+        adaptiveExperimentsConsent = enabled,
+        adaptiveExperiments = enabled,
+    )
+}
+
 enum class StrategyId {
     BASE,
     TLS_RECORD_1,

@@ -78,6 +78,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.hasExperimentsConsent
+import com.mirage.vpn.data.withExperimentsConsent
 import com.mirage.vpn.data.AutoUpdateMode
 import com.mirage.vpn.data.AutoUpdateScheduleCalc
 import com.mirage.vpn.data.BackupRestorePreview
@@ -378,8 +380,8 @@ fun SettingsScreen(
                     SwitchRow(
                         title = "Экспериментальные стратегии",
                         subtitle = "Только утверждённые варианты",
-                        checked = settings.adaptiveExperiments,
-                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveExperiments = it)) },
+                        checked = settings.hasExperimentsConsent(),
+                        onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
                     )
                 }
                 OutlinedButton(

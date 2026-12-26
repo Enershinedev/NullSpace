@@ -786,6 +786,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updated.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
                 updated.adaptiveCarrierHint != prev.adaptiveCarrierHint ||
                 updated.adaptiveExperiments != prev.adaptiveExperiments ||
+                updated.adaptiveConsentVersion != prev.adaptiveConsentVersion ||
+                updated.adaptiveDualSlotConsent != prev.adaptiveDualSlotConsent ||
+                updated.adaptiveAutoNativeHy2Consent != prev.adaptiveAutoNativeHy2Consent ||
+                updated.adaptiveExperimentsConsent != prev.adaptiveExperimentsConsent ||
                 updated.adaptiveResetGeneration != prev.adaptiveResetGeneration
 
         val tunnelConfigChanged =
@@ -1433,6 +1437,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         adaptiveOtherGroups = false,
                         adaptiveCarrierHint = false,
                         adaptiveExperiments = false,
+                        adaptiveConsentVersion = 0,
+                        adaptiveDualSlotConsent = false,
+                        adaptiveAutoNativeHy2Consent = false,
+                        adaptiveExperimentsConsent = false,
                     )
                     subscriptions = restored.subscriptions
                     profiles = restored.profiles

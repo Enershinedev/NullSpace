@@ -4,6 +4,9 @@ import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.hasAutoNativeHy2Consent
+import com.mirage.vpn.data.hasDualSlotConsent
+import com.mirage.vpn.data.hasExperimentsConsent
 
 /**
  * Runtime feature switches for adaptive recovery integration in `:vpn`.
@@ -126,6 +129,24 @@ internal object AdaptiveRuntimeFeatures {
     fun isUserAdaptiveAllowed(isDebugBuild: Boolean, settings: AppSettings): Boolean =
         isDebugBuild && settings.adaptiveRecovery
 
+    fun isDualSlotAllowed(
+        isDebugBuild: Boolean,
+        settings: AppSettings,
+        configuredMaxSlots: Int = maxProbeSlots,
+    ): Boolean = isDebugBuild &&
+        settings.adaptiveRecovery &&
+        configuredMaxSlots >= 2 &&
+        settings.hasDualSlotConsent()
+
+    fun isAutoNativeHy2Allowed(
+        isDebugBuild: Boolean,
+        settings: AppSettings,
+        gateEnabled: Boolean = automaticNativeHy2Enabled,
+    ): Boolean = isDebugBuild &&
+        settings.adaptiveRecovery &&
+        gateEnabled &&
+        settings.hasAutoNativeHy2Consent()
+
     fun isStrategyAllowedForBuild(
         isDebugBuild: Boolean,
         strategy: StrategyId,
@@ -133,7 +154,7 @@ internal object AdaptiveRuntimeFeatures {
         labOverrides: Set<StrategyId> = activeExperimentalStrategies,
     ): Boolean {
         if (strategy in AdaptiveFeatures.allowedStrategies) return true
-        if (settings.adaptiveExperiments && strategy in AdaptiveFeatures.approvedExperiments) return true
+        if (settings.hasExperimentsConsent() && strategy in AdaptiveFeatures.approvedExperiments) return true
         return isDebugBuild && strategy in labOverrides
     }
 

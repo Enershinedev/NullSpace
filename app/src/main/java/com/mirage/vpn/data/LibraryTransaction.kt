@@ -797,6 +797,10 @@ internal class LibraryFileStore(
                     adaptiveOtherGroups = false,
                     adaptiveCarrierHint = false,
                     adaptiveExperiments = false,
+                    adaptiveConsentVersion = 0,
+                    adaptiveDualSlotConsent = false,
+                    adaptiveAutoNativeHy2Consent = false,
+                    adaptiveExperimentsConsent = false,
                     adaptiveResetGeneration = nextGen,
                 )
             } else {
