@@ -732,4 +732,184 @@ class LibraryEffectsAndHistoryTest {
         assertEquals(1, readGenCalls)
         assertEquals(1, readRememberCalls)
     }
+
+    @Test
+    fun a14_corruptMinResetWithSettings1AndHistory5_isolatesOldRankAndDefersRestoreBeforeMarker() {
+        val filesDir = folder.newFolder("files_a14_corrupt")
+        val noBackupDir = folder.newFolder("nobackup_a14_corrupt")
+        val profile = testProfile("prof_a14")
+        val historyStore = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 100_000L },
+        )
+
+        val settingsJson = LibraryJsonCodec.serializeSettings(
+            AppSettings(
+                selectedProfileId = profile.id,
+                adaptiveRemember = true,
+                adaptiveResetGeneration = 1L,
+            ),
+            includeRuntimeTimestamps = true,
+        ).toString()
+        File(filesDir, "settings.json").writeText(settingsJson, Charsets.UTF_8)
+
+        assertTrue(
+            historyStore.recordConfirmedSuccess(
+                profile = profile,
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 5L),
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 90L,
+                expectedResetGeneration = 5L,
+                readLatestResetGeneration = { 5L },
+                readRememberEnabled = { true },
+            ),
+        )
+        File(noBackupDir, StrategyHistoryStore.MIN_RESET_FILE_NAME).writeText("not-a-number", Charsets.UTF_8)
+
+        // Доверенный минимум недоступен.
+        assertTrue(historyStore.readTrustedMinGeneration().isFailure)
+
+        // Старый ранг с теми же ID не возвращается.
+        val ranks = historyStore.computeHistoryRanks(
+            profiles = listOf(profile),
+            settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L),
+            hint = testHint,
+            currentResetGeneration = 1L,
+        )
+        assertTrue("Stale rank must not be returned when minreset is corrupt", ranks.isEmpty())
+
+        // Restore отказывает до создания маркера и не меняет settings.json.
+        val libraryStore = LibraryFileStore()
+        var caught: Throwable? = null
+        try {
+            libraryStore.editLibrary(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                replacementSettings = AppSettings(
+                    selectedProfileId = profile.id,
+                    adaptiveRecovery = true,
+                    adaptiveOtherGroups = true,
+                    adaptiveCarrierHint = true,
+                    adaptiveExperiments = true,
+                ),
+            ) {
+                LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+            }
+        } catch (err: Throwable) {
+            caught = err
+        }
+        assertTrue("Expected IOException on corrupt minreset during restore, got: $caught", caught is IOException)
+        assertFalse(File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).exists())
+        assertEquals(settingsJson, File(filesDir, "settings.json").readText(Charsets.UTF_8))
+
+        // Очистка не подтверждает успех при битом minreset, но изолирует прежний файл истории.
+        assertFalse(historyStore.clearAndAdvanceReset(2L))
+        assertFalse(File(noBackupDir, AdaptiveLibraryStamp.HISTORY_FILE_NAME).exists())
+        assertEquals("not-a-number", File(noBackupDir, StrategyHistoryStore.MIN_RESET_FILE_NAME).readText(Charsets.UTF_8))
+        assertTrue(
+            historyStore.computeHistoryRanks(
+                profiles = listOf(profile),
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 2L),
+                hint = testHint,
+                currentResetGeneration = 2L,
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun a14_trustedMinReset5WithSettings1_restoreAdvancesTo6DisablesAdaptiveAndRepeatClearPreservesNewEntries() {
+        val filesDir = folder.newFolder("files_a14_trusted")
+        val noBackupDir = folder.newFolder("nobackup_a14_trusted")
+        val profile = testProfile("prof_a14_ok")
+        val historyStore = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 100_000L },
+        )
+
+        File(filesDir, "settings.json").writeText(
+            LibraryJsonCodec.serializeSettings(
+                AppSettings(
+                    selectedProfileId = profile.id,
+                    adaptiveRemember = true,
+                    adaptiveResetGeneration = 1L,
+                ),
+                includeRuntimeTimestamps = true,
+            ).toString(),
+            Charsets.UTF_8,
+        )
+        assertTrue(historyStore.clearAndAdvanceReset(5L))
+        assertTrue(
+            historyStore.recordConfirmedSuccess(
+                profile = profile,
+                settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 5L),
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 90L,
+                expectedResetGeneration = 5L,
+                readLatestResetGeneration = { 5L },
+                readRememberEnabled = { true },
+            ),
+        )
+
+        val libraryStore = LibraryFileStore()
+        val edit = libraryStore.editLibrary(
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            replacementSettings = AppSettings(
+                selectedProfileId = profile.id,
+                adaptiveRemember = true,
+                adaptiveRecovery = true,
+                adaptiveOtherGroups = true,
+                adaptiveCarrierHint = true,
+                adaptiveExperiments = true,
+            ),
+        ) {
+            LibraryState(listOf(SubscriptionGroup.manualGroup()), listOf(profile), profile.id)
+        }
+        val committed = edit.committedSettings!!
+        assertEquals(6L, committed.adaptiveResetGeneration)
+        assertFalse(committed.adaptiveRecovery)
+        assertFalse(committed.adaptiveOtherGroups)
+        assertFalse(committed.adaptiveCarrierHint)
+        assertFalse(committed.adaptiveExperiments)
+
+        assertTrue(historyStore.clearAndAdvanceReset(6L))
+        assertTrue(
+            historyStore.recordConfirmedSuccess(
+                profile = profile,
+                settings = committed,
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 80L,
+                expectedResetGeneration = 6L,
+                readLatestResetGeneration = { 6L },
+                readRememberEnabled = { true },
+            ),
+        )
+        assertEquals(1, historyStore.readRawEntriesForTest().size)
+
+        // Повтор очистки того же или более старого поколения не стирает новые записи поколения 6.
+        assertTrue(historyStore.clearAndAdvanceReset(6L))
+        assertTrue(historyStore.clearAndAdvanceReset(5L))
+        assertEquals(1, historyStore.readRawEntriesForTest().size)
+        assertEquals(
+            1,
+            historyStore.computeHistoryRanks(
+                profiles = listOf(profile),
+                settings = committed,
+                hint = testHint,
+                currentResetGeneration = 6L,
+            ).size,
+        )
+    }
 }

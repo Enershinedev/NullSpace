@@ -678,14 +678,15 @@ internal class LibraryFileStore(
                     }
                 }
                 val floorGen = when {
+                    trustedHistoryFloorResult != null && trustedHistoryFloorResult.isFailure -> {
+                        throw IOException(
+                            "Не удалось определить безопасное поколение сброса истории",
+                            trustedHistoryFloorResult.exceptionOrNull(),
+                        )
+                    }
+
                     settingsGenResult.isSuccess -> {
                         val trustedHistoryGen = trustedHistoryFloorResult?.getOrNull()
-                        if (trustedHistoryFloorResult != null && trustedHistoryFloorResult.isFailure && !settingsFile.exists()) {
-                            throw IOException(
-                                "Не удалось определить безопасное поколение сброса истории",
-                                trustedHistoryFloorResult.exceptionOrNull(),
-                            )
-                        }
                         maxOf(
                             settingsGenResult.getOrThrow().coerceAtLeast(0L),
                             trustedHistoryGen?.coerceAtLeast(0L) ?: 0L,

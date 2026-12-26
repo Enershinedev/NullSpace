@@ -144,9 +144,19 @@ object NullSpaceStorage {
      */
     internal fun resetAdaptiveHistoryChecked(context: Context): HistoryResetOutcome {
         val opId = java.util.UUID.randomUUID().toString()
+        val trustedHistoryFloorResult = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+            .readTrustedMinGeneration()
+        if (trustedHistoryFloorResult.isFailure) {
+            throw java.io.IOException(
+                "Не удалось определить безопасное поколение сброса истории",
+                trustedHistoryFloorResult.exceptionOrNull(),
+            )
+        }
+        val trustedHistoryFloor = trustedHistoryFloorResult.getOrThrow().coerceAtLeast(0L)
         val updated = withFileLock(context, "library") {
             val current = readSettingsUnlocked(context, strict = true)
-            val next = current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(current.adaptiveResetGeneration))
+            val floorGen = maxOf(current.adaptiveResetGeneration.coerceAtLeast(0L), trustedHistoryFloor)
+            val next = current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(floorGen))
             saveSettingsUnlocked(context, next)
             runCatching {
                 libraryStore.updatePendingEffects(
