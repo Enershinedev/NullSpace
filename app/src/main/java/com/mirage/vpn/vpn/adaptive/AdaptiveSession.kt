@@ -220,11 +220,47 @@ internal class AdaptiveSession {
 
     /**
      * Transfers consumer ownership (e.g., new `startConnectionMonitor` after internal start).
-     * Increments `ownerEpoch` so stale completions from any previous consumer are discarded.
+     * Increments `ownerEpoch` and clears any active search/control requests owned by the previous
+     * consumer so the new owner never stalls on orphaned in-flight state.
      */
     fun transferOwnership(): Long = synchronized(lock) {
         currentOwnerEpoch++
-        currentState = currentState.copy(ownerEpoch = currentOwnerEpoch)
+        val prev = currentState
+        val wasSearch = prev.phase == AdaptivePhase.SEARCH
+        val nextPhase = if (wasSearch) {
+            when {
+                !prev.linkUsable || prev.dozing -> AdaptivePhase.WAIT_LINK
+                prev.held -> AdaptivePhase.HELD
+                prev.awaitingVerification -> AdaptivePhase.VERIFY
+                else -> AdaptivePhase.WATCH
+            }
+        } else {
+            prev.phase
+        }
+        val nextReason = when {
+            wasSearch && nextPhase == AdaptivePhase.WAIT_LINK ->
+                if (prev.dozing) AdaptiveReason.IDLE else AdaptiveReason.NO_LINK
+            wasSearch && nextPhase == AdaptivePhase.WATCH ->
+                if (prev.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED
+            else -> prev.reason
+        }
+        val clearedLedger = if (prev.ledger.reservedLaunches.isNotEmpty()) {
+            prev.ledger.clearProbeReservations()
+        } else {
+            prev.ledger
+        }
+        currentState = prev.copy(
+            phase = nextPhase,
+            reason = nextReason,
+            ownerEpoch = currentOwnerEpoch,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = if (wasSearch) 0L else prev.nextRetryAtElapsedMs,
+            ledger = clearedLedger,
+        )
         currentOwnerEpoch
     }
 

@@ -157,6 +157,8 @@ internal sealed class AdaptiveEvent {
     ) : AdaptiveEvent()
 
     data object TimerWake : AdaptiveEvent()
+
+    data object SearchInvalidated : AdaptiveEvent()
 }
 
 internal sealed class AdaptiveEffect {
@@ -171,6 +173,7 @@ internal sealed class AdaptiveEffect {
     ) : AdaptiveEffect()
     data class WouldSwitch(val candidate: PlannedCandidate, val requestId: Long) : AdaptiveEffect()
     data class Hold(val reason: AdaptiveReason) : AdaptiveEffect()
+    data object RequestLocalRepair : AdaptiveEffect()
     data class WakeAt(val atElapsedMs: Long) : AdaptiveEffect()
     data class Publish(
         val phase: AdaptivePhase,
@@ -329,6 +332,7 @@ internal class AdaptiveController(
             is AdaptiveEvent.SwitchResult -> handleSwitchResult(state, event, nowElapsedMs)
             is AdaptiveEvent.AdmitRejected -> handleAdmitRejected(state, event, nowElapsedMs)
             is AdaptiveEvent.TimerWake -> handleTimerWake(state, nowElapsedMs)
+            AdaptiveEvent.SearchInvalidated -> handleSearchInvalidated(state, nowElapsedMs)
             is AdaptiveEvent.StartSession,
             AdaptiveEvent.StopOrManualStart,
             is AdaptiveEvent.PolicyNarrowed,
@@ -467,6 +471,48 @@ internal class AdaptiveController(
             }
         }
         return AdaptiveTransition(resumed, emptyList())
+    }
+
+    private fun handleSearchInvalidated(
+        state: AdaptiveState,
+        nowElapsedMs: Long,
+    ): AdaptiveTransition {
+        if (state.phase != AdaptivePhase.SEARCH &&
+            state.inFlight.isEmpty() &&
+            state.controlProbeRequestId == null
+        ) {
+            return AdaptiveTransition(state, emptyList())
+        }
+        val cancels = cancelAllTrials(state, "invalidated")
+        val nextPhase = when {
+            state.phase != AdaptivePhase.SEARCH -> state.phase
+            !state.linkUsable || state.dozing -> AdaptivePhase.WAIT_LINK
+            state.held -> AdaptivePhase.HELD
+            state.awaitingVerification -> AdaptivePhase.VERIFY
+            else -> AdaptivePhase.WATCH
+        }
+        val nextReason = when {
+            nextPhase == AdaptivePhase.WAIT_LINK && state.dozing -> AdaptiveReason.IDLE
+            nextPhase == AdaptivePhase.WAIT_LINK -> AdaptiveReason.NO_LINK
+            state.phase == AdaptivePhase.SEARCH && nextPhase == AdaptivePhase.WATCH ->
+                if (state.linkValidated) AdaptiveReason.NONE else AdaptiveReason.UNVALIDATED
+            else -> state.reason
+        }
+        val next = state.copy(
+            phase = nextPhase,
+            reason = nextReason,
+            controlProbeRequestId = null,
+            controlConfirmedFailure = false,
+            inFlight = emptyMap(),
+            pendingWinner = null,
+            awaitingCleanupForAdmit = false,
+            nextRetryAtElapsedMs = if (state.phase == AdaptivePhase.SEARCH) 0L else state.nextRetryAtElapsedMs,
+        )
+        return if (state.phase == AdaptivePhase.SEARCH && nextPhase == AdaptivePhase.HELD) {
+            tryStartWaveOrWait(next, nowElapsedMs, cancels + publishEffect(next))
+        } else {
+            AdaptiveTransition(next, cancels + publishEffect(next))
+        }
     }
 
     private fun handleLinkChanged(
@@ -718,7 +764,13 @@ internal class AdaptiveController(
         }
         val verdict = evidence.verdict
         if (verdict == ProbeVerdict.LOCAL) {
-            return reduce(state, AdaptiveEvent.LocalFault(cleanupConfirmed = true), nowElapsedMs)
+            val transition = reduce(state, AdaptiveEvent.LocalFault(cleanupConfirmed = true), nowElapsedMs)
+            val effects = if (transition.state.phase == AdaptivePhase.REPAIR) {
+                transition.effects + AdaptiveEffect.RequestLocalRepair
+            } else {
+                transition.effects
+            }
+            return transition.copy(effects = effects)
         }
         if (verdict == ProbeVerdict.SUCCESS) {
             val cancels = cancelAllTrials(state, "control_probe_success")

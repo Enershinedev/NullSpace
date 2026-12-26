@@ -10,6 +10,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Classification of why the VPN service entered a held-TUN state (`socksPort == 0`)
@@ -138,61 +140,107 @@ internal class HeldSearch(
     private val readEnvironment: () -> AdaptiveEnvironmentSnapshot,
     private val nowElapsedMs: () -> Long,
     private val onLoopExit: () -> Unit = {},
+    private val maxEnvironmentErrorRetries: Int = DEFAULT_MAX_ENV_ERROR_RETRIES,
+    private val environmentErrorRetryDelayMs: Long = DEFAULT_ENV_ERROR_RETRY_DELAY_MS,
+    private val onEnvironmentError: (error: Throwable, consecutiveErrors: Int) -> Unit = { _, _ -> },
 ) {
     /**
      * Runs the held-TUN search loop inside [scope] until the operation is superseded/stopped,
      * TUN becomes invalid, or the adaptive session transitions out of held recovery (e.g.,
      * `OFF`, `BLOCKED_LOCAL`, or `SWITCH` adopted by a successor operation).
      */
-    fun start(scope: CoroutineScope): Job = scope.launch {
-        try {
-            // Immediate first pass so eligible held links start searching without waiting for a wake.
-            var firstPass = true
-            while (isActive && isOperationCurrent()) {
-                if (!isTunValid()) break
-
-                val nowSync = nowElapsedMs()
-                val env = readEnvironment()
-                runtime.syncEnvironment(env, nowSync)
-                runtime.drainEvents(nowSync)
-
-                val state = runtime.currentState
-                if (state.phase == AdaptivePhase.OFF || state.phase == AdaptivePhase.BLOCKED_LOCAL) {
-                    break
-                }
-                if (!state.held) {
-                    break
-                }
-                if (firstPass) {
-                    firstPass = false
-                    // Kick off the initial wave or schedule backoff/stability wake from HELD.
-                    if (state.phase == AdaptivePhase.HELD && !state.dozing && state.linkUsable) {
-                        runtime.triggerTimerWake(nowElapsedMs())
-                    }
-                }
-
-                val postState = runtime.currentState
-                if (postState.phase == AdaptivePhase.OFF ||
-                    postState.phase == AdaptivePhase.BLOCKED_LOCAL ||
-                    !postState.held
-                ) {
-                    break
-                }
-
-                val waitMs = runtime.nextWaitMs(nowElapsedMs(), Long.MAX_VALUE)
-                if (waitMs == Long.MAX_VALUE) {
-                    wakeChannel.receive()
-                } else if (waitMs > 0L) {
-                    withTimeoutOrNull(waitMs) { wakeChannel.receive() }
-                }
-                ensureActive()
+    fun start(scope: CoroutineScope): Job {
+        val exited = AtomicBoolean(false)
+        fun cleanupOnce() {
+            if (exited.compareAndSet(false, true)) {
+                runtime.closeOwner()
+                onLoopExit()
             }
-        } catch (e: CancellationException) {
-            throw e
-        } finally {
-            runtime.closeOwner()
-            onLoopExit()
         }
+        val job = scope.launch {
+            try {
+                // Immediate first pass so eligible held links start searching without waiting for a wake.
+                var firstPass = true
+                var consecutiveEnvErrors = 0
+                while (isActive && isOperationCurrent()) {
+                    if (!isTunValid()) break
+
+                    val nowSync = nowElapsedMs()
+                    val env = try {
+                        readEnvironment()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        consecutiveEnvErrors++
+                        onEnvironmentError(e, consecutiveEnvErrors)
+                        if (consecutiveEnvErrors > maxEnvironmentErrorRetries.coerceAtLeast(0)) {
+                            break
+                        }
+                        if (!isActive || !isOperationCurrent() || !isTunValid()) {
+                            break
+                        }
+                        val retryDelayMs = environmentErrorRetryDelayMs.coerceAtLeast(0L)
+                        if (retryDelayMs > 0L) {
+                            withTimeoutOrNull(retryDelayMs) {
+                                while (isActive && isOperationCurrent() && isTunValid()) {
+                                    wakeChannel.receive()
+                                    if (!isOperationCurrent() || !isTunValid()) break
+                                }
+                            }
+                        } else {
+                            yield()
+                        }
+                        ensureActive()
+                        continue
+                    }
+                    consecutiveEnvErrors = 0
+                    runtime.syncEnvironment(env, nowSync)
+                    runtime.drainEvents(nowSync)
+
+                    val state = runtime.currentState
+                    if (state.phase == AdaptivePhase.OFF || state.phase == AdaptivePhase.BLOCKED_LOCAL) {
+                        break
+                    }
+                    if (!state.held) {
+                        break
+                    }
+                    if (firstPass) {
+                        firstPass = false
+                        // Kick off the initial wave or schedule backoff/stability wake from HELD.
+                        if (state.phase == AdaptivePhase.HELD && !state.dozing && state.linkUsable) {
+                            runtime.triggerTimerWake(nowElapsedMs())
+                        }
+                    }
+
+                    val postState = runtime.currentState
+                    if (postState.phase == AdaptivePhase.OFF ||
+                        postState.phase == AdaptivePhase.BLOCKED_LOCAL ||
+                        !postState.held
+                    ) {
+                        break
+                    }
+
+                    val waitMs = runtime.nextWaitMs(nowElapsedMs(), Long.MAX_VALUE)
+                    if (waitMs == Long.MAX_VALUE) {
+                        wakeChannel.receive()
+                    } else if (waitMs > 0L) {
+                        withTimeoutOrNull(waitMs) { wakeChannel.receive() }
+                    }
+                    ensureActive()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                cleanupOnce()
+            }
+        }
+        job.invokeOnCompletion { cleanupOnce() }
+        return job
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ENV_ERROR_RETRIES = 3
+        const val DEFAULT_ENV_ERROR_RETRY_DELAY_MS = 2_000L
     }
 
     /**

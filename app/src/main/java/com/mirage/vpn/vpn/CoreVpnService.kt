@@ -387,7 +387,7 @@ class CoreVpnService : VpnService() {
                     monitorWake.trySend(Unit)
                 }
             } else if (adaptiveSession.isSessionAdaptive) {
-                activeAdaptiveRuntime?.invalidateAndWake()
+                activeAdaptiveRuntime?.invalidateAndWake(doze = true)
             }
             val params = LinkedHashMap<String, Any?>(2)
             params["idle"] = idle
@@ -1643,6 +1643,7 @@ class CoreVpnService : VpnService() {
         healthJob?.cancel()
         healthJob = null
         recoveryOwner.release()
+        activeAdaptiveRuntime?.closeOwner()
         monitorJob?.cancel()
         monitorJob = null
         heldSearchJob?.cancel()
@@ -2008,6 +2009,7 @@ class CoreVpnService : VpnService() {
         val profileId = profile.id
         val adaptiveSessionActive = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && adaptiveSession.isSessionAdaptive
         // Card 08c / spec 5.1: stop HeldSearch (and any previous monitor) before starting the live monitor.
+        activeAdaptiveRuntime?.closeOwner()
         heldSearchJob?.cancel()
         heldSearchJob = null
         monitorJob?.cancel()
@@ -2131,11 +2133,15 @@ class CoreVpnService : VpnService() {
                     lastAdaptive = settings.adaptiveMonitoring
                     lastInterval = settings.checkIntervalSec
                 }
-                if (ticket.local) {
+                val pendingAdaptiveLocalRepair = adaptiveRuntime?.consumePendingLocalRepair() == true
+                if (ticket.local || pendingAdaptiveLocalRepair) {
                     quality?.resetLatency()
                     lastVerifiedProbeStart = null
-                    adaptiveRuntime?.onLocalFault(cleanupConfirmed = true, nowMs = SystemClock.elapsedRealtime())
-                    val repairResult = repair(id, ticket, null, settings)
+                    if (ticket.local) {
+                        adaptiveRuntime?.onLocalFault(cleanupConfirmed = true, nowMs = SystemClock.elapsedRealtime())
+                    }
+                    val repairHint = if (ticket.local) null else Fault.SOCKS
+                    val repairResult = repair(id, ticket, repairHint, settings)
                     when (repairResult) {
                         RepairResult.LOCAL_READY -> {
                             adaptiveRuntime?.onRepairFinished(repaired = true, nowMs = SystemClock.elapsedRealtime())
@@ -2522,6 +2528,7 @@ class CoreVpnService : VpnService() {
         if (!sessionState.held || sessionState.phase == AdaptivePhase.OFF || sessionState.phase == AdaptivePhase.BLOCKED_LOCAL) {
             return
         }
+        activeAdaptiveRuntime?.closeOwner()
         monitorJob?.cancel()
         monitorJob = null
         heldSearchJob?.cancel()
@@ -2584,6 +2591,17 @@ class CoreVpnService : VpnService() {
                         activeAdaptiveRuntime = null
                     }
                     recoveryOwner.release(heldJobRef)
+                },
+                onEnvironmentError = { err, attempt ->
+                    NullSpaceLogger.w(
+                        applicationContext,
+                        TAG,
+                        "Ошибка чтения среды в HELD",
+                        mapOf(
+                            "code" to LogSanitizer.classifyFailureCode(err),
+                            "attempt" to attempt,
+                        ),
+                    )
                 },
             )
             heldSearch.start(serviceScope).also {

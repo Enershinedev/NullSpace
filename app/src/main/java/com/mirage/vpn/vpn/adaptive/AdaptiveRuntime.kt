@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -86,11 +87,21 @@ internal class AdaptiveRuntime(
     )
 
     private val eventQueue = Channel<QueuedAdaptiveEvent>(capacity = EVENT_QUEUE_CAPACITY)
+    private val ownerJob = SupervisorJob(scope.coroutineContext[Job])
+    private val ownerScope = CoroutineScope(scope.coroutineContext + ownerJob)
+    private val jobLock = Any()
     private val trialJobs = ConcurrentHashMap<Long, Job>()
     private val activeRequestKeys = ConcurrentHashMap<Long, CandidateKey>()
     private val acquiredSlotStarts = ConcurrentHashMap<Long, Long>()
     private val closed = AtomicBoolean(false)
     private val lastCleanupSignalledWave = AtomicInteger(-1)
+
+    private var invalidationEpoch: Long = 0L
+    private var pendingInvalidation: Boolean = false
+    private var pendingDozeInvalidation: Boolean = false
+
+    @Volatile
+    private var pendingLocalRepair: Boolean = false
 
     @Volatile
     private var waveStaggerWake: CompletableDeferred<Unit>? = null
@@ -150,10 +161,21 @@ internal class AdaptiveRuntime(
 
     /**
      * Called from network / Doze / local-fault callbacks (spec 5.1).
-     * Never mutates controller state in the callback; only cancels active probe I/O and wakes the consumer.
+     * Never mutates controller state in the callback; cancels active probe I/O,
+     * preserves the invalidation flag until the next [syncEnvironment] pass, and wakes the consumer.
      */
-    fun invalidateAndWake() {
-        cancelAllActiveJobs()
+    fun invalidateAndWake(doze: Boolean = false) {
+        val toCancel = synchronized(jobLock) {
+            invalidationEpoch++
+            pendingInvalidation = true
+            if (doze) {
+                pendingDozeInvalidation = true
+            }
+            collectAndClearActiveJobsLocked()
+        }
+        for (job in toCancel) {
+            job.cancel()
+        }
         onWake()
     }
 
@@ -163,6 +185,14 @@ internal class AdaptiveRuntime(
      */
     fun syncEnvironment(env: AdaptiveEnvironmentSnapshot, nowMs: Long = nowElapsedMs()) {
         if (!isOwnerActive()) return
+
+        val (hadInvalidation, hadDozeInvalidation) = synchronized(jobLock) {
+            val inv = pendingInvalidation
+            val dozeInv = pendingDozeInvalidation
+            pendingInvalidation = false
+            pendingDozeInvalidation = false
+            inv to dozeInv
+        }
 
         // 1. Policy narrowing (spec 5.2): revoke authority synchronously through a single state event,
         // then cancel stale control/trial tasks and wake the monitor.
@@ -189,7 +219,12 @@ internal class AdaptiveRuntime(
             dispatch(AdaptiveEvent.PowerStateChanged(env.screenOffOrPowerSave), nowMs)
         }
 
-        // 3. Doze transition.
+        // 3. Doze transition (preserve Doze entry -> exit that happened between sync passes).
+        if (hadDozeInvalidation && !env.dozing && lastEnvDozing != true) {
+            lastEnvDozing = true
+            dispatch(AdaptiveEvent.DozeChanged(true), nowMs)
+            if (!isOwnerActive()) return
+        }
         if (lastEnvDozing != env.dozing) {
             lastEnvDozing = env.dozing
             dispatch(AdaptiveEvent.DozeChanged(env.dozing), nowMs)
@@ -233,6 +268,20 @@ internal class AdaptiveRuntime(
             lastLibraryStamp = env.libraryStamp
             if (prevStamp != null) {
                 dispatch(AdaptiveEvent.LibraryChanged(emptySet()), nowMs)
+            }
+        }
+
+        // 6. If an invalidation cancelled active jobs while environment remained unchanged,
+        // exit orphaned SEARCH state so the consumer does not stall forever.
+        if (hadInvalidation && isOwnerActive()) {
+            val st = session.state
+            val hasActiveJob = synchronized(jobLock) {
+                controlProbeJob != null || trialJobs.isNotEmpty()
+            }
+            if (!hasActiveJob &&
+                (st.phase == AdaptivePhase.SEARCH || st.inFlight.isNotEmpty() || st.controlProbeRequestId != null)
+            ) {
+                dispatch(AdaptiveEvent.SearchInvalidated, nowMs)
             }
         }
     }
@@ -299,7 +348,18 @@ internal class AdaptiveRuntime(
 
     fun onLocalFault(cleanupConfirmed: Boolean = true, nowMs: Long = nowElapsedMs()) {
         if (!isOwnerActive()) return
+        pendingLocalRepair = false
         dispatch(AdaptiveEvent.LocalFault(cleanupConfirmed), nowMs)
+    }
+
+    /**
+     * Consumes a pending local repair request raised by an adaptive control probe (`ProbeVerdict.LOCAL`).
+     * Returns true at most once while this owner is active and the controller is in [AdaptivePhase.REPAIR].
+     */
+    fun consumePendingLocalRepair(): Boolean {
+        if (!pendingLocalRepair) return false
+        pendingLocalRepair = false
+        return isOwnerActive() && session.state.phase == AdaptivePhase.REPAIR
     }
 
     fun onRepairFinished(
@@ -309,6 +369,7 @@ internal class AdaptiveRuntime(
         nowMs: Long = nowElapsedMs(),
     ) {
         if (!isOwnerActive()) return
+        pendingLocalRepair = false
         dispatch(
             AdaptiveEvent.RepairFinished(
                 repaired = repaired,
@@ -326,7 +387,7 @@ internal class AdaptiveRuntime(
     fun notifyAdmitRejected(reason: AdaptiveReason = AdaptiveReason.NONE) {
         if (!isOwnerActive()) return
         val capturedOwner = ownerEpoch
-        scope.launch {
+        ownerScope.launch {
             enqueueTerminal(capturedOwner, AdaptiveEvent.AdmitRejected(reason))
         }
     }
@@ -338,6 +399,9 @@ internal class AdaptiveRuntime(
     fun nextWaitMs(nowMs: Long, regularWaitMs: Long): Long {
         if (!isOwnerActive() || session.state.phase == AdaptivePhase.OFF) {
             return regularWaitMs
+        }
+        if (pendingLocalRepair && session.state.phase == AdaptivePhase.REPAIR) {
+            return 0L
         }
         var result = regularWaitMs
         val wakeAt = nextWakeAtElapsedMs
@@ -354,7 +418,9 @@ internal class AdaptiveRuntime(
 
     fun stopSession(nowMs: Long = nowElapsedMs()) {
         if (closed.compareAndSet(false, true)) {
+            pendingLocalRepair = false
             cancelAllActiveJobs()
+            ownerJob.cancel()
             val prev = session.state
             if (prev.phase != AdaptivePhase.OFF || prev.held || prev.trafficHeld) {
                 val transition = controller.reduce(prev, AdaptiveEvent.StopOrManualStart, nowMs)
@@ -367,7 +433,9 @@ internal class AdaptiveRuntime(
 
     fun closeOwner() {
         if (closed.compareAndSet(false, true)) {
+            pendingLocalRepair = false
             cancelAllActiveJobs()
+            ownerJob.cancel()
             nextWakeAtElapsedMs = Long.MAX_VALUE
             eventQueue.close()
         }
@@ -390,6 +458,9 @@ internal class AdaptiveRuntime(
             cancelControlProbeJob()
         }
 
+        if (transition.state.phase != AdaptivePhase.REPAIR) {
+            pendingLocalRepair = false
+        }
         if (transition.state.phase == AdaptivePhase.OFF ||
             transition.state.phase == AdaptivePhase.WAIT_LINK ||
             transition.state.phase == AdaptivePhase.BLOCKED_LOCAL ||
@@ -425,7 +496,7 @@ internal class AdaptiveRuntime(
                     val cleanup = probeCleanupState()
                     if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
                         val capturedOwner = ownerEpoch
-                        scope.launch {
+                        ownerScope.launch {
                             enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(state.waveIndex))
                         }
                         return
@@ -450,7 +521,7 @@ internal class AdaptiveRuntime(
                     val cleanup = probeCleanupState()
                     if (cleanup == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
                         val capturedOwner = ownerEpoch
-                        scope.launch {
+                        ownerScope.launch {
                             enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(state.waveIndex))
                         }
                         return
@@ -484,6 +555,12 @@ internal class AdaptiveRuntime(
                     }
                 }
                 is AdaptiveEffect.Hold -> Unit
+                AdaptiveEffect.RequestLocalRepair -> {
+                    if (isOwnerActive() && state.phase == AdaptivePhase.REPAIR) {
+                        pendingLocalRepair = true
+                        onWake()
+                    }
+                }
                 is AdaptiveEffect.WakeAt -> {
                     val current = nextWakeAtElapsedMs
                     nextWakeAtElapsedMs = if (current == Long.MAX_VALUE) {
@@ -512,9 +589,15 @@ internal class AdaptiveRuntime(
     }
 
     private fun launchControlProbe(requestId: Long) {
-        controlProbeJob?.cancel()
+        val (previous, launchEpoch) = synchronized(jobLock) {
+            if (closed.get() || !isOwnerActive()) return
+            val prev = controlProbeJob
+            controlProbeJob = null
+            prev to invalidationEpoch
+        }
+        previous?.cancel()
         val capturedOwner = ownerEpoch
-        val job = scope.launch {
+        val job = ownerScope.launch {
             val evidence = try {
                 runControlProbe(requestId)
             } catch (e: CancellationException) {
@@ -535,10 +618,23 @@ internal class AdaptiveRuntime(
             }
             enqueueTerminal(capturedOwner, AdaptiveEvent.ControlProbeCompleted(requestId, evidence))
         }
-        controlProbeJob = job
+        val cancelImmediately = synchronized(jobLock) {
+            if (closed.get() || !isOwnerActive() || invalidationEpoch != launchEpoch) {
+                true
+            } else {
+                controlProbeJob = job
+                false
+            }
+        }
+        if (cancelImmediately) {
+            job.cancel()
+            return
+        }
         job.invokeOnCompletion {
-            if (controlProbeJob === job) {
-                controlProbeJob = null
+            synchronized(jobLock) {
+                if (controlProbeJob === job) {
+                    controlProbeJob = null
+                }
             }
         }
     }
@@ -548,13 +644,17 @@ internal class AdaptiveRuntime(
         requestId: Long,
         delayMs: Long,
     ) {
+        val launchEpoch = synchronized(jobLock) {
+            if (closed.get() || !isOwnerActive()) return
+            invalidationEpoch
+        }
         val capturedOwner = ownerEpoch
         val staggerWake = if (delayMs == 0L) {
             CompletableDeferred<Unit>().also { waveStaggerWake = it }
         } else {
             waveStaggerWake
         }
-        val job = scope.launch {
+        val job = ownerScope.launch {
             if (delayMs > 0L) {
                 if (staggerWake != null) {
                     withTimeoutOrNull(delayMs) { staggerWake.await() }
@@ -623,7 +723,9 @@ internal class AdaptiveRuntime(
             onTimingEvent("TRIAL_FINISHED", requestId)
             val currentJob = coroutineContext[Job]
             if (currentJob != null) {
-                trialJobs.remove(requestId, currentJob)
+                synchronized(jobLock) {
+                    trialJobs.remove(requestId, currentJob)
+                }
             }
             enqueueTerminal(
                 capturedOwner,
@@ -637,15 +739,30 @@ internal class AdaptiveRuntime(
                 ),
             )
         }
-        trialJobs[requestId] = job
+        val cancelImmediately = synchronized(jobLock) {
+            if (closed.get() || !isOwnerActive() || invalidationEpoch != launchEpoch) {
+                true
+            } else {
+                trialJobs[requestId] = job
+                false
+            }
+        }
+        if (cancelImmediately) {
+            job.cancel()
+            return
+        }
         job.invokeOnCompletion {
-            trialJobs.remove(requestId, job)
+            synchronized(jobLock) {
+                trialJobs.remove(requestId, job)
+            }
             maybeNotifyCleanupForAdmit(capturedOwner)
         }
     }
 
     private fun cancelTrialJob(requestId: Long) {
-        val job = trialJobs[requestId]
+        val job = synchronized(jobLock) {
+            trialJobs[requestId]
+        }
         if (job != null) {
             onTimingEvent("CANCELLED", requestId)
             job.cancel()
@@ -664,14 +781,14 @@ internal class AdaptiveRuntime(
             ProbeCleanupState.BUSY -> return
             ProbeCleanupState.UNCONFIRMED_CLEANUP -> {
                 if (markCleanupWaveSignalled(wave)) {
-                    scope.launch {
+                    ownerScope.launch {
                         enqueueTerminal(capturedOwner, AdaptiveEvent.CleanupFailed(wave))
                     }
                 }
             }
             ProbeCleanupState.CLEAN -> {
                 if (markCleanupWaveSignalled(wave)) {
-                    scope.launch {
+                    ownerScope.launch {
                         enqueueTerminal(capturedOwner, AdaptiveEvent.AllTrialsCleaned(wave))
                     }
                 }
@@ -688,16 +805,33 @@ internal class AdaptiveRuntime(
     }
 
     private fun cancelControlProbeJob() {
-        val job = controlProbeJob
-        controlProbeJob = null
+        val job = synchronized(jobLock) {
+            val prev = controlProbeJob
+            controlProbeJob = null
+            prev
+        }
         job?.cancel()
     }
 
-    private fun cancelAllActiveJobs() {
-        cancelControlProbeJob()
+    private fun collectAndClearActiveJobsLocked(): List<Job> {
+        val result = ArrayList<Job>(trialJobs.size + 1)
+        controlProbeJob?.let {
+            result.add(it)
+            controlProbeJob = null
+        }
         val keys = trialJobs.keys.toList()
         for (reqId in keys) {
-            trialJobs[reqId]?.cancel()
+            trialJobs.remove(reqId)?.let { result.add(it) }
+        }
+        return result
+    }
+
+    private fun cancelAllActiveJobs() {
+        val toCancel = synchronized(jobLock) {
+            collectAndClearActiveJobsLocked()
+        }
+        for (job in toCancel) {
+            job.cancel()
         }
     }
 
