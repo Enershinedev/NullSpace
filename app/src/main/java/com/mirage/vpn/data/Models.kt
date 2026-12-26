@@ -269,7 +269,10 @@ enum class ConnectionHealth(val title: String, val failed: Boolean = false) {
     RESTORED("Соединение восстановлено");
 
     companion object {
-        fun parse(value: String?) = entries.firstOrNull { it.name == value } ?: HEALTHY
+        fun parseOrNull(value: String?): ConnectionHealth? =
+            if (value.isNullOrBlank()) null else entries.firstOrNull { it.name == value }
+
+        fun parse(value: String?): ConnectionHealth = parseOrNull(value) ?: CHECKING
     }
 }
 

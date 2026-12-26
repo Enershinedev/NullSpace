@@ -120,10 +120,15 @@ class NullSpaceTileAndIpcTest {
         assertEquals(AdaptivePhase.OFF, parsed.snapshot.adaptivePhase)
         assertEquals(StrategyId.BASE, parsed.snapshot.strategy)
         assertFalse(parsed.snapshot.adaptiveActive)
-        assertFalse(parsed.snapshot.trafficHeld)
+        // Must preserve trafficHeld on unknown critical enum so blocked tunnel is never shown active.
+        assertTrue(parsed.snapshot.trafficHeld)
         // Must NOT declare healthy success on unknown critical enum (spec 9.2).
         assertEquals(ConnectionHealth.CHECKING, parsed.snapshot.health)
-        assertEquals(ConnectionPresentation.CHECKING, parsed.snapshot.labelAt(5_001L))
+        assertEquals(ConnectionPresentation.BLOCKED, parsed.snapshot.labelAt(5_001L))
+        assertEquals(
+            QuickSettingsPresentation(Tile.STATE_INACTIVE, ConnectionPresentation.BLOCKED.title),
+            parsed.snapshot.quickSettingsAt(5_001L),
+        )
 
         val consumer = VpnStateConsumer()
         val first = consumer.onBroadcast(parsed)
@@ -149,6 +154,65 @@ class NullSpaceTileAndIpcTest {
         val fourth = consumer.onBroadcast(valid)
         assertTrue(fourth.changed)
         assertFalse(fourth.shouldRequestSync)
+    }
+
+    @Test
+    fun unknownHealthWithPortRequiresRefreshAndValidControlStaysConnected() {
+        val unknownHealth = VpnIpc.parseSnapshotFields(
+            VpnIpc.RawVpnSnapshotFields(
+                stateName = VpnConnectionState.RUNNING.name,
+                socksPort = 10808,
+                healthName = "FUTURE_HEALTH_V9",
+                servicePid = 101,
+                operationId = 8L,
+                updatedAtMs = 6_000L,
+                adaptiveActive = true,
+                adaptivePhaseName = AdaptivePhase.WATCH.name,
+                adaptiveStrategyName = StrategyId.BASE.name,
+                adaptiveReasonName = AdaptiveReason.NONE.name,
+                trafficHeld = false,
+            ),
+        )
+        assertNotNull(unknownHealth)
+        unknownHealth!!
+        assertTrue(unknownHealth.requiresRefresh)
+        assertEquals(ConnectionHealth.CHECKING, unknownHealth.snapshot.health)
+        assertFalse(unknownHealth.snapshot.adaptiveActive)
+        assertFalse(unknownHealth.snapshot.trafficHeld)
+        assertEquals(ConnectionPresentation.CHECKING, unknownHealth.snapshot.labelAt(6_001L))
+        assertEquals(
+            QuickSettingsPresentation(Tile.STATE_ACTIVE, ConnectionPresentation.CHECKING.title),
+            unknownHealth.snapshot.quickSettingsAt(6_001L),
+        )
+        assertEquals(ConnectionHealth.CHECKING, ConnectionHealth.parse("FUTURE_HEALTH_V9"))
+        assertEquals(ConnectionHealth.CHECKING, ConnectionHealth.parse(null))
+        org.junit.Assert.assertNull(ConnectionHealth.parseOrNull("FUTURE_HEALTH_V9"))
+        org.junit.Assert.assertNull(ConnectionHealth.parseOrNull(""))
+
+        val control = VpnIpc.parseSnapshotFields(
+            VpnIpc.RawVpnSnapshotFields(
+                stateName = VpnConnectionState.RUNNING.name,
+                socksPort = 10808,
+                healthName = ConnectionHealth.HEALTHY.name,
+                servicePid = 101,
+                operationId = 9L,
+                updatedAtMs = 7_000L,
+                adaptiveActive = true,
+                adaptivePhaseName = AdaptivePhase.WATCH.name,
+                adaptiveStrategyName = StrategyId.BASE.name,
+                adaptiveReasonName = AdaptiveReason.NONE.name,
+                trafficHeld = false,
+            ),
+        )
+        assertNotNull(control)
+        control!!
+        assertFalse(control.requiresRefresh)
+        assertEquals(ConnectionHealth.HEALTHY, control.snapshot.health)
+        assertEquals(ConnectionPresentation.CONNECTED, control.snapshot.labelAt(7_001L))
+        assertEquals(
+            QuickSettingsPresentation(Tile.STATE_ACTIVE, ConnectionPresentation.CONNECTED.title),
+            control.snapshot.quickSettingsAt(7_001L),
+        )
     }
 
     @Test

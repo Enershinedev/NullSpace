@@ -643,7 +643,13 @@ object VpnIpc {
             AdaptiveReason.NONE
         }
 
-        val unknownCritical = parsedPhase == null || parsedStrategy == null
+        val parsedHealth = if (raw.healthName != null) {
+            ConnectionHealth.parseOrNull(raw.healthName)
+        } else {
+            ConnectionHealth.CHECKING
+        }
+
+        val unknownCritical = parsedPhase == null || parsedStrategy == null || parsedHealth == null
         val requiresRefresh = unknownCritical || parsedReason == null
         val effectivePhase = if (unknownCritical) AdaptivePhase.OFF else parsedPhase
         val effectiveStrategy = if (unknownCritical) StrategyId.BASE else parsedStrategy
@@ -651,10 +657,9 @@ object VpnIpc {
         val effectiveActive = if (unknownCritical) false else raw.adaptiveActive
         val effectiveAttempts = if (unknownCritical) 0 else raw.attemptCount.coerceAtLeast(0)
         val effectiveNextRetry = if (unknownCritical) 0L else raw.nextRetryAtElapsedMs.coerceAtLeast(0L)
-        val effectiveTrafficHeld = if (unknownCritical) false else raw.trafficHeld
-        val parsedHealth = ConnectionHealth.parse(raw.healthName)
-        val effectiveHealth = if (unknownCritical &&
-            (parsedHealth == ConnectionHealth.HEALTHY || parsedHealth == ConnectionHealth.RESTORED)
+        val effectiveTrafficHeld = raw.trafficHeld
+        val effectiveHealth = if (parsedHealth == null ||
+            (unknownCritical && (parsedHealth == ConnectionHealth.HEALTHY || parsedHealth == ConnectionHealth.RESTORED))
         ) {
             ConnectionHealth.CHECKING
         } else {
