@@ -973,4 +973,308 @@ class StrategyHistoryTest {
             assertTrue(store.readRawEntriesForTest().isEmpty())
         }
     }
+
+    @Test
+    fun a13_repairAndNetworkRevisionBetween204ResetPair_cleanPairPassesOnce() {
+        val tracker = StableConfirmationTracker()
+        val key = CandidateKey("fp-b", StrategyId.BASE, EngineKind.XRAY)
+        val base = StablePathToken(
+            sessionEpoch = 1L,
+            opId = 42L,
+            linkEpoch = 1L,
+            candidateKey = key,
+            ownerEpoch = 1L,
+            resetGeneration = 1L,
+            policyDigest = "digest-1",
+            revision = 1L,
+            bridgeGeneration = 10L,
+        )
+
+        // 1st 204 on (revision=1, bridge=10)
+        assertFalse(tracker.onSuccess(base, 1_000L))
+
+        // Local repair bumps bridgeGeneration (10 -> 11): 204 at +11s MUST NOT complete the old pair.
+        val afterRepair = base.copy(bridgeGeneration = 11L)
+        assertFalse(tracker.onSuccess(afterRepair, 12_000L))
+
+        // Network revision change (1 -> 2, even with same linkEpoch): 204 at +11s MUST NOT complete the pair.
+        val afterNetworkChange = afterRepair.copy(revision = 2L)
+        assertFalse(tracker.onSuccess(afterNetworkChange, 23_000L))
+        assertFalse(tracker.onSuccess(afterNetworkChange, 32_999L))
+
+        // Clean pair on (revision=2, bridge=11) >= 10s apart passes once; promotion is marked once.
+        assertTrue(tracker.onSuccess(afterNetworkChange, 33_000L))
+        assertTrue(tracker.markPromoted(42L))
+        assertFalse(tracker.markPromoted(42L))
+    }
+
+    @Test
+    fun a13_rememberRevokedAfterMinReset_blocksSuccessAndDoubleFailureWithoutLibraryLock() {
+        val profile = sampleProfile(id = "A", address = "node-a.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val hint = NetworkHint.fromLinkSnapshot(wifiLinkSnapshot(), allowCarrierHint = false)!!
+        val settings = AppSettings(adaptiveRecovery = true, adaptiveRemember = true, adaptiveResetGeneration = 1L)
+        val key = AdaptiveRuntime.buildActiveCandidateKey(profile, settings)
+
+        // Case 1: recordConfirmedSuccess — revoke adaptiveRemember strictly AFTER reading minreset file
+        run {
+            val dir = tempFolder.newFolder("a13_revoke_after_minreset_success")
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profile.id,
+                rootGroupId = group.id,
+                activeProfileId = profile.id,
+                activeKey = key,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+            )
+            // Pre-create minreset file so readMinResetStrictUnlocked reads it under history lock
+            java.io.File(dir, StrategyHistoryStore.MIN_RESET_FILE_NAME).writeText("1")
+            var libraryReadsInsideHistoryLock = 0
+            var insideMinResetRead = false
+            val hookingIo = object : HistoryFileIO {
+                override fun readText(file: java.io.File): String? {
+                    val content = JvmHistoryFileIO.readText(file)
+                    if (file.name == StrategyHistoryStore.MIN_RESET_FILE_NAME) {
+                        insideMinResetRead = true
+                        // Revoke remember in-memory (no library lock acquired inside history lock)
+                        session.narrowPolicy(settings.copy(adaptiveRemember = false))
+                    }
+                    return content
+                }
+
+                override fun writeText(file: java.io.File, content: String) = JvmHistoryFileIO.writeText(file, content)
+                override fun delete(file: java.io.File): Boolean = JvmHistoryFileIO.delete(file)
+            }
+            val store = StrategyHistoryStore(
+                noBackupDir = dir,
+                keyProvider = InMemoryHistoryKeyProvider(ByteArray(32) { 31 }),
+                fileIo = hookingIo,
+                nowWallMs = { 1_790_000_000_000L },
+                nowElapsedMs = { 1_000L },
+            )
+            val historyAuth: () -> Boolean = {
+                val p = session.policy
+                p != null && p.adaptiveRecovery && p.adaptiveRemember && p.resetGeneration == 1L
+            }
+            val wrote = store.recordConfirmedSuccess(
+                profile = profile,
+                settings = settings,
+                hint = hint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 120L,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = {
+                    if (insideMinResetRead) libraryReadsInsideHistoryLock++
+                    1L
+                },
+                readRememberEnabled = {
+                    if (insideMinResetRead) libraryReadsInsideHistoryLock++
+                    true
+                },
+                isAuthorized = historyAuth,
+            )
+            assertFalse("Success write must abort when remember is revoked after minreset", wrote)
+            assertEquals("Must never call library-backed readers inside history lock", 0, libraryReadsInsideHistoryLock)
+            assertTrue(store.readRawEntriesForTest().isEmpty())
+        }
+
+        // Case 2: recordConfirmedDoubleFailure — revoke adaptiveRemember strictly AFTER reading minreset file
+        run {
+            val dir = tempFolder.newFolder("a13_revoke_after_minreset_failure")
+            val keyProvider = InMemoryHistoryKeyProvider(ByteArray(32) { 32 })
+            val seedStore = StrategyHistoryStore(
+                noBackupDir = dir,
+                keyProvider = keyProvider,
+                fileIo = JvmHistoryFileIO,
+                nowWallMs = { 1_790_000_000_000L },
+                nowElapsedMs = { 1_000L },
+            )
+            assertTrue(
+                seedStore.recordConfirmedSuccess(
+                    profile = profile,
+                    settings = settings,
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    latencyMs = 120L,
+                    expectedResetGeneration = 1L,
+                    readLatestResetGeneration = { 1L },
+                    readRememberEnabled = { true },
+                ),
+            )
+            val session = AdaptiveSession()
+            session.startManualSession(
+                rootProfileId = profile.id,
+                rootGroupId = group.id,
+                activeProfileId = profile.id,
+                activeKey = key,
+                settings = settings,
+                linkUsable = true,
+                linkValidated = true,
+                linkEpoch = 1L,
+                linkStableAtElapsedMs = 0L,
+            )
+            val hookingIo = object : HistoryFileIO {
+                override fun readText(file: java.io.File): String? {
+                    val content = JvmHistoryFileIO.readText(file)
+                    if (file.name == StrategyHistoryStore.MIN_RESET_FILE_NAME) {
+                        session.narrowPolicy(settings.copy(adaptiveRemember = false))
+                    }
+                    return content
+                }
+
+                override fun writeText(file: java.io.File, content: String) = JvmHistoryFileIO.writeText(file, content)
+                override fun delete(file: java.io.File): Boolean = JvmHistoryFileIO.delete(file)
+            }
+            val store = StrategyHistoryStore(
+                noBackupDir = dir,
+                keyProvider = keyProvider,
+                fileIo = hookingIo,
+                nowWallMs = { 1_790_000_000_000L },
+                nowElapsedMs = { 2_000L },
+            )
+            val authGate: () -> Boolean = {
+                val p = session.policy
+                p != null && p.adaptiveRecovery && p.adaptiveRemember && p.resetGeneration == 1L
+            }
+            val mutated = store.recordConfirmedDoubleFailure(
+                profile = profile,
+                settings = settings,
+                hint = hint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = { 1L },
+                readRememberEnabled = { true },
+                isAuthorized = authGate,
+            )
+            assertFalse("Double-failure write must abort when remember is revoked after minreset", mutated)
+            assertEquals(0, seedStore.readRawEntriesForTest().single().recentFailures)
+        }
+
+        // Case 3: fail-closed when readLatestResetGeneration returns null (settings unreadable) or minreset is corrupt
+        run {
+            val dir = tempFolder.newFolder("a13_fail_closed_gen")
+            val store = StrategyHistoryStore(
+                noBackupDir = dir,
+                keyProvider = InMemoryHistoryKeyProvider(ByteArray(32) { 33 }),
+                fileIo = JvmHistoryFileIO,
+                nowWallMs = { 1_790_000_000_000L },
+                nowElapsedMs = { 1_000L },
+            )
+            assertFalse(
+                store.recordConfirmedSuccess(
+                    profile = profile,
+                    settings = settings.copy(adaptiveResetGeneration = 0L),
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    latencyMs = 100L,
+                    expectedResetGeneration = 0L,
+                    readLatestResetGeneration = { null },
+                    readRememberEnabled = { true },
+                ),
+            )
+            java.io.File(dir, StrategyHistoryStore.MIN_RESET_FILE_NAME).writeText("corrupt-gen")
+            assertFalse(
+                store.recordConfirmedSuccess(
+                    profile = profile,
+                    settings = settings.copy(adaptiveResetGeneration = 0L),
+                    hint = hint,
+                    engine = EngineKind.XRAY,
+                    strategy = StrategyId.BASE,
+                    latencyMs = 100L,
+                    expectedResetGeneration = 0L,
+                    readLatestResetGeneration = { 0L },
+                    readRememberEnabled = { true },
+                ),
+            )
+            assertTrue(store.readRawEntriesForTest().isEmpty())
+        }
+    }
+
+    @Test
+    fun a13_manualSelectionD_duringPromotionStaging_cancelsBeforeMarkerAndPreservesD() {
+        val filesDir = tempFolder.newFolder("a13_staging_files")
+        val noBackupDir = tempFolder.newFolder("a13_staging_nobackup")
+        val group = SubscriptionGroup(id = "sub1", name = "Main", url = "https://example.com/sub")
+        fun validProfile(id: String, address: String): VpnProfile {
+            val uri = "vless://11111111-1111-1111-1111-111111111111@$address:443?security=tls&sni=example.com&type=tcp#$id"
+            val parsed = com.mirage.vpn.parser.ShareLinkParsers.parseUri(uri, 0)!!
+            return parsed.copy(id = id, subscriptionId = group.id)
+        }
+        val pA = validProfile("pA", "93.184.216.34")
+        val pB = validProfile("pB", "93.184.216.35")
+        val pD = validProfile("pD", "93.184.216.37")
+        val initialSettings = AppSettings(
+            selectedProfileId = pA.id,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveResetGeneration = 2L,
+        )
+
+        // Seed library on disk with A selected
+        val seedStore = com.mirage.vpn.data.LibraryFileStore()
+        seedStore.withFileLock(filesDir, noBackupDir, "library") {
+            seedStore.saveSubscriptionsUnlocked(filesDir, noBackupDir, listOf(group))
+            seedStore.saveProfilesUnlocked(filesDir, noBackupDir, listOf(pA, pB, pD))
+            seedStore.saveSettingsUnlocked(filesDir, noBackupDir, initialSettings)
+        }
+
+        // Hook file ops so that when settings.json.pending is staged, manual START(D) revokes authorization!
+        var authorized = true
+        var sawPendingStage = false
+        val stagingStore = com.mirage.vpn.data.LibraryFileStore(
+            fileOps = object : com.mirage.vpn.data.LibraryFileOps {
+                override fun readText(file: java.io.File): String = file.readText(Charsets.UTF_8)
+                override fun writeText(file: java.io.File, content: String) = file.writeText(content, Charsets.UTF_8)
+                override fun moveAtomic(from: java.io.File, to: java.io.File) {
+                    java.nio.file.Files.move(
+                        from.toPath(),
+                        to.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    if (to.name == "settings.json.pending") {
+                        sawPendingStage = true
+                        // Manual selection of D arrives during staging!
+                        authorized = false
+                    }
+                }
+                override fun delete(file: java.io.File): Boolean = !file.exists() || file.delete()
+            },
+        )
+
+        val promoted = AdaptiveProfilePromoter.promoteIfUnchangedInStore(
+            store = stagingStore,
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            expectedSelectedProfileId = pA.id,
+            expectedSourceFingerprint = AdaptiveHmac.profileFingerprint(pA),
+            activeProfileId = pB.id,
+            expectedActiveFingerprint = AdaptiveHmac.profileFingerprint(pB),
+            expectedResetGeneration = 2L,
+            nowEpochSec = 1_790_000_000L,
+            isAuthorized = { authorized },
+        )
+
+        assertTrue("Test must have reached settings.json.pending staging", sawPendingStage)
+        assertFalse("Promotion must be aborted before marker when manual D arrives during staging", promoted)
+        assertFalse(java.io.File(filesDir, com.mirage.vpn.data.LibraryFileStore.COMMIT_MARKER_NAME).exists())
+        assertFalse(java.io.File(filesDir, "settings.json.pending").exists())
+
+        // Disk must still have A (never overwritten with B), and committing manual D persists D cleanly.
+        val afterAbort = seedStore.readLibrary(filesDir, noBackupDir)
+        assertEquals(pA.id, afterAbort.third.selectedProfileId)
+
+        seedStore.withFileLock(filesDir, noBackupDir, "library") {
+            seedStore.saveSettingsUnlocked(filesDir, noBackupDir, afterAbort.third.copy(selectedProfileId = pD.id))
+        }
+        assertEquals(pD.id, seedStore.readLibrary(filesDir, noBackupDir).third.selectedProfileId)
+    }
 }

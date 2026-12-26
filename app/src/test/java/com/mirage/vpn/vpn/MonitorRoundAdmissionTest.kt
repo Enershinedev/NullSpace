@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -484,6 +485,8 @@ class MonitorRoundAdmissionTest {
                 ownerEpoch = session.ownerEpoch,
                 resetGeneration = settings.adaptiveResetGeneration,
                 policyDigest = session.policy!!.effectiveSettingsDigest,
+                revision = ticket.revision,
+                bridgeGeneration = bridgeGen,
             )
             assertFalse(stableTracker.onSuccess(seedToken, now - 11_000L))
 
@@ -843,6 +846,8 @@ class MonitorRoundAdmissionTest {
             ownerEpoch = session.ownerEpoch,
             resetGeneration = settings.adaptiveResetGeneration,
             policyDigest = session.policy!!.effectiveSettingsDigest,
+            revision = ticket.revision,
+            bridgeGeneration = 10L,
         )
         assertFalse(stableTracker.onSuccess(seedToken, now - 11_000L))
         var historyWrites = 0
@@ -1120,5 +1125,135 @@ class MonitorRoundAdmissionTest {
             opHold.complete(Unit)
             runtime.stopSession(now + 100L)
         }
+    }
+
+    @Test
+    fun a13_repairAndRevisionChangeBetween204_noHistoryOrPromotion_cleanPairPassesOnce(): Unit = runBlocking {
+        val profileA = vlessProfile("A", "node-a.example.org")
+        val profileB = vlessProfile("B", "node-b.example.org")
+        val group = SubscriptionGroup(id = "g1", name = "Main")
+        val settings = AppSettings(
+            monitorEnabled = true,
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveRemember = true,
+            adaptiveResetGeneration = 1L,
+        )
+        val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
+        val wifi1 = PhysicalLink("wifi1", "WIFI", validated = true, signature = "sig1")
+        val wifi2 = PhysicalLink("wifi2", "WIFI", validated = true, signature = "sig2")
+
+        var now = 40_000L
+        val coordinator = RecoveryCoordinator { now }
+        coordinator.update(wifi1)
+        now += coordinator.delayMs()
+
+        val commands = TunnelCommands(this)
+        val opReady = CompletableDeferred<Long>()
+        val opHold = CompletableDeferred<Unit>()
+        assertTrue(commands.submit { id ->
+            opReady.complete(id)
+            opHold.await()
+        })
+        val opId = opReady.await()
+
+        val session = AdaptiveSession()
+        session.startManualSession(
+            rootProfileId = profileA.id,
+            rootGroupId = group.id,
+            activeProfileId = profileB.id,
+            activeKey = activeKey,
+            settings = settings,
+            linkUsable = true,
+            linkValidated = true,
+            linkEpoch = 1L,
+            linkStableAtElapsedMs = 1_000L,
+            nowElapsedMs = now,
+        )
+        val runtime = AdaptiveRuntime(
+            session = session,
+            sessionEpoch = session.sessionEpoch,
+            ownerEpoch = session.ownerEpoch,
+            scope = this,
+            onWake = {},
+            readLibrary = { AdaptiveLibrarySnapshot(listOf(group), listOf(profileA, profileB), settings, "s1") },
+            runControlProbe = { CompletableDeferred<RoundEvidence>().await() },
+            runTrial = { _, _, _, _ -> CompletableDeferred<TrialExecutionResult>().await() },
+            onPublish = {},
+            nowElapsedMs = { now },
+        )
+
+        val stableTracker = StableConfirmationTracker()
+        var bridgeGen = 10L
+        var historyWrites = 0
+        var promotions = 0
+
+        fun runSuccessRound(roundId: Long, atMs: Long): Long? {
+            val ticket = coordinator.take()
+            val ctx = MonitorRoundContext(
+                opId = opId,
+                ticket = ticket,
+                coordinatorIdentity = CoordinatorIdentity(coordinator),
+                bridgeGeneration = bridgeGen,
+                sessionEpoch = session.sessionEpoch,
+                ownerEpoch = session.ownerEpoch,
+                linkEpoch = 1L,
+                policyDigest = session.policy?.effectiveSettingsDigest,
+                adaptiveActive = session.isSearchAuthorized,
+            )
+            return MonitorRoundAdmission.applyAdaptiveFollowUp(
+                context = ctx,
+                evidence = successEvidence(roundId, ticket.revision, atMs, atMs + 20L),
+                activeKey = activeKey,
+                profileId = profileB.id,
+                nowRoundMs = atMs + 20L,
+                fallbackWaitMs = 15_000L,
+                adaptiveSession = session,
+                adaptiveRuntime = runtime,
+                stableTracker = stableTracker,
+                isRoundCurrent = {
+                    commands.isCurrent(opId) && !commands.hasPendingStart() &&
+                        MonitorRoundAdmission.checkLocked(ctx, coordinator, bridgeGen, 1L, session) is MonitorRoundCheck.Admitted
+                },
+                readLiveSettings = { settings },
+                onRecordHistorySuccess = { _, _, auth -> if (auth()) historyWrites++ },
+                onPromoteProfile = { _, _, auth -> if (auth()) { promotions++; true } else false },
+            )
+        }
+
+        // 1st 204 on (rev=1, bridge=10)
+        assertNotNull(runSuccessRound(1L, now))
+        assertEquals(0, historyWrites)
+        assertEquals(0, promotions)
+
+        // Repair bumps bridgeGeneration (10 -> 11) before 2nd 204
+        bridgeGen = 11L
+        now += 12_000L
+        assertNotNull(runSuccessRound(2L, now))
+        assertEquals("Repair between 204s must not write history", 0, historyWrites)
+        assertEquals("Repair between 204s must not promote B", 0, promotions)
+
+        // Network change bumps ticket.revision before next 204 (linkEpoch unchanged)
+        now += 12_000L
+        coordinator.update(wifi2)
+        now += coordinator.delayMs()
+        assertNotNull(runSuccessRound(3L, now))
+        assertEquals("Network revision change between 204s must not write history", 0, historyWrites)
+        assertEquals("Network revision change between 204s must not promote B", 0, promotions)
+
+        // Clean 2nd 204 >= 10s later on the same (rev, bridge=11) completes the pair once
+        now += 11_000L
+        assertNotNull(runSuccessRound(4L, now))
+        assertEquals(1, historyWrites)
+        assertEquals(1, promotions)
+        assertTrue(stableTracker.isPromoted(opId))
+
+        // Another 204 on same pair must NOT promote a second time
+        now += 11_000L
+        assertNotNull(runSuccessRound(5L, now))
+        assertEquals(1, promotions)
+
+        opHold.complete(Unit)
+        runtime.stopSession(now + 100L)
     }
 }

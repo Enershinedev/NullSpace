@@ -38,6 +38,8 @@ internal data class StablePathToken(
     val ownerEpoch: Long = 0L,
     val resetGeneration: Long = 0L,
     val policyDigest: String = "",
+    val revision: Long = 0L,
+    val bridgeGeneration: Long = 0L,
 )
 
 internal class StableConfirmationTracker {
@@ -136,6 +138,47 @@ internal object AdaptiveProfilePromoter {
         return state.copy(selectedProfileId = activeProfileId)
     }
 
+    fun promoteIfUnchangedInStore(
+        store: com.mirage.vpn.data.LibraryFileStore,
+        filesDir: File,
+        noBackupDir: File?,
+        expectedSelectedProfileId: String?,
+        expectedSourceFingerprint: String,
+        activeProfileId: String,
+        expectedActiveFingerprint: String,
+        expectedResetGeneration: Long? = null,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        isAuthorized: () -> Boolean = { true },
+    ): Boolean {
+        if (expectedSelectedProfileId == null || expectedSelectedProfileId == activeProfileId) {
+            return false
+        }
+        if (!isAuthorized()) {
+            return false
+        }
+        val edit = runCatching {
+            store.editLibrary(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                canCommitBeforeMarker = isAuthorized,
+                transformWithSettings = { state, settings ->
+                    applyPromotionToLibrary(
+                        state = state,
+                        settings = settings,
+                        expectedSelectedProfileId = expectedSelectedProfileId,
+                        expectedSourceFingerprint = expectedSourceFingerprint,
+                        activeProfileId = activeProfileId,
+                        expectedActiveFingerprint = expectedActiveFingerprint,
+                        expectedResetGeneration = expectedResetGeneration,
+                        nowEpochSec = nowEpochSec,
+                        isAuthorized = isAuthorized,
+                    )
+                },
+            )
+        }.getOrNull() ?: return false
+        return edit.changed
+    }
+
     fun promoteIfUnchanged(
         context: Context,
         expectedSelectedProfileId: String?,
@@ -155,6 +198,7 @@ internal object AdaptiveProfilePromoter {
         val edit = runCatching {
             NullSpaceStorage.editLibrary(
                 context = context,
+                canCommitBeforeMarker = isAuthorized,
                 transformWithSettings = { state, settings ->
                     applyPromotionToLibrary(
                         state = state,
@@ -631,6 +675,12 @@ internal class StrategyHistoryStore(
         return raw.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
     }
 
+    private fun readMinResetStrictUnlocked(): Long? {
+        if (!minResetFile.exists()) return 0L
+        val raw = fileIo.readText(minResetFile)?.trim() ?: return null
+        return raw.toLongOrNull()?.takeIf { it >= 0L }
+    }
+
     private fun readHistoryFileGenerationUnlocked(): Long? {
         if (!historyFile.exists()) return null
         val raw = fileIo.readText(historyFile) ?: return null
@@ -764,12 +814,12 @@ internal class StrategyHistoryStore(
         strategy: StrategyId,
         latencyMs: Long?,
         expectedResetGeneration: Long,
-        readLatestResetGeneration: () -> Long,
+        readLatestResetGeneration: () -> Long?,
         readRememberEnabled: () -> Boolean,
         isAuthorized: () -> Boolean = { true },
     ): Boolean {
         if (!settings.adaptiveRemember || !readRememberEnabled() || !isAuthorized()) return false
-        val latestGen = readLatestResetGeneration()
+        val latestGen = readLatestResetGeneration() ?: return false
         if (latestGen != expectedResetGeneration) return false
 
         val networkKey = StrategyHistory.networkKey(keyProvider, hint, createIfMissing = true) ?: return false
@@ -781,7 +831,7 @@ internal class StrategyHistoryStore(
         return runCatching {
             withHistoryLock {
                 if (!isAuthorized()) return@withHistoryLock false
-                val currentMin = readMinResetUnlocked()
+                val currentMin = readMinResetStrictUnlocked() ?: return@withHistoryLock false
                 if (expectedResetGeneration < currentMin) return@withHistoryLock false
                 val existingFileGen = readHistoryFileGenerationUnlocked()
                 if (existingFileGen != null && existingFileGen > expectedResetGeneration) {
@@ -808,6 +858,9 @@ internal class StrategyHistoryStore(
                     resetGen = expectedResetGeneration,
                 )
                 if (!changed) return@withHistoryLock false
+                // Re-verify lock-free live authorization (including remember/recovery/owner/round)
+                // after minReset/load and right before disk write without acquiring library lock.
+                if (!isAuthorized()) return@withHistoryLock false
                 fileIo.writeText(historyFile, history.encode(nowMs))
                 if (expectedResetGeneration > currentMin) {
                     runCatching { writeMinResetUnlocked(expectedResetGeneration) }
@@ -831,19 +884,20 @@ internal class StrategyHistoryStore(
         engine: EngineKind,
         strategy: StrategyId,
         expectedResetGeneration: Long,
-        readLatestResetGeneration: () -> Long,
+        readLatestResetGeneration: () -> Long?,
         readRememberEnabled: () -> Boolean = { true },
         isAuthorized: () -> Boolean = { true },
     ): Boolean {
         if (!settings.adaptiveRemember || !readRememberEnabled() || !isAuthorized()) return false
-        if (readLatestResetGeneration() != expectedResetGeneration) return false
+        val latestGen = readLatestResetGeneration() ?: return false
+        if (latestGen != expectedResetGeneration) return false
         val networkKey = StrategyHistory.networkKey(keyProvider, hint, createIfMissing = false) ?: return false
         val profileKey = StrategyHistory.profileKey(keyProvider, profile, createIfMissing = false) ?: return false
         val policyKey = StrategyHistory.policyKey(keyProvider, settings, createIfMissing = false) ?: return false
         return runCatching {
             withHistoryLock {
                 if (!isAuthorized()) return@withHistoryLock false
-                val currentMin = readMinResetUnlocked()
+                val currentMin = readMinResetStrictUnlocked() ?: return@withHistoryLock false
                 if (expectedResetGeneration < currentMin) return@withHistoryLock false
                 val existingFileGen = readHistoryFileGenerationUnlocked()
                 if (existingFileGen != null && existingFileGen > expectedResetGeneration) {
@@ -861,6 +915,8 @@ internal class StrategyHistoryStore(
                     nowWallMs = nowMs,
                 )
                 if (!changed) return@withHistoryLock false
+                // Re-verify lock-free live authorization after minReset/load and before disk write.
+                if (!isAuthorized()) return@withHistoryLock false
                 fileIo.writeText(historyFile, history.encode(nowMs))
                 lastWriteKey = null
                 lastWriteElapsedMs = Long.MIN_VALUE
@@ -893,7 +949,7 @@ internal class StrategyHistoryStore(
 internal class StrategyHistoryWriter(
     private val store: StrategyHistoryStore,
     scope: CoroutineScope,
-    private val readLatestResetGeneration: () -> Long,
+    private val readLatestResetGeneration: () -> Long?,
     private val readRememberEnabled: () -> Boolean,
 ) {
     private sealed class Op {
@@ -1006,14 +1062,16 @@ internal object AdaptiveHistoryDispatch {
     ): Boolean {
         if (activeProfile == null || activeKey == null) return false
         val currentPolicy = adaptiveSession.policy ?: return false
-        if (!currentPolicy.adaptiveRecovery) return false
+        if (!currentPolicy.adaptiveRecovery || !currentPolicy.adaptiveRemember) return false
         if (!adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) || !isCommandCurrent()) return false
         val expectedGen = currentPolicy.resetGeneration
+        val expectedDigest = currentPolicy.effectiveSettingsDigest
         val liveSettings = readLiveSettings() ?: return false
         if (!liveSettings.adaptiveRecovery ||
             !liveSettings.adaptiveRemember ||
             liveSettings.adaptiveResetGeneration != expectedGen
         ) {
+            adaptiveSession.narrowPolicy(liveSettings)
             return false
         }
         val hint = NetworkHint.fromLinkSnapshot(
@@ -1025,7 +1083,9 @@ internal object AdaptiveHistoryDispatch {
             val p = adaptiveSession.policy
             p != null &&
                 p.adaptiveRecovery &&
+                p.adaptiveRemember &&
                 p.resetGeneration == expectedGen &&
+                p.effectiveSettingsDigest == expectedDigest &&
                 adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) &&
                 isCommandCurrent()
         }

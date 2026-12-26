@@ -213,11 +213,12 @@ class CoreVpnService : VpnService() {
             scope = serviceScope,
             readLatestResetGeneration = {
                 runCatching { NullSpaceStorage.readSettings(applicationContext).adaptiveResetGeneration }
-                    .getOrDefault(0L)
+                    .getOrNull()
             },
             readRememberEnabled = {
                 runCatching {
                     val s = NullSpaceStorage.readSettings(applicationContext)
+                    adaptiveSession.narrowPolicy(s)
                     s.adaptiveRecovery && s.adaptiveRemember
                 }.getOrDefault(false)
             },
@@ -278,7 +279,14 @@ class CoreVpnService : VpnService() {
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                VpnIpc.ACTION_MONITOR_CHANGED -> monitorWake.trySend(Unit)
+                VpnIpc.ACTION_MONITOR_CHANGED -> {
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { NullSpaceStorage.readSettings(applicationContext) }
+                            .getOrNull()
+                            ?.let { adaptiveSession.narrowPolicy(it) }
+                    }
+                    monitorWake.trySend(Unit)
+                }
                 ConnectionAlerts.RECONNECT -> alertAdmission.onAlertReconnect(intent.identifier)
                 ConnectionAlerts.SWITCH -> alertAdmission.onAlertSwitch(intent.identifier)
                 VpnIpc.ACTION_REQUEST_STATE -> {
@@ -1688,7 +1696,7 @@ class CoreVpnService : VpnService() {
         val session = checkNotNull(hevSession) { "Отсутствуют параметры HEV" }
         session.prepare()
         nativeCall { session.start(pfd.fd) }
-        bridgeGeneration++
+        synchronized(networkLock) { bridgeGeneration++ }
     }
 
     private suspend fun stopInternalLocked(keepTun: Boolean = false, observeNetwork: Boolean = false) {
@@ -2138,6 +2146,7 @@ class CoreVpnService : VpnService() {
                         revision = recovery.revision
                         socksSuccessRecorded = false
                         monitor.reset()
+                        stableTracker.onFailure()
                         stall = false
                         lastVerifiedProbeStart = null
                     }
@@ -2211,6 +2220,7 @@ class CoreVpnService : VpnService() {
                 }
                 val pendingAdaptiveLocalRepair = adaptiveRuntime?.consumePendingLocalRepair() == true
                 if (ticket.local || pendingAdaptiveLocalRepair) {
+                    if (adaptiveSessionActive) stableTracker.onFailure()
                     quality?.resetLatency()
                     lastVerifiedProbeStart = null
                     if (ticket.local) {
@@ -2223,6 +2233,7 @@ class CoreVpnService : VpnService() {
                             adaptiveRuntime?.onRepairFinished(repaired = true, nowMs = SystemClock.elapsedRealtime())
                             socksSuccessRecorded = false
                             monitor.reset()
+                            if (adaptiveSessionActive) stableTracker.onFailure()
                             verify = true
                             stall = false
                         }
@@ -2940,7 +2951,7 @@ class CoreVpnService : VpnService() {
                 linkSnapshot = currentLinkSnapshot(),
                 carrierSource = carrierHintSource,
                 readLiveSettings = { runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull() },
-                isCommandCurrent = { commands.isCurrent(id) },
+                isCommandCurrent = { commands.isCurrent(id) && !commands.hasPendingStart() },
                 writer = strategyHistoryWriter,
             )
         },
@@ -3217,6 +3228,7 @@ class CoreVpnService : VpnService() {
             try {
                 deadline(HOT_RELOAD_TIMEOUT_MS) {
                     val engine = checkNotNull(activeEngine)
+                    synchronized(networkLock) { bridgeGeneration++ }
                     nativeCall { checkNotNull(hevSession).stop() }
                     if (action == Repair.ENGINE) {
                         engineLaunch = null

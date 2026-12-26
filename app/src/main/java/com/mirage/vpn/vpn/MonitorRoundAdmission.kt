@@ -348,6 +348,9 @@ internal object MonitorRoundAdmission {
             adaptiveRuntime.applyLivePolicyNarrowing(liveSettings, nowRoundMs)
             return null
         }
+        if (liveNarrowed.adaptiveRemember != currentPolicy.adaptiveRemember) {
+            adaptiveSession.narrowPolicy(liveSettings)
+        }
         // Re-verify AFTER disk read and BEFORE mutating stableTracker or AdaptiveRuntime (K03/A-12 barrier).
         if (!isRoundCurrent()) {
             return null
@@ -362,6 +365,8 @@ internal object MonitorRoundAdmission {
                 ownerEpoch = context.ownerEpoch,
                 resetGeneration = currentPolicy.resetGeneration,
                 policyDigest = currentPolicy.effectiveSettingsDigest,
+                revision = context.ticket.revision,
+                bridgeGeneration = context.bridgeGeneration,
             )
             if (stableTracker.onSuccess(stableToken, nowRoundMs)) {
                 val expectedGen = currentPolicy.resetGeneration
@@ -376,6 +381,7 @@ internal object MonitorRoundAdmission {
                         val p = adaptiveSession.policy
                         p != null &&
                             p.adaptiveRecovery &&
+                            p.adaptiveRemember &&
                             p.resetGeneration == expectedGen &&
                             p.effectiveSettingsDigest == context.policyDigest &&
                             adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch) &&

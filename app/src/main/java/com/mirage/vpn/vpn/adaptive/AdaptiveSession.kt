@@ -18,17 +18,20 @@ internal data class AdaptivePolicySnapshot(
     val hy2ViaXray: Boolean,
     val resetGeneration: Long,
     val effectiveSettingsDigest: String,
+    val adaptiveRemember: Boolean = true,
 ) {
     fun narrowWith(current: AppSettings): AdaptivePolicySnapshot {
         val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
         val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
         val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
         val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        val nextRemember = adaptiveRemember && current.adaptiveRemember
         val effective = current.copy(
             adaptiveRecovery = nextRecovery,
             autoFailoverEnabled = nextFailover,
             adaptiveOtherGroups = nextOtherGroups,
             adaptiveExperiments = nextExperiments,
+            adaptiveRemember = nextRemember,
         )
         return AdaptivePolicySnapshot(
             adaptiveRecovery = nextRecovery,
@@ -38,6 +41,7 @@ internal data class AdaptivePolicySnapshot(
             hy2ViaXray = hy2ViaXray,
             resetGeneration = current.adaptiveResetGeneration,
             effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
+            adaptiveRemember = nextRemember,
         )
     }
 
@@ -46,12 +50,14 @@ internal data class AdaptivePolicySnapshot(
         val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
         val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
         val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        val nextRemember = adaptiveRemember && current.adaptiveRemember
         return current.copy(
             adaptiveRecovery = nextRecovery,
             autoFailoverEnabled = nextFailover,
             adaptiveOtherGroups = nextOtherGroups,
             adaptiveExperiments = nextExperiments,
             hy2ViaXray = hy2ViaXray,
+            adaptiveRemember = nextRemember,
         )
     }
 
@@ -68,6 +74,7 @@ internal data class AdaptivePolicySnapshot(
                 hy2ViaXray = effective.hy2ViaXray,
                 resetGeneration = effective.adaptiveResetGeneration,
                 effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
+                adaptiveRemember = effective.adaptiveRemember,
             )
         }
     }
@@ -332,9 +339,10 @@ internal class AdaptiveSession {
         val scopeNarrowed = next.autoFailoverEnabled != prev.autoFailoverEnabled ||
             next.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
             next.adaptiveExperiments != prev.adaptiveExperiments
+        val rememberNarrowed = next.adaptiveRemember != prev.adaptiveRemember
         val resetChanged = next.resetGeneration != prev.resetGeneration
         val narrowed = disabledNow || scopeNarrowed || resetChanged
-        if (narrowed) {
+        if (narrowed || rememberNarrowed) {
             policySnapshot = next
         }
         PolicyNarrowOutcome(
