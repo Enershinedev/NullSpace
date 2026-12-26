@@ -4,7 +4,9 @@ import com.mirage.vpn.data.VpnCommandRecord
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 internal data class ServiceStartRequest(
     val profileId: String?,
@@ -15,6 +17,7 @@ internal data class ServiceStartRequest(
     val dispatchedCommandId: Long,
     val origin: StartOrigin,
     val verifiedTarget: VerifiedStartTarget? = null,
+    val automaticExpectation: AutomaticStartExpectation? = null,
 )
 
 internal sealed interface ServiceStartVerificationOutcome {
@@ -32,7 +35,10 @@ internal sealed interface ServiceStartVerificationOutcome {
  *
  * Инварианты порядка замков:
  * - I/O ([verifyTarget], [reverifyBeforePromote], [readLatestCommand], [reconcileRejectedStart])
- *   никогда не вызываются под монитором [TunnelCommands], `networkLock` или `stateMutex`.
+ *   никогда не вызываются под монитором [TunnelCommands] или `networkLock`.
+ * - Первичная проверка [verifyTarget] выполняется вне `stateMutex`; финальный допуск
+ *   после ожидания `stateMutex` сверяет токен, команду на диске, stamp и цель (ручную/автоматическую)
+ *   до отзыва и остановки работающего туннеля A.
  * - Регистрация ожидающего START не отзывает работающий туннель A.
  * - STOP немедленно отзывает ожидающий START, не ожидая завершения I/O.
  */
@@ -58,7 +64,15 @@ internal class ServiceCommandAdmission(
     private val reconcileRejectedStart: (rejectedCommandId: Long, activeCommandId: Long?) -> Unit = { _, _ -> },
     private val onVerificationRejected: (outcome: ServiceStartVerificationOutcome, hasActiveTunnel: Boolean) -> Unit = { _, _ -> },
     private val onStopSessionReadError: (Throwable) -> Unit = {},
+    private val withTunnelLock: (suspend (block: suspend () -> Unit) -> Unit)? = null,
 ) {
+
+    private sealed interface DiskCommandGate {
+        data object Current : DiskCommandGate
+        data class SupersededByStop(val stopCommandId: Long) : DiskCommandGate
+        data class SupersededByStart(val startCommandId: Long) : DiskCommandGate
+        data class ReadError(val error: Throwable) : DiskCommandGate
+    }
 
     fun onStartIntent(
         profileId: String?,
@@ -112,7 +126,7 @@ internal class ServiceCommandAdmission(
                 }
             },
         ) { token ->
-            var verification = withContext(ioDispatcher) {
+            val verification = withContext(ioDispatcher) {
                 if (!commands.isPendingCurrent(token)) return@withContext null
                 verifyTargetWithExpectation?.invoke(profileId, expectedConfigDigest, automaticExpectation)
                     ?: verifyTarget(profileId, expectedConfigDigest)
@@ -120,121 +134,192 @@ internal class ServiceCommandAdmission(
 
             if (!commands.isPendingCurrent(token)) return@registerPendingStart
 
-            val postCmd = withContext(ioDispatcher) {
-                readLatestCommand().getOrNull()
-            }
-            if (!commands.isPendingCurrent(token)) return@registerPendingStart
+            val preLockGate = checkDiskCommand(token, commandId, baselineStopId, baselineStartId)
+            if (!handleDiskCommandGate(token, commandId, preLockGate)) return@registerPendingStart
 
-            val newerStopId = when {
-                postCmd == null || !postCmd.isStop -> null
-                commandId != 0L -> postCmd.id.takeIf { it >= commandId }
-                else -> postCmd.id.takeIf { it > baselineStopId }
+            if (verification !is ServiceStartVerificationOutcome.Valid) {
+                handleNonValidVerification(token, commandId, verification)
+                return@registerPendingStart
             }
-            if (newerStopId != null) {
-                commands.promotePendingToStop(
+
+            val runLocked: suspend (suspend () -> Unit) -> Unit = withTunnelLock ?: { block -> block() }
+            runLocked {
+                if (!commands.isPendingCurrent(token)) return@runLocked
+
+                if (withTunnelLock != null) {
+                    val postWaitGate = checkDiskCommand(token, commandId, baselineStopId, baselineStartId)
+                    if (!handleDiskCommandGate(token, commandId, postWaitGate)) return@runLocked
+                }
+
+                var finalVerification: ServiceStartVerificationOutcome = verification
+                val hasReverify = reverifyBeforePromoteWithExpectation != null || reverifyBeforePromote != null
+                if (hasReverify) {
+                    finalVerification = withContext(ioDispatcher) {
+                        if (!commands.isPendingCurrent(token)) return@withContext null
+                        reverifyBeforePromoteWithExpectation?.invoke(
+                            profileId,
+                            expectedConfigDigest,
+                            automaticExpectation,
+                            verification.target,
+                        ) ?: reverifyBeforePromote?.invoke(profileId, expectedConfigDigest, verification.target)
+                    } ?: return@runLocked
+                    if (!commands.isPendingCurrent(token)) return@runLocked
+
+                    val finalGate = checkDiskCommand(token, commandId, baselineStopId, baselineStartId)
+                    if (!handleDiskCommandGate(token, commandId, finalGate)) return@runLocked
+                }
+
+                if (finalVerification !is ServiceStartVerificationOutcome.Valid) {
+                    handleNonValidVerification(token, commandId, finalVerification)
+                    return@runLocked
+                }
+
+                val request = ServiceStartRequest(
+                    profileId = profileId,
+                    expectedConfigDigest = expectedConfigDigest,
+                    startId = startId,
+                    acceptedCommandId = acceptedCommandId,
+                    receivedNs = receivedNs,
+                    dispatchedCommandId = commandId,
+                    origin = if (expectedConfigDigest != null || automaticExpectation != null) {
+                        StartOrigin.USER_AUTO_SELECT
+                    } else {
+                        StartOrigin.USER_MANUAL
+                    },
+                    verifiedTarget = finalVerification.target,
+                    automaticExpectation = automaticExpectation,
+                )
+                val currentJob = checkNotNull(coroutineContext[Job])
+                val opId = commands.adoptPending(
                     token = token,
-                    stopCommandId = newerStopId,
-                    onAccepted = { onStopAccepted(newerStopId) },
-                ) { opId ->
-                    runStop(opId, "STOP_BEFORE_START", null)
-                }
-                return@registerPendingStart
+                    operation = currentJob,
+                    commandId = acceptedCommandId,
+                    onAccepted = { onStartAccepted(acceptedCommandId, startId) },
+                ) ?: return@runLocked
+                runStart(opId, request)
+            }
+        }
+    }
+
+    private suspend fun checkDiskCommand(
+        token: PendingStartToken,
+        commandId: Long,
+        baselineStopId: Long,
+        baselineStartId: Long,
+    ): DiskCommandGate? {
+        val postCmdResult = withContext(ioDispatcher) {
+            if (!commands.isPendingCurrent(token)) return@withContext null
+            readLatestCommand()
+        } ?: return null
+        if (!commands.isPendingCurrent(token)) return null
+        if (postCmdResult.isFailure) {
+            return DiskCommandGate.ReadError(postCmdResult.exceptionOrNull() ?: Exception("Command read failure"))
+        }
+        val postCmd = postCmdResult.getOrNull()
+        val newerStopId = when {
+            postCmd == null || !postCmd.isStop -> null
+            commandId != 0L -> postCmd.id.takeIf { it >= commandId }
+            else -> postCmd.id.takeIf { it > baselineStopId }
+        }
+        if (newerStopId != null) {
+            return DiskCommandGate.SupersededByStop(newerStopId)
+        }
+        val newerStartId = when {
+            postCmd == null || postCmd.isStop -> null
+            commandId != 0L -> postCmd.id.takeIf { it > commandId }
+            else -> postCmd.id.takeIf { it > baselineStartId }
+        }
+        if (newerStartId != null) {
+            return DiskCommandGate.SupersededByStart(newerStartId)
+        }
+        return DiskCommandGate.Current
+    }
+
+    private suspend fun handleDiskCommandGate(
+        token: PendingStartToken,
+        commandId: Long,
+        gate: DiskCommandGate?,
+    ): Boolean = when (gate) {
+        null -> false
+        DiskCommandGate.Current -> true
+        is DiskCommandGate.SupersededByStop -> {
+            commands.promotePendingToStop(
+                token = token,
+                stopCommandId = gate.stopCommandId,
+                onAccepted = { onStopAccepted(gate.stopCommandId) },
+            ) { opId ->
+                runStop(opId, "STOP_BEFORE_START", null)
+            }
+            false
+        }
+
+        is DiskCommandGate.SupersededByStart -> {
+            commands.finishPending(token) { _, _ -> }
+            false
+        }
+
+        is DiskCommandGate.ReadError -> {
+            handleRejectedVerification(
+                token = token,
+                commandId = commandId,
+                outcome = ServiceStartVerificationOutcome.ReadFailure(gate.error),
+                idleErrorMessage = "Не удалось прочитать библиотеку серверов",
+            )
+            false
+        }
+    }
+
+    private suspend fun handleNonValidVerification(
+        token: PendingStartToken,
+        commandId: Long,
+        outcome: ServiceStartVerificationOutcome,
+    ) {
+        when (outcome) {
+            is ServiceStartVerificationOutcome.Valid -> Unit
+
+            is ServiceStartVerificationOutcome.ReadFailure -> {
+                handleRejectedVerification(
+                    token = token,
+                    commandId = commandId,
+                    outcome = outcome,
+                    idleErrorMessage = "Не удалось прочитать библиотеку серверов",
+                )
             }
 
-            val newerStartId = when {
-                postCmd == null || postCmd.isStop -> null
-                commandId != 0L -> postCmd.id.takeIf { it > commandId }
-                else -> postCmd.id.takeIf { it > baselineStartId }
-            }
-            if (newerStartId != null) {
-                commands.finishPending(token) { _, _ -> }
-                return@registerPendingStart
-            }
-
-            if (verification is ServiceStartVerificationOutcome.Valid &&
-                (reverifyBeforePromoteWithExpectation != null || reverifyBeforePromote != null)
-            ) {
-                verification = withContext(ioDispatcher) {
-                    if (!commands.isPendingCurrent(token)) return@withContext null
-                    reverifyBeforePromoteWithExpectation?.invoke(
-                        profileId,
-                        expectedConfigDigest,
-                        automaticExpectation,
-                        verification.target,
-                    ) ?: reverifyBeforePromote?.invoke(profileId, expectedConfigDigest, verification.target)
-                } ?: return@registerPendingStart
-                if (!commands.isPendingCurrent(token)) return@registerPendingStart
+            is ServiceStartVerificationOutcome.RejectedAutomatic -> {
+                handleRejectedVerification(
+                    token = token,
+                    commandId = commandId,
+                    outcome = outcome,
+                    idleErrorMessage = "Выбранный сервер устарел или изменился",
+                )
             }
 
-            when (val finalOutcome = verification) {
-                is ServiceStartVerificationOutcome.Valid -> {
-                    val request = ServiceStartRequest(
-                        profileId = profileId,
-                        expectedConfigDigest = expectedConfigDigest,
-                        startId = startId,
-                        acceptedCommandId = acceptedCommandId,
-                        receivedNs = receivedNs,
-                        dispatchedCommandId = commandId,
-                        origin = if (expectedConfigDigest != null) {
-                            StartOrigin.USER_AUTO_SELECT
-                        } else {
-                            StartOrigin.USER_MANUAL
-                        },
-                        verifiedTarget = finalOutcome.target,
-                    )
-                    commands.promotePending(
-                        token = token,
-                        commandId = acceptedCommandId,
-                        onAccepted = { onStartAccepted(acceptedCommandId, startId) },
-                    ) { opId ->
-                        runStart(opId, request)
-                    }
-                }
+            is ServiceStartVerificationOutcome.MissingTarget -> {
+                handleRejectedVerification(
+                    token = token,
+                    commandId = commandId,
+                    outcome = outcome,
+                    idleErrorMessage = outcome.message,
+                )
+            }
 
-                is ServiceStartVerificationOutcome.ReadFailure -> {
-                    handleRejectedVerification(
-                        token = token,
-                        commandId = commandId,
-                        outcome = finalOutcome,
-                        idleErrorMessage = "Не удалось прочитать библиотеку серверов",
-                    )
-                }
+            is ServiceStartVerificationOutcome.InvalidConfig -> {
+                handleRejectedVerification(
+                    token = token,
+                    commandId = commandId,
+                    outcome = outcome,
+                    idleErrorMessage = outcome.message,
+                )
+            }
 
-                is ServiceStartVerificationOutcome.RejectedAutomatic -> {
-                    handleRejectedVerification(
-                        token = token,
-                        commandId = commandId,
-                        outcome = finalOutcome,
-                        idleErrorMessage = "Выбранный сервер устарел или изменился",
-                    )
-                }
-
-                is ServiceStartVerificationOutcome.MissingTarget -> {
-                    handleRejectedVerification(
-                        token = token,
-                        commandId = commandId,
-                        outcome = finalOutcome,
-                        idleErrorMessage = finalOutcome.message,
-                    )
-                }
-
-                is ServiceStartVerificationOutcome.InvalidConfig -> {
-                    handleRejectedVerification(
-                        token = token,
-                        commandId = commandId,
-                        outcome = finalOutcome,
-                        idleErrorMessage = finalOutcome.message,
-                    )
-                }
-
-                is ServiceStartVerificationOutcome.InvalidTunPolicy -> {
-                    handleRejectedVerification(
-                        token = token,
-                        commandId = commandId,
-                        outcome = finalOutcome,
-                        idleErrorMessage = finalOutcome.message,
-                    )
-                }
+            is ServiceStartVerificationOutcome.InvalidTunPolicy -> {
+                handleRejectedVerification(
+                    token = token,
+                    commandId = commandId,
+                    outcome = outcome,
+                    idleErrorMessage = outcome.message,
+                )
             }
         }
     }

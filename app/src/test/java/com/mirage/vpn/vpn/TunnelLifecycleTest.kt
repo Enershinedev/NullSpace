@@ -188,4 +188,56 @@ class TunnelLifecycleTest {
         assertTrue(commands.isCurrent(cStarted.await()))
         commands.close()
     }
+
+    @Test
+    fun adoptPendingTransfersOwnershipToCurrentJobAndRejectsSupersededToken() = runBlocking {
+        val commands = TunnelCommands(this)
+        val aStarted = CompletableDeferred<Long>()
+        val aCancelled = CompletableDeferred<Boolean>()
+        commands.submit(startId = 1, commandId = 100L) { opId ->
+            aStarted.complete(opId)
+            try {
+                awaitCancellation()
+            } finally {
+                aCancelled.complete(true)
+            }
+        }
+        val opA = aStarted.await()
+
+        val bTokenDeferred = CompletableDeferred<PendingStartToken>()
+        val bGate = CompletableDeferred<Unit>()
+        commands.registerPendingStart(startId = 2, dispatchedCommandId = 200L) { token ->
+            bTokenDeferred.complete(token)
+            bGate.await()
+        }
+        val bToken = bTokenDeferred.await()
+
+        // Newer pending C invalidates B's token before B can adopt
+        val cAdopted = CompletableDeferred<Long>()
+        val cCancelled = CompletableDeferred<Boolean>()
+        commands.registerPendingStart(startId = 3, dispatchedCommandId = 300L) { cToken ->
+            val currentJob = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]!!
+            val opC = commands.adoptPending(cToken, currentJob, commandId = 300L)
+            assertNotNull(opC)
+            cAdopted.complete(opC!!)
+            try {
+                awaitCancellation()
+            } finally {
+                cCancelled.complete(true)
+            }
+        }
+
+        val opC = cAdopted.await()
+        assertTrue(opC > opA)
+        assertTrue(aCancelled.await())
+        assertTrue(commands.isCurrent(opC))
+        assertNull(
+            "Superseded B token must be rejected by adoptPending",
+            commands.adoptPending(bToken, launch {}, commandId = 200L),
+        )
+        assertTrue("STOP must cancel adopted job C", commands.submit(startId = 4, commandId = 400L, isStop = true) {})
+        assertTrue(cCancelled.await())
+        bGate.complete(Unit)
+        commands.close()
+    }
 }

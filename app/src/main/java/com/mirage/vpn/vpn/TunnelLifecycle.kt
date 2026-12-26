@@ -89,6 +89,26 @@ internal class TunnelCommands(private val scope: CoroutineScope) {
         return true
     }
 
+    /**
+     * Atomically adopts a pending external START that is already executing under the tunnel lock
+     * after final admission checks, transferring [operation] ownership without releasing the lock.
+     */
+    @Synchronized
+    fun adoptPending(
+        token: PendingStartToken,
+        operation: Job,
+        commandId: Long? = null,
+        onAccepted: () -> Unit = {},
+    ): Long? {
+        if (closed || activePendingId != token.pendingId) return null
+        activePendingId = 0L
+        pendingJob = null
+        if (commandId != null && commandId > highestCommandId) {
+            highestCommandId = commandId
+        }
+        return accept(operation, onAccepted)
+    }
+
     @Synchronized
     fun promotePendingToStop(
         token: PendingStartToken,

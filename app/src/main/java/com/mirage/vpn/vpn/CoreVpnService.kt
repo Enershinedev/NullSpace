@@ -52,12 +52,14 @@ import com.mirage.vpn.core.adaptive.ProjectionResult
 import com.mirage.vpn.core.adaptive.StrategyProjector
 import com.mirage.vpn.core.stopChecked
 import com.mirage.vpn.data.AdaptiveHmac
+import com.mirage.vpn.data.AdaptiveLibraryStamp
 import com.mirage.vpn.data.AdaptiveOutcome
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.vpn.adaptive.AdaptiveAdmission
 import com.mirage.vpn.vpn.adaptive.AdaptiveAdoptResult
@@ -585,20 +587,10 @@ class CoreVpnService : VpnService() {
                 verifyStartTarget(profileId, expectedConfigDigest, expectation)
             },
             reverifyBeforePromote = { profileId, expectedConfigDigest, initial ->
-                val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
-                if (initial != null && initial.libraryStamp != null && currentStamp == initial.libraryStamp) {
-                    ServiceStartVerificationOutcome.Valid(initial)
-                } else {
-                    verifyStartTarget(profileId, expectedConfigDigest, null)
-                }
+                reverifyStartTarget(profileId, expectedConfigDigest, null, initial)
             },
             reverifyBeforePromoteWithExpectation = { profileId, expectedConfigDigest, expectation, initial ->
-                val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }.getOrNull()
-                if (expectation == null && initial != null && initial.libraryStamp != null && currentStamp == initial.libraryStamp) {
-                    ServiceStartVerificationOutcome.Valid(initial)
-                } else {
-                    verifyStartTarget(profileId, expectedConfigDigest, expectation)
-                }
+                reverifyStartTarget(profileId, expectedConfigDigest, expectation, initial)
             },
             reconcileRejectedStart = { rejectedCommandId, activeCommandId ->
                 VpnIpc.reconcileRejectedStart(applicationContext, rejectedCommandId, activeCommandId)
@@ -634,6 +626,7 @@ class CoreVpnService : VpnService() {
                     queuedNs = VpnTiming.now(),
                     expectedConfigDigest = request.expectedConfigDigest,
                     verifiedTarget = request.verifiedTarget,
+                    lockHeld = true,
                 )
             },
             onStopAccepted = { cmdId -> onStopCommandAccepted(cmdId) },
@@ -688,7 +681,37 @@ class CoreVpnService : VpnService() {
             onStopSessionReadError = { error ->
                 NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
             },
+            withTunnelLock = { block -> stateMutex.withLock { block() } },
         )
+    }
+
+    private suspend fun reverifyStartTarget(
+        profileId: String?,
+        expectedConfigDigest: String?,
+        automaticExpectation: AutomaticStartExpectation?,
+        initial: VerifiedStartTarget?,
+    ): ServiceStartVerificationOutcome {
+        val isAutomatic = expectedConfigDigest != null || automaticExpectation != null
+        val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }
+            .getOrElse { err -> return ServiceStartVerificationOutcome.ReadFailure(err) }
+        if (!isAutomatic &&
+            initial != null &&
+            AdaptiveLibraryStamp.matches(initial.libraryStamp, currentStamp)
+        ) {
+            if (initial.settings.splitTunnelMode != SplitTunnelMode.INCLUDE) {
+                return ServiceStartVerificationOutcome.Valid(initial)
+            }
+            val policyCheck = runCatching { TunPolicy.resolve(applicationContext, initial.settings) }
+            if (policyCheck.isFailure) {
+                val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
+                return ServiceStartVerificationOutcome.InvalidTunPolicy(
+                    message = err.message?.ifBlank { null } ?: "Проверьте список приложений",
+                    error = err,
+                )
+            }
+            return ServiceStartVerificationOutcome.Valid(initial.copy(tunPolicy = policyCheck.getOrThrow()))
+        }
+        return verifyStartTarget(profileId, expectedConfigDigest, automaticExpectation)
     }
 
     private suspend fun verifyStartTarget(
@@ -806,6 +829,7 @@ class CoreVpnService : VpnService() {
         queuedNs: Long,
         expectedConfigDigest: String? = null,
         verifiedTarget: VerifiedStartTarget? = null,
+        lockHeld: Boolean = false,
     ): Boolean {
         require(failover == null || adaptiveDecision == null) { "failover and adaptiveDecision are mutually exclusive" }
         val effectiveOrigin = origin ?: when {
@@ -828,7 +852,7 @@ class CoreVpnService : VpnService() {
         try {
             // The budget includes queueing and teardown of the previous profile.
             deadline(CONNECT_TIMEOUT_MS) {
-                stateMutex.withLock {
+                val executeLocked: suspend () -> Unit = withLock@{
                     if (!commands.isCurrent(opId)) return@withLock
                     val started = SystemClock.elapsedRealtime()
                     val lockedNs = VpnTiming.now()
@@ -957,7 +981,7 @@ class CoreVpnService : VpnService() {
                         profile = verifiedTarget.profile
                         settings = verifiedTarget.settings
                         policy = verifiedTarget.tunPolicy
-                        profiles = if (settings.autoFailoverEnabled && !isInternalReconnect) {
+                        profiles = verifiedTarget.profiles ?: if (settings.autoFailoverEnabled && !isInternalReconnect) {
                             runCatching { NullSpaceStorage.readLibrary(applicationContext).second }.getOrDefault(emptyList())
                         } else {
                             emptyList()
@@ -1083,6 +1107,7 @@ class CoreVpnService : VpnService() {
                     }
                     connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, effectiveOrigin)
                 }
+                if (lockHeld) executeLocked() else stateMutex.withLock { executeLocked() }
             }
         } catch (cancelled: CancellationException) {
             // The successor (including onDestroy) owns cleanup under stateMutex.

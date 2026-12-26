@@ -1,8 +1,17 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.PingMeasurement
+import com.mirage.vpn.data.PingNetworkType
+import com.mirage.vpn.data.PingStatus
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnCommandRecord
 import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStatusSnapshot
+import com.mirage.vpn.ui.ToggleClickGate
+import com.mirage.vpn.ui.isToggleStopState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -10,6 +19,9 @@ import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -616,6 +628,490 @@ class ServiceCommandAdmissionTest {
             assertEquals(outcomes.size, h.stopForegroundCount)
             assertEquals(outcomes.size, h.stoppedSelfIds.size)
             assertEquals(null, h.diskCommand)
+        } finally {
+            h.close()
+        }
+    }
+
+    private class LockedHarness(
+        var pid: Int = 4242,
+    ) {
+        val mainDispatcher = ManualDispatcher()
+        val ioDispatcher = ManualDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        val commands = TunnelCommands(scope)
+        val stateMutex = Mutex()
+        val networkLock = Any()
+
+        var snapshot: VpnStatusSnapshot = VpnStatusSnapshot(state = VpnConnectionState.STOPPED)
+        var activeTunnel: Boolean = false
+        var diskCommand: VpnCommandRecord? = null
+        var readCommandFailure: Throwable? = null
+
+        var verifyHandler: suspend (String?, String?, AutomaticStartExpectation?) -> ServiceStartVerificationOutcome = { _, _, _ ->
+            ServiceStartVerificationOutcome.Valid()
+        }
+        var reverifyHandler: suspend (String?, String?, AutomaticStartExpectation?, VerifiedStartTarget?) -> ServiceStartVerificationOutcome = { _, _, _, initial ->
+            ServiceStartVerificationOutcome.Valid(initial)
+        }
+
+        val startedRequests = mutableListOf<ServiceStartRequest>()
+        val stopRuns = mutableListOf<Pair<Long, String>>()
+        val startAcceptedCalls = mutableListOf<Long?>()
+        var activeTeardownCount = 0
+        var ioSawNetworkLockHeld = false
+        var ioSawCommandsLockHeld = false
+        var primaryVerifySawStateMutexLocked = false
+        var reverifySawStateMutexUnlocked = false
+
+        private fun assertIoLocksFree() {
+            if (Thread.holdsLock(networkLock)) ioSawNetworkLockHeld = true
+            if (Thread.holdsLock(commands)) ioSawCommandsLockHeld = true
+        }
+
+        val admission = ServiceCommandAdmission(
+            commands = commands,
+            ioDispatcher = ioDispatcher,
+            myPid = { pid },
+            currentSnapshot = { snapshot },
+            hasActiveTunnel = { activeTunnel },
+            readLatestCommand = {
+                assertIoLocksFree()
+                readCommandFailure?.let { Result.failure(it) } ?: Result.success(diskCommand)
+            },
+            verifyTarget = { profileId, digest ->
+                assertIoLocksFree()
+                if (stateMutex.isLocked) primaryVerifySawStateMutexLocked = true
+                verifyHandler(profileId, digest, null)
+            },
+            verifyTargetWithExpectation = { profileId, digest, expectation ->
+                assertIoLocksFree()
+                if (stateMutex.isLocked) primaryVerifySawStateMutexLocked = true
+                verifyHandler(profileId, digest, expectation)
+            },
+            reverifyBeforePromoteWithExpectation = { profileId, digest, expectation, initial ->
+                assertIoLocksFree()
+                if (!stateMutex.isLocked) reverifySawStateMutexUnlocked = true
+                reverifyHandler(profileId, digest, expectation, initial)
+            },
+            reconcileRejectedStart = { rejectedId, activeId ->
+                assertIoLocksFree()
+                val cur = diskCommand
+                if (cur != null && !cur.isStop && cur.id == rejectedId) {
+                    diskCommand = activeId?.takeIf { it > 0L }?.let { VpnCommandRecord(isStop = false, id = it) }
+                }
+            },
+            promoteToForeground = {},
+            stopForegroundRemove = {},
+            stopSelfResult = { true },
+            publishIdleError = { _, _ -> },
+            onStartAccepted = { cmdId, _ -> startAcceptedCalls += cmdId },
+            runStart = { opId, req ->
+                if (activeTunnel) activeTeardownCount++
+                startedRequests += req
+                activeTunnel = true
+                snapshot = VpnStatusSnapshot(
+                    state = VpnConnectionState.RUNNING,
+                    profileId = req.profileId,
+                    servicePid = pid,
+                    operationId = opId,
+                    commandId = req.acceptedCommandId ?: 0L,
+                )
+            },
+            onStopAccepted = {},
+            runStop = { opId, initiator, _ ->
+                stateMutex.withLock {
+                    if (!commands.isCurrent(opId)) return@withLock
+                    stopRuns += opId to initiator
+                    activeTunnel = false
+                    snapshot = VpnStatusSnapshot(
+                        state = VpnConnectionState.STOPPED,
+                        servicePid = pid,
+                        operationId = opId,
+                    )
+                }
+            },
+            withTunnelLock = { block -> stateMutex.withLock { block() } },
+        )
+
+        fun startRunningA(profileId: String = "A", startId: Int = 1, commandId: Long = 100L): Long {
+            diskCommand = VpnCommandRecord(isStop = false, id = commandId)
+            admission.onStartIntent(profileId, null, startId, commandId, 1_000L)
+            drainAll()
+            assertEquals(VpnConnectionState.RUNNING, snapshot.state)
+            assertEquals(profileId, snapshot.profileId)
+            return snapshot.operationId
+        }
+
+        fun holdStateMutex(): CompletableDeferred<Unit> {
+            val release = CompletableDeferred<Unit>()
+            scope.launch {
+                stateMutex.withLock {
+                    release.await()
+                }
+            }
+            drainAll()
+            assertTrue("stateMutex must be held", stateMutex.isLocked)
+            return release
+        }
+
+        fun drainAll() {
+            var guard = 0
+            while (guard++ < 64) {
+                mainDispatcher.drain()
+                ioDispatcher.drain()
+            }
+        }
+
+        fun close() {
+            commands.close()
+            scope.cancel()
+        }
+    }
+
+    private fun sampleVlessProfile(
+        id: String,
+        host: String = "$id.example.net",
+        measuredAtMs: Long = System.currentTimeMillis(),
+        networkType: PingNetworkType = PingNetworkType.WIFI,
+    ): VpnProfile = VpnProfile(
+        id = id,
+        name = "Profile $id",
+        protocol = ProfileProtocol.VLESS,
+        address = host,
+        port = 443,
+        rawUri = "vless://11111111-1111-1111-1111-111111111111@$host:443#$id",
+        configJson = """{"outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"$host","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}""",
+        subscriptionId = SubscriptionGroup.MANUAL_GROUP_ID,
+        dedupKey = id,
+        latencyMs = 25L,
+        pingStatus = PingStatus.REACHABLE,
+        pingMeasurement = PingMeasurement(measuredAtMs = measuredAtMs, networkType = networkType),
+    )
+
+    @Test
+    fun stopToggleBypasses350msDebounceWhileStartRemainsDebounced() {
+        val gate = ToggleClickGate()
+        assertTrue(isToggleStopState(VpnConnectionState.STARTING))
+        assertTrue(isToggleStopState(VpnConnectionState.RUNNING))
+        assertFalse(isToggleStopState(VpnConnectionState.STOPPED))
+        assertFalse(isToggleStopState(VpnConnectionState.STOPPING))
+
+        // START at t = 1_000 ms
+        assertTrue(gate.accept(1_000L, isStop = isToggleStopState(VpnConnectionState.STOPPED)))
+        // Duplicate START at +100 ms is debounced
+        assertFalse(gate.accept(1_100L, isStop = isToggleStopState(VpnConnectionState.STOPPED)))
+        // STOP while STARTING at +120 ms (< 350 ms) is NOT debounced
+        assertTrue(gate.accept(1_120L, isStop = isToggleStopState(VpnConnectionState.STARTING)))
+        // Repeated STOP while RUNNING at +150 ms (< 350 ms) is NOT debounced
+        assertTrue(gate.accept(1_150L, isStop = isToggleStopState(VpnConnectionState.RUNNING)))
+        // START immediately after STOP (+50 ms) is still debounced
+        assertFalse(gate.accept(1_200L, isStop = isToggleStopState(VpnConnectionState.STOPPED)))
+        // START after >= 350 ms passes
+        assertTrue(gate.accept(1_500L, isStop = isToggleStopState(VpnConnectionState.STOPPED)))
+    }
+
+    @Test
+    fun delayedStopIntentAfterDiskWriteWhileBWaitsOnStateMutexPreventsBFromStarting() {
+        val h = LockedHarness()
+        try {
+            h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val releaseMutex = h.holdStateMutex()
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll() // B verified target, now waiting on stateMutex
+
+            // STOP is written to disk while ACTION_STOP intent is still delayed
+            h.diskCommand = VpnCommandRecord(isStop = true, id = 250L)
+            releaseMutex.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(1, h.stopRuns.size)
+            assertEquals("STOP_BEFORE_START", h.stopRuns.single().second)
+            assertEquals(VpnConnectionState.STOPPED, h.snapshot.state)
+
+            // Delayed ACTION_STOP(250) arrives later and is deduplicated
+            h.admission.onStopIntent(startId = 3, commandId = 250L)
+            h.drainAll()
+            assertEquals(1, h.stopRuns.size)
+            assertFalse(h.ioSawNetworkLockHeld)
+            assertFalse(h.ioSawCommandsLockHeld)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun delayedStopIntentAfterDiskWriteDuringReverifyUnderStateMutexPreventsBFromStarting() {
+        val h = LockedHarness()
+        try {
+            h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val reverifyGate = CompletableDeferred<ServiceStartVerificationOutcome>()
+            h.reverifyHandler = { _, _, _, initial ->
+                reverifyGate.await()
+                ServiceStartVerificationOutcome.Valid(initial)
+            }
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll() // B holds stateMutex and is suspended in reverify
+
+            // STOP written to disk while B is in reverify, ACTION_STOP intent delayed
+            h.diskCommand = VpnCommandRecord(isStop = true, id = 250L)
+            reverifyGate.complete(ServiceStartVerificationOutcome.Valid())
+            h.drainAll()
+
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(1, h.stopRuns.size)
+            assertEquals("STOP_BEFORE_START", h.stopRuns.single().second)
+            assertEquals(VpnConnectionState.STOPPED, h.snapshot.state)
+            assertFalse(h.ioSawNetworkLockHeld)
+            assertFalse(h.ioSawCommandsLockHeld)
+            assertFalse(h.reverifySawStateMutexUnlocked)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun manualTargetDeletedOrReplacedInvalidWhileWaitingOnStateMutexPreservesLiveTunnelA() {
+        val h = LockedHarness()
+        try {
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val dummyPolicy = TunPolicy(mtu = 1280, ipv6 = false, bypassLan = true, dns = listOf("1.1.1.1"), includeOnly = false, apps = emptyMap())
+            val settings = AppSettings(selectedProfileId = "B", hy2ViaXray = false)
+            val validB = sampleVlessProfile("B", host = "b1.example.net")
+            val brokenB = validB.copy(configJson = "{broken-json")
+
+            var liveProfiles = listOf(validB)
+            var liveStamp = "stamp-1"
+
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = liveProfiles,
+                    settings = settings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = liveStamp,
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { dummyPolicy },
+                )
+            }
+            h.reverifyHandler = { reqId, reqDigest, exp, initial ->
+                if (initial != null && initial.libraryStamp == liveStamp) {
+                    ServiceStartVerificationOutcome.Valid(initial)
+                } else {
+                    ServiceStartTargetCheck.verifyForAdmission(
+                        profiles = liveProfiles,
+                        settings = settings,
+                        requestedProfileId = reqId,
+                        expectedConfigDigest = reqDigest,
+                        libraryStamp = liveStamp,
+                        automaticExpectation = exp,
+                        resolveTunPolicy = { dummyPolicy },
+                    )
+                }
+            }
+
+            // Case 1: B deleted while waiting on stateMutex
+            val hold1 = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll()
+
+            liveProfiles = emptyList()
+            liveStamp = "stamp-2"
+            hold1.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when B is deleted on stateMutex", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(VpnConnectionState.RUNNING, h.snapshot.state)
+            assertEquals("A", h.snapshot.profileId)
+            assertEquals(100L, h.diskCommand?.id)
+
+            // Case 2: B replaced with invalid config while waiting on stateMutex
+            liveProfiles = listOf(validB)
+            liveStamp = "stamp-3"
+            val hold2 = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            h.admission.onStartIntent("B", null, startId = 3, commandId = 300L, receivedNs = 300L)
+            h.drainAll()
+
+            liveProfiles = listOf(brokenB)
+            liveStamp = "stamp-4"
+            hold2.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when B becomes invalid on stateMutex", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(VpnConnectionState.RUNNING, h.snapshot.state)
+            assertEquals("A", h.snapshot.profileId)
+            assertEquals(100L, h.diskCommand?.id)
+
+            // Case 3: B replaced with valid updated B' while waiting on stateMutex -> uses fresh B'
+            liveProfiles = listOf(validB)
+            liveStamp = "stamp-5"
+            val hold3 = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 400L)
+            h.admission.onStartIntent("B", null, startId = 4, commandId = 400L, receivedNs = 400L)
+            h.drainAll()
+
+            val updatedB = sampleVlessProfile("B", host = "b2.example.net")
+            liveProfiles = listOf(updatedB)
+            liveStamp = "stamp-6"
+            hold3.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A", "B"), h.startedRequests.map { it.profileId })
+            assertEquals("b2.example.net", h.startedRequests.last().verifiedTarget?.profile?.address)
+            assertEquals("stamp-6", h.startedRequests.last().verifiedTarget?.libraryStamp)
+            assertFalse(h.ioSawNetworkLockHeld)
+            assertFalse(h.ioSawCommandsLockHeld)
+            assertFalse(h.reverifySawStateMutexUnlocked)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun automaticTargetChangedOrNetworkChangedWhileWaitingOnStateMutexPreservesLiveTunnelA() {
+        val h = LockedHarness()
+        try {
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val dummyPolicy = TunPolicy(mtu = 1280, ipv6 = false, bypassLan = true, dns = listOf("1.1.1.1"), includeOnly = false, apps = emptyMap())
+            val settings = AppSettings(selectedProfileId = "B", hy2ViaXray = false)
+            val originalB = sampleVlessProfile("B", host = "b1.example.net", networkType = PingNetworkType.WIFI)
+            val replacedB = sampleVlessProfile("B", host = "b2.example.net", networkType = PingNetworkType.WIFI)
+            val digest = originalB.connectionConfigDigest(settings.hy2ViaXray)
+            val expectation = AutomaticStartExpectation(
+                expectedConfigDigest = digest,
+                expectedNetworkType = PingNetworkType.WIFI,
+                fromCurrentRun = true,
+                expectedMeasuredAtMs = originalB.pingMeasurement?.measuredAtMs,
+                hasNetworkExpectation = true,
+            )
+
+            var liveProfiles = listOf(originalB)
+            var liveStamp = "stamp-1"
+            var liveNetwork = PingNetworkType.WIFI
+
+            val verifyBlock: suspend (String?, String?, AutomaticStartExpectation?) -> ServiceStartVerificationOutcome = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = liveProfiles,
+                    settings = settings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = liveStamp,
+                    automaticExpectation = exp,
+                    currentNetworkType = liveNetwork,
+                    checkCurrentNetwork = exp?.hasNetworkExpectation == true,
+                    resolveTunPolicy = { dummyPolicy },
+                )
+            }
+            h.verifyHandler = verifyBlock
+            h.reverifyHandler = { reqId, reqDigest, exp, _ -> verifyBlock(reqId, reqDigest, exp) }
+
+            // Subcase 1: B replaced with different config (digest mismatch) while waiting on stateMutex
+            val hold1 = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", digest, startId = 2, commandId = 200L, receivedNs = 200L, automaticExpectation = expectation)
+            h.drainAll()
+
+            liveProfiles = listOf(replacedB)
+            liveStamp = "stamp-2"
+            hold1.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when automatic B config changes on stateMutex", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(100L, h.diskCommand?.id)
+
+            // Subcase 2: Stamp unchanged, but physical network changed WIFI -> CELLULAR on stateMutex
+            liveProfiles = listOf(originalB)
+            liveStamp = "stamp-1"
+            liveNetwork = PingNetworkType.WIFI
+            val hold2 = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            h.admission.onStartIntent("B", digest, startId = 3, commandId = 300L, receivedNs = 300L, automaticExpectation = expectation)
+            h.drainAll()
+
+            liveNetwork = PingNetworkType.CELLULAR
+            hold2.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when automatic B network changes on stateMutex", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(100L, h.diskCommand?.id)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun newStartCSupersedingBOnStateMutexStartsCExactlyOnceAndNeverStartsB() {
+        val h = LockedHarness()
+        try {
+            h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val hold = h.holdStateMutex()
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll() // B waiting on stateMutex
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            h.admission.onStartIntent("C", null, startId = 3, commandId = 300L, receivedNs = 300L)
+            h.drainAll() // C cancels pending B and waits on stateMutex
+
+            hold.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A", "C"), h.startedRequests.map { it.profileId })
+            assertEquals(1, h.activeTeardownCount)
+            assertEquals("C", h.snapshot.profileId)
+            assertEquals(VpnConnectionState.RUNNING, h.snapshot.state)
+            assertFalse(h.ioSawNetworkLockHeld)
+            assertFalse(h.ioSawCommandsLockHeld)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun delayedStartCWrittenToDiskWhileBWaitsOnStateMutexDoesNotTearDownAAndStartsCExactlyOnce() {
+        val h = LockedHarness()
+        try {
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val hold = h.holdStateMutex()
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll() // B waiting on stateMutex
+
+            // C written to vpn.command while ACTION_START(C) intent is delayed
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            hold.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay intact until C intent arrives", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+
+            // Delayed ACTION_START(C) arrives -> starts C exactly once
+            h.admission.onStartIntent("C", null, startId = 3, commandId = 300L, receivedNs = 300L)
+            h.drainAll()
+
+            assertEquals(listOf("A", "C"), h.startedRequests.map { it.profileId })
+            assertEquals(1, h.activeTeardownCount)
+            assertEquals("C", h.snapshot.profileId)
         } finally {
             h.close()
         }

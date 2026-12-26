@@ -68,6 +68,31 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
+internal const val TOGGLE_DEBOUNCE_MS = 350L
+
+internal fun isToggleStopState(state: VpnConnectionState): Boolean =
+    state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING
+
+internal class ToggleClickGate(private val debounceMs: Long = TOGGLE_DEBOUNCE_MS) {
+    var lastClickMs: Long = 0L
+        private set
+
+    private var hasRecordedClick: Boolean = false
+
+    fun accept(nowMs: Long, isStop: Boolean = false): Boolean {
+        if (isStop) {
+            lastClickMs = nowMs
+            hasRecordedClick = true
+            return true
+        }
+        val elapsed = nowMs - lastClickMs
+        if (hasRecordedClick && elapsed in 0L until debounceMs) return false
+        lastClickMs = nowMs
+        hasRecordedClick = true
+        return true
+    }
+}
+
 internal fun ActiveProbe.tunnelTestFailureLabel(): String = when {
     verdict == ProbeVerdict.LOCAL -> "Локальный туннель недоступен"
     result.exceptionOrNull() is SocketTimeoutException -> "Время ожидания истекло"
@@ -439,10 +464,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiNotice = msg
     }
 
-    fun markToggleClick(nowMs: Long): Boolean {
-        if (nowMs - lastToggleClickMs < 350L) return false
-        lastToggleClickMs = nowMs
-        return true
+    private val toggleClickGate = ToggleClickGate()
+
+    fun markToggleClick(nowMs: Long, isStop: Boolean = false): Boolean {
+        val accepted = toggleClickGate.accept(nowMs, isStop = isStop)
+        if (accepted) lastToggleClickMs = toggleClickGate.lastClickMs
+        return accepted
     }
 
     fun selectTab(tab: NullSpaceTab) {

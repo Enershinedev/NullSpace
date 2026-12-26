@@ -38,6 +38,7 @@ internal data class VerifiedStartTarget(
     val settings: AppSettings,
     val tunPolicy: TunPolicy,
     val libraryStamp: String? = null,
+    val profiles: List<VpnProfile>? = null,
 )
 
 internal sealed class StartTargetCheckResult {
@@ -169,6 +170,7 @@ internal object ServiceStartTargetCheck {
                 settings = target.settings,
                 tunPolicy = policyCheck.getOrThrow(),
                 libraryStamp = libraryStamp,
+                profiles = profiles,
             ),
         )
     }

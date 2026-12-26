@@ -56,6 +56,7 @@ import com.mirage.vpn.ui.BackupRestoreDialog
 import com.mirage.vpn.ui.HomeScreen
 import com.mirage.vpn.ui.LogsScreen
 import com.mirage.vpn.ui.MainViewModel
+import com.mirage.vpn.ui.isToggleStopState
 import com.mirage.vpn.ui.NullSpaceTab
 import com.mirage.vpn.ui.NullSpaceTheme
 import com.mirage.vpn.ui.QrCodeHelper
@@ -495,13 +496,12 @@ class MainActivity : ComponentActivity() {
                                 tunnelLatencyText = viewModel.tunnelLatency,
                                 onToggleConnect = {
                                     val now = System.currentTimeMillis()
-                                    if (!viewModel.markToggleClick(now)) {
+                                    val isStopAction = isToggleStopState(vpnState.state)
+                                    if (!viewModel.markToggleClick(now, isStop = isStopAction)) {
                                         NullSpaceLogger.d(this@MainActivity, "UI", "Нажатие кнопки подключения проигнорировано (debounce)", mapOf("state" to vpnState.state.name))
                                     } else {
                                         NullSpaceLogger.i(this@MainActivity, "UI", "Нажатие кнопки подключения", mapOf("state" to vpnState.state.name, "profileId" to settings.selectedProfileId))
-                                        if (vpnState.state == VpnConnectionState.RUNNING ||
-                                            vpnState.state == VpnConnectionState.STARTING
-                                        ) {
+                                        if (isStopAction) {
                                             viewModel.cancelAutoSelection()
                                             clearStartPreparation()
                                             VpnIpc.stopVpn(applicationContext)
