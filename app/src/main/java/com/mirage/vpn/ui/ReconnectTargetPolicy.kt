@@ -1,7 +1,32 @@
 package com.mirage.vpn.ui
 
+import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.data.VpnSession
+import com.mirage.vpn.data.VpnStartStamp
 import com.mirage.vpn.data.VpnStatusSnapshot
+
+// Kept in memory only. A confirmation must never resume a stale connection after STOP.
+internal class PendingProfileSwitch(
+    private val source: VpnSession,
+    target: VpnProfile,
+    hy2ViaXray: Boolean,
+    val stamp: VpnStartStamp,
+) {
+    val id = target.id
+    val name = target.name
+    private val digest = target.connectionConfigDigest(hy2ViaXray)
+
+    fun isCurrent(
+        snapshot: VpnStatusSnapshot,
+        profiles: List<VpnProfile>,
+        hy2ViaXray: Boolean,
+        isStampCurrent: (VpnStartStamp) -> Boolean,
+    ): Boolean = snapshot.state == VpnConnectionState.RUNNING &&
+        snapshot.activeSession() == source &&
+        profiles.any { it.id == id && it.name == name && it.connectionConfigDigest(hy2ViaXray) == digest } &&
+        isStampCurrent(stamp)
+}
 
 internal sealed class ReconnectPlan {
     data class StartExisting(

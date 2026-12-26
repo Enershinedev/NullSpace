@@ -26,6 +26,24 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 
 class ReconnectTargetPolicyTest {
+    @Test
+    fun confirmationBindsActualSessionTargetConfigAndStopEpoch() {
+        val active = runningSnapshot("A")
+        val target = profile("B")
+        val gate = com.mirage.vpn.data.VpnCommandGate { 100L }
+        val pending = PendingProfileSwitch(checkNotNull(active.activeSession()), target, false, gate.captureStartStamp())
+        fun valid(state: VpnStatusSnapshot = active, profiles: List<VpnProfile> = listOf(target)) =
+            pending.isCurrent(state, profiles, false, gate::isStampCurrentInMemory)
+        assertTrue(valid())
+        assertFalse(valid(active.copy(operationId = 11)))
+        assertFalse(valid(active.copy(state = VpnConnectionState.STOPPING)))
+        assertFalse(valid(profiles = emptyList()))
+        assertFalse(valid(profiles = listOf(profile("B", "changed.example.net"))))
+        assertFalse(valid(profiles = listOf(target.copy(name = "Renamed"))))
+        gate.registerStopInMemory()
+        assertFalse(valid())
+    }
+
     @get:Rule
     val folder = TemporaryFolder()
 

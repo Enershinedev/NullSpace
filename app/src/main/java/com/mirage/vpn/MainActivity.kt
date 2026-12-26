@@ -51,6 +51,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.mirage.vpn.data.BackupManager
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.VpnConnectionState
+import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.ui.AutomaticConnection
@@ -62,6 +63,7 @@ import com.mirage.vpn.ui.isToggleStopState
 import com.mirage.vpn.ui.NullSpaceTab
 import com.mirage.vpn.ui.NullSpaceTheme
 import com.mirage.vpn.ui.QrCodeHelper
+import com.mirage.vpn.ui.PendingProfileSwitch
 import com.mirage.vpn.ui.ReconnectPlan
 import com.mirage.vpn.ui.ReconnectTargetPolicy
 import com.mirage.vpn.ui.SettingsScreen
@@ -462,13 +464,45 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                var switch by remember { mutableStateOf<PendingProfileSwitch?>(null) }
+                val requestProfile: (VpnProfile, Boolean) -> Unit = { target, select ->
+                    val source = viewModel.vpnState.activeSession()
+                    if (source != null && source.profileId != target.id &&
+                        viewModel.vpnState.state == VpnConnectionState.RUNNING
+                    ) {
+                        clearStartPreparation()
+                        viewModel.cancelAutoSelection()
+                        switch = PendingProfileSwitch(source, target, settings.hy2ViaXray, VpnIpc.captureStartStamp())
+                    } else {
+                        startVpnFlow(target.id, selectBeforeStart = select)
+                        if (select) viewModel.selectTab(NullSpaceTab.HOME)
+                    }
+                }
+                switch?.let { pending ->
+                    AlertDialog(
+                        onDismissRequest = { switch = null },
+                        title = { Text("Сменить профиль?") },
+                        text = { Text("VPN переподключится к профилю «${pending.name}».") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                if (switch !== pending) return@TextButton
+                                switch = null
+                                if (pending.isCurrent(viewModel.vpnState, viewModel.profiles,
+                                        viewModel.settings.hy2ViaXray, VpnIpc::isStartStampCurrent)
+                                ) {
+                                    startVpnFlow(pending.id, selectBeforeStart = true)
+                                    viewModel.selectTab(NullSpaceTab.HOME)
+                                } else viewModel.showMessage("Подключение или профиль изменились. Повторите выбор.")
+                            }) { Text("Переподключить") }
+                        },
+                        dismissButton = { TextButton(onClick = { switch = null }) { Text("Отмена") } },
+                    )
+                }
+
                 val reconnectNow: () -> Unit = {
                     when (val plan = ReconnectTargetPolicy.resolve(vpnState, profiles, settings.selectedProfileId)) {
                         is ReconnectPlan.StartExisting -> {
-                            startVpnFlow(
-                                profileId = plan.targetProfile.id,
-                                selectBeforeStart = plan.replacesMissingActiveProfile,
-                            )
+                            requestProfile(plan.targetProfile, plan.replacesMissingActiveProfile)
                         }
 
                         ReconnectPlan.EmptyLibrary -> {
@@ -546,12 +580,12 @@ class MainActivity : ComponentActivity() {
                                 onScanQrGallery = { qrGalleryLauncher.launch("image/*") },
                                 onSelectProfile = { profile ->
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
-                                        startVpnFlow(profile.id, selectBeforeStart = true)
+                                        requestProfile(profile, true)
                                     } else {
                                         clearStartPreparation()
                                         viewModel.selectProfile(profile)
+                                        viewModel.selectTab(NullSpaceTab.HOME)
                                     }
-                                    viewModel.selectTab(NullSpaceTab.HOME)
                                 },
                                 onToggleProfileFavorite = viewModel::toggleProfileFavorite,
                                 onRenameProfile = viewModel::renameProfile,
