@@ -98,7 +98,7 @@
   конфигурацию подключения, отдельный SOCKS и две HTTPS-цели.
   Политика TUN исключает UID NullSpace из собственного VPN. Для проверки
   нужна доступная приложению сеть вне VPN.
-- `ProfileChoice.kt`, `ProfileSearch.kt` — карточка текущего и выбранного профиля, быстрый выбор, поиск и фильтры. Синтетические превью находятся в `app/src/debug/java/com/mirage/vpn/ui/ProfilePreviews.kt`.
+- `ProfileChoice.kt`, `ProfileSearch.kt` — представление выбранного и текущего профиля, поиск и фильтры. `ProfileRows.kt` и `ProfileHeaders.kt` содержат общие стили, строки профилей и заголовки групп для главной, выбора профиля и библиотеки. Синтетические превью находятся в `app/src/debug/java/com/mirage/vpn/ui/ProfilePreviews.kt`.
 - `ConnectionPanel.kt` — состояния VPN, предупреждения и детали подключения.
 - `Orbit.kt` — круглая кнопка подключения и нижняя навигация.
 - `SettingsScreen.kt` — настройки.

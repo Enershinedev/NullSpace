@@ -54,15 +54,41 @@ class ProfileNavigationTest {
         assertEquals(profiles, matches().values.flatten())
     }
 
+    @Test fun clearingCategoriesAndProtocolKeepsSearchText() {
+        val search = ProfileSearch("Запад", ProfileProtocol.VLESS, favorites = true, reachable = true)
+        search.clearFilters()
+        assertEquals("Запад", search.query)
+        assertTrue(search.filtering)
+        assertFalse(search.favorites)
+        assertFalse(search.reachable)
+        assertNull(search.protocol)
+    }
+
+    @Test fun selectedOutlineAndLiveIndicatorAreIndependent() {
+        val vpn = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, profileId = b.id,
+            updatedAtMs = 1000, socksPort = 1080)
+        val selected = vpn.profileRole(a.id, a.id, 1000)
+        assertTrue(selected.chosen)
+        assertFalse(selected.inTunnel)
+        val live = vpn.profileRole(b.id, a.id, 1000)
+        assertTrue(live.inTunnel)
+        assertFalse(live.chosen)
+        val both = vpn.profileRole(b.id, b.id, 1000)
+        assertTrue(both.chosen && both.inTunnel)
+        val held = vpn.copy(trafficHeld = true).profileRole(b.id, b.id, 1000)
+        assertTrue(held.chosen)
+        assertFalse(held.inTunnel)
+    }
+
     @Test fun onlyConfirmedSessionGetsTunnelCaption() {
         val vpn = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, profileId = b.id,
             updatedAtMs = 1000, socksPort = 1080)
-        assertNull(vpn.profileCaption(a.id, 1000))
-        assertEquals("В туннеле", vpn.profileCaption(b.id, 1000))
-        assertNull(vpn.copy(state = VpnConnectionState.STOPPED).profileCaption(b.id, 1000))
-        assertNotEquals("В туннеле", vpn.copy(trafficHeld = true).profileCaption(b.id, 1000))
-        assertNotEquals("В туннеле", vpn.copy(socksPort = 0).profileCaption(b.id, 1000))
-        assertNotEquals("В туннеле", vpn.profileCaption(b.id, 1000 + LIVE_STATE_FRESH_MS + 1))
-        assertNotEquals("В туннеле", vpn.copy(health = ConnectionHealth.CHECKING).profileCaption(b.id, 1000))
+        assertNull(vpn.profileRole(a.id, null, 1000).caption)
+        assertEquals("В туннеле", vpn.profileRole(b.id, null, 1000).caption)
+        assertNull(vpn.copy(state = VpnConnectionState.STOPPED).profileRole(b.id, null, 1000).caption)
+        assertNotEquals("В туннеле", vpn.copy(trafficHeld = true).profileRole(b.id, null, 1000).caption)
+        assertNotEquals("В туннеле", vpn.copy(socksPort = 0).profileRole(b.id, null, 1000).caption)
+        assertNotEquals("В туннеле", vpn.profileRole(b.id, null, 1000 + LIVE_STATE_FRESH_MS + 1).caption)
+        assertNotEquals("В туннеле", vpn.copy(health = ConnectionHealth.CHECKING).profileRole(b.id, null, 1000).caption)
     }
 }

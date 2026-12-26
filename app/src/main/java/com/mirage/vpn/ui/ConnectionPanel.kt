@@ -114,11 +114,7 @@ internal fun ConnectionPanel(
             ProfileChoice(
                 current = current,
                 fallbackName = vpnState.profileName.ifBlank { "Сервер не указан" },
-                caption = when {
-                    isConnected -> label.activeProfileCaption
-                    stopped -> "Выбран"
-                    else -> label.title
-                } + if (alsoSelected) " · Выбран" else "",
+                role = ProfileRole(stopped || alsoSelected, label.takeUnless { stopped }),
                 otherSelection = selected.takeUnless { stopped || alsoSelected },
                 groupNames = groupNames,
                 testing = testing,

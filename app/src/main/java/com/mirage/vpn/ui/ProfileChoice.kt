@@ -1,14 +1,12 @@
 package com.mirage.vpn.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.R
 import com.mirage.vpn.data.*
@@ -30,93 +28,48 @@ internal fun List<VpnProfile>.matchingProfiles(
     }.groupBy { it.subscriptionId }
 }
 
-internal fun VpnStatusSnapshot.profileCaption(id: String, now: Long): String? =
-    if (state == VpnConnectionState.RUNNING && profileId == id) labelAt(now).activeProfileCaption else null
+internal data class ProfileRole(val chosen: Boolean, private val connection: ConnectionPresentation? = null) {
+    val caption get() = connection?.activeProfileCaption
+    val inTunnel get() = connection?.tone == Tone.CONNECTED
+    val highlighted get() = chosen || inTunnel
+}
+
+internal fun VpnStatusSnapshot.profileRole(id: String, selectedId: String?, now: Long): ProfileRole =
+    ProfileRole(id == selectedId, if (state == VpnConnectionState.RUNNING && profileId == id) labelAt(now) else null)
 
 @Composable
 internal fun ProfileChoice(
     current: VpnProfile?,
     fallbackName: String,
-    caption: String,
+    role: ProfileRole,
     otherSelection: VpnProfile?,
     groupNames: Map<String, String>,
     testing: Set<String>,
     onPick: () -> Unit,
     onPing: (VpnProfile) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    Surface(onClick = onPick, shape = MaterialTheme.shapes.medium, color = colors.surface,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-        Column(Modifier.padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 4.dp)) {
-            @Composable
-            fun Identity(role: String, profile: VpnProfile?) {
-                Text(role, color = colors.primary, style = MaterialTheme.typography.labelLarge)
-                Text(profile?.name ?: fallbackName, style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold)
-                if (profile != null) {
-                    Text(listOfNotNull(groupNames[profile.subscriptionId], profile.protocol.displayName).joinToString(" · "),
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                }
-            }
-            val stackPing = LocalDensity.current.fontScale >= 1.3f || current?.pingStatus?.failureLabel() != null
-            FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically) {
-                Column(if (stackPing) Modifier.fillMaxWidth() else Modifier.weight(1f)) {
-                    Identity(caption, current)
-                }
-                if (current != null) {
-                    val latency = when {
-                        current.id in testing -> "Тест…"
-                        current.pingStatus == PingStatus.REACHABLE && current.latencyMs != null &&
-                            current.latencyMs >= 0 -> "${current.latencyMs} мс"
-                        else -> current.pingStatus.failureLabel() ?: "Пинг"
-                    }
-                    TextButton({ onPing(current) }, Modifier.semantics {
-                        contentDescription = "Проверить пинг, ${current.name}"
-                    }) { Text(latency) }
-                }
-            }
+    Surface(onClick = onPick, shape = RoundedCornerShape(ProfileStyle.radius),
+        color = ProfileStyle.surface, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        Column(Modifier.padding(ProfileStyle.inset)) {
+            ProfileEntry(
+                profile = current,
+                role = role,
+                testing = current?.id in testing,
+                group = groupNames[current?.subscriptionId],
+                fallbackName = fallbackName,
+                onPing = current?.let { { onPing(it) } },
+            )
             if (otherSelection != null) {
-                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = colors.outlineVariant)
-                Identity("Выбран", otherSelection)
+                Spacer(Modifier.height(4.dp))
+                ProfileEntry(otherSelection, ProfileRole(chosen = true),
+                    otherSelection.id in testing, groupNames[otherSelection.subscriptionId])
             }
-            Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_swap), null, Modifier.size(18.dp), tint = colors.primary)
-                Text("Выбрать профиль", Modifier.padding(start = 8.dp), color = colors.primary,
-                    style = MaterialTheme.typography.labelLarge)
+            Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_swap), null, Modifier.size(18.dp), tint = ProfileStyle.accent)
+                Spacer(Modifier.width(8.dp))
+                ProfileText("Выбрать профиль", 14, ProfileStyle.accent, true)
             }
-        }
-    }
-}
-
-@Composable
-internal fun PickerRow(
-    profile: VpnProfile,
-    isSelected: Boolean,
-    activeCaption: String?,
-    onSelect: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onSelect,
-        modifier = Modifier.fillMaxWidth().semantics { selected = isSelected },
-        color = if (isSelected) colors.secondaryContainer else colors.surface,
-        shape = MaterialTheme.shapes.medium,
-    ) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            RadioButton(isSelected, onClick = null)
-            Column(Modifier.weight(1f)) {
-                val roles = listOfNotNull(activeCaption, "Выбран".takeIf { isSelected })
-                if (roles.isNotEmpty()) Text(roles.joinToString(" · "), color = colors.primary,
-                    style = MaterialTheme.typography.labelLarge)
-                Text(profile.name, style = MaterialTheme.typography.titleMedium)
-                val latency = if (profile.pingStatus == PingStatus.REACHABLE && profile.latencyMs != null)
-                    "${profile.latencyMs} мс" else profile.pingStatus.failureLabel()
-                Text(listOfNotNull(profile.protocol.displayName, latency).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-            if (profile.isFavorite) Icon(painterResource(R.drawable.ic_star_filled), "Избранное",
-                Modifier.size(20.dp), tint = colors.tertiary)
         }
     }
 }
