@@ -1,6 +1,8 @@
 package com.mirage.vpn.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.semantics.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -48,8 +50,17 @@ internal fun ProfileChoice(
     onPick: () -> Unit,
     onPing: (VpnProfile) -> Unit,
 ) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button,
+        onClickLabel = "Выбрать профиль", onClick = onPick).padding(horizontal = 5.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        ProfileText("Профиль", 16, bold = true)
+        Spacer(Modifier.weight(1f))
+        Icon(painterResource(R.drawable.ic_swap), null, Modifier.size(17.dp), tint = ProfileStyle.accent)
+        Spacer(Modifier.width(6.dp))
+        ProfileText("Сменить", 14, ProfileStyle.accent)
+    }
     Surface(onClick = onPick, shape = RoundedCornerShape(ProfileStyle.radius),
-        color = ProfileStyle.surface, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        color = ProfileStyle.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(ProfileStyle.inset)) {
             ProfileEntry(
                 profile = current,
@@ -63,12 +74,6 @@ internal fun ProfileChoice(
                 Spacer(Modifier.height(4.dp))
                 ProfileEntry(otherSelection, ProfileRole(chosen = true),
                     otherSelection.id in testing, groupNames[otherSelection.subscriptionId])
-            }
-            Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_swap), null, Modifier.size(18.dp), tint = ProfileStyle.accent)
-                Spacer(Modifier.width(8.dp))
-                ProfileText("Выбрать профиль", 14, ProfileStyle.accent, true)
             }
         }
     }

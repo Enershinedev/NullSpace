@@ -1,6 +1,8 @@
 package com.mirage.vpn.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -86,8 +88,7 @@ private fun Status(connected: Boolean, size: Int = 23) {
 
 @Composable
 private fun Quiet(connected: Boolean) {
-    OrbitPower(if (connected) ProfileStyle.mint else ProfileStyle.accent,
-        if (connected) "Отключить" else "Подключить", enabled = true, onClick = {})
+    QuietPower(if (connected) ProfileStyle.mint else ProfileStyle.accent)
     Spacer(Modifier.height(22.dp))
     Status(connected)
     Spacer(Modifier.height(12.dp))
@@ -99,31 +100,6 @@ private fun Quiet(connected: Boolean) {
             Rate(false, sent)
         }
     } else ProfileText("Нажмите, чтобы подключиться", 14, ProfileStyle.dim)
-}
-
-@Composable
-internal fun DividerTick() = Spacer(Modifier.width(1.dp).height(15.dp).background(ProfileStyle.line))
-
-@Composable
-internal fun Rate(down: Boolean, value: String, size: Int = 14) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        Arrow(down, if (down) ProfileStyle.mint else ProfileStyle.accent)
-        ProfileText(value, size, if (size == 14) ProfileStyle.dim else ProfileStyle.text)
-    }
-}
-
-@Composable
-private fun Arrow(down: Boolean, color: Color) {
-    Canvas(Modifier.size(14.dp).rotate(if (down) 0f else 180f)) {
-        val u = size.width / 14
-        drawPath(Path().apply {
-            moveTo(7 * u, u)
-            lineTo(7 * u, 13 * u)
-            moveTo(2.5f*u, 8.5f*u)
-            lineTo(7 * u, 13 * u)
-            lineTo(11.5f*u, 8.5f*u)
-        }, color, style = Stroke(1.5f*u, cap = StrokeCap.Round, join = StrokeJoin.Round))
-    }
 }
 
 @Composable
@@ -342,3 +318,51 @@ private fun Navigation() {
 
 @Preview(name = "C · Pulse", group = "VPN отключён", widthDp = 400, heightDp = 840)
 @Composable private fun PulseDisconnected() = HomeStudyPreview(HomeStudy.Pulse, false)
+
+
+@Composable
+private fun QuietPower(tint: Color) {
+    Box(Modifier.fillMaxWidth().height(216.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val unit = size.height / 216f
+            val radius = 92 * unit
+            drawCircle(tint.copy(alpha = 0.22f), radius, style = Stroke(unit))
+            repeat(60) { index ->
+                rotate(index * 6f) {
+                    val major = index % 5 == 0
+                    drawLine(tint.copy(alpha = if (major) 0.65f else 0.24f),
+                        center - Offset(0f, 104 * unit), center - Offset(0f, (if (major) 97 else 101) * unit), unit)
+                }
+            }
+            rotate(-23f) {
+                val x = size.width * 0.49f
+                val y = 52 * unit
+                drawOval(tint.copy(alpha = 0.42f), center - Offset(x, y), Size(2*x, 2*y), style = Stroke(unit))
+                val satellite = center + Offset(x * 0.96f, -y * 0.28f)
+                drawCircle(tint.copy(alpha = 0.14f), 9 * unit, satellite)
+                drawCircle(tint, 4 * unit, satellite)
+            }
+            for ((x, y) in listOf(0.13f to 0.26f, 0.87f to 0.72f)) {
+                val cx = x * size.width
+                val cy = y * size.height
+                val r = 6 * unit
+                drawPath(Path().apply {
+                    moveTo(cx, cy - r)
+                    quadraticTo(cx, cy, cx + r, cy)
+                    quadraticTo(cx, cy, cx, cy + r)
+                    quadraticTo(cx, cy, cx - r, cy)
+                    quadraticTo(cx, cy, cx, cy - r)
+                }, tint)
+            }
+        }
+        Box(Modifier.size(148.dp).background(tint.copy(alpha = 0.08f), CircleShape),
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(136.dp).clip(CircleShape).background(ProfileStyle.background)
+                .background(Brush.linearGradient(listOf(tint.copy(alpha = 0.22f), tint.copy(alpha = 0.03f))))
+                .border(2.dp, tint, CircleShape),
+                contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.ic_power), null, Modifier.size(64.dp), tint)
+            }
+        }
+    }
+}

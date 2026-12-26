@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -190,22 +191,24 @@ fun HomeScreen(
         picking -> pickerList
         else -> libraryList
     }
-    val background = if (home || MaterialTheme.colorScheme.background == Color.Black)
+    val background = if (MaterialTheme.colorScheme.background == Color.Black)
         MaterialTheme.colorScheme.background else ProfileStyle.background
     val entrance = remember(screen) { Animatable(.7f) }
     LaunchedEffect(screen) { entrance.animateTo(1f, tween(ProfileStyle.motion)) }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().background(background).graphicsLayer { alpha = entrance.value },
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (home) 8.dp else 0.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(if (home) 6.dp else 0.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
     ) {
         item("header") {
             if (home) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(painterResource(R.drawable.ic_brand), null, Modifier.padding(end = 8.dp).size(32.dp))
+                val compact = LocalConfiguration.current.screenHeightDp < 500
+                Row(Modifier.heightIn(min = if (compact) 48.dp else 68.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Image(painterResource(R.drawable.ic_brand), null, Modifier.padding(end = 9.dp).size(32.dp))
                     if (largeText) Spacer(Modifier.weight(1f)) else ScreenTitle(screen, Modifier.weight(1f))
-                    IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи") }
+                    IconButton(onLogs, Modifier.offset(x = 7.dp)) {
+                        Icon(painterResource(R.drawable.ic_tab_logs), "Логи", Modifier.size(23.dp), tint = ProfileStyle.dim)
+                    }
                 }
                 if (largeText) ScreenTitle(screen)
             } else ProfileHeader(screen, onBack) {
@@ -234,7 +237,7 @@ fun HomeScreen(
                 vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
                 trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
-                onPick, names, onPingSingleProfile, testingProfileIds,
+                onPick, names, onPingSingleProfile, testingProfileIds, onLibrary, profiles.size,
             )
         }
         if (isBusy || isPinging) {
@@ -243,7 +246,7 @@ fun HomeScreen(
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
             }
         }
-        if (home || (picking && profiles.isEmpty())) item("library") {
+        if (picking && profiles.isEmpty()) item("library") {
             Surface(onClick = onLibrary, color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium) {
                 Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {

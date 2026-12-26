@@ -8,10 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -144,24 +141,8 @@ private fun OrbitButton(f: Frame, tint: Color) {
     val scale = 1f - .055f * f.press + .009f * f.confirmation
     Box(Modifier.fillMaxWidth().height(276.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
-            val u = size.height / 276
-            val radius = 89 * u * scale
-            val x = size.width * .505f
-            val y = 68 * u
-            val radians = f.angle * (PI / 180).toFloat()
-            val satellite = Offset(x * cos(radians), y * sin(radians))
-            val tilt = -23f
-            val direction = (tilt * PI / 180).toFloat()
-            val light = center + Offset(satellite.x * cos(direction) - satellite.y * sin(direction),
-                satellite.x * sin(direction) + satellite.y * cos(direction))
-
-            drawScale(u, f, tint)
-            rotate(tilt) {
-                drawOval(tint.copy(.32f), center - Offset(x, y), Size(2 * x, 2 * y), style = Stroke(u))
-                if (satellite.y < 0) drawSatellite(f, tint, satellite, x, y, u)
-            }
-            drawFace(f, tint, light, radius, u)
-            if (satellite.y >= 0) rotate(tilt) { drawSatellite(f, tint, satellite, x, y, u) }
+            drawOrbit(OrbitFrame(f.angle, 235f + 196f * (f.t - start), f.transition, f.waiting,
+                f.press, f.breath, f.confirmation), tint, ProfileStyle.background)
         }
         Icon(painterResource(R.drawable.ic_power), null, Modifier.size(72.dp).graphicsLayer {
             scaleX = scale
@@ -175,57 +156,4 @@ private fun OrbitButton(f: Frame, tint: Color) {
             })
         }
     }
-}
-
-private fun DrawScope.drawScale(u: Float, f: Frame, tint: Color) {
-    val glow = .10f + .06f * f.breath + .08f * f.confirmation
-    drawCircle(Brush.radialGradient(listOf(tint.copy(glow), tint.copy(glow * .55f), Color.Transparent),
-        radius = 138 * u), 138 * u)
-    drawCircle(tint.copy(.2f), 111 * u, style = Stroke(u))
-    repeat(72) { tick ->
-        rotate(tick * 5f) {
-            val major = tick % 6 == 0
-            drawLine(tint.copy(if (major) .6f else .24f), center - Offset(0f, 123 * u),
-                center - Offset(0f, (if (major) 115 else 120) * u), u)
-        }
-    }
-    if (f.waiting > 0) {
-        val r = 111 * u
-        drawArc(tint.copy(.88f * f.waiting), 235f + 196f * (f.t - start), 36f + 50f * f.waiting,
-            false, center - Offset(r, r), Size(r * 2, r * 2), style = Stroke(2 * u, cap = StrokeCap.Round))
-    }
-}
-
-private fun DrawScope.drawFace(f: Frame, tint: Color, light: Offset, radius: Float, u: Float) {
-    val shadow = center + Offset(0f, (6 - 4 * f.press) * u)
-    drawCircle(Brush.radialGradient(.72f to Color.Black.copy(.56f), 1f to Color.Transparent,
-        center = shadow, radius = radius + 16 * u), radius + 16 * u, shadow)
-    drawCircle(tint.copy(.085f + .055f * f.breath + .11f * f.confirmation),
-        radius + 5 * u, style = Stroke(9 * u))
-    drawCircle(ProfileStyle.background, radius)
-    // Broad key light, recessed lower edge and a small moving reflection along the rim.
-    drawCircle(Brush.radialGradient(listOf(tint.copy(.24f - .09f * f.press), tint.copy(.085f),
-        tint.copy(.026f)), center - Offset(.46f * radius, .8f * radius), 1.75f * radius), radius)
-    drawCircle(Brush.radialGradient(listOf(tint.copy(.17f), Color.Transparent), light, 96 * u), radius)
-    drawCircle(Brush.linearGradient(listOf(tint.copy(.19f), Color.Transparent, Color.Black.copy(.4f)),
-        center - Offset(0f, radius), center + Offset(0f, radius)), radius - 4 * u, style = Stroke(5 * u))
-    drawCircle(Brush.sweepGradient(listOf(tint.copy(.64f), tint.copy(.92f), tint.copy(.55f),
-        tint, tint.copy(.64f))), radius, style = Stroke(2 * u))
-    drawCircle(Brush.radialGradient(listOf(Color.White.copy(.72f), Color.Transparent), light, 69 * u),
-        radius, style = Stroke(2 * u))
-}
-
-private fun DrawScope.drawSatellite(f: Frame, tint: Color, point: Offset, x: Float, y: Float, u: Float) {
-    val depth = point.y / y
-    val r = (4.6f + 1.2f * depth + .45f * f.transition) * u
-    val tail = 18 + 18 * f.transition + 16 * f.waiting
-    val begin = (f.angle - tail) * (PI / 180).toFloat()
-    val from = center + Offset(x * cos(begin), y * sin(begin))
-    val to = center + point
-    drawArc(Brush.linearGradient(listOf(tint.copy(0f), tint), from, to), f.angle - tail,
-        tail, false, center - Offset(x, y), Size(2 * x, 2 * y), style = Stroke(1.55f * u))
-    drawCircle(Brush.radialGradient(listOf(tint.copy(.52f), Color.Transparent), to, r * 3.6f),
-        r * 3.6f, to)
-    drawCircle(tint, r, to)
-    drawCircle(Color.White.copy(.32f), r * .46f, to - Offset(r * .16f, r * .24f))
 }
