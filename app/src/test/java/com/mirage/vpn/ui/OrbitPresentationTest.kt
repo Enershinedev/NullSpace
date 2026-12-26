@@ -1,0 +1,36 @@
+package com.mirage.vpn.ui
+
+import com.mirage.vpn.data.ConnectionPresentation
+import com.mirage.vpn.data.Tone
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class OrbitPresentationTest {
+    @Test fun onlyConfirmedConnectionsUseCruisingSpeed() {
+        assertEquals(setOf(ConnectionPresentation.CONNECTED, ConnectionPresentation.RESTORED),
+            ConnectionPresentation.entries.filter { it.orbitSpeed == 46f }.toSet())
+        for (status in ConnectionPresentation.entries) {
+            when {
+                status.tone == Tone.FAILURE -> assertEquals(12f, status.orbitSpeed)
+                status == ConnectionPresentation.STOPPING -> assertEquals(26f, status.orbitSpeed)
+                status.tone == Tone.WAIT -> assertEquals(112f, status.orbitSpeed)
+            }
+        }
+    }
+
+    @Test fun timerKeepsItsWidthAcrossHourBoundariesWithoutWrappingAtMidnight() {
+        assertEquals("00:00:00", orbitDuration(-1000))
+        assertEquals("00:59:59", orbitDuration(3_599_999))
+        assertEquals("01:00:00", orbitDuration(3_600_000))
+        assertEquals("24:01:02", orbitDuration(86_462_000))
+        assertEquals("100:00:00", orbitDuration(360_000_000))
+    }
+
+    @Test fun libraryCountsUseRussianPluralForms() {
+        assertEquals("0 профилей · 0 групп", librarySummary(0, 0))
+        assertEquals("1 профиль · 1 группа", librarySummary(1, 1))
+        assertEquals("24 профиля · 3 группы", librarySummary(24, 3))
+        assertEquals("111 профилей · 14 групп", librarySummary(111, 14))
+        assertEquals("121 профиль · 22 группы", librarySummary(121, 22))
+    }
+}

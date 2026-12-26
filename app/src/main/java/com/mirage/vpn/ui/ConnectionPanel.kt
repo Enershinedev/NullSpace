@@ -2,21 +2,26 @@ package com.mirage.vpn.ui
 
 import android.os.SystemClock
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.clip
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.data.*
@@ -46,6 +51,11 @@ internal fun Disclosure(
     }
 }
 
+internal fun orbitDuration(elapsedMs: Long): String {
+    val time = TrafficStatsFormatter.formatDuration(elapsedMs)
+    return if (time.length == 5) "00:$time" else time.padStart(8, '0')
+}
+
 @Composable
 internal fun ConnectionPanel(
     vpnState: VpnStatusSnapshot,
@@ -61,9 +71,12 @@ internal fun ConnectionPanel(
     reconnect: () -> Unit,
     test: () -> Unit,
     add: () -> Unit,
-    servers: () -> Unit,
+    pickProfile: () -> Unit,
+    groupNames: Map<String, String>,
     ping: (VpnProfile) -> Unit,
     testing: Set<String>,
+    onLibrary: () -> Unit,
+    profileCount: Int,
 ) {
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
@@ -78,7 +91,7 @@ internal fun ConnectionPanel(
     }
     val adaptiveSubtitle = vpnState.adaptiveStatusSubtitle(nowElapsedMs)
     val sessionDurationText = if (isConnected && vpnState.connectedSinceMs > 0L) {
-        TrafficStatsFormatter.formatDuration(sessionNowMs - vpnState.connectedSinceMs)
+        orbitDuration(sessionNowMs - vpnState.connectedSinceMs)
     } else {
         null
     }
@@ -90,65 +103,68 @@ internal fun ConnectionPanel(
         VpnConnectionState.STOPPED -> "Подключить"
     }
     val label = vpnState.labelAt(sessionNowMs)
-    val (accent, icon) = when (label.tone) {
-        Tone.IDLE -> MaterialTheme.colorScheme.primary to R.drawable.ic_tab_vpn
-        Tone.WAIT -> NullSpacePalette.Connecting to R.drawable.ic_refresh
-        Tone.FAILURE -> NullSpacePalette.Error to R.drawable.ic_warning
-        Tone.CONNECTED -> NullSpacePalette.Connected to R.drawable.ic_secure
+    val accent = when (label.tone) {
+        Tone.IDLE -> ProfileStyle.accent
+        Tone.WAIT -> NullSpacePalette.Connecting
+        Tone.FAILURE -> NullSpacePalette.Error
+        Tone.CONNECTED -> ProfileStyle.mint
     }
     val empty = stopped && selected == null
     Column(Modifier.fillMaxWidth().animateContentSize(tween(160)),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        OrbitPower(accent, if (empty) "Добавить сервер" else actionLabel,
-            vpnState.state != VpnConnectionState.STOPPING, if (empty) add else toggle)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!stopped || label.tone == Tone.FAILURE) Icon(painterResource(icon), null, tint = accent)
-            Text(label.title, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                color = if (label.tone == Tone.IDLE) NullSpacePalette.TextPrimary else accent,
-                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-        }
-        if (stopped) Text(if (empty) "Добавьте подписку или ключ" else "Нажмите, чтобы подключиться",
-            color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodyMedium)
-        val current = if (stopped) selected else active
-        if (!empty) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp).clip(MaterialTheme.shapes.medium)
-                .background(NullSpacePalette.CardSurface).clickable(onClickLabel = "Сменить сервер", onClick = servers)
-                .padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
-                    Text(current?.name ?: vpnState.profileName.ifBlank { "Сервер не указан" },
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(listOfNotNull(current?.protocol?.displayName,
-                        when {
-                            isConnected -> label.activeProfileCaption
-                            stopped -> "Выбран"
-                            else -> label.title
-                        })
-                        .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
-                }
-                val pingNote = current?.pingStatus?.failureLabel()
-                if (current != null) TextButton({ ping(current) }) {
-                    Text(when {
-                        current.id in testing -> "Тест…"
-                        pingNote != null -> pingNote
-                        current.pingStatus == PingStatus.REACHABLE && current.latencyMs != null && current.latencyMs >= 0 -> "${current.latencyMs} мс"
-                        else -> "Пинг"
-                    })
-                }
-                Icon(painterResource(R.drawable.ic_swap), null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(9.dp))
+        val titleIn = remember(label) { Animatable(if (label.tone == Tone.FAILURE) 1f else .35f) }
+        LaunchedEffect(label) { titleIn.animateTo(1f, tween(190)) }
+        Row(Modifier.heightIn(min = 31.dp).graphicsLayer {
+            alpha = titleIn.value
+            translationY = 5.dp.toPx() * (1 - titleIn.value)
+        }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (label.tone == Tone.CONNECTED || label.tone == Tone.FAILURE) {
+                val icon = if (label.tone == Tone.CONNECTED) R.drawable.ic_secure else R.drawable.ic_warning
+                Icon(painterResource(icon), null, Modifier.size(24.dp), tint = accent)
+            }
+            ProvideTextStyle(LocalTextStyle.current.copy(textAlign = TextAlign.Center)) {
+                ProfileText(label.title, 24, if (label.tone == Tone.IDLE) ProfileStyle.text else accent,
+                    bold = true, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
-        if (!stopped && selected != null && selected.id != vpnState.profileId) {
-            Text("Выбран · ${selected.protocol.displayName} · ${selected.name}", maxLines = 1,
-                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(10.dp))
+        val height = (LocalConfiguration.current.screenHeightDp - 212).coerceIn(144, 276).dp
+        val timerInside = height == 276.dp && label.tone == Tone.CONNECTED && LocalDensity.current.fontScale <= 1.4f &&
+            (sessionDurationText?.length ?: 0) <= 8
+        OrbitPower(label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
+            sessionDurationText?.takeIf { timerInside }, height,
+            if (empty) "Добавить сервер" else actionLabel,
+            vpnState.state != VpnConnectionState.STOPPING, if (empty) add else toggle)
+        Spacer(Modifier.height(10.dp))
+        Column(Modifier.heightIn(min = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            when {
+                stopped -> ProfileText(if (empty) "Добавьте подписку или ключ" else "Нажмите на круг, чтобы подключиться",
+                    14, ProfileStyle.dim)
+                vpnState.state == VpnConnectionState.STARTING -> ProfileText("Нажмите, чтобы отменить", 14, ProfileStyle.dim)
+                isConnected -> {
+                    if (!timerInside && sessionDurationText != null) ProfileText(sessionDurationText, 17, ProfileStyle.dim)
+                    TrafficRates(traffic, label.tone == Tone.CONNECTED)
+                }
+            }
         }
-        if (isConnected) {
-            val rx = TrafficStatsFormatter.formatRate(traffic.rxBytesPerSec)
-            val tx = TrafficStatsFormatter.formatRate(traffic.txBytesPerSec)
-            Text(listOfNotNull(sessionDurationText, "↓ $rx", "↑ $tx").joinToString("     "),
-                Modifier.padding(bottom = 8.dp).semantics {
-                    contentDescription = "Сессия ${sessionDurationText.orEmpty()}, приём $rx, передача $tx"
-                }, style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
+        Spacer(Modifier.height(9.dp))
+        val current = if (stopped) selected else active
+        if (!empty) {
+            val alsoSelected = !stopped && selected != null && selected.id == vpnState.profileId
+            ProfileChoice(
+                current = current,
+                fallbackName = vpnState.profileName.ifBlank { "Сервер не указан" },
+                role = ProfileRole(stopped || alsoSelected, label.takeUnless { stopped }),
+                otherSelection = selected.takeUnless { stopped || alsoSelected },
+                groupNames = groupNames,
+                testing = testing,
+                onPick = pickProfile,
+                onPing = ping,
+            )
         }
+        Spacer(Modifier.height(10.dp))
         if (vpnState.state != VpnConnectionState.STOPPING && !vpnState.errorMessage.isNullOrBlank() &&
             vpnState.errorMessage != label.title
         ) {
@@ -186,23 +202,32 @@ internal fun ConnectionPanel(
                 Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
             }
         }
-        if (isConnected) {
-            Disclosure("Детали подключения", details, { details = !details })
-            if (details) {
-                val summary = buildList {
-                    add("${vpnState.engineName} · MTU ${vpnState.mtu}")
-                    if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
-                    add("DNS в настройках · $dns")
-                    if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
-                    add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
-                    add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
-                    add("Принято ${TrafficStatsFormatter.formatBytes(traffic.rxBytes)} · " +
-                        "отправлено ${TrafficStatsFormatter.formatBytes(traffic.txBytes)}")
-                }
-                Text(summary.joinToString("\n"), Modifier.padding(bottom = 8.dp),
-                    style = MaterialTheme.typography.bodyMedium, color = NullSpacePalette.TextSecondary)
-                if (vpnState.socksPort > 0) TextButton(test) {
-                    Text("URL-тест туннеля" + (latency?.let { " · $it" } ?: ""))
+        Spacer(Modifier.height(8.dp))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(ProfileStyle.radius)).background(ProfileStyle.surface)) {
+            HomeAction(R.drawable.ic_layers, "Библиотека", onLibrary,
+                librarySummary(profileCount, groupNames.size))
+            HorizontalDivider(Modifier.padding(start = 54.dp, end = 18.dp), color = ProfileStyle.line)
+            HomeAction(R.drawable.ic_pulse, "Детали подключения", { details = !details }, expanded = details)
+            if (details) Column(Modifier.padding(horizontal = 18.dp).padding(bottom = 8.dp)) {
+                if (isConnected) {
+                    val summary = buildList {
+                        add("${vpnState.engineName} · MTU ${vpnState.mtu}")
+                        if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
+                        add("DNS в настройках · $dns")
+                        if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
+                        add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
+                        add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
+                        add("Принято ${TrafficStatsFormatter.formatBytes(traffic.rxBytes)} · " +
+                            "отправлено ${TrafficStatsFormatter.formatBytes(traffic.txBytes)}")
+                    }
+                    Text(summary.joinToString("\n"), Modifier.padding(bottom = 8.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = NullSpacePalette.TextSecondary)
+                    if (vpnState.socksPort > 0) TextButton(test) {
+                        Text("URL-тест туннеля" + (latency?.let { " · $it" } ?: ""))
+                    }
+                } else {
+                    ProfileText(label.title, 14, ProfileStyle.dim)
+                    if (dns.isNotBlank()) ProfileText("DNS в настройках · $dns", 14, ProfileStyle.dim)
                 }
             }
         }

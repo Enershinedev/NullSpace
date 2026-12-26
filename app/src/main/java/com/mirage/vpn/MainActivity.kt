@@ -16,6 +16,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.mirage.vpn.ui.OrbitNavigation
+import com.mirage.vpn.ui.backTarget
+import com.mirage.vpn.ui.bottomTabs
 import com.mirage.vpn.ui.logExportText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -480,23 +482,27 @@ class MainActivity : ComponentActivity() {
                     previous = currentTab
                     viewModel.selectTab(NullSpaceTab.LOGS)
                 }
-                BackHandler(currentTab != NullSpaceTab.HOME) {
-                    viewModel.selectTab(if (currentTab == NullSpaceTab.LOGS) previous else NullSpaceTab.HOME)
+                val goBack = {
+                    viewModel.selectTab(currentTab.backTarget(previous, viewModel.libraryFromPicker))
                 }
+                BackHandler(currentTab != NullSpaceTab.HOME, onBack = goBack)
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        OrbitNavigation(if (currentTab == NullSpaceTab.LOGS) previous else currentTab,
-                            viewModel.needsVpnReconnect) { viewModel.selectTab(it) }
+                        if (currentTab in bottomTabs) {
+                            OrbitNavigation(currentTab, viewModel.needsVpnReconnect, viewModel::selectTab)
+                        }
                     },
                 ) { innerPadding ->
                     Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
                         when (currentTab) {
-                            NullSpaceTab.HOME, NullSpaceTab.SERVERS -> HomeScreen(
-                                home = currentTab == NullSpaceTab.HOME,
+                            NullSpaceTab.HOME, NullSpaceTab.PICKER, NullSpaceTab.LIBRARY, NullSpaceTab.SERVERS -> HomeScreen(
+                                screen = currentTab,
                                 onLogs = openLogs,
-                                onServers = { viewModel.selectTab(NullSpaceTab.SERVERS) },
+                                onBack = goBack,
+                                onPick = { viewModel.selectTab(NullSpaceTab.PICKER) },
+                                onLibrary = { viewModel.selectTab(NullSpaceTab.LIBRARY) },
                                 vpnState = vpnState,
                                 trafficStats = viewModel.trafficStats,
                                 dns = settings.dnsServer,
@@ -609,7 +615,7 @@ class MainActivity : ComponentActivity() {
 
                             NullSpaceTab.LOGS -> LogsScreen(
                                 logs = viewModel.logs,
-                                onBack = { viewModel.selectTab(previous) },
+                                onBack = goBack,
                                 onExport = { lines ->
                                     viewModel.exportLines = lines
                                     exportLogsLauncher.launch("NullSpace-${System.currentTimeMillis()}.txt")
