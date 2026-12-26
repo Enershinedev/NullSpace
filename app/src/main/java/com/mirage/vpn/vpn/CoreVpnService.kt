@@ -1026,7 +1026,11 @@ class CoreVpnService : VpnService() {
                         val preAdoptInput = buildAdaptivePreAdoptInput(adaptiveDecision)
                         val preAdopt = adaptiveDecision.validateBeforeNetworkLock(preAdoptInput)
                         if (preAdopt is AdaptivePreAdoptResult.Rejected) {
-                            if (preAdopt.rejection == AdaptiveSwitchRejection.POLICY_CHANGED) {
+                            if (preAdopt.rejection == AdaptiveSwitchRejection.POLICY_CHANGED ||
+                                preAdopt.rejection == AdaptiveSwitchRejection.SCOPE_VIOLATION ||
+                                preAdopt.rejection == AdaptiveSwitchRejection.STRATEGY_DISALLOWED ||
+                                preAdopt.rejection == AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
+                            ) {
                                 preAdoptInput.library?.settings?.let { adaptiveSession.narrowPolicy(it) }
                             }
                             NullSpaceLogger.d(
@@ -1443,6 +1447,8 @@ class CoreVpnService : VpnService() {
                     profile = profile,
                     strategy = adaptiveAdmission.decision.candidate.key.strategyId,
                     settings = settings,
+                    effectivePolicy = adaptiveAdmission.effectivePolicy.toEffectivePolicy(),
+                    requireAdaptiveRecovery = true,
                 )
             ) {
                 is ProjectionResult.Accepted -> proj.profile
@@ -1526,7 +1532,8 @@ class CoreVpnService : VpnService() {
             else if (origin.requiresObservedNetworkReady) ensureReady(opId)
             VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
             var prepared = prepareEngineAndConfig(projectedProfile, auth, settings, isolateControlTargets)
-            if (adaptiveAdmission != null && prepared.nativeHy2 && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) {
+            val admissionNativeHy2Allowed = adaptiveAdmission?.effectivePolicy?.toEffectivePolicy()?.autoNativeHy2Allowed == true
+            if (adaptiveAdmission != null && prepared.nativeHy2 && !admissionNativeHy2Allowed) {
                 throw ProfileConfigException("Автоматический native Hysteria 2 отключён")
             }
             if (adaptiveAdmission != null && prepared.nativeHy2 &&
@@ -1541,7 +1548,7 @@ class CoreVpnService : VpnService() {
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
-                if (adaptiveAdmission != null && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) throw e
+                if (adaptiveAdmission != null && !admissionNativeHy2Allowed) throw e
                 if (adaptiveAdmission != null && adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE) throw e
                 stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
                 VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)

@@ -341,7 +341,12 @@ class SlotAndPauseAccountingTest {
         val p0 = vlessProfile("p0", "a.example")
         val p1 = vlessProfile("p1", "b.example")
         val p2 = vlessProfile("p2", "c.example")
-        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val settings = AppSettings(
+            autoFailoverEnabled = true,
+            adaptiveRecovery = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
         val lib = AdaptiveLibrarySnapshot(listOf(SubscriptionGroup("g1", "G1")), listOf(p0, p1, p2), settings, "s1")
         val activeKey = CandidateKey(AdaptiveHmac.profileFingerprint(p0), StrategyId.BASE, EngineKind.XRAY)
         val now = AtomicLong(10_000L)

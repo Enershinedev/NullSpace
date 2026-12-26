@@ -1,8 +1,10 @@
 package com.mirage.vpn.vpn.adaptive
 
 import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION
 import com.mirage.vpn.data.AdaptiveFeatures
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.EngineKind
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.hasAutoNativeHy2Consent
 import com.mirage.vpn.data.hasDualSlotConsent
@@ -265,6 +267,145 @@ internal object AdaptiveRuntimeFeatures {
     fun setChainLabForTest(enabled: Boolean) {
         if (BuildConfig.DEBUG) {
             debugChainLabEnabled = enabled
+        }
+    }
+}
+
+/**
+ * Single effective adaptive policy shared across planner, worker (`:adaptiveN`),
+ * projector (`StrategyProjector` / `AdaptivePlan`), and adopt (`AdaptiveDecision` / `CoreVpnService`).
+ *
+ * Combines versioned user consents (B-06) with build/runtime gates so all processes
+ * make identical allow/deny decisions for every flag and strategy.
+ */
+internal data class AdaptiveEffectivePolicy(
+    val adaptiveRecovery: Boolean,
+    val autoFailoverEnabled: Boolean,
+    val adaptiveOtherGroups: Boolean,
+    val adaptiveRemember: Boolean,
+    val adaptiveCarrierHint: Boolean,
+    val experimentsAllowed: Boolean,
+    val dualSlotAllowed: Boolean,
+    val autoNativeHy2Allowed: Boolean,
+    val hy2ViaXray: Boolean,
+    val resetGeneration: Long,
+    val maxProbeSlots: Int,
+) {
+    fun isStrategyAllowed(
+        strategy: StrategyId,
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+        labOverrides: Set<StrategyId> = AdaptiveRuntimeFeatures.activeExperimentalStrategies,
+        requireAdaptiveRecovery: Boolean = false,
+    ): Boolean {
+        if (requireAdaptiveRecovery && !adaptiveRecovery) return false
+        if (strategy in AdaptiveFeatures.allowedStrategies) return true
+        if (experimentsAllowed && strategy in AdaptiveFeatures.approvedExperiments) return true
+        return isDebugBuild && strategy in labOverrides
+    }
+
+    fun isEngineAllowed(engineKind: EngineKind): Boolean =
+        engineKind != EngineKind.NATIVE_HY2 || autoNativeHy2Allowed
+
+    fun isProfileScopeAllowed(
+        targetProfileId: String,
+        targetGroupId: String,
+        activeProfileId: String,
+        rootGroupId: String,
+    ): Boolean {
+        if (targetProfileId == activeProfileId) return true
+        if (!autoFailoverEnabled) return false
+        if (targetGroupId != rootGroupId && !adaptiveOtherGroups) return false
+        return true
+    }
+
+    fun applyTo(settings: AppSettings): AppSettings {
+        val anyConsent = experimentsAllowed || dualSlotAllowed || autoNativeHy2Allowed
+        return settings.copy(
+            adaptiveRecovery = adaptiveRecovery,
+            autoFailoverEnabled = autoFailoverEnabled,
+            adaptiveOtherGroups = adaptiveOtherGroups,
+            adaptiveRemember = adaptiveRemember,
+            adaptiveCarrierHint = adaptiveCarrierHint,
+            adaptiveExperiments = experimentsAllowed,
+            adaptiveConsentVersion = if (anyConsent) ADAPTIVE_CONSENT_SCHEMA_VERSION else 0,
+            adaptiveDualSlotConsent = dualSlotAllowed,
+            adaptiveAutoNativeHy2Consent = autoNativeHy2Allowed,
+            adaptiveExperimentsConsent = experimentsAllowed,
+            hy2ViaXray = hy2ViaXray,
+        )
+    }
+
+    companion object {
+        fun resolve(
+            settings: AppSettings,
+            isDebugBuild: Boolean = BuildConfig.DEBUG,
+            configuredMaxSlots: Int = AdaptiveRuntimeFeatures.maxProbeSlots,
+            nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+        ): AdaptiveEffectivePolicy {
+            val recoveryAllowed = AdaptiveRuntimeFeatures.isUserAdaptiveAllowed(isDebugBuild, settings)
+            val failover = settings.autoFailoverEnabled
+            val otherGroups = failover && settings.adaptiveOtherGroups
+            val remember = settings.adaptiveRemember
+            val carrierHint = remember && settings.adaptiveCarrierHint
+            val experiments = recoveryAllowed && settings.hasExperimentsConsent()
+            val dualSlot = AdaptiveRuntimeFeatures.isDualSlotAllowed(
+                isDebugBuild = isDebugBuild,
+                settings = settings,
+                configuredMaxSlots = configuredMaxSlots,
+            )
+            val autoNativeHy2 = AdaptiveRuntimeFeatures.isAutoNativeHy2Allowed(
+                isDebugBuild = isDebugBuild,
+                settings = settings,
+                gateEnabled = nativeHy2GateEnabled,
+            )
+            val effectiveMaxSlots = if (dualSlot) configuredMaxSlots.coerceIn(1, 2) else 1
+            return AdaptiveEffectivePolicy(
+                adaptiveRecovery = recoveryAllowed,
+                autoFailoverEnabled = failover,
+                adaptiveOtherGroups = otherGroups,
+                adaptiveRemember = remember,
+                adaptiveCarrierHint = carrierHint,
+                experimentsAllowed = experiments,
+                dualSlotAllowed = dualSlot,
+                autoNativeHy2Allowed = autoNativeHy2,
+                hy2ViaXray = settings.hy2ViaXray,
+                resetGeneration = settings.adaptiveResetGeneration,
+                maxProbeSlots = effectiveMaxSlots,
+            )
+        }
+
+        /**
+         * Canonical settings-level policy fields hashed identically by [AttemptToken.settingsDigest]
+         * in `:vpn` and [ProbeDigest.settingsDigest] across `:vpn` <-> `:adaptiveN`.
+         */
+        fun canonicalDigestParts(
+            settings: AppSettings,
+            strategyListVersion: Int = AttemptToken.STRATEGY_LIST_VERSION,
+        ): Array<String> {
+            val recovery = settings.adaptiveRecovery
+            val failover = settings.autoFailoverEnabled
+            val otherGroups = failover && settings.adaptiveOtherGroups
+            val experiments = recovery && settings.hasExperimentsConsent()
+            val dualSlot = recovery && settings.hasDualSlotConsent()
+            val autoNativeHy2 = recovery && settings.hasAutoNativeHy2Consent()
+            return arrayOf(
+                recovery.toString(),
+                failover.toString(),
+                otherGroups.toString(),
+                experiments.toString(),
+                dualSlot.toString(),
+                autoNativeHy2.toString(),
+                settings.adaptiveResetGeneration.toString(),
+                settings.hy2ViaXray.toString(),
+                settings.dnsServer.trim(),
+                settings.mtu.toString(),
+                settings.ipv6Enabled.toString(),
+                settings.bypassLan.toString(),
+                settings.splitTunnelMode.name,
+                settings.excludedApps.sorted().joinToString(","),
+                settings.allowedApps.sorted().joinToString(","),
+                strategyListVersion.toString(),
+            )
         }
     }
 }

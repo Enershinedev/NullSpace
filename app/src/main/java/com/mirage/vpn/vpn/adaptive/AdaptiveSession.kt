@@ -1,10 +1,15 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.hasAutoNativeHy2Consent
+import com.mirage.vpn.data.hasDualSlotConsent
+import com.mirage.vpn.data.hasExperimentsConsent
 
 /**
  * Immutable snapshot of adaptive policy captured on manual START.
@@ -19,19 +24,31 @@ internal data class AdaptivePolicySnapshot(
     val resetGeneration: Long,
     val effectiveSettingsDigest: String,
     val adaptiveRemember: Boolean = true,
+    val adaptiveCarrierHint: Boolean = false,
+    val dualSlotConsent: Boolean = false,
+    val autoNativeHy2Consent: Boolean = false,
 ) {
     fun narrowWith(current: AppSettings): AdaptivePolicySnapshot {
         val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
         val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
         val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
-        val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        val nextExperiments = nextRecovery && adaptiveExperiments && current.hasExperimentsConsent()
+        val nextDualSlot = nextRecovery && dualSlotConsent && current.hasDualSlotConsent()
+        val nextAutoNativeHy2 = nextRecovery && autoNativeHy2Consent && current.hasAutoNativeHy2Consent()
         val nextRemember = adaptiveRemember && current.adaptiveRemember
+        val nextCarrierHint = adaptiveCarrierHint && current.adaptiveCarrierHint && nextRemember
+        val anyConsent = nextExperiments || nextDualSlot || nextAutoNativeHy2
         val effective = current.copy(
             adaptiveRecovery = nextRecovery,
             autoFailoverEnabled = nextFailover,
             adaptiveOtherGroups = nextOtherGroups,
             adaptiveExperiments = nextExperiments,
+            adaptiveConsentVersion = if (anyConsent) ADAPTIVE_CONSENT_SCHEMA_VERSION else 0,
+            adaptiveDualSlotConsent = nextDualSlot,
+            adaptiveAutoNativeHy2Consent = nextAutoNativeHy2,
+            adaptiveExperimentsConsent = nextExperiments,
             adaptiveRemember = nextRemember,
+            adaptiveCarrierHint = nextCarrierHint,
         )
         return AdaptivePolicySnapshot(
             adaptiveRecovery = nextRecovery,
@@ -42,6 +59,9 @@ internal data class AdaptivePolicySnapshot(
             resetGeneration = current.adaptiveResetGeneration,
             effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
             adaptiveRemember = nextRemember,
+            adaptiveCarrierHint = nextCarrierHint,
+            dualSlotConsent = nextDualSlot,
+            autoNativeHy2Consent = nextAutoNativeHy2,
         )
     }
 
@@ -49,32 +69,91 @@ internal data class AdaptivePolicySnapshot(
         val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
         val nextFailover = autoFailoverEnabled && current.autoFailoverEnabled
         val nextOtherGroups = adaptiveOtherGroups && current.adaptiveOtherGroups && nextFailover
-        val nextExperiments = adaptiveExperiments && current.adaptiveExperiments
+        val nextExperiments = nextRecovery && adaptiveExperiments && current.hasExperimentsConsent()
+        val nextDualSlot = nextRecovery && dualSlotConsent && current.hasDualSlotConsent()
+        val nextAutoNativeHy2 = nextRecovery && autoNativeHy2Consent && current.hasAutoNativeHy2Consent()
         val nextRemember = adaptiveRemember && current.adaptiveRemember
+        val nextCarrierHint = adaptiveCarrierHint && current.adaptiveCarrierHint && nextRemember
+        val anyConsent = nextExperiments || nextDualSlot || nextAutoNativeHy2
         return current.copy(
             adaptiveRecovery = nextRecovery,
             autoFailoverEnabled = nextFailover,
             adaptiveOtherGroups = nextOtherGroups,
             adaptiveExperiments = nextExperiments,
+            adaptiveConsentVersion = if (anyConsent) ADAPTIVE_CONSENT_SCHEMA_VERSION else 0,
+            adaptiveDualSlotConsent = nextDualSlot,
+            adaptiveAutoNativeHy2Consent = nextAutoNativeHy2,
+            adaptiveExperimentsConsent = nextExperiments,
             hy2ViaXray = hy2ViaXray,
             adaptiveRemember = nextRemember,
+            adaptiveCarrierHint = nextCarrierHint,
+        )
+    }
+
+    fun toEffectivePolicy(
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+        configuredMaxSlots: Int = AdaptiveRuntimeFeatures.maxProbeSlots,
+        nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+    ): AdaptiveEffectivePolicy {
+        val recoveryAllowed = isDebugBuild && adaptiveRecovery
+        val failover = autoFailoverEnabled
+        val otherGroups = failover && adaptiveOtherGroups
+        val remember = adaptiveRemember
+        val carrierHint = remember && adaptiveCarrierHint
+        val experiments = recoveryAllowed && adaptiveExperiments
+        val dualSlot = recoveryAllowed && configuredMaxSlots >= 2 && dualSlotConsent
+        val autoNativeHy2 = recoveryAllowed && nativeHy2GateEnabled && autoNativeHy2Consent
+        val effectiveMaxSlots = if (dualSlot) configuredMaxSlots.coerceIn(1, 2) else 1
+        return AdaptiveEffectivePolicy(
+            adaptiveRecovery = recoveryAllowed,
+            autoFailoverEnabled = failover,
+            adaptiveOtherGroups = otherGroups,
+            adaptiveRemember = remember,
+            adaptiveCarrierHint = carrierHint,
+            experimentsAllowed = experiments,
+            dualSlotAllowed = dualSlot,
+            autoNativeHy2Allowed = autoNativeHy2,
+            hy2ViaXray = hy2ViaXray,
+            resetGeneration = resetGeneration,
+            maxProbeSlots = effectiveMaxSlots,
         )
     }
 
     companion object {
         fun capture(settings: AppSettings): AdaptivePolicySnapshot {
+            val recovery = settings.adaptiveRecovery
+            val failover = settings.autoFailoverEnabled
+            val otherGroups = failover && settings.adaptiveOtherGroups
+            val experiments = recovery && settings.hasExperimentsConsent()
+            val dualSlot = recovery && settings.hasDualSlotConsent()
+            val autoNativeHy2 = recovery && settings.hasAutoNativeHy2Consent()
+            val remember = settings.adaptiveRemember
+            val carrierHint = remember && settings.adaptiveCarrierHint
+            val anyConsent = experiments || dualSlot || autoNativeHy2
             val effective = settings.copy(
-                adaptiveOtherGroups = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
+                adaptiveRecovery = recovery,
+                autoFailoverEnabled = failover,
+                adaptiveOtherGroups = otherGroups,
+                adaptiveExperiments = experiments,
+                adaptiveConsentVersion = if (anyConsent) ADAPTIVE_CONSENT_SCHEMA_VERSION else 0,
+                adaptiveDualSlotConsent = dualSlot,
+                adaptiveAutoNativeHy2Consent = autoNativeHy2,
+                adaptiveExperimentsConsent = experiments,
+                adaptiveRemember = remember,
+                adaptiveCarrierHint = carrierHint,
             )
             return AdaptivePolicySnapshot(
-                adaptiveRecovery = effective.adaptiveRecovery,
-                autoFailoverEnabled = effective.autoFailoverEnabled,
-                adaptiveOtherGroups = effective.adaptiveOtherGroups,
-                adaptiveExperiments = effective.adaptiveExperiments,
+                adaptiveRecovery = recovery,
+                autoFailoverEnabled = failover,
+                adaptiveOtherGroups = otherGroups,
+                adaptiveExperiments = experiments,
                 hy2ViaXray = effective.hy2ViaXray,
                 resetGeneration = effective.adaptiveResetGeneration,
                 effectiveSettingsDigest = AttemptToken.settingsDigest(effective),
-                adaptiveRemember = effective.adaptiveRemember,
+                adaptiveRemember = remember,
+                adaptiveCarrierHint = carrierHint,
+                dualSlotConsent = dualSlot,
+                autoNativeHy2Consent = autoNativeHy2,
             )
         }
     }
@@ -387,8 +466,11 @@ internal class AdaptiveSession {
         val disabledNow = prev.adaptiveRecovery && !next.adaptiveRecovery
         val scopeNarrowed = next.autoFailoverEnabled != prev.autoFailoverEnabled ||
             next.adaptiveOtherGroups != prev.adaptiveOtherGroups ||
-            next.adaptiveExperiments != prev.adaptiveExperiments
-        val rememberNarrowed = next.adaptiveRemember != prev.adaptiveRemember
+            next.adaptiveExperiments != prev.adaptiveExperiments ||
+            next.dualSlotConsent != prev.dualSlotConsent ||
+            next.autoNativeHy2Consent != prev.autoNativeHy2Consent
+        val rememberNarrowed = next.adaptiveRemember != prev.adaptiveRemember ||
+            next.adaptiveCarrierHint != prev.adaptiveCarrierHint
         val resetChanged = next.resetGeneration != prev.resetGeneration
         val narrowed = disabledNow || scopeNarrowed || resetChanged
         if (narrowed || rememberNarrowed) {

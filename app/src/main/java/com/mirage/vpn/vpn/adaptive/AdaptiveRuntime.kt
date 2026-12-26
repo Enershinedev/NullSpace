@@ -573,7 +573,12 @@ internal class AdaptiveRuntime(
                     }
                 }
                 is AdaptiveEffect.Admit -> {
-                    if (session.policy?.adaptiveRecovery != true) {
+                    val livePolicy = session.policy
+                    val policyRevoked = livePolicy == null ||
+                        !livePolicy.adaptiveRecovery ||
+                        (effect.launchContext != null &&
+                            livePolicy.effectiveSettingsDigest != effect.launchContext.policySnapshot.effectiveSettingsDigest)
+                    if (policyRevoked) {
                         if (!dryRunSwitch) {
                             notifyAdmitRejected(AdaptiveReason.POLICY_CHANGED)
                         }
@@ -744,22 +749,38 @@ internal class AdaptiveRuntime(
                     narrowed.resetGeneration != policy.resetGeneration ||
                     narrowed.effectiveSettingsDigest != policy.effectiveSettingsDigest
                 ) {
+                    session.narrowPolicy(lib.settings)
+                    onWake()
                     TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else if (profile == null) {
                     TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else if (AdaptiveHmac.profileFingerprint(profile) != candidate.key.fingerprint) {
                     TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
-                } else if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !nativeHy2Allowed()) {
-                    TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
                 } else {
                     val liveState = session.state
+                    val effectivePolicy = narrowed.toEffectivePolicy(
+                        configuredMaxSlots = maxProbeSlots(),
+                        nativeHy2GateEnabled = nativeHy2Allowed(),
+                    )
+                    if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+                        TrialExecutionResult(AdaptiveOutcome.REJECTED, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                    } else if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true) ||
+                        !effectivePolicy.isProfileScopeAllowed(
+                            targetProfileId = candidate.profileId,
+                            targetGroupId = candidate.groupId,
+                            activeProfileId = liveState.activeProfileId,
+                            rootGroupId = liveState.rootGroupId,
+                        )
+                    ) {
+                        TrialExecutionResult(AdaptiveOutcome.STALE, nowElapsedMs(), slotAcquired = false, startedElapsedMs = null)
+                    } else {
                     val nowBeforeLaunch = nowElapsedMs()
                     val liveScreenOff = (isScreenOffOrPowerSave?.invoke() == true) || liveState.screenOffOrPowerSave
                     val livePressure = memoryPressure()
                     val effectiveLimit = when {
                         livePressure == MemoryPressure.CRITICAL || liveState.dozing -> 0
                         livePressure == MemoryPressure.CONSTRAINED || liveScreenOff -> 1
-                        else -> maxProbeSlots().coerceIn(1, 2)
+                        else -> effectivePolicy.maxProbeSlots.coerceIn(1, 2)
                     }
                     val otherTrialActive = synchronized(jobLock) { trialJobs.size > 1 }
                     val blockedByPowerOrBudget = effectiveLimit <= 0 ||
@@ -775,7 +796,7 @@ internal class AdaptiveRuntime(
                         val trialDispatchMs = nowElapsedMs()
                         try {
                             val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                            val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !nativeHy2Allowed()) {
+                            val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed) {
                                 raw.copy(outcome = AdaptiveOutcome.REJECTED)
                             } else {
                                 raw
@@ -802,6 +823,7 @@ internal class AdaptiveRuntime(
                             activeRequestKeys.remove(requestId)
                             acquiredSlotStarts.remove(requestId)
                         }
+                    }
                     }
                 }
             }
@@ -988,11 +1010,15 @@ internal class AdaptiveRuntime(
             )
         }
         val effectiveSettings = narrowed.toEffectiveSettings(lib.settings)
-        val maxSlots = when {
+        val rawMaxSlots = when {
             pressure == MemoryPressure.CONSTRAINED || state.screenOffOrPowerSave || state.dozing -> 1
             else -> maxProbeSlots().coerceIn(1, 2)
         }
-        val allowNative = nativeHy2Allowed()
+        val effectivePolicy = narrowed.toEffectivePolicy(
+            configuredMaxSlots = rawMaxSlots,
+            nativeHy2GateEnabled = nativeHy2Allowed(),
+        )
+        val allowNative = effectivePolicy.autoNativeHy2Allowed
         val historyRanks = if (effectiveSettings.adaptiveRemember) {
             runCatching { computeHistoryRanks(lib.profiles, effectiveSettings) }.getOrDefault(emptyMap())
         } else {
@@ -1009,7 +1035,7 @@ internal class AdaptiveRuntime(
                 pingContext = FailoverPingContext(lastPingNetworkType, effectiveSettings.hy2ViaXray),
                 nowEpochSec = nowEpochSec(),
                 nowElapsedMs = nowMs,
-                maxWaveSize = maxSlots,
+                maxWaveSize = effectivePolicy.maxProbeSlots,
                 isHeld = state.held,
                 waveIndex = state.waveIndex,
                 inFlight = state.inFlight.values.map { it.candidate },
@@ -1021,6 +1047,7 @@ internal class AdaptiveRuntime(
                         true
                     }
                 },
+                effectivePolicy = effectivePolicy,
             ),
             ledger = state.ledger,
         )

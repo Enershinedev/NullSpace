@@ -306,7 +306,12 @@ class ParallelWaveTest {
         val pB = vlessProfile("pB", "b.example", uuidSuffix = "000000000002")
         val pC = vlessProfile("pC", "c.example", uuidSuffix = "000000000003")
         val group = SubscriptionGroup("g1", "Main", "https://sub.example")
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
 
         // 5 probes already launched in last 2m -> only 1 slot left in shared budget (6/2m).
         val now = 100_000L
@@ -368,7 +373,13 @@ class ParallelWaveTest {
         val pB = vlessProfile("pB", "b.example")
         val pC = hy2Profile("pC", "c.example")
         val group = SubscriptionGroup("g1", "Main", "https://sub.example")
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true, hy2ViaXray = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            hy2ViaXray = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
 
         val controller = AdaptiveController(
             planWave = { state, ts ->
@@ -464,7 +475,12 @@ class ParallelWaveTest {
         val pB = vlessProfile("pB", "b.example", uuidSuffix = "000000000002")
         val pC = vlessProfile("pC", "c.example", uuidSuffix = "000000000003")
         val group = SubscriptionGroup("g1", "Main")
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
         val activeKey = AdaptiveRuntime.buildActiveCandidateKey(pA, settings)
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -524,7 +540,12 @@ class ParallelWaveTest {
         val pB = vlessProfile("pB", "b.example", uuidSuffix = "000000000002")
         val pC = vlessProfile("pC", "c.example", uuidSuffix = "000000000003")
         val group = SubscriptionGroup("g1", "Main")
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
 
         fun waveSizeFor(pressure: MemoryPressure, screenOff: Boolean, dozing: Boolean): Int {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -609,7 +630,12 @@ class ParallelWaveTest {
         val pB = vlessProfile("pB", "b.example", uuidSuffix = "000000000002")
         val pC = vlessProfile("pC", "c.example", uuidSuffix = "000000000003")
         val group = SubscriptionGroup("g1", "Main")
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
 
         // Deterministic 30 paired trials (spec card 11): B hangs until 8_000 ms timeout;
         // C responds with VERIFIED in 110..150 ms; adopt + HEV + main 204 overhead = 900..1000 ms.
@@ -865,6 +891,8 @@ class ParallelWaveTest {
             adaptiveRecovery = true,
             adaptiveOtherGroups = false,
             adaptiveExperiments = false,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
             adaptiveRemember = false,
         )
         val group = SubscriptionGroup(id = "g1", name = "G1")
@@ -993,7 +1021,12 @@ class ParallelWaveTest {
         val pActive = vlessProfile("p0", "a.example")
         val p1 = vlessProfile("p1", "b.example")
         val p2 = vlessProfile("p2", "c.example")
-        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val settings = AppSettings(
+            autoFailoverEnabled = true,
+            adaptiveRecovery = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
         val group = SubscriptionGroup(id = "g1", name = "G1")
         val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
         val session = AdaptiveSession()
@@ -1070,7 +1103,12 @@ class ParallelWaveTest {
         val pActive = vlessProfile("p0", "a.example")
         val p1 = vlessProfile("p1", "b.example")
         val p2 = vlessProfile("p2", "c.example")
-        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val settings = AppSettings(
+            autoFailoverEnabled = true,
+            adaptiveRecovery = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
         val group = SubscriptionGroup(id = "g1", name = "G1")
         val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
         val activeKey = com.mirage.vpn.data.CandidateKey(
@@ -1222,7 +1260,12 @@ class ParallelWaveTest {
         val pActive = vlessProfile("p0", "a.example")
         val p1 = vlessProfile("p1", "b.example")
         val p2 = vlessProfile("p2", "c.example")
-        val settings = AppSettings(autoFailoverEnabled = true, adaptiveRecovery = true)
+        val settings = AppSettings(
+            autoFailoverEnabled = true,
+            adaptiveRecovery = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+        )
         val group = SubscriptionGroup(id = "g1", name = "G1")
         val lib = AdaptiveLibrarySnapshot(listOf(group), listOf(pActive, p1, p2), settings, stamp = "s1")
         val session = AdaptiveSession()

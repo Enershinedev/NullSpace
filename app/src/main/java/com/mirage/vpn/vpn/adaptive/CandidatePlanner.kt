@@ -54,6 +54,7 @@ internal data class PlannerInput(
     val inFlight: Collection<PlannedCandidate> = emptyList(),
     val historyRanks: Map<CandidateKey, Int> = emptyMap(),
     val allowCandidate: (VpnProfile, StrategyId) -> Boolean = { _, _ -> true },
+    val effectivePolicy: AdaptiveEffectivePolicy? = null,
 )
 
 /**
@@ -63,7 +64,23 @@ internal data class PlannerInput(
 internal object CandidatePlanner {
 
     fun nextWave(input: PlannerInput, ledger: SearchLedger): PlannedWave {
-        val rawMaxSlots = input.maxWaveSize.coerceIn(1, 2)
+        val policy = input.effectivePolicy ?: AdaptiveEffectivePolicy.resolve(
+            settings = input.settings,
+            configuredMaxSlots = input.maxWaveSize,
+            nativeHy2GateEnabled = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+        )
+        if (!policy.adaptiveRecovery) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = null,
+                anyEligibleInScope = false,
+                failureReason = com.mirage.vpn.data.AdaptiveReason.POLICY_CHANGED,
+            )
+        }
+        val effectiveSettings = policy.applyTo(input.settings)
+        val rawMaxSlots = minOf(input.maxWaveSize, policy.maxProbeSlots).coerceIn(1, 2)
         val availableSlots = (rawMaxSlots - input.inFlight.size).coerceAtLeast(0)
         if (availableSlots == 0) {
             return PlannedWave(
@@ -84,7 +101,7 @@ internal object CandidatePlanner {
         val allowedGroups = resolveAllowedGroups(
             groups = input.groups,
             rootGroupId = input.rootGroupId,
-            otherGroupsEnabled = input.settings.autoFailoverEnabled && input.settings.adaptiveOtherGroups,
+            otherGroupsEnabled = policy.autoFailoverEnabled && policy.adaptiveOtherGroups,
             nowEpochSec = input.nowEpochSec,
         )
         if (allowedGroups.isEmpty()) {
@@ -98,7 +115,7 @@ internal object CandidatePlanner {
         }
 
         // Cheaply filter & deduplicate by connection config without parsing rawUri for all 500 profiles.
-        val scopedProfiles = buildScopedUniqueProfiles(input, allowedGroups)
+        val scopedProfiles = buildScopedUniqueProfiles(input, allowedGroups, policy.autoFailoverEnabled)
         if (scopedProfiles.isEmpty()) {
             return PlannedWave(
                 candidates = emptyList(),
@@ -183,8 +200,18 @@ internal object CandidatePlanner {
 
         fun inspectFinalists(profile: VpnProfile): List<PlannedCandidate> {
             inspectedCache[profile.id]?.let { return it }
+            if (!policy.isProfileScopeAllowed(
+                    targetProfileId = profile.id,
+                    targetGroupId = profile.subscriptionId,
+                    activeProfileId = input.activeProfileId,
+                    rootGroupId = input.rootGroupId,
+                )
+            ) {
+                inspectedCache[profile.id] = emptyList()
+                return emptyList()
+            }
             val group = groupById[profile.subscriptionId]
-            val inspection = ProfileCapabilities.inspect(profile, input.settings, group, input.nowEpochSec)
+            val inspection = ProfileCapabilities.inspect(profile, effectiveSettings, group, input.nowEpochSec)
             if (!inspection.eligible || StrategyId.BASE !in inspection.allowedStrategies) {
                 inspectedCache[profile.id] = emptyList()
                 return emptyList()
@@ -193,12 +220,16 @@ internal object CandidatePlanner {
                 inspectedCache[profile.id] = emptyList()
                 return emptyList()
             }
+            if (!policy.isEngineAllowed(engine)) {
+                inspectedCache[profile.id] = emptyList()
+                return emptyList()
+            }
             val endpointKey = inspection.endpointKey ?: normalizeEndpointHost(profile.address)
             val credentialKey = inspection.credentialKey ?: AdaptiveHmac.macHex("cred_fallback", profile.id)
             val fingerprint = AdaptiveHmac.profileFingerprint(profile)
             val strategiesToConsider = strategyOrder.filter { strategyId ->
                 strategyId in inspection.allowedStrategies &&
-                    AdaptiveRuntimeFeatures.isStrategyEnabled(strategyId, input.settings)
+                    policy.isStrategyAllowed(strategyId, requireAdaptiveRecovery = true)
             }
             val candidates = strategiesToConsider.mapNotNull { strategyId ->
                 if (!input.allowCandidate(profile, strategyId)) return@mapNotNull null
@@ -318,6 +349,7 @@ internal object CandidatePlanner {
     private fun buildScopedUniqueProfiles(
         input: PlannerInput,
         allowedGroups: List<String>,
+        autoFailoverEnabled: Boolean,
     ): List<VpnProfile> {
         val allowedGroupSet = allowedGroups.toHashSet()
         val seenConfigs = HashSet<String>()
@@ -325,7 +357,7 @@ internal object CandidatePlanner {
 
         // If autoFailoverEnabled is false, only active/root profile is allowed (for HELD BASE retry;
         // on live path, active BASE is already tested via control probe, not cold reserve).
-        val onlyActiveAllowed = !input.settings.autoFailoverEnabled
+        val onlyActiveAllowed = !autoFailoverEnabled
 
         for (profile in input.profiles) {
             if (profile.subscriptionId !in allowedGroupSet) continue

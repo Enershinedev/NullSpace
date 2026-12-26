@@ -15,6 +15,7 @@ import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.XrayConfigSanitizer
+import com.mirage.vpn.vpn.adaptive.AdaptiveEffectivePolicy
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -43,16 +44,32 @@ internal object AdaptivePlan {
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
         isolateControlTargets: Boolean = true,
         ephemeralAddress: String? = null,
+        effectivePolicy: AdaptiveEffectivePolicy? = null,
+        requireAdaptiveRecovery: Boolean = false,
         validate: suspend (String) -> CoreValidationResult,
     ): AdaptivePlanResult {
-        val inspection = ProfileCapabilities.inspect(profile, settings, group, nowEpochSec)
+        val policy = effectivePolicy ?: AdaptiveEffectivePolicy.resolve(settings)
+        if (requireAdaptiveRecovery && !policy.adaptiveRecovery) {
+            return AdaptivePlanResult.Rejected("adaptive_recovery_disabled")
+        }
+        val effectiveSettings = policy.applyTo(settings)
+        val inspection = ProfileCapabilities.inspect(profile, effectiveSettings, group, nowEpochSec)
         if (!inspection.eligible) {
             return AdaptivePlanResult.Rejected(inspection.rejectionReason ?: "profile_ineligible")
         }
         if (strategy !in inspection.allowedStrategies) {
             return AdaptivePlanResult.Rejected("strategy_disallowed:${strategy.name}")
         }
-        val projection = when (val res = StrategyProjector.project(profile, strategy, ephemeralAddress, settings)) {
+        val projection = when (
+            val res = StrategyProjector.project(
+                profile = profile,
+                strategy = strategy,
+                ephemeralAddress = ephemeralAddress,
+                settings = effectiveSettings,
+                effectivePolicy = policy,
+                requireAdaptiveRecovery = requireAdaptiveRecovery,
+            )
+        ) {
             is ProjectionResult.Accepted -> res
             is ProjectionResult.Rejected -> return AdaptivePlanResult.Rejected(res.reason)
         }
@@ -60,11 +77,11 @@ internal object AdaptivePlan {
         val plan = try {
             planEngine(
                 profile = projection.profile,
-                settings = settings,
+                settings = effectiveSettings,
                 auth = auth,
                 isolateControlTargets = isolateControlTargets,
                 allowGeckoInXray = strategy == StrategyId.GECKO_XRAY,
-                disableChromeParrotInXray = strategy == StrategyId.HY2_NO_PARROT && settings.hy2ViaXray,
+                disableChromeParrotInXray = strategy == StrategyId.HY2_NO_PARROT && effectiveSettings.hy2ViaXray,
                 validate = validate,
             )
         } catch (e: ProfileConfigException) {
@@ -74,7 +91,7 @@ internal object AdaptivePlan {
         if (strategy == StrategyId.GECKO_XRAY && plan.nativeHy2) {
             return AdaptivePlanResult.Rejected("gecko_xray_fallback_rejected")
         }
-        if (strategy == StrategyId.HY2_NO_PARROT && settings.hy2ViaXray && plan.nativeHy2) {
+        if (strategy == StrategyId.HY2_NO_PARROT && effectiveSettings.hy2ViaXray && plan.nativeHy2) {
             return AdaptivePlanResult.Rejected("hy2_no_parrot_xh_fallback_rejected")
         }
 

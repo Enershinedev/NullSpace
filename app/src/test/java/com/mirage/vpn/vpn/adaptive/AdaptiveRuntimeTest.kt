@@ -886,7 +886,12 @@ class AdaptiveRuntimeTest {
             val profileA = vlessProfile("A", "node-a.example.org")
             val profileB = vlessProfile("B", "node-b.example.org")
             val group = SubscriptionGroup(id = "g1", name = "Main")
-            val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+            val settings = AppSettings(
+                adaptiveRecovery = true,
+                autoFailoverEnabled = true,
+                adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+                adaptiveDualSlotConsent = true,
+            )
             val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
             val keyB = AdaptiveRuntime.buildActiveCandidateKey(profileB, settings)
             val session = AdaptiveSession()
@@ -955,7 +960,12 @@ class AdaptiveRuntimeTest {
             val profileA = vlessProfile("A", "node-a.example.org")
             val profileB = vlessProfile("B", "node-b.example.org")
             val group = SubscriptionGroup(id = "g1", name = "Main")
-            val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+            val settings = AppSettings(
+                adaptiveRecovery = true,
+                autoFailoverEnabled = true,
+                adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+                adaptiveDualSlotConsent = true,
+            )
             val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
             val session = AdaptiveSession()
             session.startManualSession(
@@ -1016,7 +1026,12 @@ class AdaptiveRuntimeTest {
             val profileA = vlessProfile("A", "node-a.example.org")
             val profileB = vlessProfile("B", "node-b.example.org")
             val group = SubscriptionGroup(id = "g1", name = "Main")
-            val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+            val settings = AppSettings(
+                adaptiveRecovery = true,
+                autoFailoverEnabled = true,
+                adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+                adaptiveDualSlotConsent = true,
+            )
             val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
             val session = AdaptiveSession()
             session.startManualSession(
@@ -1135,7 +1150,12 @@ class AdaptiveRuntimeTest {
             val profileB = vlessProfile("B", "node-b.example.org", uuid = "22222222-2222-2222-2222-222222222222")
             val profileC = vlessProfile("C", "node-c.example.org", uuid = "33333333-3333-3333-3333-333333333333")
             val group = SubscriptionGroup(id = "g1", name = "Main")
-            val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+            val settings = AppSettings(
+                adaptiveRecovery = true,
+                autoFailoverEnabled = true,
+                adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+                adaptiveDualSlotConsent = true,
+            )
             val activeKey = AdaptiveRuntime.buildActiveCandidateKey(profileA, settings)
             val session = AdaptiveSession()
             session.startManualSession(

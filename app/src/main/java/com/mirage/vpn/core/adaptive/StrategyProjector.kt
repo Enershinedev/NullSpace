@@ -5,7 +5,7 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnProfile
-import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
+import com.mirage.vpn.vpn.adaptive.AdaptiveEffectivePolicy
 import org.json.JSONObject
 
 internal sealed class ProjectionResult {
@@ -27,10 +27,14 @@ internal object StrategyProjector {
         strategy: StrategyId,
         ephemeralAddress: String? = null,
         settings: AppSettings = AppSettings(),
+        effectivePolicy: AdaptiveEffectivePolicy? = null,
+        requireAdaptiveRecovery: Boolean = false,
     ): ProjectionResult {
-        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(strategy, settings)) {
+        val policy = effectivePolicy ?: AdaptiveEffectivePolicy.resolve(settings)
+        if (!policy.isStrategyAllowed(strategy, requireAdaptiveRecovery = requireAdaptiveRecovery)) {
             return ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
+        val effectiveSettings = policy.applyTo(settings)
         val isEphemeralStrategy = strategy == StrategyId.DNS_V4 || strategy == StrategyId.DNS_V6
         if (!isEphemeralStrategy && ephemeralAddress != null) {
             return ProjectionResult.Rejected("ephemeral_address_not_enabled")
@@ -44,11 +48,11 @@ internal object StrategyProjector {
                 if (ephemeralAddress.isNullOrBlank()) {
                     ProjectionResult.Rejected("missing_ephemeral_address")
                 } else {
-                    EndpointProjection.applyEphemeralAddress(profile, strategy, ephemeralAddress, settings)
+                    EndpointProjection.applyEphemeralAddress(profile, strategy, ephemeralAddress, effectiveSettings)
                 }
             }
-            StrategyId.GECKO_XRAY -> applyGeckoXray(profile, settings)
-            StrategyId.HY2_NO_PARROT -> applyHy2NoParrot(profile, settings)
+            StrategyId.GECKO_XRAY -> applyGeckoXray(profile, effectiveSettings)
+            StrategyId.HY2_NO_PARROT -> applyHy2NoParrot(profile, effectiveSettings)
             else -> ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}")
         }
     }

@@ -284,21 +284,8 @@ internal object ProbeDigest {
         strategyListVersion: Int = AttemptToken.STRATEGY_LIST_VERSION,
     ): String = hmacHex(
         nonce,
-        "probe_settings_v1",
-        settings.adaptiveRecovery.toString(),
-        settings.autoFailoverEnabled.toString(),
-        settings.adaptiveOtherGroups.toString(),
-        settings.adaptiveExperiments.toString(),
-        settings.adaptiveResetGeneration.toString(),
-        settings.hy2ViaXray.toString(),
-        settings.dnsServer.trim(),
-        settings.mtu.toString(),
-        settings.ipv6Enabled.toString(),
-        settings.bypassLan.toString(),
-        settings.splitTunnelMode.name,
-        settings.excludedApps.sorted().joinToString(","),
-        settings.allowedApps.sorted().joinToString(","),
-        strategyListVersion.toString(),
+        "probe_settings_v2",
+        *AdaptiveEffectivePolicy.canonicalDigestParts(settings, strategyListVersion),
     )
 
     private fun hmacHex(nonce: String, vararg parts: String): String {

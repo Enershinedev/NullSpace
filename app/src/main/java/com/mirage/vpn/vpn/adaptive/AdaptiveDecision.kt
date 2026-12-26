@@ -83,6 +83,7 @@ internal data class AdaptiveCommitCheckInput(
     val runningProfileId: String?,
     val session: AdaptiveSession,
     val nowElapsedMs: Long,
+    val nativeHy2Allowed: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
 )
 
 internal sealed class AdaptiveAdoptResult {
@@ -105,6 +106,7 @@ internal data class AdaptivePostAdoptInput(
     val trackerSnapshot: AdaptiveLinkSnapshot,
     val physicalNetworkMatches: Boolean,
     val liveLinkEligibility: AdaptiveLinkEligibility,
+    val nativeHy2Allowed: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
 )
 
 /**
@@ -217,12 +219,21 @@ internal data class AdaptiveDecision(
         }
 
         // Scope check: switching to another profile requires autoFailoverEnabled; another group requires adaptiveOtherGroups.
+        val effectivePolicy = narrowed.toEffectivePolicy(
+            nativeHy2GateEnabled = input.nativeHy2Allowed,
+        )
+        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
+        }
         val isDifferentProfile = targetProfile.id != activeProfileId
         if (isDifferentProfile) {
-            if (!narrowed.autoFailoverEnabled) {
-                return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
-            }
-            if (targetProfile.subscriptionId != rootGroupId && !narrowed.adaptiveOtherGroups) {
+            if (!effectivePolicy.isProfileScopeAllowed(
+                    targetProfileId = targetProfile.id,
+                    targetGroupId = targetProfile.subscriptionId,
+                    activeProfileId = activeProfileId,
+                    rootGroupId = rootGroupId,
+                )
+            ) {
                 return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
             }
         } else {
@@ -238,7 +249,7 @@ internal data class AdaptiveDecision(
         if (!inspection.eligible) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.PROFILE_INELIGIBLE)
         }
-        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(candidate.key.strategyId, effectiveSettings) ||
+        if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true) ||
             candidate.key.strategyId !in inspection.allowedStrategies
         ) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
@@ -247,6 +258,8 @@ internal data class AdaptiveDecision(
             profile = targetProfile,
             strategy = candidate.key.strategyId,
             settings = effectiveSettings,
+            effectivePolicy = effectivePolicy,
+            requireAdaptiveRecovery = true,
         )
         if (projection !is com.mirage.vpn.core.adaptive.ProjectionResult.Accepted) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
@@ -329,6 +342,27 @@ internal data class AdaptiveDecision(
                 livePolicy.effectiveSettingsDigest != token.settingsDigest
             ) {
                 result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.POLICY_CHANGED)
+                return@commit
+            }
+            val liveEffective = livePolicy.toEffectivePolicy(
+                nativeHy2GateEnabled = commitInput.nativeHy2Allowed,
+            )
+            if (!liveEffective.isEngineAllowed(candidate.key.engineKind)) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
+                return@commit
+            }
+            if (!liveEffective.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true)) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED)
+                return@commit
+            }
+            if (!liveEffective.isProfileScopeAllowed(
+                    targetProfileId = candidate.profileId,
+                    targetGroupId = candidate.groupId,
+                    activeProfileId = activeProfileId,
+                    rootGroupId = rootGroupId,
+                )
+            ) {
+                result = AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.SCOPE_VIOLATION)
                 return@commit
             }
             val state = session.state
@@ -421,13 +455,23 @@ internal data class AdaptiveDecision(
         ) {
             return AdaptiveSwitchRejection.POLICY_CHANGED
         }
-        if (candidate.profileId != activeProfileId) {
-            if (!narrowed.autoFailoverEnabled) {
-                return AdaptiveSwitchRejection.SCOPE_VIOLATION
-            }
-            if (candidate.groupId != rootGroupId && !narrowed.adaptiveOtherGroups) {
-                return AdaptiveSwitchRejection.SCOPE_VIOLATION
-            }
+        val effectivePolicy = narrowed.toEffectivePolicy(
+            nativeHy2GateEnabled = input.nativeHy2Allowed,
+        )
+        if (!effectivePolicy.isEngineAllowed(candidate.key.engineKind)) {
+            return AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
+        }
+        if (!effectivePolicy.isStrategyAllowed(candidate.key.strategyId, requireAdaptiveRecovery = true)) {
+            return AdaptiveSwitchRejection.STRATEGY_DISALLOWED
+        }
+        if (!effectivePolicy.isProfileScopeAllowed(
+                targetProfileId = candidate.profileId,
+                targetGroupId = candidate.groupId,
+                activeProfileId = activeProfileId,
+                rootGroupId = rootGroupId,
+            )
+        ) {
+            return AdaptiveSwitchRejection.SCOPE_VIOLATION
         }
         if (!input.tunMatchesCurrent) {
             return AdaptiveSwitchRejection.TUN_POLICY_CHANGED

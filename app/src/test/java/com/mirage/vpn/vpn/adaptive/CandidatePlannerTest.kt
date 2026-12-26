@@ -145,7 +145,19 @@ class CandidatePlannerTest {
 
     @Test
     fun prefersDifferentOuterTransportExcludesDuplicatesExpiredGroupsAndEnforcesSlotConstraints() {
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true, adaptiveOtherGroups = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveOtherGroups = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+            adaptiveAutoNativeHy2Consent = true,
+        )
+        val dualNativePolicy = AdaptiveEffectivePolicy.resolve(
+            settings = settings,
+            configuredMaxSlots = 2,
+            nativeHy2GateEnabled = true,
+        )
         val activeHy2 = hy2Profile("active", "entry1.example.com", groupId = "sub_a")
         val sameOuterHy2 = hy2Profile("hy2_alt", "entry2.example.com", groupId = "sub_a", gecko = true)
         val diffOuterTcp = vlessProfile("tcp_alt", "entry3.example.com", uuid = "22222222-2222-2222-2222-222222222222", groupId = "sub_a")
@@ -165,6 +177,7 @@ class CandidatePlannerTest {
                 nowEpochSec = 100L,
                 nowElapsedMs = 1_000L,
                 maxWaveSize = 2,
+                effectivePolicy = dualNativePolicy,
             ),
             SearchLedger(),
         )
@@ -190,6 +203,7 @@ class CandidatePlannerTest {
                 nowEpochSec = 100L,
                 nowElapsedMs = 1_000L,
                 maxWaveSize = 2,
+                effectivePolicy = dualNativePolicy,
             ),
             SearchLedger(),
         )
@@ -198,7 +212,19 @@ class CandidatePlannerTest {
 
     @Test
     fun otherGroupsDoNotStarveAcrossWaves() {
-        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true, adaptiveOtherGroups = true)
+        val settings = AppSettings(
+            adaptiveRecovery = true,
+            autoFailoverEnabled = true,
+            adaptiveOtherGroups = true,
+            adaptiveConsentVersion = com.mirage.vpn.data.ADAPTIVE_CONSENT_SCHEMA_VERSION,
+            adaptiveDualSlotConsent = true,
+            adaptiveAutoNativeHy2Consent = true,
+        )
+        val dualNativePolicy = AdaptiveEffectivePolicy.resolve(
+            settings = settings,
+            configuredMaxSlots = 2,
+            nativeHy2GateEnabled = true,
+        )
         val profiles = listOf(
             vlessProfile("root0", "r0.example.com", uuid = "10000000-1111-1111-1111-111111111111", groupId = "sub_root"),
             vlessProfile("root1", "r1.example.com", uuid = "10000001-1111-1111-1111-111111111111", groupId = "sub_root"),

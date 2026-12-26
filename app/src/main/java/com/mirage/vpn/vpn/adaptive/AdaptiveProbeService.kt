@@ -13,6 +13,7 @@ import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.AdaptivePlanRejectedException
 import com.mirage.vpn.core.AdaptiveRouteStaleException
 import com.mirage.vpn.core.DeepProbeTypedResult
@@ -28,10 +29,14 @@ import com.mirage.vpn.core.adaptive.AdaptivePlanResult
 import com.mirage.vpn.core.awaitAuthenticatedSocks
 import com.mirage.vpn.core.withSocksPort
 import com.mirage.vpn.data.AdaptiveOutcome
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EngineKind
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.SubscriptionGroup
+import com.mirage.vpn.data.VpnProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -517,6 +522,75 @@ internal suspend fun runAdaptiveXrayProbe(
     )
 }
 
+internal sealed class WorkerRunAdmission {
+    data class Admitted(
+        val profile: VpnProfile,
+        val group: SubscriptionGroup?,
+        val effectiveSettings: AppSettings,
+        val effectivePolicy: AdaptiveEffectivePolicy,
+    ) : WorkerRunAdmission()
+
+    data class Rejected(val reason: String) : WorkerRunAdmission()
+}
+
+/**
+ * Validates a `RUN` request in `:adaptiveN` against fresh disk library and the single
+ * [AdaptiveEffectivePolicy] before starting Xray. Any revoked flag or digest mismatch
+ * rejects with `STALE` before any probe work begins.
+ */
+internal fun evaluateWorkerRunAdmission(
+    request: ProbeRunRequest,
+    subscriptions: List<SubscriptionGroup>,
+    profiles: List<VpnProfile>,
+    settings: AppSettings,
+    isDebugBuild: Boolean = BuildConfig.DEBUG,
+    configuredMaxSlots: Int = AdaptiveRuntimeFeatures.maxProbeSlots,
+    nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+    labOverrides: Set<StrategyId> = AdaptiveRuntimeFeatures.activeExperimentalStrategies,
+): WorkerRunAdmission {
+    val profile = profiles.firstOrNull { it.id == request.profileId }
+        ?: return WorkerRunAdmission.Rejected("profile_missing")
+
+    val actualProfileDigest = ProbeDigest.profileConfigDigest(request.nonce, profile)
+    if (actualProfileDigest != request.expectedConfigDigest) {
+        return WorkerRunAdmission.Rejected("profile_digest_mismatch")
+    }
+
+    val effectivePolicy = AdaptiveEffectivePolicy.resolve(
+        settings = settings,
+        isDebugBuild = isDebugBuild,
+        configuredMaxSlots = configuredMaxSlots,
+        nativeHy2GateEnabled = nativeHy2GateEnabled,
+    )
+    if (!effectivePolicy.adaptiveRecovery) {
+        return WorkerRunAdmission.Rejected("adaptive_recovery_disabled")
+    }
+
+    val actualSettingsDigest = ProbeDigest.settingsDigest(request.nonce, settings)
+    if (actualSettingsDigest != request.settingsDigest) {
+        return WorkerRunAdmission.Rejected("settings_digest_mismatch")
+    }
+
+    if (!effectivePolicy.isStrategyAllowed(
+            strategy = request.strategyId,
+            isDebugBuild = isDebugBuild,
+            labOverrides = labOverrides,
+            requireAdaptiveRecovery = true,
+        )
+    ) {
+        return WorkerRunAdmission.Rejected("strategy_not_allowed")
+    }
+
+    val group = subscriptions.firstOrNull { it.id == profile.subscriptionId }
+    val effectiveSettings = effectivePolicy.applyTo(settings)
+    return WorkerRunAdmission.Admitted(
+        profile = profile,
+        group = group,
+        effectiveSettings = effectiveSettings,
+        effectivePolicy = effectivePolicy,
+    )
+}
+
 /**
  * Bound service running temporary Xray candidate probes in an isolated `:adaptiveN` process.
  * Holds exactly one [XrayCoreEngine] and allows at most one active `RUN` request at a time.
@@ -623,43 +697,30 @@ open class AdaptiveProbeService : Service() {
             )
         }
 
-        val profile = profiles.firstOrNull { it.id == request.profileId }
-        if (profile == null) {
-            val fin = SystemClock.elapsedRealtime()
-            return ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = AdaptiveOutcome.STALE,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
+        val admitted = when (
+            val admission = evaluateWorkerRunAdmission(
+                request = request,
+                subscriptions = subscriptions,
+                profiles = profiles,
+                settings = settings,
             )
+        ) {
+            is WorkerRunAdmission.Rejected -> {
+                val fin = SystemClock.elapsedRealtime()
+                return ProbeDoneResponse(
+                    requestId = request.requestId,
+                    outcome = AdaptiveOutcome.STALE,
+                    actualEngine = null,
+                    elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+                    finishedElapsedMs = fin,
+                )
+            }
+            is WorkerRunAdmission.Admitted -> admission
         }
 
-        val actualProfileDigest = ProbeDigest.profileConfigDigest(request.nonce, profile)
-        val actualSettingsDigest = ProbeDigest.settingsDigest(request.nonce, settings)
-        if (actualProfileDigest != request.expectedConfigDigest || actualSettingsDigest != request.settingsDigest) {
-            val fin = SystemClock.elapsedRealtime()
-            return ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = AdaptiveOutcome.STALE,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        }
-
-        if (!AdaptiveRuntimeFeatures.isStrategyEnabled(request.strategyId, settings)) {
-            val fin = SystemClock.elapsedRealtime()
-            return ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = AdaptiveOutcome.STALE,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        }
-
-        val group = subscriptions.firstOrNull { it.id == profile.subscriptionId }
+        val profile = admitted.profile
+        val group = admitted.group
+        val effectiveSettings = admitted.effectiveSettings
         val engineKindForXray = if (profile.protocol == ProfileProtocol.HYSTERIA2) {
             EngineKind.XRAY_HY2
         } else {
@@ -674,14 +735,16 @@ open class AdaptiveProbeService : Service() {
             engineKindForXray = engineKindForXray,
             watchdog = watchdog,
             preparePlan = { auth ->
-                engine.ensureBootstrapDnsForUiProcess(settings.dnsServer)
+                engine.ensureBootstrapDnsForUiProcess(effectiveSettings.dnsServer)
                 AdaptivePlan.build(
                     profile = profile,
-                    settings = settings,
+                    settings = effectiveSettings,
                     auth = auth,
                     strategy = request.strategyId,
                     group = group,
                     isolateControlTargets = true,
+                    effectivePolicy = admitted.effectivePolicy,
+                    requireAdaptiveRecovery = true,
                     validate = engine::validateConfig,
                 )
             },

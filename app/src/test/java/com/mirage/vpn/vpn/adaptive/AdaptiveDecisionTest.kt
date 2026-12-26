@@ -488,16 +488,22 @@ class AdaptiveDecisionTest {
         )
         assertEquals(AdaptiveSwitchRejection.SCOPE_VIOLATION, (sameKeyResult as AdaptiveAdoptResult.Rejected).rejection)
 
-        // Same profile A with distinct projection key (TLS_RECORD_1/XRAY) is distinct and allowed to adopt.
-        val distinctProjectionDecision = f.decision.copy(
-            candidate = plannedCandidate(f.profileA, StrategyId.TLS_RECORD_1, EngineKind.XRAY),
-        )
-        val distinctResult = distinctProjectionDecision.commitIfCurrentLocked(
-            commands, 1L, Job(), {},
-            f.networkInput,
-            AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
-        )
-        assertTrue("Expected distinct projection key to adopt, got $distinctResult", distinctResult is AdaptiveAdoptResult.Adopted)
+        // Same profile A with distinct projection key (TLS_RECORD_1/XRAY) is distinct and allowed to adopt
+        // when TLS_RECORD_1 is enabled by the effective policy.
+        AdaptiveRuntimeFeatures.setTlsRecordForTest(true)
+        try {
+            val distinctProjectionDecision = f.decision.copy(
+                candidate = plannedCandidate(f.profileA, StrategyId.TLS_RECORD_1, EngineKind.XRAY),
+            )
+            val distinctResult = distinctProjectionDecision.commitIfCurrentLocked(
+                commands, 1L, Job(), {},
+                f.networkInput,
+                AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
+            )
+            assertTrue("Expected distinct projection key to adopt, got $distinctResult", distinctResult is AdaptiveAdoptResult.Adopted)
+        } finally {
+            AdaptiveRuntimeFeatures.setTlsRecordForTest(false)
+        }
         commands.close()
     }
 
