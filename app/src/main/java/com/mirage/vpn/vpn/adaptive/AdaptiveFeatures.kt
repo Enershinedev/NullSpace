@@ -122,6 +122,16 @@ internal object AdaptiveRuntimeFeatures {
     val isChainLabEnabled: Boolean
         get() = BuildConfig.DEBUG && debugChainLabEnabled
 
+    /**
+     * Limited DEBUG field-test allowlist (B-12): E1–E3 only.
+     * E4/E4b/E5/E5b/E6/E7 remain excluded.
+     */
+    val debugFieldExperimentalStrategies: Set<StrategyId> = setOf(
+        StrategyId.TLS_RECORD_1,
+        StrategyId.TCP_WRITE_1,
+        StrategyId.TLS_FP_FIREFOX,
+    )
+
     val activeExperimentalStrategies: Set<StrategyId>
         get() = buildSet {
             if (isTlsRecordEnabled) add(StrategyId.TLS_RECORD_1)
@@ -164,6 +174,13 @@ internal object AdaptiveRuntimeFeatures {
     ): Boolean {
         if (strategy in AdaptiveFeatures.allowedStrategies) return true
         if (settings.hasExperimentsConsent() && strategy in AdaptiveFeatures.approvedExperiments) return true
+        if (isDebugBuild &&
+            settings.adaptiveRecovery &&
+            settings.hasExperimentsConsent() &&
+            strategy in debugFieldExperimentalStrategies
+        ) {
+            return true
+        }
         return isDebugBuild && strategy in labOverrides
     }
 
@@ -313,6 +330,12 @@ internal data class AdaptiveEffectivePolicy(
         if (requireAdaptiveRecovery && !adaptiveRecovery) return false
         if (strategy in AdaptiveFeatures.allowedStrategies) return true
         if (experimentsAllowed && strategy in AdaptiveFeatures.approvedExperiments) return true
+        if (isDebugBuild &&
+            experimentsAllowed &&
+            strategy in AdaptiveRuntimeFeatures.debugFieldExperimentalStrategies
+        ) {
+            return true
+        }
         return isDebugBuild && strategy in labOverrides
     }
 
