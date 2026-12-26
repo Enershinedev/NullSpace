@@ -72,6 +72,8 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveEnvironmentSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
+import com.mirage.vpn.vpn.adaptive.AdaptiveLinkPropertiesSnapshot
+import com.mirage.vpn.vpn.adaptive.PhysicalRouteObservation
 import com.mirage.vpn.vpn.adaptive.AdaptiveNativeTrialPlanHelper
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePostAdoptInput
@@ -2405,6 +2407,8 @@ class CoreVpnService : VpnService() {
             var roundSequence = 0L
             var lastVerifiedProbeStart: Long? = null
             var lastKnownSettings = initial
+            var lastMode: MonitorRoundMode? = null
+            var lastEpoch = -1L
             var lastAdaptive = initial.adaptiveMonitoring
             var lastInterval = initial.checkIntervalSec
             var seenDozeExits = dozeExits
@@ -2505,19 +2509,29 @@ class CoreVpnService : VpnService() {
                     adaptiveRuntime.drainEvents(nowSync)
                 }
                 if (ticket == null) continue
+                if (!settingsReadOk && adaptiveRuntime != null && !ticket.local && ticket.present) {
+                    // Do not accidentally turn a guarded round into an unguarded one.
+                    wait = 3_000L
+                    continue
+                }
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
-                val healthOnly = settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized &&
-                    settings.monitorEnabled && ticket.present && currentSnapshot.socksPort > 0 &&
-                    MonitorRoundAdmission.canCheckExistingTunnel(adaptiveSession.state)
-                val adaptiveSearchActive = settingsReadOk &&
-                    adaptiveRuntime != null &&
-                    adaptiveSession.isSearchAuthorized &&
-                    MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)
+                val mode = MonitorRoundAdmission.planRound(
+                    settings, settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized,
+                    adaptiveSession.state, ticket, currentSnapshot.socksPort,
+                )
+                if (mode != lastMode || latestAdaptiveLinkSnapshot.linkEpoch != lastEpoch) {
+                    monitor.reset()
+                    stableTracker.onFailure()
+                    lastVerifiedProbeStart = null
+                    lastMode = mode
+                    lastEpoch = latestAdaptiveLinkSnapshot.linkEpoch
+                }
+                if (BuildConfig.DEBUG) VpnTiming.monitor(currentSnapshot, mode)
                 val regular = MonitorRoundAdmission.shouldRunRegularProbes(
                     settings = settings,
                     initialAutoFailoverEnabled = initial.autoFailoverEnabled,
                     startedAsAdaptive = adaptiveSessionActive,
-                    adaptiveSearchAuthorized = adaptiveSearchActive,
+                    adaptiveSearchAuthorized = mode == MonitorRoundMode.ADAPTIVE,
                 )
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
@@ -2616,21 +2630,14 @@ class CoreVpnService : VpnService() {
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
                 val liveLinkEpochAtStart = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: latestAdaptiveLinkSnapshot.linkEpoch
-                if (settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized) {
-                    if (liveLinkEpochAtStart != latestAdaptiveLinkSnapshot.linkEpoch) {
-                        wait = 0L
-                        continue
-                    }
-                    if (!healthOnly && !MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
-                        wait = adaptiveRuntime.nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
-                        continue
-                    }
+                if (mode == MonitorRoundMode.WAIT) {
+                    wait = checkNotNull(adaptiveRuntime).nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
+                    continue
                 }
-                val adaptiveSearchAtStart = settingsReadOk &&
-                    adaptiveRuntime != null &&
-                    adaptiveSession.isSearchAuthorized &&
-                    MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase) &&
-                    liveLinkEpochAtStart == latestAdaptiveLinkSnapshot.linkEpoch
+                if (mode != MonitorRoundMode.REGULAR && liveLinkEpochAtStart != latestAdaptiveLinkSnapshot.linkEpoch) {
+                    wait = 0L
+                    continue
+                }
                 val roundContext = synchronized(networkLock) {
                     MonitorRoundContext(
                         opId = id,
@@ -2641,8 +2648,8 @@ class CoreVpnService : VpnService() {
                         ownerEpoch = claimedOwnerEpoch,
                         linkEpoch = liveLinkEpochAtStart,
                         policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
-                        adaptiveActive = adaptiveSearchAtStart,
-                        healthOnly = healthOnly,
+                        adaptiveActive = mode == MonitorRoundMode.ADAPTIVE,
+                        healthOnly = mode == MonitorRoundMode.HEALTH_ONLY,
                     )
                 }
                 val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(
@@ -2695,6 +2702,30 @@ class CoreVpnService : VpnService() {
                 }
                 val probeFinishedNs = VpnTiming.now()
                 ensureActive()
+                wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
+                var qualityWarning: QualityWarning? = null
+                var qualityEntry: QualityHistoryEntry? = null
+                if (adaptiveRuntime != null && mode != MonitorRoundMode.REGULAR) {
+                    // Disk and ConnectivityManager calls stay outside networkLock. A callback
+                    // during these reads is still fenced by the ticket and link epoch at commit.
+                    val live = runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull()
+                    if (live == null || adaptiveRuntime.applyLivePolicyNarrowing(live) ||
+                        (mode == MonitorRoundMode.HEALTH_ONLY && !live.monitorEnabled)
+                    ) {
+                        monitor.reset()
+                        stableTracker.onFailure()
+                        wait = if (live == null) 3_000L else 0L
+                        continue
+                    }
+                    val eligibility = adaptiveLinkTracker?.evaluateLiveEligibility(observedPhysicalNetwork, ticket)
+                    if (eligibility != latestAdaptiveLinkEligibility) {
+                        monitor.reset()
+                        stableTracker.onFailure()
+                        wait = 0L
+                        continue
+                    }
+                }
+                ensureActive()
                 val bridgeAliveAfterProbe = if (probeBridgeLost.get()) {
                     false
                 } else if (probe.verdict == ProbeVerdict.SUCCESS) {
@@ -2705,9 +2736,6 @@ class CoreVpnService : VpnService() {
                 if (!bridgeAliveAfterProbe) {
                     signalLocalFailure(id)
                 }
-                wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
-                var qualityWarning: QualityWarning? = null
-                var qualityEntry: QualityHistoryEntry? = null
                 val applyResult = synchronized(networkLock) {
                     val liveLinkEpoch = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch
                     val dns = probe.result.exceptionOrNull() is java.net.UnknownHostException
@@ -2797,6 +2825,7 @@ class CoreVpnService : VpnService() {
                 }
                 val applied = when (applyResult) {
                     is MonitorRoundApplyResult.Rejected -> {
+                        if (BuildConfig.DEBUG) VpnTiming.monitor(currentSnapshot, mode, applyResult.reason)
                         if (applyResult.shouldResetMonitor) {
                             wait = 0
                         }
@@ -3539,6 +3568,8 @@ class CoreVpnService : VpnService() {
     private data class CandidateLink(
         var caps: NetworkCapabilities? = null,
         var signature: String? = null,
+        var properties: AdaptiveLinkPropertiesSnapshot? = null,
+        var blocked: Boolean? = null,
     )
 
     private fun registerUnderlyingNetworkCallback(
@@ -3547,46 +3578,50 @@ class CoreVpnService : VpnService() {
     ) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         unregisterUnderlyingNetworkCallback(keepAdaptiveTracker = keepAdaptiveTracker)
+        if (adaptiveSession.isSessionAdaptive) registerAdaptiveLinkTracker()
+        val routeTracker = adaptiveLinkTracker?.takeIf { adaptiveSession.isSessionAdaptive }
         // Track the best physical network without requesting it or binding traffic.
         // Request NOT_VPN on all API levels so the VPN interface never masks the physical link.
         val singleMatch = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val cb = object : ConnectivityManager.NetworkCallback() {
             private val links = LinkedHashMap<Network, CandidateLink>()
 
-            override fun onAvailable(network: Network) {
-                synchronized(networkLock) {
-                    if (singleMatch) {
-                        if (links.size == 1 && network in links) return
-                        links.clear()
-                    } else if (network in links) {
-                        return
-                    }
-                    links[network] = CandidateLink()
-                    // Invalidate a round on the previous link before capabilities arrive.
+            private inline fun updateLinks(change: () -> Unit) {
+                val routeChanged = synchronized(networkLock) {
+                    if (networkCallback !== this) return
+                    change()
                     refreshLocked()
                 }
+                if (routeChanged) routeTracker?.notifyPhysicalChange()
             }
 
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                synchronized(networkLock) {
-                    val entry = links[network] ?: return
-                    entry.caps = capabilities
-                    refreshLocked()
-                }
+            override fun onAvailable(network: Network): Unit = updateLinks {
+                if (singleMatch) {
+                    if (links.size == 1 && network in links) return
+                    links.clear()
+                } else if (network in links) return
+                links[network] = CandidateLink()
             }
 
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                synchronized(networkLock) {
-                    val entry = links[network] ?: return
-                    entry.signature = buildLinkSignature(properties)
-                    refreshLocked()
-                }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities): Unit = updateLinks {
+                val entry = links[network] ?: return
+                entry.caps = capabilities
             }
 
-            override fun onLost(network: Network) {
-                synchronized(networkLock) {
-                    if (links.remove(network) != null) refreshLocked()
-                }
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties): Unit = updateLinks {
+                val entry = links[network] ?: return
+                entry.signature = buildLinkSignature(properties)
+                if (routeTracker != null) entry.properties = AdaptiveLinkTracker.fromLinkProperties(properties)
+            }
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean): Unit = updateLinks {
+                if (routeTracker == null) return
+                val entry = links[network] ?: return
+                entry.blocked = blocked
+            }
+
+            override fun onLost(network: Network): Unit = updateLinks {
+                links.remove(network) ?: return
             }
 
             private fun transportRank(c: NetworkCapabilities?): Int = when {
@@ -3602,8 +3637,7 @@ class CoreVpnService : VpnService() {
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
 
-            private fun refreshLocked() {
-                if (networkCallback !== this) return
+            private fun refreshLocked(): Boolean {
                 val picked = links.entries.maxWithOrNull(
                     compareBy<Map.Entry<Network, CandidateLink>>(
                         { isUsable(it.value.caps) && it.value.caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true },
@@ -3635,6 +3669,13 @@ class CoreVpnService : VpnService() {
                     monitorWake.trySend(Unit)
                 }
                 if (selected == null || c != null) onHeldNetwork?.invoke(link, validated)
+                val tracker = routeTracker ?: return false
+                val properties = picked?.value?.properties
+                val blocked = picked?.value?.blocked
+                val route = if (link != null && c != null && properties != null && blocked != null) {
+                    PhysicalRouteObservation(link.networkHandle, AdaptiveLinkTracker.fromCapabilities(c), properties, blocked)
+                } else null
+                return tracker.updatePhysicalRoute(route)
             }
         }
         val request = android.net.NetworkRequest.Builder()
@@ -3646,9 +3687,6 @@ class CoreVpnService : VpnService() {
             cm.registerBestMatchingNetworkCallback(request, cb, android.os.Handler(mainLooper))
         } else {
             cm.registerNetworkCallback(request, cb, android.os.Handler(mainLooper))
-        }
-        if (adaptiveSession.isSessionAdaptive) {
-            registerAdaptiveLinkTracker()
         }
     }
 
@@ -3885,6 +3923,7 @@ class CoreVpnService : VpnService() {
             val old = networkCallback ?: return
             networkCallback = null
             observedPhysicalNetwork = null
+            adaptiveLinkTracker?.updatePhysicalRoute(null)
             activeProbe?.cancel()
             activeProbe = null
             recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)
@@ -3920,6 +3959,7 @@ class CoreVpnService : VpnService() {
             previousUpdatedAtMs = currentSnapshot.updatedAtMs,
         )
         currentSnapshot = normalized
+        if (BuildConfig.DEBUG) VpnTiming.monitor(normalized)
         statePublisher.enqueue(normalized)
     }
 

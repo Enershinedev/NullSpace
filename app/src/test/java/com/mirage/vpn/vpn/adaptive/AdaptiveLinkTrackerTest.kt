@@ -192,6 +192,51 @@ class AdaptiveLinkTrackerTest {
     }
 
     @Test
+    fun ownVpnDefaultRequiresCompleteUnblockedPhysicalObservationAndMatchingLiveUid() {
+        val wifi = caps(AdaptiveTransport.WIFI, validated = true)
+        val tun = caps(AdaptiveTransport.WIFI, validated = true, vpn = true)
+        val physical = PhysicalRouteObservation(101, wifi, props("wlan0"), blocked = false)
+        fun eligible(live: Long = 101, liveCaps: AdaptiveCapabilitiesSnapshot = wifi,
+                     observed: Long = 101, present: Boolean = true) =
+            AdaptiveLinkState.evaluateEligibility(state.snapshot(), live, liveCaps, observed, ticket(true, present))
+        state.onPhysicalRoute(physical)
+        state.onAvailable(202)
+        state.onCapabilitiesChanged(202, tun)
+        state.onLinkPropertiesChanged(202, props("tun0"))
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        state.onCapabilitiesChanged(202, tun.copy(ownVpn = true))
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        state.onBlockedStatusChanged(202, false)
+        val epoch = state.snapshot().linkEpoch
+        assertEquals(101L, (eligible() as AdaptiveLinkEligibility.Eligible).networkHandle)
+        assertFalse(state.onPhysicalRoute(physical))
+        assertTrue(eligible(live = 303) is AdaptiveLinkEligibility.Ineligible)
+        assertTrue(eligible(observed = 303) is AdaptiveLinkEligibility.Ineligible)
+        assertTrue(eligible(liveCaps = tun) is AdaptiveLinkEligibility.Ineligible)
+        assertTrue(eligible(present = false) is AdaptiveLinkEligibility.Ineligible)
+        assertTrue(state.onPhysicalRoute(physical.copy(blocked = true)))
+        assertTrue(state.snapshot().linkEpoch > epoch)
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        state.onPhysicalRoute(physical.copy(capabilities = wifi.copy(captivePortal = true)))
+        assertEquals(AdaptiveLinkEligibility.Ineligible(AdaptiveReason.PORTAL), eligible())
+        state.onPhysicalRoute(physical)
+        state.onBlockedStatusChanged(202, true)
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        state.onBlockedStatusChanged(202, false)
+        state.onCapabilitiesChanged(202, tun)
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        state.onCapabilitiesChanged(202, tun.copy(ownVpn = true))
+        state.onPhysicalRoute(null)
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        val mobile = caps(AdaptiveTransport.CELLULAR, true)
+        state.onPhysicalRoute(PhysicalRouteObservation(303, mobile, props(), false))
+        assertTrue(eligible() is AdaptiveLinkEligibility.Ineligible)
+        assertTrue(eligible(303, mobile, 303) is AdaptiveLinkEligibility.Eligible)
+        state.onLost(202)
+        assertTrue(eligible(303, mobile, 303) is AdaptiveLinkEligibility.Ineligible)
+    }
+
+    @Test
     fun registrationReplacementIncrementsRegistrationEpochAndClearsState() {
         state.onAvailable(55L)
         state.onCapabilitiesChanged(55L, caps(AdaptiveTransport.WIFI, validated = true))

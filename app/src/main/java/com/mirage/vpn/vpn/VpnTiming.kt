@@ -3,6 +3,7 @@ package com.mirage.vpn.vpn
 import android.os.SystemClock
 import android.util.Log
 import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.core.ProbeAttemptEvent
 import com.mirage.vpn.core.ProbeDestination
 
@@ -29,6 +30,31 @@ internal enum class TimingStage {
 /** Debug logcat only. Fields are limited to stages and numeric correlation data. */
 internal object VpnTiming {
     fun now(): Long = if (BuildConfig.DEBUG) SystemClock.elapsedRealtimeNanos() else 0L
+
+    private val monitorEvents = java.util.concurrent.atomic.AtomicInteger()
+    private val originMs by lazy { SystemClock.elapsedRealtime() }
+
+    /** Bounded, typed debug telemetry. Never serialize a snapshot or any network identifiers. */
+    fun monitor(
+        snapshot: VpnStatusSnapshot,
+        mode: MonitorRoundMode? = null,
+        rejection: MonitorRoundRejection? = null,
+        received: Boolean = false,
+        refresh: Boolean = false,
+    ) {
+        if (!BuildConfig.DEBUG || monitorEvents.getAndIncrement() >= 160) return
+        val event = when {
+            received -> if (refresh) "IPC_REFRESH" else "IPC"
+            rejection != null -> "REJECT"
+            mode != null -> "PLAN"
+            else -> "PUBLISH"
+        }
+        val start = originMs
+        val age = (System.currentTimeMillis() - snapshot.updatedAtMs).coerceIn(0L, 60_000L)
+        Log.d("NullSpaceMonitor", "t=${SystemClock.elapsedRealtime() - start} event=$event " +
+            "phase=${snapshot.adaptivePhase} reason=${snapshot.adaptiveReason} mode=$mode " +
+            "reject=$rejection health=${snapshot.health} ageMs=$age")
+    }
 
     fun mark(
         operationId: Long,

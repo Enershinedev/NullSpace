@@ -4,7 +4,9 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
+import android.os.Process
 import android.os.Looper
 import android.os.SystemClock
 import com.mirage.vpn.data.AdaptiveReason
@@ -38,6 +40,7 @@ internal data class AdaptiveCapabilitiesSnapshot(
     val captivePortal: Boolean,
     val notMetered: Boolean,
     val transport: AdaptiveTransport,
+    val ownVpn: Boolean = false,
 ) {
     val isDirectlyUsable: Boolean
         get() = hasInternet && notVpn && notSuspended && !hasVpnTransport && !captivePortal &&
@@ -59,6 +62,14 @@ internal data class AdaptiveLinkPropertiesSnapshot(
             "dns=${dnsServers.size}, privDns=$privateDnsActive, v4=$hasDefaultIpv4Route, " +
             "v6=$hasDefaultIpv6Route, mtu=$mtu)"
 }
+
+/** Complete observation from the NOT_VPN callback, including UID access. */
+internal data class PhysicalRouteObservation(
+    val handle: Long,
+    val capabilities: AdaptiveCapabilitiesSnapshot,
+    val properties: AdaptiveLinkPropertiesSnapshot,
+    val blocked: Boolean,
+)
 
 internal data class AdaptiveLinkSnapshot(
     val registrationEpoch: Long = 0L,
@@ -115,28 +126,29 @@ internal class AdaptiveLinkState(
     private var activeHandle: Long? = null
     private var capabilities: AdaptiveCapabilitiesSnapshot? = null
     private var linkProperties: AdaptiveLinkPropertiesSnapshot? = null
-    private var uidBlocked: Boolean = false
+    private var uidBlocked: Boolean? = null
+    private var physical: PhysicalRouteObservation? = null
     private var changedAtElapsedMs: Long = 0L
 
-    fun snapshot(): AdaptiveLinkSnapshot = synchronized(lock) {
-        AdaptiveLinkSnapshot(
-            registrationEpoch = registrationEpoch,
-            linkEpoch = linkEpoch,
-            networkHandle = activeHandle,
-            capabilities = capabilities,
-            linkProperties = linkProperties,
-            uidBlocked = uidBlocked,
-            changedAtElapsedMs = changedAtElapsedMs,
-        )
+    fun snapshot(): AdaptiveLinkSnapshot = synchronized(lock) { snapshotLocked() }
+
+    fun onPhysicalRoute(next: PhysicalRouteObservation?): Boolean = synchronized(lock) {
+        if (physical == next) return false
+        physical = next
+        if (capabilities?.ownVpn != true) return false
+        linkEpoch++
+        changedAtElapsedMs = nowElapsedMs()
+        true
     }
 
     fun onRegistrationReplaced(): AdaptiveLinkSnapshot = synchronized(lock) {
         registrationEpoch++
-        val hadState = activeHandle != null || capabilities != null || linkProperties != null || uidBlocked
+        val hadState = activeHandle != null || capabilities != null || linkProperties != null || uidBlocked == true
+        physical = null
         activeHandle = null
         capabilities = null
         linkProperties = null
-        uidBlocked = false
+        uidBlocked = null
         if (hadState) {
             linkEpoch++
             changedAtElapsedMs = nowElapsedMs()
@@ -149,7 +161,7 @@ internal class AdaptiveLinkState(
         activeHandle = networkHandle
         capabilities = null
         linkProperties = null
-        uidBlocked = false
+        uidBlocked = null
         linkEpoch++
         changedAtElapsedMs = nowElapsedMs()
         true
@@ -187,21 +199,32 @@ internal class AdaptiveLinkState(
         activeHandle = null
         capabilities = null
         linkProperties = null
-        uidBlocked = false
+        uidBlocked = null
         linkEpoch++
         changedAtElapsedMs = nowElapsedMs()
         true
     }
 
-    private fun snapshotLocked(): AdaptiveLinkSnapshot = AdaptiveLinkSnapshot(
-        registrationEpoch = registrationEpoch,
-        linkEpoch = linkEpoch,
-        networkHandle = activeHandle,
-        capabilities = capabilities,
-        linkProperties = linkProperties,
-        uidBlocked = uidBlocked,
-        changedAtElapsedMs = changedAtElapsedMs,
-    )
+    private fun snapshotLocked(): AdaptiveLinkSnapshot {
+        // Some systems report our TUN to the default callback even though the
+        // excluded UID's activeNetwork is physical. Never use the TUN as a route.
+        // evaluateEligibility still requires the live UID network, capabilities
+        // and recovery ticket to independently match the observed physical link.
+        val caps = capabilities
+        val direct = physical?.takeIf {
+            caps != null && caps.ownVpn && caps.hasVpnTransport && !caps.captivePortal &&
+                linkProperties != null && uidBlocked == false
+        }
+        return AdaptiveLinkSnapshot(
+            registrationEpoch = registrationEpoch,
+            linkEpoch = linkEpoch,
+            networkHandle = direct?.handle ?: activeHandle,
+            capabilities = direct?.capabilities ?: caps,
+            linkProperties = direct?.properties ?: linkProperties,
+            uidBlocked = direct?.blocked ?: (uidBlocked == true),
+            changedAtElapsedMs = changedAtElapsedMs,
+        )
+    }
 
     companion object {
         /**
@@ -276,13 +299,17 @@ internal class AdaptiveLinkTracker(
 ) {
     private val state = AdaptiveLinkState(nowElapsedMs)
     private val regLock = Any()
-    private var activeCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var activeCallback: ConnectivityManager.NetworkCallback? = null
     private val activeRegistrationCount = AtomicInteger(0)
 
     val registeredCount: Int
         get() = activeRegistrationCount.get()
 
     fun snapshot(): AdaptiveLinkSnapshot = state.snapshot()
+
+    fun updatePhysicalRoute(route: PhysicalRouteObservation?): Boolean = state.onPhysicalRoute(route)
+
+    fun notifyPhysicalChange() = onLinkChanged(state.snapshot())
 
     fun register(): Boolean {
         val old = synchronized(regLock) {
@@ -393,6 +420,8 @@ internal class AdaptiveLinkTracker(
                 captivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
                 notMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                 transport = transport,
+                ownVpn = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && caps.ownerUid == Process.myUid(),
             )
         }
 

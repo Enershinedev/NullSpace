@@ -580,6 +580,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     internal fun onStateChangedBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?) {
         val outcome = vpnStateConsumer.onBroadcast(parsed)
+        if (com.mirage.vpn.BuildConfig.DEBUG) {
+            com.mirage.vpn.vpn.VpnTiming.monitor(outcome.snapshot, received = true, refresh = parsed?.requiresRefresh != false)
+        }
         if (outcome.changed) {
             applyVpnState(outcome.snapshot)
         }

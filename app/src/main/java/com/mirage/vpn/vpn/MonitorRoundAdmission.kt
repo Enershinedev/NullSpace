@@ -87,6 +87,8 @@ internal sealed class MonitorRoundApplyResult {
     ) : MonitorRoundApplyResult()
 }
 
+internal enum class MonitorRoundMode { REGULAR, HEALTH_ONLY, ADAPTIVE, WAIT }
+
 /**
  * Single admission gate and production round applier for a completed main-monitor HTTPS round
  * (cards 08b, 06a, 06b).
@@ -100,6 +102,20 @@ internal sealed class MonitorRoundApplyResult {
  *   and never invoke adaptive search, promotion, or history consumers.
  */
 internal object MonitorRoundAdmission {
+    fun planRound(
+        settings: AppSettings,
+        authorized: Boolean,
+        state: AdaptiveState,
+        ticket: RecoveryCoordinator.Ticket,
+        socksPort: Int,
+    ): MonitorRoundMode = when {
+        !authorized -> MonitorRoundMode.REGULAR
+        isAdaptivePhaseAllowedForMainRound(state.phase) -> MonitorRoundMode.ADAPTIVE
+        settings.monitorEnabled && ticket.present && socksPort > 0 && canCheckExistingTunnel(state) ->
+            MonitorRoundMode.HEALTH_ONLY
+        else -> MonitorRoundMode.WAIT
+    }
+
     // The excluded UID route gates candidate trials, not HTTPS over the running local SOCKS.
     fun canCheckExistingTunnel(state: AdaptiveState): Boolean =
         state.phase == AdaptivePhase.WAIT_LINK && !state.dozing && !state.held &&
@@ -260,8 +276,14 @@ internal object MonitorRoundAdmission {
                 return@commit
             }
             onBeforeSample()
-            val result = monitor.sample(revision, recovery.revision, context.ticket.ready, verdict)
-                ?: return@commit
+            val mode = when {
+                context.healthOnly -> MonitorRoundMode.HEALTH_ONLY
+                context.adaptiveActive -> MonitorRoundMode.ADAPTIVE
+                else -> MonitorRoundMode.REGULAR
+            }
+            val result = monitor.sample(
+                revision, recovery.revision, context.ticket.ready, verdict, mode, context.linkEpoch,
+            ) ?: return@commit
             onAdmittedSample(result)
 
             var fault = if (context.healthOnly) null else RecoveryCoordinator.transportFault(

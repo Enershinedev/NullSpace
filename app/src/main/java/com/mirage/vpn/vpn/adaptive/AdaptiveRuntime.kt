@@ -249,7 +249,11 @@ internal class AdaptiveRuntime(
         lastPingNetworkType = (env.linkEligibility as? AdaptiveLinkEligibility.Eligible)?.pingNetworkType
         val linkEpoch = env.linkSnapshot.linkEpoch
 
-        val linkChanged = lastEnvLinkUsable != usable ||
+        // Doze overwrites the visible reason with IDLE. An unchanged, still
+        // ineligible route must publish its actual reason again on resume.
+        val restoreReason = !env.dozing && !usable && session.state.phase == AdaptivePhase.WAIT_LINK &&
+            session.state.reason == AdaptiveReason.IDLE
+        val linkChanged = restoreReason || lastEnvLinkUsable != usable ||
             lastEnvLinkValidated != validated ||
             lastEnvLinkReason != reason ||
             lastEnvLinkEpoch != linkEpoch
@@ -446,7 +450,12 @@ internal class AdaptiveRuntime(
         if (pendingLocalRepair && session.state.phase == AdaptivePhase.REPAIR) {
             return 0L
         }
-        var result = regularWaitMs
+        // A live route may become readable without another default-network callback.
+        // Re-evaluate the environment, without creating a trial or bypassing Doze.
+        val state = session.state
+        var result = if (regularWaitMs == Long.MAX_VALUE &&
+            state.phase == AdaptivePhase.WAIT_LINK && !state.dozing
+        ) 15_000L else regularWaitMs
         val wakeAt = nextWakeAtElapsedMs
         if (wakeAt != Long.MAX_VALUE) {
             val delta = (wakeAt - nowMs).coerceAtLeast(0L)

@@ -50,6 +50,12 @@ internal fun formatAdaptiveRetryCountdown(nextRetryAtElapsedMs: Long, nowElapsed
 internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(nowElapsedMs: Long): String? {
     if (state != VpnConnectionState.RUNNING || !adaptiveActive) return null
     return when {
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.ROUTE_UNKNOWN ->
+            "Поиск резерва ждёт подтверждения маршрута"
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.NO_LINK ->
+            "Поиск резерва ждёт доступной сети"
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.IDLE ->
+            "Поиск резерва приостановлен в режиме сна"
         adaptivePhase == AdaptivePhase.BACKOFF -> {
             val countdown = formatAdaptiveRetryCountdown(nextRetryAtElapsedMs, nowElapsedMs)
             if (countdown != null) "Нет доступного резерва. Повтор через $countdown"

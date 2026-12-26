@@ -27,12 +27,15 @@ internal fun VpnStatusSnapshot.healthWithoutRegularProbes(
 /** A round covers both HTTPS destinations. Never combine different links or failure causes. */
 internal class ConnectionMonitor {
     private val failures = ProbeFailures()
+    private var lastMode: MonitorRoundMode? = null
+    private var lastLinkEpoch = 0L
     private var lastFailure: Pair<ProbeVerdict, ConnectionHealth>? = null
     var checkingHealth = ConnectionHealth.CHECKING
         private set
 
     fun reset() {
         failures.reset()
+        lastMode = null
         lastFailure = null
         checkingHealth = ConnectionHealth.CHECKING
     }
@@ -42,11 +45,18 @@ internal class ConnectionMonitor {
         currentRevision: Long,
         validated: Boolean,
         verdict: ProbeVerdict,
+        mode: MonitorRoundMode = MonitorRoundMode.REGULAR,
+        linkEpoch: Long = 0L,
     ): ConnectionHealth? {
         if (revision != currentRevision) {
             reset()
             return null
         }
+        // Ordinary rounds only have the physical revision. UID epochs belong
+        // to the adaptive owner and must not split an OFF confirmation pair.
+        if (lastMode != mode || (mode != MonitorRoundMode.REGULAR && lastLinkEpoch != linkEpoch)) reset()
+        lastMode = mode
+        lastLinkEpoch = linkEpoch
         val cause = when {
             verdict == ProbeVerdict.SUCCESS -> {
                 reset()
