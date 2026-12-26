@@ -50,6 +50,12 @@ internal class LibraryCommitPendingException(
     cause: Throwable? = null,
 ) : IOException(message, cause)
 
+internal sealed class CommitMarkerState {
+    object LegacyReady : CommitMarkerState()
+    data class ValidV2(val operationId: String) : CommitMarkerState()
+    data class Invalid(val reason: String, val cause: Throwable? = null) : CommitMarkerState()
+}
+
 internal enum class PendingEffectsErrorReason {
     IO_ERROR,
     INVALID_JSON,
@@ -351,13 +357,54 @@ internal class LibraryFileStore(
                 .put("opId", operationId)
                 .toString()
 
-        internal fun parseCommitMarkerOperationId(marker: File): String? {
-            val text = runCatching { marker.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
-            if (text.isEmpty() || text == "ready") return null
-            return runCatching {
-                JSONObject(text).optString("opId", "").takeIf { it.isNotBlank() }
-            }.getOrNull()
+        internal fun parseCommitMarkerText(rawText: String): CommitMarkerState {
+            val text = rawText.trim()
+            if (text.isEmpty()) return CommitMarkerState.Invalid("empty")
+            if (text == "ready") return CommitMarkerState.LegacyReady
+            if (!text.startsWith('{') || !text.endsWith('}')) {
+                return CommitMarkerState.Invalid("invalid_format")
+            }
+            return try {
+                val json = JSONObject(text)
+                val version = json.opt("v")
+                if ((version !is Int && version !is Long) || (version as Number).toLong() != 2L) {
+                    return CommitMarkerState.Invalid("unsupported_version")
+                }
+                val status = json.opt("status")
+                if (status !is String || status != "ready") {
+                    return CommitMarkerState.Invalid("invalid_status")
+                }
+                val opId = json.opt("opId")
+                if (opId !is String || opId.isBlank()) {
+                    return CommitMarkerState.Invalid("invalid_op_id")
+                }
+                CommitMarkerState.ValidV2(opId)
+            } catch (error: Exception) {
+                CommitMarkerState.Invalid("invalid_json", error)
+            }
         }
+
+        internal fun parseCommitMarker(
+            marker: File,
+            fileOps: LibraryFileOps = RealLibraryFileOps,
+        ): CommitMarkerState {
+            val rawText = try {
+                fileOps.readText(marker)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                return CommitMarkerState.Invalid("unreadable", error)
+            }
+            return parseCommitMarkerText(rawText)
+        }
+
+        internal fun parseCommitMarkerOperationId(marker: File): String? =
+            when (val state = parseCommitMarker(marker)) {
+                is CommitMarkerState.ValidV2 -> state.operationId
+                CommitMarkerState.LegacyReady,
+                is CommitMarkerState.Invalid,
+                -> null
+            }
 
         private val inProcessLocks = ConcurrentHashMap<String, ReentrantLock>()
 
@@ -394,7 +441,15 @@ internal class LibraryFileStore(
     fun completeCommit(directory: File, stampDirectory: File? = null) {
         val marker = File(directory, COMMIT_MARKER_NAME)
         if (!marker.exists()) return
-        val opId = parseCommitMarkerOperationId(marker)
+        val opId = when (val markerState = parseCommitMarker(marker, fileOps)) {
+            CommitMarkerState.LegacyReady -> null
+            is CommitMarkerState.ValidV2 -> markerState.operationId
+            is CommitMarkerState.Invalid -> throw LibraryCommitPendingException(
+                message = "Не удалось прочитать или распознать маркер сохранения библиотеки (${markerState.reason})",
+                operationId = null,
+                cause = markerState.cause,
+            )
+        }
         val attempts = completeCommitRetries.coerceAtLeast(1)
         var lastError: Throwable? = null
         for (attempt in 1..attempts) {

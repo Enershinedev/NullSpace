@@ -687,4 +687,111 @@ class LibraryTransactionTest {
             ),
         )
     }
+
+    @Test
+    fun parseCommitMarkerDistinguishesLegacyReadyValidV2AndInvalidFormats() {
+        assertEquals(CommitMarkerState.LegacyReady, LibraryFileStore.parseCommitMarkerText("ready"))
+        assertEquals(CommitMarkerState.LegacyReady, LibraryFileStore.parseCommitMarkerText("  ready \n"))
+
+        val validV2 = LibraryFileStore.formatCommitMarker("op-123")
+        assertEquals(
+            CommitMarkerState.ValidV2("op-123"),
+            LibraryFileStore.parseCommitMarkerText(validV2),
+        )
+
+        val invalidSamples = listOf(
+            "",
+            "   \n\t  ",
+            """{"v":2,"status":"ready","opI""",
+            "unknown",
+            """{"v":1,"status":"ready","opId":"op-1"}""",
+            """{"v":3,"status":"ready","opId":"op-1"}""",
+            """{"v":"2","status":"ready","opId":"op-1"}""",
+            """{"v":2,"status":"pending","opId":"op-1"}""",
+            """{"v":2,"status":"ready","opId":""}""",
+            """{"v":2,"status":"ready","opId":"   "}""",
+            """{"v":2,"status":"ready"}""",
+            """{"v":2,"status":"ready","opId":42}""",
+            """["ready"]""",
+        )
+        for (sample in invalidSamples) {
+            val state = LibraryFileStore.parseCommitMarkerText(sample)
+            assertTrue("Expected Invalid for <$sample>, got $state", state is CommitMarkerState.Invalid)
+        }
+    }
+
+    @Test
+    fun completeCommitDoesNotAdvancePendingForEmptyTruncatedOrUnreadableMarker() {
+        val cases = listOf(
+            "empty" to "",
+            "truncated" to """{"v":2,"status":"ready","opId":"op-1""",
+            "unknown_status" to """{"v":2,"status":"preparing","opId":"op-1"}""",
+            "unreadable" to "ready",
+        )
+        for ((name, content) in cases) {
+            val filesDir = folder.newFolder("files_marker_invalid_$name")
+            val noBackupDir = folder.newFolder("nobackup_marker_invalid_$name")
+            val stampBefore = AdaptiveLibraryStamp.readOrInit(noBackupDir)
+            val profiles = File(filesDir, "profiles.json").apply { writeText("old-profiles") }
+            val pending = File(filesDir, "profiles.json.pending").apply { writeText("new-profiles") }
+            val marker = File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).apply { writeText(content) }
+
+            val store = if (name == "unreadable") {
+                LibraryFileStore(
+                    fileOps = object : LibraryFileOps {
+                        override fun readText(file: File): String {
+                            if (file.name == LibraryFileStore.COMMIT_MARKER_NAME) {
+                                throw IOException("Simulated unreadable marker")
+                            }
+                            return RealLibraryFileOps.readText(file)
+                        }
+
+                        override fun writeText(file: File, content: String) = RealLibraryFileOps.writeText(file, content)
+                        override fun moveAtomic(from: File, to: File) = RealLibraryFileOps.moveAtomic(from, to)
+                        override fun delete(file: File): Boolean = RealLibraryFileOps.delete(file)
+                    },
+                )
+            } else {
+                LibraryFileStore()
+            }
+
+            var thrown: Throwable? = null
+            try {
+                store.completeCommit(filesDir, noBackupDir)
+            } catch (err: Throwable) {
+                thrown = err
+            }
+
+            assertTrue("Expected LibraryCommitPendingException for $name, got $thrown", thrown is LibraryCommitPendingException)
+            assertEquals("Original file must remain untouched for $name", "old-profiles", profiles.readText(Charsets.UTF_8))
+            assertTrue("Pending file must remain intact for $name", pending.exists())
+            assertTrue("Invalid marker must remain on disk for $name", marker.exists())
+            assertEquals("Stamp must not rotate on invalid marker ($name)", stampBefore, AdaptiveLibraryStamp.read(noBackupDir))
+        }
+    }
+
+    @Test
+    fun completeCommitAcceptsValidV2MarkerAndRepeatIsIdempotent() {
+        val filesDir = folder.newFolder("files_valid_v2_marker")
+        val noBackupDir = folder.newFolder("nobackup_valid_v2_marker")
+        val stampBefore = AdaptiveLibraryStamp.readOrInit(noBackupDir)
+        val profiles = File(filesDir, "profiles.json").apply { writeText("old-profiles") }
+        val pending = File(filesDir, "profiles.json.pending").apply { writeText("new-profiles") }
+        val marker = File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).apply {
+            writeText(LibraryFileStore.formatCommitMarker("op-v2-ok"))
+        }
+
+        val store = LibraryFileStore()
+        store.completeCommit(filesDir, noBackupDir)
+        assertEquals("new-profiles", profiles.readText(Charsets.UTF_8))
+        assertFalse(pending.exists())
+        assertFalse(marker.exists())
+        val stampAfter = AdaptiveLibraryStamp.read(noBackupDir)
+        assertNotEquals(stampBefore, stampAfter)
+
+        // Повторное завершение идемпотентно и не меняет метку и файл.
+        store.completeCommit(filesDir, noBackupDir)
+        assertEquals("new-profiles", profiles.readText(Charsets.UTF_8))
+        assertEquals(stampAfter, AdaptiveLibraryStamp.read(noBackupDir))
+    }
 }

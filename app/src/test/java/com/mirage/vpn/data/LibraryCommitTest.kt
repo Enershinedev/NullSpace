@@ -27,7 +27,7 @@ class LibraryCommitTest {
         val profiles = folder.newFile("profiles.json").apply { writeText("old profiles") }
         folder.newFile("profiles.json.pending").writeText("new profiles")
         folder.newFile("settings.json.pending").writeText("new selection")
-        val marker = folder.newFile(".library.commit")
+        val marker = folder.newFile(".library.commit").apply { writeText("ready") }
         repeat(2) { NullSpaceStorage.completeCommit(folder.root) }
         assertFalse(marker.exists())
         assertEquals("new groups", subscriptions.readText())
@@ -41,7 +41,7 @@ class LibraryCommitTest {
         val initial = AdaptiveLibraryStamp.readOrInit(stampDir)
         assertNotNull(initial)
         folder.newFile("profiles.json.pending").writeText("new profiles")
-        folder.newFile(".library.commit")
+        folder.newFile(".library.commit").apply { writeText("ready") }
         NullSpaceStorage.completeCommit(folder.root, stampDir)
         val after = AdaptiveLibraryStamp.read(stampDir)
         assertNotNull(after)
@@ -53,7 +53,7 @@ class LibraryCommitTest {
     fun stampWriteFailureReturnsUnknownRevisionWithoutBreakingCommit() {
         val brokenStampDir = folder.newFile("not_a_directory")
         folder.newFile("profiles.json.pending").writeText("updated")
-        folder.newFile(".library.commit")
+        folder.newFile(".library.commit").apply { writeText("ready") }
         NullSpaceStorage.completeCommit(folder.root, brokenStampDir)
         assertEquals("updated", folder.root.resolve("profiles.json").readText())
         assertNull(AdaptiveLibraryStamp.rotate(brokenStampDir))
