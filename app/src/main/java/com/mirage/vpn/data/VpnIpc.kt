@@ -35,6 +35,11 @@ internal sealed interface VpnStartDispatchResult {
 internal class VpnCommandGate(
     private val clockNs: () -> Long,
 ) {
+    // Fast in-memory lock: NEVER performs file I/O, OS file locks, or Binder IPC.
+    private val stateLock = Any()
+    // Process-local lock for vpn.command reads/writes: NEVER held across Binder IPC.
+    private val commandFileLock = Any()
+
     private val stopRequestsFlow = MutableStateFlow(0L)
     val latestStopRequest: StateFlow<Long> = stopRequestsFlow.asStateFlow()
 
@@ -47,12 +52,40 @@ internal class VpnCommandGate(
     private var lastGeneratedId: Long = 0L
     private val stopListeners = CopyOnWriteArrayList<() -> Unit>()
 
-    @Synchronized
-    private fun nextId(): Long {
+    private fun nextIdLocked(): Long {
         val now = clockNs()
         val next = if (now > lastGeneratedId) now else lastGeneratedId + 1L
         lastGeneratedId = next
         return next
+    }
+
+    private fun notifyStopListeners() {
+        for (listener in stopListeners) {
+            runCatching { listener() }
+        }
+    }
+
+    private inline fun <T> withStorageSection(
+        noinline withStorageLock: ((() -> Unit) -> Unit)?,
+        crossinline block: () -> T,
+    ): T {
+        synchronized(commandFileLock) {
+            if (withStorageLock == null) {
+                return block()
+            }
+            var result: T? = null
+            var failure: Throwable? = null
+            withStorageLock {
+                try {
+                    result = block()
+                } catch (t: Throwable) {
+                    failure = t
+                }
+            }
+            failure?.let { throw it }
+            @Suppress("UNCHECKED_CAST")
+            return result as T
+        }
     }
 
     fun addStopListener(listener: () -> Unit): () -> Unit {
@@ -60,10 +93,9 @@ internal class VpnCommandGate(
         return { stopListeners.remove(listener) }
     }
 
-    @Synchronized
-    fun captureStartStamp(): VpnStartStamp {
-        val createdAt = nextId()
-        return VpnStartStamp(
+    fun captureStartStamp(): VpnStartStamp = synchronized(stateLock) {
+        val createdAt = nextIdLocked()
+        VpnStartStamp(
             stopEpoch = stopEpoch,
             stopCommandId = latestStopId,
             createdAtCommandId = createdAt,
@@ -77,41 +109,75 @@ internal class VpnCommandGate(
         writeCommand: (String) -> Unit,
         dispatch: (Long) -> Unit,
     ): Long {
-        val id: Long
-        synchronized(this) {
-            id = nextId()
-            stopEpoch++
-            latestStopId = id
-            stopRequestsFlow.value = id
+        val id = registerStopInMemory()
+        synchronized(commandFileLock) {
             writeCommand("stop:$id")
-            dispatch(id)
         }
-        for (listener in stopListeners) {
-            runCatching { listener() }
-        }
+        dispatch(id)
         return id
     }
 
     /**
      * Немедленно регистрирует STOP в памяти (отзывая любой ожидающий START в этом процессе)
-     * без дискового I/O на вызывающем потоке. Фактическая запись и отправка выполняются
-     * отдельно с выданным [id].
+     * без дискового I/O и Binder на вызывающем потоке. Опциональный [enqueueInOrder]
+     * вызывается под быстрым in-memory замком для строгого FIFO-порядка постановки в фоновую очередь.
      */
-    fun registerStopInMemory(): Long {
+    fun registerStopInMemory(enqueueInOrder: ((Long) -> Unit)? = null): Long {
         val id: Long
-        synchronized(this) {
-            id = nextId()
+        synchronized(stateLock) {
+            id = nextIdLocked()
             stopEpoch++
             latestStopId = id
             stopRequestsFlow.value = id
+            enqueueInOrder?.invoke(id)
         }
-        for (listener in stopListeners) {
-            runCatching { listener() }
-        }
+        notifyStopListeners()
         return id
     }
 
-    @Synchronized
+    internal enum class StopPersistOutcome {
+        WRITTEN,
+        SUPERSEDED,
+        FAILED,
+    }
+
+    internal fun persistStopIfLatest(
+        id: Long,
+        readCommand: () -> String?,
+        writeCommand: (String) -> Unit,
+        withStorageLock: ((() -> Unit) -> Unit)? = null,
+    ): StopPersistOutcome = try {
+        withStorageSection(withStorageLock) {
+            val current = runCatching { readCommand() }.getOrNull()
+            val existingStop = VpnIpc.stopId(current)
+            val existingStart = VpnIpc.startId(current)
+            if ((existingStop != null && existingStop >= id) || (existingStart != null && existingStart >= id)) {
+                return@withStorageSection StopPersistOutcome.SUPERSEDED
+            }
+            writeCommand("stop:$id")
+            StopPersistOutcome.WRITTEN
+        }
+    } catch (_: Throwable) {
+        StopPersistOutcome.FAILED
+    }
+
+    private fun rollbackStartIfUnchanged(
+        startId: Long,
+        previous: String?,
+        readCommand: () -> String?,
+        writeCommand: (String) -> Unit,
+        deleteCommand: () -> Unit,
+        withStorageLock: ((() -> Unit) -> Unit)?,
+    ) {
+        runCatching {
+            withStorageSection(withStorageLock) {
+                val current = runCatching { readCommand() }.getOrNull()
+                if (VpnIpc.startId(current) != startId) return@withStorageSection
+                if (previous != null) writeCommand(previous) else deleteCommand()
+            }
+        }
+    }
+
     fun dispatchStart(
         stamp: VpnStartStamp?,
         canCommit: () -> Boolean = { true },
@@ -119,61 +185,108 @@ internal class VpnCommandGate(
         writeCommand: (String) -> Unit,
         deleteCommand: () -> Unit,
         sendStart: (Long) -> Unit,
+        withStorageLock: ((() -> Unit) -> Unit)? = null,
     ): VpnStartDispatchResult {
         if (!canCommit()) return VpnStartDispatchResult.Superseded
-        val previous = runCatching { readCommand() }.getOrNull()
-        if (stamp != null) {
-            if (stamp.stopEpoch != stopEpoch || stamp.stopCommandId != latestStopId) {
-                return VpnStartDispatchResult.Superseded
-            }
-            val fileStopId = VpnIpc.stopId(previous)
-            if (fileStopId != null && fileStopId > stamp.createdAtCommandId) {
-                stopEpoch++
-                if (fileStopId > latestStopId) {
-                    latestStopId = fileStopId
-                    stopRequestsFlow.value = fileStopId
+        if (stamp != null && !isStampCurrentInMemory(stamp)) return VpnStartDispatchResult.Superseded
+
+        var previous: String? = null
+        var committedId: Long? = null
+        val writeFailure: Throwable? = try {
+            val superseded = withStorageSection(withStorageLock) {
+                if (!canCommit()) return@withStorageSection true
+                if (stamp != null && !isStampCurrentInMemory(stamp)) return@withStorageSection true
+                val prev = runCatching { readCommand() }.getOrNull()
+                previous = prev
+                if (stamp != null) {
+                    val fileStopId = VpnIpc.stopId(prev)
+                    if (fileStopId != null && fileStopId > stamp.createdAtCommandId) {
+                        synchronized(stateLock) {
+                            stopEpoch++
+                            if (fileStopId > latestStopId) {
+                                latestStopId = fileStopId
+                                stopRequestsFlow.value = fileStopId
+                            }
+                        }
+                        return@withStorageSection true
+                    }
                 }
-                return VpnStartDispatchResult.Superseded
+                val allocatedId = synchronized(stateLock) {
+                    if (!canCommit()) return@synchronized null
+                    if (stamp != null && (stamp.stopEpoch != stopEpoch || stamp.stopCommandId != latestStopId)) {
+                        return@synchronized null
+                    }
+                    nextIdLocked()
+                } ?: return@withStorageSection true
+
+                val existingStop = VpnIpc.stopId(prev)
+                if (existingStop != null && existingStop >= allocatedId) {
+                    synchronized(stateLock) {
+                        stopEpoch++
+                        if (existingStop > latestStopId) {
+                            latestStopId = existingStop
+                            stopRequestsFlow.value = existingStop
+                        }
+                    }
+                    return@withStorageSection true
+                }
+                writeCommand("start:$allocatedId")
+                committedId = allocatedId
+                false
             }
+            if (superseded) return VpnStartDispatchResult.Superseded
+            null
+        } catch (e: Throwable) {
+            e
         }
-        val id = nextId()
+        if (writeFailure != null) {
+            return VpnStartDispatchResult.Failed(writeFailure)
+        }
+        val id = committedId ?: return VpnStartDispatchResult.Superseded
+
+        // Re-check before Binder IPC (outside all locks) so a STOP registered while we waited
+        // for the file lock immediately supersedes this START without calling sendStart.
+        val supersededBeforeSend = !canCommit() ||
+            (stamp != null && !isStampCurrentInMemory(stamp)) ||
+            latestStopId > id
+        if (supersededBeforeSend) {
+            rollbackStartIfUnchanged(id, previous, readCommand, writeCommand, deleteCommand, withStorageLock)
+            return VpnStartDispatchResult.Superseded
+        }
+
         return try {
-            writeCommand("start:$id")
             sendStart(id)
             VpnStartDispatchResult.Dispatched(id)
         } catch (e: Throwable) {
-            runCatching {
-                if (previous != null) writeCommand(previous) else deleteCommand()
-            }
+            rollbackStartIfUnchanged(id, previous, readCommand, writeCommand, deleteCommand, withStorageLock)
             VpnStartDispatchResult.Failed(e)
         }
     }
 
-    @Synchronized
-    fun <T> synchronizedCommand(block: () -> T): T = block()
+    fun <T> synchronizedCommand(block: () -> T): T = synchronized(commandFileLock) { block() }
 
     /**
      * Согласует файл vpn.command после отклонения START [rejectedCommandId]:
      * меняет запись ТОЛЬКО если файл всё ещё содержит ровно `start:<rejectedCommandId>`,
      * никогда не перезаписывая более новый STOP или START поверх.
      */
-    @Synchronized
     fun reconcileRejectedStart(
         rejectedCommandId: Long,
         activeCommandId: Long?,
         readCommand: () -> String?,
         writeCommand: (String) -> Unit,
         deleteCommand: () -> Unit,
-    ): Boolean {
-        if (rejectedCommandId <= 0L) return false
-        val current = runCatching { readCommand() }.getOrNull() ?: return false
-        if (VpnIpc.startId(current) != rejectedCommandId) return false
+        withStorageLock: ((() -> Unit) -> Unit)? = null,
+    ): Boolean = withStorageSection(withStorageLock) {
+        if (rejectedCommandId <= 0L) return@withStorageSection false
+        val current = runCatching { readCommand() }.getOrNull() ?: return@withStorageSection false
+        if (VpnIpc.startId(current) != rejectedCommandId) return@withStorageSection false
         if (activeCommandId != null && activeCommandId > 0L) {
             writeCommand("start:$activeCommandId")
         } else {
             deleteCommand()
         }
-        return true
+        true
     }
 }
 
@@ -295,26 +408,19 @@ object VpnIpc {
         Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
-    private fun remember(context: Context, command: String) {
-        withCommandFileLock(context) {
-            rememberUnlocked(context, command)
-        }
-    }
-
     internal fun reconcileRejectedStart(
         context: Context,
         rejectedCommandId: Long,
         activeCommandId: Long?,
     ): Boolean = runCatching {
-        withCommandFileLock(context) {
-            commandGate.reconcileRejectedStart(
-                rejectedCommandId = rejectedCommandId,
-                activeCommandId = activeCommandId,
-                readCommand = { commandFile(context).takeIf { it.exists() }?.readText() },
-                writeCommand = { rememberUnlocked(context, it) },
-                deleteCommand = { commandFile(context).delete() },
-            )
-        }
+        commandGate.reconcileRejectedStart(
+            rejectedCommandId = rejectedCommandId,
+            activeCommandId = activeCommandId,
+            readCommand = { commandFile(context).takeIf { it.exists() }?.readText() },
+            writeCommand = { rememberUnlocked(context, it) },
+            deleteCommand = { commandFile(context).delete() },
+            withStorageLock = { block -> withCommandFileLock(context, block) },
+        )
     }.getOrDefault(false)
 
     internal data class RawAutomaticStartFields(
@@ -395,8 +501,9 @@ object VpnIpc {
         stamp = stamp,
         canCommit = canCommit,
         readCommand = { commandFile(context).takeIf { it.exists() }?.readText() },
-        writeCommand = { remember(context, it) },
+        writeCommand = { rememberUnlocked(context, it) },
         deleteCommand = { commandFile(context).delete() },
+        withStorageLock = { block -> withCommandFileLock(context, block) },
         sendStart = { id ->
             val autoFields = toAutomaticStartFields(
                 expectedConfigDigest = expectedConfigDigest,
@@ -463,38 +570,41 @@ object VpnIpc {
     }
 
     fun stopVpn(context: Context) {
-        val appCtx = context.applicationContext
-        commandGate.recordStop(
-            writeCommand = { command ->
-                runCatching { remember(appCtx, command) }.onFailure {
-                    NullSpaceLogger.w(appCtx, "IPC", "Не удалось сохранить STOP", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
-                }
-            },
-            dispatch = { id -> dispatchStopCommand(appCtx, id) },
-        )
+        stopVpnAsync(context)
+    }
+
+    internal fun stopVpn(context: Context, onDispatched: (() -> Unit)?) {
+        stopVpnAsync(context, onDispatched)
     }
 
     /**
-     * Принимает STOP синхронно (немедленно отзывая ожидающий START в памяти) и доставляет
-     * запись/команду в фоновом исполнителе процесса без привязки к жизненному циклу TileService/Activity.
+     * Принимает STOP синхронно в памяти (немедленно отзывая ожидающий START в этом процессе
+     * без дискового I/O и Binder на вызывающем потоке) и доставляет запись/команду в фоновом
+     * FIFO-исполнителе процесса без привязки к жизненному циклу TileService/Activity.
      */
-    fun stopVpnAsync(context: Context): Long {
+    fun stopVpnAsync(context: Context, onDispatched: (() -> Unit)? = null): Long {
         val appCtx = context.applicationContext
-        val id = commandGate.registerStopInMemory()
-        stopDispatchExecutor.execute {
-            commandGate.synchronizedCommand {
-                val current = runCatching { commandFile(appCtx).takeIf { it.exists() }?.readText() }.getOrNull()
-                val existingStop = stopId(current)
-                val existingStart = startId(current)
-                if ((existingStop == null || existingStop < id) && (existingStart == null || existingStart < id)) {
-                    runCatching { remember(appCtx, "stop:$id") }.onFailure {
-                        NullSpaceLogger.w(appCtx, "IPC", "Не удалось сохранить STOP", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
+        return commandGate.registerStopInMemory { id ->
+            stopDispatchExecutor.execute {
+                try {
+                    val outcome = commandGate.persistStopIfLatest(
+                        id = id,
+                        readCommand = { commandFile(appCtx).takeIf { it.exists() }?.readText() },
+                        writeCommand = { cmd -> rememberUnlocked(appCtx, cmd) },
+                        withStorageLock = { block -> withCommandFileLock(appCtx, block) },
+                    )
+                    if (outcome == VpnCommandGate.StopPersistOutcome.FAILED) {
+                        NullSpaceLogger.w(appCtx, "IPC", "Не удалось сохранить STOP", mapOf("code" to "IO_ERROR"))
                     }
+                    // Binder IPC strictly outside both stateLock and commandFileLock/withCommandFileLock.
+                    if (outcome != VpnCommandGate.StopPersistOutcome.SUPERSEDED) {
+                        dispatchStopCommand(appCtx, id)
+                    }
+                } finally {
+                    onDispatched?.invoke()
                 }
-                dispatchStopCommand(appCtx, id)
             }
         }
-        return id
     }
 
     private fun dispatchStopCommand(appCtx: Context, id: Long) {

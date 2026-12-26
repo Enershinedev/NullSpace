@@ -918,6 +918,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     parseInput = { input -> withContext(Dispatchers.IO) { BatchImportParser.parse(input) } },
                     readSettings = { NullSpaceStorage.readSettings(appCtx) },
                     readSubscriptions = { NullSpaceStorage.readSubscriptions(appCtx) },
+                    ioDispatcher = Dispatchers.IO,
                     fetchUrl = { url ->
                         withContext(Dispatchers.IO) {
                             SubscriptionFetcher.fetchAndParseCancellable(

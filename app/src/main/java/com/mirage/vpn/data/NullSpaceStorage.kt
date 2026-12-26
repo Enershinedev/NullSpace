@@ -482,9 +482,19 @@ object NullSpaceStorage {
         }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }
     }
 
-    fun saveVpnState(context: Context, snapshot: VpnStatusSnapshot) = withFileLock(context, "vpn_state") {
+    fun saveVpnState(context: Context, snapshot: VpnStatusSnapshot) {
+        saveVpnState(context, snapshot) { true }
+    }
+
+    internal fun saveVpnState(
+        context: Context,
+        snapshot: VpnStatusSnapshot,
+        canWrite: () -> Boolean,
+    ): Boolean = withFileLock(context, "vpn_state") {
+        if (!canWrite()) return@withFileLock false
         val json = LibraryJsonCodec.serializeVpnState(snapshot)
         writeAtomic(vpnStateFile(context), json.toString())
+        true
     }
 
     fun saveActiveSocksAuth(context: Context, creds: SocksCredentials?) = withFileLock(context, "socks_auth") {

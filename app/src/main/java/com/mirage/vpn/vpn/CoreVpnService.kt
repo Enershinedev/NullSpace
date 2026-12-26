@@ -144,6 +144,9 @@ class CoreVpnService : VpnService() {
     companion object {
         // HEV and Xray are process singletons, including across Service recreation.
         private val stateMutex = Mutex()
+        // Shared across Service recreation in `:vpn` so late writes/broadcasts from a destroyed
+        // instance can never overwrite a recreated instance's snapshot.
+        private val stateWriteGate = VpnStateWriteGate()
         // Probe pool generations and late unconfirmed-cleanup state survive Service recreation in `:vpn`.
         private val probePoolLock = Any()
         @Volatile
@@ -212,7 +215,21 @@ class CoreVpnService : VpnService() {
     )
 
     private var acceptedCommandId = 0L
-    private val statePersistence = VpnStatePersistence()
+    private val statePublisher by lazy {
+        VpnStatePublisher(
+            gate = stateWriteGate,
+            notifyStateChanged = { snap -> VpnIpc.notifyStateChanged(applicationContext, snap) },
+            saveState = { snap, canWrite -> NullSpaceStorage.saveVpnState(applicationContext, snap, canWrite) },
+            readAlwaysOnLockdown = {
+                val alwaysOn = runCatching { isAlwaysOn }.getOrDefault(false)
+                val lockdown = runCatching { isLockdownEnabled }.getOrDefault(false)
+                alwaysOn to lockdown
+            },
+            onDiskWriteFailure = { err ->
+                NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+            },
+        )
+    }
     private val trafficObservation = TrafficObservation()
     @Volatile private var deviceIdle = false
     private var hevSession: HevSession? = null
@@ -235,7 +252,9 @@ class CoreVpnService : VpnService() {
     private var budget = RecoveryBudget(SystemClock::elapsedRealtime)
     private var activeProbe: Job? = null
 
-    private val alerts by lazy { ConnectionAlerts(this) }
+    private val alerts by lazy {
+        ConnectionAlerts(this) { stateWriteGate.isServiceCurrent(statePublisher.serviceGeneration) }
+    }
     private val outage = Outage()
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     private val adaptiveSession = AdaptiveSession()
@@ -361,6 +380,7 @@ class CoreVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        statePublisher.refreshAlwaysOnLockdownAsync()
         synchronized(probePoolLock) {
             activeProbePoolService = this
         }
@@ -458,11 +478,12 @@ class CoreVpnService : VpnService() {
             sharedProbePoolHolder?.closeAndClear()
         }
         commands.close()
-        alerts.clear()
+        alerts.close()
         serviceScope.cancel()
         if (currentSnapshot.state != VpnConnectionState.STOPPED) {
             publishState(VpnStatusSnapshot(state = VpnConnectionState.STOPPED, operationId = currentSnapshot.operationId))
         }
+        statePublisher.shutdown()
         // Queue before returning to Android, but never perform JNI or wait on the main thread.
         CoroutineScope(Dispatchers.Main.immediate).launch(start = CoroutineStart.UNDISPATCHED) {
             stateMutex.withLock {
@@ -999,7 +1020,10 @@ class CoreVpnService : VpnService() {
                                 ConnectionHealth.PROBE_ERROR
                             }
                             outage.confirm(outageCause)
-                            alerts.show(ConnectionHealth.SWITCHING, activeSessionId, settings)
+                            val sid = activeSessionId
+                            alerts.show(ConnectionHealth.SWITCHING, sid, settings) {
+                                commands.isCurrent(opId) && activeSessionId == sid
+                            }
                             transitionState(VpnConnectionState.STARTING, "adaptive_switch", opId)
                             val adaptiveState = adaptiveSession.state
                             publishState(
@@ -1129,7 +1153,7 @@ class CoreVpnService : VpnService() {
                         if (!applied) {
                             NullSpaceLogger.d(applicationContext, TAG, "Автоматическая смена профиля отменена: состояние изменилось")
                         }
-                        if (exhausted) commands.commit(expected) { confirmLoss(ConnectionHealth.EXHAUSTED, settings) }
+                        if (exhausted) commands.commit(expected) { confirmLoss(ConnectionHealth.EXHAUSTED, settings, opId = expected) }
                         if (!admitted) return@withLock
                     }
                     checkNotNull(profile)
@@ -1144,7 +1168,10 @@ class CoreVpnService : VpnService() {
                         val switching = commands.commit(opId) {
                             if (failoverTriedIds.isNotEmpty() && !isInternalReconnect) {
                                 outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
-                                alerts.show(ConnectionHealth.SWITCHING, activeSessionId, settings)
+                                val sid = activeSessionId
+                                alerts.show(ConnectionHealth.SWITCHING, sid, settings) {
+                                    commands.isCurrent(opId) && activeSessionId == sid
+                                }
                             }
                             transitionState(VpnConnectionState.STARTING, "switch", opId)
                             publishState(VpnStatusSnapshot(
@@ -1350,11 +1377,15 @@ class CoreVpnService : VpnService() {
                 outage.switched(failoverTriedIds)
             }
             if (isInternalReconnect && outage.failure != null) {
-                alerts.show(ConnectionHealth.RECONNECTING, sid, settings)
+                alerts.show(ConnectionHealth.RECONNECTING, sid, settings) {
+                    commands.isCurrent(opId) && activeSessionId == sid
+                }
             }
             if (failoverTriedIds.isNotEmpty() && !isInternalReconnect && outage.failure == null) {
                 outage.confirm(ConnectionHealth.PATH_UNAVAILABLE)
-                alerts.show(ConnectionHealth.SWITCHING, sid, settings)
+                alerts.show(ConnectionHealth.SWITCHING, sid, settings) {
+                    commands.isCurrent(opId) && activeSessionId == sid
+                }
             }
             transitionState(
                 VpnConnectionState.STARTING,
@@ -1902,14 +1933,18 @@ class CoreVpnService : VpnService() {
         }
     }
 
-    // Called under the command generation lock. One notification is updated in place.
-    private fun confirmLoss(cause: ConnectionHealth, settings: AppSettings) {
+    // Called under the command generation lock. One notification is updated in place without Binder I/O under lock.
+    private fun confirmLoss(cause: ConnectionHealth, settings: AppSettings, opId: Long? = null) {
         val changed = outage.confirm(cause)
         val health = outage.failure ?: return
         val rechecked = currentSnapshot.health == ConnectionHealth.CHECKING
         if (currentSnapshot.health != health) publishState(currentSnapshot.copy(health = health))
         if (changed || rechecked) {
-            alerts.show(health, activeSessionId, settings)
+            val sid = activeSessionId
+            val expectedOpId = opId ?: currentSnapshot.operationId
+            alerts.show(health, sid, settings) {
+                (expectedOpId <= 0L || commands.isCurrent(expectedOpId)) && activeSessionId == sid
+            }
             NullSpaceLogger.w(applicationContext, TAG, health.title)
         }
     }
@@ -2001,7 +2036,10 @@ class CoreVpnService : VpnService() {
                         profileId = profileId, socksPort = 0, errorMessage = "Трафик заблокирован. $message",
                     ))
                     outage.confirm(health)
-                    alerts.show(health, activeSessionId, settings)
+                    val sid = activeSessionId
+                    alerts.show(health, sid, settings) {
+                        commands.isCurrent(op) && activeSessionId == sid
+                    }
                     promoteToForeground("Трафик заблокирован • Переподключите VPN")
                 }
                 if (adaptiveActive) {
@@ -2280,7 +2318,7 @@ class CoreVpnService : VpnService() {
                 if (!ticket.present) {
                     synchronized(networkLock) {
                         if (recovery.valid(ticket)) commands.commit(id) {
-                            if (regular) confirmLoss(ConnectionHealth.OFFLINE, settings)
+                            if (regular) confirmLoss(ConnectionHealth.OFFLINE, settings, opId = id)
                             else publishPausedProbeHealth(physicalNetworkPresent = false)
                         }
                     }
@@ -2476,10 +2514,13 @@ class CoreVpnService : VpnService() {
                                 }
                             }
                         },
-                        onConfirmLoss = { health -> confirmLoss(health, settings) },
+                        onConfirmLoss = { health -> confirmLoss(health, settings, opId = id) },
                         onPublishHealth = { health -> publishState(currentSnapshot.copy(health = health)) },
                         onRestored = { health ->
-                            alerts.show(health, activeSessionId, settings)
+                            val sid = activeSessionId
+                            alerts.show(health, sid, settings) {
+                                commands.isCurrent(id) && activeSessionId == sid
+                            }
                             NullSpaceLogger.i(applicationContext, TAG, health.title, mapOf("op" to id, "revision" to revision))
                         },
                         onRoamingReport = {
@@ -2516,16 +2557,20 @@ class CoreVpnService : VpnService() {
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
                 }
-                if (promoteSelectedProfile) {
-                    commands.commit(id) {
-                        runCatching {
-                            NullSpaceStorage.updateSettings(applicationContext) {
-                                if (it.selectedProfileId == initial.selectedProfileId) it.copy(selectedProfileId = profileId) else it
+                if (promoteSelectedProfile && commands.isCurrent(id)) {
+                    val promoted = runCatching {
+                        NullSpaceStorage.updateSettings(applicationContext) {
+                            if (commands.isCurrent(id) && it.selectedProfileId == initial.selectedProfileId) {
+                                it.copy(selectedProfileId = profileId)
+                            } else {
+                                it
                             }
-                            VpnIpc.notifyLibraryUpdated(applicationContext)
-                        }.onFailure { error ->
-                            NullSpaceLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
-                        }
+                        }.selectedProfileId == profileId
+                    }.onFailure { error ->
+                        NullSpaceLogger.w(applicationContext, TAG, "Не удалось сохранить выбор резерва", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
+                    }.getOrDefault(false)
+                    if (promoted && commands.isCurrent(id)) {
+                        VpnIpc.notifyLibraryUpdated(applicationContext)
                     }
                 }
                 failover?.let { decision ->
@@ -3248,7 +3293,10 @@ class CoreVpnService : VpnService() {
                             mapOf("cause" to cause.name, "action" to action.name, "op" to id))
                     }
                     if (action == Repair.ENGINE || action == Repair.BRIDGE) {
-                        alerts.show(ConnectionHealth.RECONNECTING, activeSessionId, settings)
+                        val sid = activeSessionId
+                        alerts.show(ConnectionHealth.RECONNECTING, sid, settings) {
+                            commands.isCurrent(id) && activeSessionId == sid
+                        }
                         publishState(previous.copy(state = VpnConnectionState.STARTING, health = ConnectionHealth.RECONNECTING))
                     }
                 }) return@withLock RepairResult.NONE
@@ -3440,30 +3488,16 @@ class CoreVpnService : VpnService() {
         )
     }
 
-    private val stateDiskExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ns-vpn-state-disk").apply { isDaemon = true }
-    }
-
     private fun publishState(snapshot: VpnStatusSnapshot) {
-        val normalized = snapshot.copy(
+        val normalized = statePublisher.normalizeForMemory(
+            snapshot = snapshot,
             commandId = acceptedCommandId,
-            alwaysOn = runCatching { isAlwaysOn }.getOrDefault(false),
-            lockdown = runCatching { isLockdownEnabled }.getOrDefault(false),
-            socksPort = if (snapshot.state == VpnConnectionState.RUNNING) snapshot.socksPort else 0,
             servicePid = Process.myPid(),
-            updatedAtMs = maxOf(System.currentTimeMillis(), currentSnapshot.updatedAtMs + 1L),
+            nowMs = System.currentTimeMillis(),
+            previousUpdatedAtMs = currentSnapshot.updatedAtMs,
         )
         currentSnapshot = normalized
-        VpnIpc.notifyStateChanged(applicationContext, normalized)
-        runCatching {
-            stateDiskExecutor.execute {
-                runCatching {
-                    statePersistence.saveIfChanged(normalized) { NullSpaceStorage.saveVpnState(applicationContext, it) }
-                }.onFailure {
-                    NullSpaceLogger.w(applicationContext, TAG, "Не удалось записать состояние VPN", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
-                }
-            }
-        }
+        statePublisher.enqueue(normalized)
     }
 
     private fun ensureNotificationChannel() {

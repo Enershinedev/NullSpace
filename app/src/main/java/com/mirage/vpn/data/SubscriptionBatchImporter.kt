@@ -6,6 +6,8 @@ import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.ParsedBatchInput
 import com.mirage.vpn.parser.SubscriptionFetcher
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -55,6 +57,7 @@ internal object SubscriptionBatchImporter {
         onUnrecognized: (ParsedBatchInput) -> Unit = {},
         onUrlFetchFailed: (Throwable) -> Unit = {},
         onCommittedAfterEdit: suspend () -> Unit = {},
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): BatchImportResult {
         val ctx = currentCoroutineContext()
         ctx.ensureActive()
@@ -82,9 +85,11 @@ internal object SubscriptionBatchImporter {
             )
         }
 
-        // Capture generation and per-URL intent before network I/O.
-        val expectedResetGeneration = readSettings().adaptiveResetGeneration
-        val initialSubs = readSubscriptions()
+        // Capture generation and per-URL intent before network I/O without blocking caller/main thread.
+        val (expectedResetGeneration, initialSubs) = withContext(ioDispatcher) {
+            readSettings().adaptiveResetGeneration to readSubscriptions()
+        }
+        ctx.ensureActive()
         val intents = parsedBatch.subscriptionUrls.map { url ->
             val normalized = SubscriptionGroup.normalizeUrl(url)
             val existing = initialSubs.firstOrNull {
