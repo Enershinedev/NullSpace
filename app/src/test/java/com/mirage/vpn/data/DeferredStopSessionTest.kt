@@ -20,6 +20,21 @@ import java.io.File
 import java.io.IOException
 
 class DeferredStopSessionTest {
+    @Test
+    fun missingSnapshotCannotAcknowledgeDeferredStop() = runBlocking {
+        val missing = folder.root.resolve("absent.json")
+        assertEquals(VpnStatusSnapshot(), NullSpaceStorage.readVpnStateFile(missing))
+        val handled = DeleteSessionStopPolicy.execute(
+            targetSession = VpnSession("A", 51, 7L, 1L),
+            readActiveSessionStrict = {
+                runCatching { NullSpaceStorage.readVpnStateFile(missing, strict = true).activeSession() }
+            },
+            readProfilesStrict = { Result.success(emptyList()) },
+            sendStopWithAck = { error("Cannot dispatch without session evidence") },
+        )
+        assertFalse(handled)
+    }
+
     @get:Rule
     val folder = TemporaryFolder()
 

@@ -15,6 +15,22 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 
 class BackupManagerTest {
+    @Test
+    fun diskSnapshotCannotClaimSuccessForUnknownPhaseOrStrategy() {
+        val running = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING, socksPort = 1080, health = ConnectionHealth.HEALTHY,
+        )
+        for (field in listOf("adaptivePhase", "strategy")) {
+            for (held in listOf(false, true)) {
+                val json = LibraryJsonCodec.serializeVpnState(running.copy(trafficHeld = held))
+                val result = LibraryJsonCodec.parseVpnState(json.put(field, "FUTURE"))
+                assertEquals(held, result.trafficHeld)
+                assertEquals(ConnectionHealth.CHECKING, result.health)
+            }
+        }
+        assertEquals(running, LibraryJsonCodec.parseVpnState(LibraryJsonCodec.serializeVpnState(running)))
+    }
+
 
     @Test
     fun legacyBypassAndGeoKeysAreIgnoredAndNotExportedAgain() {

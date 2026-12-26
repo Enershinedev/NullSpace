@@ -410,7 +410,8 @@ internal object LibraryJsonCodec {
         val effectiveActive = if (unknownAdaptive) false else strictBoolean(json, "adaptiveActive", false)
         val effectiveAttemptCount = if (unknownAdaptive) 0 else strictNonNegativeInt(json, "attemptCount", 0)
         val effectiveNextRetry = if (unknownAdaptive) 0L else strictNonNegativeLong(json, "nextRetryAtElapsedMs", 0L)
-        val effectiveTrafficHeld = if (unknownAdaptive) false else strictBoolean(json, "trafficHeld", false)
+        val effectiveTrafficHeld = strictBoolean(json, "trafficHeld", false)
+        val health = ConnectionHealth.parse(json.optString("health"))
 
         return VpnStatusSnapshot(
             state = state,
@@ -428,7 +429,9 @@ internal object LibraryJsonCodec {
             alwaysOn = json.optBoolean("alwaysOn"),
             lockdown = json.optBoolean("lockdown"),
             networkNotice = json.optString("networkNotice"),
-            health = ConnectionHealth.parse(json.optString("health")),
+            health = if (unknownAdaptive && (health == ConnectionHealth.HEALTHY || health == ConnectionHealth.RESTORED)) {
+                ConnectionHealth.CHECKING
+            } else health,
             failoverActive = json.optBoolean("failoverActive"),
             adaptiveActive = effectiveActive,
             adaptivePhase = effectivePhase,
