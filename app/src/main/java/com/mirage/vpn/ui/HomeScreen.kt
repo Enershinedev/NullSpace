@@ -4,30 +4,29 @@ import android.content.ClipboardManager
 import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.retain.retain
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -49,9 +48,11 @@ private data class QrShareTarget(
 
 @Composable
 fun HomeScreen(
-    home: Boolean,
+    screen: NullSpaceTab,
     onLogs: () -> Unit,
-    onServers: () -> Unit,
+    onBack: () -> Unit,
+    onPick: () -> Unit,
+    onLibrary: () -> Unit,
     vpnState: VpnStatusSnapshot,
     dns: String,
     trafficStats: TrafficStatsSnapshot,
@@ -92,19 +93,22 @@ fun HomeScreen(
     onActiveTunnelTest: () -> Unit,
     onCopied: () -> Unit,
 ) {
-    var showImportDialog by remember { mutableStateOf(false) }
-    var importInput by remember { mutableStateOf("") }
-    var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
-    var renameInput by remember { mutableStateOf("") }
-    var deleteProfileTarget by remember { mutableStateOf<VpnProfile?>(null) }
-    var deleteGroupTarget by remember { mutableStateOf<SubscriptionGroup?>(null) }
-    var qrShareTarget by remember { mutableStateOf<QrShareTarget?>(null) }
+    val home = screen == NullSpaceTab.HOME
+    val picking = screen == NullSpaceTab.PICKER
+    val library = !home && !picking
+    // Keep drafts and QR data in memory across rotation, never in the saved state Bundle.
+    var showImportDialog by retain { mutableStateOf(false) }
+    var importInput by retain { mutableStateOf("") }
+    var renameTarget by retain { mutableStateOf<RenameTarget?>(null) }
+    var renameInput by retain { mutableStateOf("") }
+    var deleteProfileTarget by retain { mutableStateOf<VpnProfile?>(null) }
+    var deleteGroupTarget by retain { mutableStateOf<SubscriptionGroup?>(null) }
+    var qrShareTarget by retain { mutableStateOf<QrShareTarget?>(null) }
 
-    var query by rememberSaveable { mutableStateOf("") }
-    var protocol by rememberSaveable { mutableStateOf<ProfileProtocol?>(null) }
-    var favorites by rememberSaveable { mutableStateOf(false) }
-    var reachable by rememberSaveable { mutableStateOf(false) }
-    val filtering = !home && (query.isNotBlank() || protocol != null || favorites || reachable)
+    val pickerSearch = rememberProfileSearch()
+    val librarySearch = rememberProfileSearch()
+    val search = if (picking) pickerSearch else librarySearch
+    val filtering = !home && search.filtering
     val selected = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
     val running = vpnState.state == VpnConnectionState.RUNNING
     var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -121,36 +125,36 @@ fun HomeScreen(
     val groups = remember(subscriptions) { SubscriptionManager.orderedSubscriptions(subscriptions) }
     val names = remember(groups) { groups.associate { it.id to it.name } }
     val byGroup = remember(profiles) { profiles.groupBy { it.subscriptionId } }
-    val visible = if (home) byGroup else remember(profiles, names, query, protocol, favorites, reachable) {
-        val term = query.trim()
-        profiles.filter {
-            (protocol == null || it.protocol == protocol) &&
-                (!favorites || it.isFavorite) &&
-                (!reachable || it.pingStatus == PingStatus.REACHABLE) &&
-                (it.name.contains(term, true) || it.address.contains(term, true) ||
-                    names[it.subscriptionId].orEmpty().contains(term, true))
-        }.groupBy { it.subscriptionId }
+    val visible = if (!filtering) byGroup else remember(profiles, names, search.query, search.protocol,
+        search.favorites, search.reachable) {
+        profiles.matchingProfiles(names, search.query, search.protocol, search.favorites, search.reachable)
     }
     val pinned = remember(profiles) {
         ProfileSorter.sort(profiles.filter { it.isFavorite }, ServerSortMode.PING_ASC)
     }
     val focus = LocalFocusManager.current
-    val localCollapse = remember(query, protocol, favorites, reachable) { mutableStateMapOf<String, Boolean>() }
+    var collapsedMatches by rememberSaveable(search.query, search.protocol, search.favorites, search.reachable) {
+        mutableStateOf(emptyList<String>())
+    }
 
     @Composable
-    fun Server(profile: VpnProfile, pinnedRow: Boolean = false) {
+    fun Profile(profile: VpnProfile, pinnedRow: Boolean = false) {
+        val activeCaption = vpnState.profileCaption(profile.id, sessionNowMs)
+        val select = {
+            focus.clearFocus()
+            onSelectProfile(profile)
+        }
+        if (picking) {
+            PickerRow(profile, selected?.id == profile.id, activeCaption, select)
+            return
+        }
         ProfileItem(
             profile = profile,
             subtitlePrefix = if (pinnedRow) names[profile.subscriptionId] else null,
             isSelected = selected?.id == profile.id,
-            activeCaption = if (running && vpnState.profileId == profile.id) {
-                vpnState.labelAt(sessionNowMs).activeProfileCaption
-            } else null,
+            activeCaption = activeCaption,
             isTesting = profile.id in testingProfileIds,
-            onSelect = {
-                focus.clearFocus()
-                onSelectProfile(profile)
-            },
+            onSelect = select,
             onToggleFavorite = { onToggleProfileFavorite(profile) },
             onPingSingle = { onPingSingleProfile(profile) },
             onDeepProbe = if (profile.pingStatus == PingStatus.INCONCLUSIVE &&
@@ -168,41 +172,58 @@ fun HomeScreen(
         )
     }
 
-    val homeExpanded = remember { mutableStateMapOf<String, Boolean>() }
-    val currentGroup = profiles.firstOrNull { it.id == vpnState.profileId && running }?.subscriptionId
-        ?: selected?.subscriptionId
+    val largeText = LocalDensity.current.fontScale >= 1.3f
     val homeList = rememberLazyListState()
-    val serverList = rememberLazyListState()
+    val pickerList = rememberLazyListState()
+    val libraryList = rememberLazyListState()
+    val listState = when {
+        home -> homeList
+        picking -> pickerList
+        else -> libraryList
+    }
     LazyColumn(
-        state = if (home) homeList else serverList,
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         item("header") {
+            val separateTitle = largeText || library
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (home) Image(painterResource(R.drawable.ic_brand), null,
-                    Modifier.padding(end = 8.dp).size(32.dp))
-                Text(if (home) "NullSpace" else "Серверы", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold)
-                IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи") }
-                FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
-                    Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
+                if (home) {
+                    Image(painterResource(R.drawable.ic_brand), null, Modifier.padding(end = 8.dp).size(32.dp))
+                } else {
+                    IconButton(onBack) {
+                        Icon(painterResource(R.drawable.ic_chevron_right), "Назад", Modifier.rotate(180f))
+                    }
                 }
-                Actions("Действия с серверами") {
-                    Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
-                    Action("URL-тест всех серверов", !isPinging && profiles.isNotEmpty(), onPingAll)
-                    Action("Вставить из буфера", !isBusy, onImportClipboard)
-                    Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                if (separateTitle) Spacer(Modifier.weight(1f))
+                else ScreenTitle(screen, Modifier.weight(1f))
+                if (picking) {
+                    IconButton(onLibrary) { Icon(painterResource(R.drawable.ic_layers), "Открыть библиотеку") }
+                } else {
+                    IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи") }
+                }
+                if (library) {
+                    FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
+                        Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
+                    }
+                    Actions("Действия библиотеки") {
+                        Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
+                        Action("URL-тест всех профилей", !isPinging && profiles.isNotEmpty(), onPingAll)
+                        Action("Вставить из буфера", !isBusy, onImportClipboard)
+                        Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                    }
                 }
             }
+            if (separateTitle) ScreenTitle(screen)
         }
         if (home) item("connection") {
             ConnectionPanel(
                 vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
                 trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
-                onServers, onPingSingleProfile, testingProfileIds,
+                onPick, names, onPingSingleProfile, testingProfileIds,
             )
         }
         if (isBusy || isPinging) {
@@ -211,79 +232,55 @@ fun HomeScreen(
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
             }
         }
-        if (!home && profiles.isNotEmpty()) {
-            item("search") {
-                TextField(
-                    query, { query = it }, Modifier.fillMaxWidth().padding(top = 8.dp),
-                    placeholder = { Text("Найти сервер или группу") },
-                    singleLine = true,
-                    leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) IconButton({ query = "" }) {
-                            Icon(painterResource(R.drawable.ic_close), "Очистить поиск")
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                    shape = MaterialTheme.shapes.medium,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = NullSpacePalette.CardSurface,
-                        unfocusedContainerColor = NullSpacePalette.CardSurface,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                    ),
-                )
-                Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                    FilterChip(favorites, { favorites = !favorites }, {
-                        Icon(painterResource(if (favorites) R.drawable.ic_star_filled else R.drawable.ic_star_outline),
-                            "Только избранные", Modifier.size(20.dp))
-                    })
-                    ProfileProtocol.entries.filter { type -> profiles.any { it.protocol == type } }.forEach { type ->
-                        FilterChip(protocol == type, { protocol = type.takeUnless { protocol == it } },
-                            { Text(type.displayName) })
+        if (home || (picking && profiles.isEmpty())) item("library") {
+            Surface(onClick = onLibrary, color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(painterResource(R.drawable.ic_layers), null, tint = MaterialTheme.colorScheme.primary)
+                    Column(Modifier.weight(1f)) {
+                        Text("Библиотека", style = MaterialTheme.typography.titleMedium)
+                        Text("Профили, группы и подписки", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    FilterChip(reachable, { reachable = !reachable }, { Text("Доступные") })
-                }
-                if (visible.isEmpty()) {
-                    Text("Серверы не найдены", style = MaterialTheme.typography.titleMedium)
-                    TextButton({
-                        query = ""
-                        favorites = false
-                        reachable = false
-                        protocol = null
-                        focus.clearFocus()
-                    }) { Text("Сбросить поиск и фильтры") }
+                    Icon(painterResource(R.drawable.ic_chevron_right), null)
                 }
             }
         }
-        if (!home && !filtering && pinned.isNotEmpty()) {
+        if (picking && profiles.isNotEmpty()) item("hint") {
+            Text(if (running) "При выборе профиля VPN переподключится." else "Выберите профиль для подключения.",
+                Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
+        }
+        if (!home && (profiles.size > 1 || (library && profiles.isNotEmpty()) || filtering)) {
+            item("search") { ProfileSearchField(search, profiles, visible.isEmpty()) }
+        }
+        if (library && !filtering && pinned.isNotEmpty()) {
             item("pinned") {
-                Disclosure("Избранное", !favoritesCollapsed, onToggleFavoritesCollapsed)
+                Disclosure("Избранные профили", !favoritesCollapsed, onToggleFavoritesCollapsed)
             }
-            if (!favoritesCollapsed) items(pinned, key = { "pin_${it.id}" }) { Server(it, true) }
+            if (!favoritesCollapsed) items(pinned, key = { "pin_${it.id}" }) { Profile(it, true) }
         }
-        groups.forEach { group ->
-            if (home && group.id != currentGroup) return@forEach
+        if (!home) groups.forEach { group ->
             val matches = visible[group.id].orEmpty()
-            if (filtering && matches.isEmpty()) return@forEach
+            if ((filtering || picking) && matches.isEmpty()) return@forEach
             val collapsed = when {
-                home -> homeExpanded[group.id] != true
-                filtering -> localCollapse[group.id] == true
+                picking -> false
+                filtering -> group.id in collapsedMatches
                 else -> group.isCollapsed
             }
             item("group_${group.id}") {
-                SubscriptionGroupHeader(
+                if (picking) {
+                    Text(group.name, Modifier.padding(top = 10.dp, bottom = 4.dp).semantics { heading() },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleSmall)
+                } else SubscriptionGroupHeader(
                     group = group,
                     collapsed = collapsed,
                     allProfiles = byGroup[group.id].orEmpty(),
                     isBusy = isBusy,
                     isPinging = isPinging,
                     onToggleCollapse = {
-                        when {
-                            home -> homeExpanded[group.id] = collapsed
-                            filtering -> localCollapse[group.id] = !collapsed
-                            else -> onToggleSubscriptionCollapsed(group)
-                        }
+                        if (filtering) {
+                            collapsedMatches = if (collapsed) collapsedMatches - group.id else collapsedMatches + group.id
+                        } else onToggleSubscriptionCollapsed(group)
                     },
                     onToggleFavorite = { onToggleSubscriptionFavorite(group) },
                     onRefresh = { onRefreshSubscription(group) },
@@ -304,29 +301,16 @@ fun HomeScreen(
                 if (matches.isEmpty()) item {
                     Text(if (group.isManual) "Добавьте ключ через «+»" else "Обновите подписку через меню группы")
                 }
-                items(ProfileSorter.sort(matches, group.sortMode), key = { "server_${it.id}" }) { Server(it) }
+                items(ProfileSorter.sort(matches, group.sortMode), key = { "server_${it.id}" }) { Profile(it) }
             }
         }
-        if (home) item("quick_import") {
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton({ showImportDialog = true }, Modifier.weight(1f), enabled = !isBusy,
-                    contentPadding = PaddingValues(8.dp)) {
-                    Icon(painterResource(R.drawable.ic_add), null, Modifier.size(18.dp))
-                    Text("Добавить")
-                }
-                TextButton(onImportClipboard, Modifier.weight(1f), enabled = !isBusy,
-                    contentPadding = PaddingValues(4.dp)) {
-                    Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(18.dp))
-                    Text("Из буфера")
-                }
-                FilledTonalIconButton(onScanQrCamera, enabled = !isBusy) {
-                    Icon(painterResource(R.drawable.ic_qr), "Сканировать QR-код")
-                }
-            }
+        if (library && profiles.isEmpty()) item("empty") {
+            Text("В библиотеке пока нет профилей", Modifier.padding(top = 16.dp),
+                style = MaterialTheme.typography.titleMedium)
+            Button({ showImportDialog = true }, enabled = !isBusy) { Text("Добавить подписку или ключ") }
         }
-        if (!home && groups.isEmpty()) item {
-            Text("Нет серверов. Добавьте подписку или ключ через «+».")
+        if (picking && profiles.isEmpty()) item("empty") {
+            Text("Добавьте подписку или ключ в библиотеке.")
         }
     }
 
@@ -384,8 +368,8 @@ fun HomeScreen(
 
     renameTarget?.let { target ->
         val titleText = when (target) {
-            is RenameTarget.Group -> "Переименовать подписку"
-            is RenameTarget.Profile -> "Переименовать сервер"
+            is RenameTarget.Group -> if (target.group.isManual) "Переименовать группу" else "Переименовать подписку"
+            is RenameTarget.Profile -> "Переименовать профиль"
         }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -426,7 +410,7 @@ fun HomeScreen(
     val activeProfileId = vpnState.activeSession()?.profileId
     deleteProfileTarget?.let { profile ->
         DeleteLibraryDialog(
-            title = "Удалить сервер?",
+            title = "Удалить профиль?",
             message = "«${profile.name}» будет удалён.",
             disconnectsVpn = activeProfileId == profile.id,
             onDismiss = { deleteProfileTarget = null },
@@ -440,8 +424,8 @@ fun HomeScreen(
     deleteGroupTarget?.let { group ->
         val groupProfiles = byGroup[group.id].orEmpty()
         DeleteLibraryDialog(
-            title = "Удалить подписку?",
-            message = "«${group.name}» и все её серверы (${groupProfiles.size}) будут удалены.",
+            title = if (group.isManual) "Удалить группу?" else "Удалить подписку?",
+            message = "«${group.name}» и все её профили (${groupProfiles.size}) будут удалены.",
             disconnectsVpn = groupProfiles.any { it.id == activeProfileId },
             onDismiss = { deleteGroupTarget = null },
             onConfirm = {
@@ -450,6 +434,12 @@ fun HomeScreen(
             },
         )
     }
+}
+
+@Composable
+private fun ScreenTitle(screen: NullSpaceTab, modifier: Modifier = Modifier) {
+    Text(if (screen == NullSpaceTab.HOME) "NullSpace" else screen.title, modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
 }
 
 @Composable
@@ -486,13 +476,26 @@ private class ActionMenu(val close: () -> Unit) {
 }
 
 @Composable
+private fun LibraryMenu(title: String, dismiss: () -> Unit, content: @Composable () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Text(title, Modifier.padding(bottom = 8.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                content()
+            }
+        },
+        confirmButton = { TextButton(dismiss) { Text("Закрыть") } },
+    )
+}
+
+@Composable
 private fun Actions(description: String, content: @Composable ActionMenu.() -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        IconButton({ open = true }) { Icon(painterResource(R.drawable.ic_more_vert), description) }
-        DropdownMenu(open, { open = false }) {
-            ActionMenu { open = false }.content()
-        }
+    var open by rememberSaveable { mutableStateOf(false) }
+    IconButton({ open = true }) { Icon(painterResource(R.drawable.ic_more_vert), description) }
+    if (open) LibraryMenu(description, { open = false }) {
+        ActionMenu { open = false }.content()
     }
 }
 
@@ -502,7 +505,7 @@ private fun Favorite(active: Boolean, label: String, toggle: () -> Unit) {
         Icon(
             painterResource(if (active) R.drawable.ic_star_filled else R.drawable.ic_star_outline),
             "Избранное, $label", Modifier.size(20.dp),
-            tint = if (active) NullSpacePalette.FavoriteGold else NullSpacePalette.TextMuted,
+            tint = if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -524,12 +527,12 @@ private fun SubscriptionGroupHeader(
     onShareQr: (() -> Unit)? = null,
     onDelete: () -> Unit,
 ) {
-    var sort by remember { mutableStateOf(false) }
+    var sort by rememberSaveable { mutableStateOf(false) }
     val summary = remember(group, allProfiles) {
         buildList {
             val tested = allProfiles.count { it.pingStatus != PingStatus.UNTESTED }
             val passed = allProfiles.count { it.pingStatus == PingStatus.REACHABLE }
-            add(if (tested > 0) "Доступно $passed из $tested проверенных" else "Серверов: ${allProfiles.size}")
+            add(if (tested > 0) "Доступно $passed из $tested проверенных" else "Профилей: ${allProfiles.size}")
             if (!group.isManual && group.totalBytes > 0) {
                 add(TrafficStatsFormatter.formatBytes(group.uploadBytes + group.downloadBytes) +
                     " из " + TrafficStatsFormatter.formatBytes(group.totalBytes))
@@ -541,14 +544,14 @@ private fun SubscriptionGroupHeader(
         }.joinToString(" · ")
     }
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(MaterialTheme.shapes.medium)
-        .background(NullSpacePalette.CardSurface).padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
+        .background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 12.dp).padding(bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(R.drawable.ic_layers), null, Modifier.padding(end = 8.dp).size(20.dp),
                 tint = MaterialTheme.colorScheme.primary)
-            Disclosure(group.name, !collapsed, onToggleCollapse, Modifier.weight(1f), compact = true)
+            Disclosure(group.name, !collapsed, onToggleCollapse, Modifier.weight(1f))
             Favorite(group.isFavorite, group.name, onToggleFavorite)
             Box {
-                Actions("Меню подписки ${group.name}") {
+                Actions(if (group.isManual) "Меню группы ${group.name}" else "Меню подписки ${group.name}") {
                     Action(if (isPinging) "Остановить тест" else "URL-тест группы",
                         isPinging || allProfiles.isNotEmpty(), if (isPinging) onCancelPing else onPingGroup)
                     Action("Сортировка · ${group.sortMode.displayName}") { sort = true }
@@ -557,11 +560,11 @@ private fun SubscriptionGroupHeader(
                     Action("Переименовать", run = onRename)
                     Action("Удалить группу", run = onDelete)
                 }
-                DropdownMenu(sort, { sort = false }) {
+                if (sort) LibraryMenu("Сортировка · ${group.name}", { sort = false }) {
                     ServerSortMode.entries.forEach { mode ->
                         DropdownMenuItem(
                             text = { Text(mode.displayName, color = if (mode == group.sortMode)
-                                MaterialTheme.colorScheme.primary else NullSpacePalette.TextPrimary) },
+                                MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) },
                             onClick = {
                                 sort = false
                                 onChangeSort(mode)
@@ -579,8 +582,10 @@ private fun SubscriptionGroupHeader(
             )
         }
         Text(summary, Modifier.padding(bottom = 4.dp),
-            color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodySmall)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.3f) 1 else 2) {
             FilledTonalButton(if (isPinging) onCancelPing else onPingGroup, Modifier.weight(1f),
                 enabled = isPinging || allProfiles.isNotEmpty(), contentPadding = PaddingValues(8.dp)) {
                 Icon(painterResource(R.drawable.ic_pulse), null, Modifier.size(18.dp))
@@ -625,43 +630,44 @@ private fun ProfileItem(
         if (isSelected) "Выбран" else null,
         subtitlePrefix,
     ).joinToString(" · ")
-    Row(
+    val stacked = LocalDensity.current.fontScale >= 1.3f
+    FlowRow(
         Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-            .background(if (isSelected) NullSpacePalette.ServerSelectedSurface else NullSpacePalette.ServerSurface)
-            .clickable(onClickLabel = "Выбрать сервер", onClick = onSelect)
+            .background(if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
+            .clickable(onClickLabel = "Выбрать профиль", onClick = onSelect)
             .semantics { selected = isSelected }
             .padding(start = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        itemVerticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.End,
     ) {
-        Column(Modifier.weight(1f).padding(vertical = 12.dp, horizontal = 4.dp)) {
-            Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleSmall)
+        val infoWidth = if (stacked) Modifier.fillMaxWidth() else Modifier.weight(1f)
+        Column(infoWidth.padding(vertical = 12.dp, horizontal = 4.dp)) {
+            Text(profile.name, style = MaterialTheme.typography.titleSmall)
             Text(caption, style = MaterialTheme.typography.bodySmall,
-                color = if (isSelected || activeCaption != null) MaterialTheme.colorScheme.primary else NullSpacePalette.TextSecondary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                color = if (isSelected || activeCaption != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
             if (pingNote != null) Text(pingNote, style = MaterialTheme.typography.bodySmall,
-                color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) NullSpacePalette.Error else NullSpacePalette.TextSecondary)
+                color = if (profile.pingStatus == PingStatus.CONFIG_ERROR) NullSpacePalette.Error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Box(Modifier.sizeIn(minWidth = 48.dp, maxWidth = 88.dp, minHeight = 48.dp)
-            .clickable(onClickLabel = "URL-тест сервера", onClick = onPingSingle),
+            .clickable(onClickLabel = "URL-тест профиля", onClick = onPingSingle),
             contentAlignment = Alignment.Center) {
             Text(latency, style = MaterialTheme.typography.labelMedium,
                 color = when {
                     isTesting -> NullSpacePalette.Connecting
-                    else -> NullSpacePalette.TextSecondary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 })
         }
         Favorite(profile.isFavorite, profile.name, onToggleFavorite)
-        Actions("Меню сервера ${profile.name}") {
+        Actions("Меню профиля ${profile.name}") {
             if (profile.pingStatus != PingStatus.UNTESTED) {
                 Text(profile.pingMeasurement.details(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Action("Проверить (URL-тест)", run = onPingSingle)
             if (onDeepProbe != null) Action("Глубоко проверить", enabled = enableDeepProbe, run = onDeepProbe)
             Action("Показать QR / Копировать", run = onShareQr)
             Action("Переименовать", run = onRename)
-            Action("Удалить сервер", run = onDelete)
+            Action("Удалить профиль", run = onDelete)
         }
     }
 }
@@ -714,7 +720,7 @@ private fun QrShareDialog(
                     Text(
                         text = if (loading) "Генерация QR-кода…" else "Слишком длинные данные для QR-кода",
                         style = MaterialTheme.typography.bodySmall,
-                        color = NullSpacePalette.TextSecondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

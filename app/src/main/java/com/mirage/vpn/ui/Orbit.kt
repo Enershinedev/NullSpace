@@ -35,7 +35,7 @@ internal fun OrbitNavigation(tab: NullSpaceTab, needsReconnect: Boolean, select:
             .padding(horizontal = 16.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(24.dp)).background(NullSpacePalette.ServerSurface).padding(4.dp),
     ) {
-        listOf(NullSpaceTab.HOME, NullSpaceTab.SERVERS, NullSpaceTab.SETTINGS).forEach { page ->
+        bottomTabs.forEach { page ->
             val selected = tab == page
             val primary = MaterialTheme.colorScheme.primary
             val color = if (selected) primary else NullSpacePalette.TextSecondary

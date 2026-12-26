@@ -4,14 +4,12 @@ import android.os.SystemClock
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -61,7 +59,8 @@ internal fun ConnectionPanel(
     reconnect: () -> Unit,
     test: () -> Unit,
     add: () -> Unit,
-    servers: () -> Unit,
+    pickProfile: () -> Unit,
+    groupNames: Map<String, String>,
     ping: (VpnProfile) -> Unit,
     testing: Set<String>,
 ) {
@@ -111,35 +110,21 @@ internal fun ConnectionPanel(
             color = NullSpacePalette.TextSecondary, style = MaterialTheme.typography.bodyMedium)
         val current = if (stopped) selected else active
         if (!empty) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp).clip(MaterialTheme.shapes.medium)
-                .background(NullSpacePalette.CardSurface).clickable(onClickLabel = "Сменить сервер", onClick = servers)
-                .padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
-                    Text(current?.name ?: vpnState.profileName.ifBlank { "Сервер не указан" },
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(listOfNotNull(current?.protocol?.displayName,
-                        when {
-                            isConnected -> label.activeProfileCaption
-                            stopped -> "Выбран"
-                            else -> label.title
-                        })
-                        .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
-                }
-                val pingNote = current?.pingStatus?.failureLabel()
-                if (current != null) TextButton({ ping(current) }) {
-                    Text(when {
-                        current.id in testing -> "Тест…"
-                        pingNote != null -> pingNote
-                        current.pingStatus == PingStatus.REACHABLE && current.latencyMs != null && current.latencyMs >= 0 -> "${current.latencyMs} мс"
-                        else -> "Пинг"
-                    })
-                }
-                Icon(painterResource(R.drawable.ic_swap), null, tint = MaterialTheme.colorScheme.primary)
-            }
-        }
-        if (!stopped && selected != null && selected.id != vpnState.profileId) {
-            Text("Выбран · ${selected.protocol.displayName} · ${selected.name}", maxLines = 1,
-                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            val alsoSelected = !stopped && selected != null && selected.id == vpnState.profileId
+            ProfileChoice(
+                current = current,
+                fallbackName = vpnState.profileName.ifBlank { "Сервер не указан" },
+                caption = when {
+                    isConnected -> label.activeProfileCaption
+                    stopped -> "Выбран"
+                    else -> label.title
+                } + if (alsoSelected) " · Выбран" else "",
+                otherSelection = selected.takeUnless { stopped || alsoSelected },
+                groupNames = groupNames,
+                testing = testing,
+                onPick = pickProfile,
+                onPing = ping,
+            )
         }
         if (isConnected) {
             val rx = TrafficStatsFormatter.formatRate(traffic.rxBytesPerSec)

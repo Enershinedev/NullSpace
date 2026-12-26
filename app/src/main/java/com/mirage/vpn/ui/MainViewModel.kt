@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.mirage.vpn.R
 import com.mirage.vpn.core.ActiveProbe
@@ -78,18 +79,36 @@ internal fun ActiveProbe.tunnelTestFailureLabel(): String = when {
 
 enum class NullSpaceTab(val title: String, @DrawableRes val iconRes: Int) {
     HOME("Главная", R.drawable.ic_home),
-    SERVERS("Серверы", R.drawable.ic_servers),
+    PICKER("Выбор профиля", R.drawable.ic_swap),
+    LIBRARY("Библиотека", R.drawable.ic_layers),
+    // Old versions serialized the return destination from Logs as this enum.
+    SERVERS("Библиотека", R.drawable.ic_layers),
     SETTINGS("Настройки", R.drawable.ic_tab_settings),
     LOGS("Логи", R.drawable.ic_tab_logs),
 }
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+internal val bottomTabs = listOf(NullSpaceTab.HOME, NullSpaceTab.SETTINGS)
+
+internal fun restoredTab(name: String?): NullSpaceTab = when (val tab = NullSpaceTab.entries.find { it.name == name }) {
+    NullSpaceTab.SERVERS -> NullSpaceTab.LIBRARY
+    null -> NullSpaceTab.HOME
+    else -> tab
+}
+
+internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab, libraryFromPicker: Boolean) = when (this) {
+    NullSpaceTab.LOGS -> restoredTab(logsFrom.name)
+    NullSpaceTab.LIBRARY -> if (libraryFromPicker) NullSpaceTab.PICKER else NullSpaceTab.HOME
+    else -> NullSpaceTab.HOME
+}
+
+class MainViewModel(application: Application, private val savedState: SavedStateHandle) : AndroidViewModel(application) {
 
     private val appCtx = application.applicationContext
     private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
 
-    var currentTab by mutableStateOf(NullSpaceTab.HOME)
+    var currentTab by mutableStateOf(restoredTab(savedState["screen"]))
         private set
+    val libraryFromPicker: Boolean get() = savedState["libraryFromPicker"] ?: false
     private val settingsEdits = SettingsEdits()
     val settings: AppSettings get() = settingsEdits.value
     internal val settingsSaveFailed: Boolean get() = settingsEdits.saveFailed
@@ -432,10 +451,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    fun selectTab(tab: NullSpaceTab) {
+    fun selectTab(destination: NullSpaceTab) {
+        val tab = restoredTab(destination.name)
+        if (tab == NullSpaceTab.LIBRARY && currentTab != NullSpaceTab.LOGS && currentTab != tab) {
+            savedState["libraryFromPicker"] = currentTab == NullSpaceTab.PICKER
+        }
         if (currentTab == NullSpaceTab.SETTINGS && tab != NullSpaceTab.SETTINGS) {
             onDnsLeaveScreen(isConfigurationChange = false)
         }
+        savedState["screen"] = tab.name
         currentTab = tab
         if (tab == NullSpaceTab.LOGS && (logsDirty || logs.isEmpty())) {
             scheduleLogReload(immediate = true)
@@ -1464,7 +1488,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleDeepLink(rawUri: String?) {
         val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
-        currentTab = NullSpaceTab.SERVERS
+        selectTab(NullSpaceTab.LIBRARY)
         val safeScheme = rawUri?.takeIf { "://" in it }?.substringBefore("://")?.take(16)?.lowercase() ?: "none"
         NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to safeScheme))
         importBatch(payload)
