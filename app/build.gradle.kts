@@ -216,16 +216,8 @@ tasks.configureEach {
         finalizedBy(verifyIsolatedAndroidTestDex)
     }
     if (name == "compileIsolatedDebugAndroidTestKotlin") {
-        if (this is org.gradle.api.tasks.SourceTask) {
-            exclude("**/DeviceRecoveryCheck.kt")
-        }
-        doLast {
-            outputs.files.files.filter { it.isDirectory }.forEach { dir ->
-                dir.walkTopDown()
-                    .filter { it.isFile && it.name.startsWith("DeviceRecoveryCheck") }
-                    .forEach { it.delete() }
-            }
-        }
+        // Built-in Kotlin tasks implement PatternFilterable, not SourceTask.
+        (this as org.gradle.api.tasks.util.PatternFilterable).exclude("**/DeviceRecoveryCheck.kt")
     }
 }
 
