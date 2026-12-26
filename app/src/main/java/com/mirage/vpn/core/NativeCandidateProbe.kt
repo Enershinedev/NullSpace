@@ -32,30 +32,69 @@ internal data class NativeProbeTypedResult(
     }
 }
 
+internal enum class NativeProbePhase {
+    CONFIG_WRITTEN,
+    PROCESS_STARTED,
+    LISTENER_READY,
+    STOPPING,
+}
+
 /**
  * Isolated temporary runner for native `libhysteria2.so` probes.
  *
- * Writes an owner-prefixed config file exclusively under `hy2-probes/` (never `hy2-vpn/active.json`),
- * uses fresh per-attempt SOCKS5 credentials (never touching `saveActiveSocksAuth`),
- * deletes the config file immediately after listener readiness and again in `finally`,
- * and blocks subsequent launches if a child process failed confirmed shutdown.
+ * Writes a PID-tagged owner-prefixed config file exclusively under `hy2-probes/`
+ * (never `hy2-vpn/active.json`), uses fresh per-attempt SOCKS5 credentials
+ * (never touching `saveActiveSocksAuth`), launches `libhysteria2.so` through the native
+ * parent-bound supervisor `libhy2guard.so` (`PR_SET_PDEATHSIG(SIGKILL)` + stdin `POLLHUP`
+ * + config unlink without relying on `finally`), sweeps stale probe files and confirms
+ * prior child termination before every launch and retry, closes all process pipe FDs,
+ * and fails closed if guard availability or cleanup is uncertain.
  */
 internal class NativeCandidateProbe(
     private val ownerPrefix: String = "adaptive",
 ) {
-    private val pendingProbeStops = mutableSetOf<Process>()
+    private data class PendingProbeStop(
+        val process: Process,
+        val configFile: File,
+        val reader: Thread?,
+    )
 
-    fun hasPendingStops(): Boolean = synchronized(pendingProbeStops) {
+    private val stateLock = Any()
+    private val pendingProbeStops = mutableSetOf<PendingProbeStop>()
+    private val activeConfigFiles = mutableSetOf<String>()
+
+    fun hasPendingStops(): Boolean = synchronized(stateLock) {
         pendingProbeStops.isNotEmpty()
     }
 
-    fun retryPendingStops(terminate: (Process, Long) -> Unit = ::terminateProcess): Boolean =
-        synchronized(pendingProbeStops) {
-            pendingProbeStops.removeAll { process ->
-                runCatching { terminate(process, 0L) }.isSuccess
+    private fun snapshotActiveConfigFiles(): Set<String> = synchronized(stateLock) {
+        activeConfigFiles.toSet()
+    }
+
+    fun retryPendingStops(terminate: (Process, Long) -> Unit = ::terminateProcess): Boolean {
+        val snapshot = synchronized(stateLock) { pendingProbeStops.toList() }
+        if (snapshot.isEmpty()) return true
+        val cleared = mutableListOf<PendingProbeStop>()
+        for (entry in snapshot) {
+            val stopped = runCatching {
+                terminate(entry.process, 0L)
+                !entry.process.isAlive
+            }.getOrDefault(false)
+            if (stopped) {
+                runCatching { closeProcessStreams(entry.process) }
+                runCatching { entry.reader?.join(250) }
+                runCatching { entry.configFile.delete() }
+                cleared.add(entry)
+            }
+        }
+        return synchronized(stateLock) {
+            cleared.forEach { entry ->
+                pendingProbeStops.remove(entry)
+                activeConfigFiles.remove(entry.configFile.absolutePath)
             }
             pendingProbeStops.isEmpty()
         }
+    }
 
     suspend fun runTyped(
         binaryFile: File,
@@ -66,7 +105,7 @@ internal class NativeCandidateProbe(
         httpTimeoutMs: Long = 3_000L,
         nowElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
         startProcess: (File, File) -> Process = { bin, cfg ->
-            ProcessBuilder(bin.absolutePath, "-c", cfg.absolutePath, "--disable-update-check", "client")
+            ProcessBuilder(buildHy2ProbeCommand(bin, cfg, requireGuard = true))
                 .redirectErrorStream(true)
                 .start()
         },
@@ -80,6 +119,8 @@ internal class NativeCandidateProbe(
         },
         terminate: (Process, Long) -> Unit = ::terminateProcess,
         pauseMs: suspend (Long) -> Unit = { delay(it) },
+        isPidAlive: (Long) -> Boolean = { pid -> defaultIsPidAlive(pid) },
+        onPhase: ((NativeProbePhase, File, Process?) -> Unit)? = null,
     ): NativeProbeTypedResult = withContext(Dispatchers.IO) {
         val startedMs = nowElapsedMs()
         if (!binaryFile.exists()) {
@@ -106,6 +147,14 @@ internal class NativeCandidateProbe(
                 elapsedMs = 0L,
                 finishedElapsedMs = startedMs,
                 errorMessage = "Предыдущий процесс проверки Hy2 ещё активен",
+            )
+        }
+        runCatching {
+            sweepStaleHy2ProbeFiles(
+                cache = cacheDir,
+                ownerPrefix = ownerPrefix,
+                activePaths = snapshotActiveConfigFiles(),
+                isPidAlive = isPidAlive,
             )
         }
         if (totalTimeoutMs <= 0L) {
@@ -135,22 +184,46 @@ internal class NativeCandidateProbe(
         val timedResult = try {
             withTimeoutOrNull(totalTimeoutMs) {
                 openPort { auth ->
+                    // Ensure confirmed cleanup and stale-file sweep before every attempt/retry.
+                    if (!retryPendingStops(terminate)) {
+                        val fin = nowElapsedMs()
+                        return@openPort NativeProbeTypedResult(
+                            outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                            elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                            finishedElapsedMs = fin,
+                            errorMessage = "Предыдущий процесс проверки Hy2 ещё активен",
+                        )
+                    }
+                    runCatching {
+                        sweepStaleHy2ProbeFiles(
+                            cache = cacheDir,
+                            ownerPrefix = ownerPrefix,
+                            activePaths = snapshotActiveConfigFiles(),
+                            isPidAlive = isPidAlive,
+                        )
+                    }
+
                     val file = createHy2ProbeConfigFile(cacheDir, ownerPrefix)
+                    synchronized(stateLock) { activeConfigFiles.add(file.absolutePath) }
                     var proc: Process? = null
+                    var reader: Thread? = null
                     var cleanupError = false
                     val innerResult = try {
                         val prepared = Hysteria2ConfigHelper.prepareConfig(rawConfigJson, auth.port, auth)
                         file.writeText(prepared, Charsets.UTF_8)
+                        onPhase?.invoke(NativeProbePhase.CONFIG_WRITTEN, file, null)
                         val child = startProcess(binaryFile, file)
                         proc = child
+                        onPhase?.invoke(NativeProbePhase.PROCESS_STARTED, file, child)
                         val conflict = AtomicBoolean(false)
-                        val reader = kotlin.concurrent.thread(isDaemon = true, name = "hy2-probe-stdout") {
+                        val stdoutReader = kotlin.concurrent.thread(isDaemon = true, name = "hy2-probe-stdout") {
                             runCatching {
                                 child.inputStream.bufferedReader().useLines { lines ->
                                     lines.forEach { if (isBindConflict(it)) conflict.set(true) }
                                 }
                             }
                         }
+                        reader = stdoutReader
 
                         val socksBudget = minOf(socksTimeoutMs, remainingMs())
                         val socksUntil = nowElapsedMs() + socksBudget
@@ -158,7 +231,7 @@ internal class NativeCandidateProbe(
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             if (!child.isAlive) {
-                                reader.join(250)
+                                stdoutReader.join(250)
                                 if (conflict.get()) {
                                     throw BindException("SOCKS5: EADDRINUSE")
                                 }
@@ -183,6 +256,7 @@ internal class NativeCandidateProbe(
                         } else {
                             // Delete temporary config immediately once listener is ready.
                             runCatching { file.delete() }
+                            onPhase?.invoke(NativeProbePhase.LISTENER_READY, file, child)
                             requireDirectRoute()
                             val httpBudget = minOf(httpTimeoutMs, remainingMs())
                             if (httpBudget <= 0L) {
@@ -209,14 +283,30 @@ internal class NativeCandidateProbe(
                         }
                     } finally {
                         withContext(NonCancellable) {
+                            runCatching { onPhase?.invoke(NativeProbePhase.STOPPING, file, proc) }
                             runCatching { file.delete() }
-                            proc?.let { p ->
-                                try {
+                            val p = proc
+                            if (p != null) {
+                                val stopped = try {
                                     terminate(p, 300L)
+                                    !p.isAlive
                                 } catch (_: Exception) {
-                                    synchronized(pendingProbeStops) { pendingProbeStops.add(p) }
+                                    false
+                                }
+                                runCatching { closeProcessStreams(p) }
+                                if (stopped) {
+                                    runCatching { reader?.join(250) }
+                                    runCatching { file.delete() }
+                                    synchronized(stateLock) { activeConfigFiles.remove(file.absolutePath) }
+                                } else {
+                                    synchronized(stateLock) {
+                                        pendingProbeStops.add(PendingProbeStop(p, file, reader))
+                                    }
                                     cleanupError = true
                                 }
+                            } else {
+                                runCatching { file.delete() }
+                                synchronized(stateLock) { activeConfigFiles.remove(file.absolutePath) }
                             }
                         }
                     }
@@ -239,6 +329,14 @@ internal class NativeCandidateProbe(
                 elapsedMs = (fin - startedMs).coerceAtLeast(0L),
                 finishedElapsedMs = fin,
                 errorMessage = "Сеть изменилась",
+            )
+        } catch (err: Hy2GuardUnavailableException) {
+            val fin = nowElapsedMs()
+            NativeProbeTypedResult(
+                outcome = AdaptiveOutcome.LOCAL,
+                elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                finishedElapsedMs = fin,
+                errorMessage = err.message ?: "Контроллер жизненного цикла Hysteria 2 недоступен",
             )
         } catch (err: Exception) {
             val fin = nowElapsedMs()

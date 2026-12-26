@@ -32,6 +32,7 @@ import com.mirage.vpn.core.Hysteria2Engine
 import com.mirage.vpn.core.EnginePlan
 import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.cleanupLegacyHy2Files
+import com.mirage.vpn.core.sweepStaleHy2ProbeFiles
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.core.awaitAuthenticatedSocks
 import com.mirage.vpn.core.planEngine
@@ -460,6 +461,7 @@ class CoreVpnService : VpnService() {
                 // Yield even if we acquired the process lock on the main thread.
                 kotlinx.coroutines.yield()
                 cleanupLegacyHy2Files(cacheDir)
+                sweepStaleHy2ProbeFiles(cacheDir)
                 NullSpaceStorage.saveActiveSocksAuth(applicationContext, null)
             }
         }

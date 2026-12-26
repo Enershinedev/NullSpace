@@ -361,4 +361,218 @@ class AdaptiveNativeProbeTest {
         assertTrue(pool.isAllSlotsClean())
         pool.close()
     }
+
+    @Test
+    fun buildHy2ProbeCommandUsesGuardWhenPresentAndFailsClosedWhenMissing() {
+        val libDir = tempFolder.newFolder("native-libs")
+        val bin = File(libDir, "libhysteria2.so").apply { writeText("hy2") }
+        val cfg = File(tempFolder.root, "adaptive_p123_abc.json").apply { writeText("{}") }
+
+        // Without libhy2guard.so, requireGuard=true must fail closed.
+        assertFalse(isHy2GuardAvailable(bin))
+        var threw = false
+        try {
+            buildHy2ProbeCommand(bin, cfg, requireGuard = true)
+        } catch (_: Hy2GuardUnavailableException) {
+            threw = true
+        }
+        assertTrue("Expected Hy2GuardUnavailableException when libhy2guard.so is missing", threw)
+
+        // With libhy2guard.so present, command wraps libhysteria2.so with --config and --grace-ms.
+        val guard = File(libDir, HY2_GUARD_LIB_NAME).apply { writeText("guard") }
+        assertTrue(isHy2GuardAvailable(bin))
+        val cmd = buildHy2ProbeCommand(bin, cfg, graceMs = 150L, requireGuard = true)
+        assertEquals(
+            listOf(
+                guard.absolutePath,
+                "--config",
+                cfg.absolutePath,
+                "--grace-ms",
+                "150",
+                "--",
+                bin.absolutePath,
+                "-c",
+                cfg.absolutePath,
+                "--disable-update-check",
+                "client",
+            ),
+            cmd,
+        )
+    }
+
+    @Test
+    fun defaultStartProcessFailsClosedWithoutGuardAndLeavesNoConfigFile() = runBlocking {
+        val libDir = tempFolder.newFolder("no-guard-libs")
+        val bin = File(libDir, "libhysteria2.so").apply { writeText("hy2") }
+        val cacheDir = tempFolder.newFolder("no-guard-cache")
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+
+        val result = probe.runTyped(
+            binaryFile = bin,
+            cacheDir = cacheDir,
+            rawConfigJson = validHy2Config(),
+        )
+
+        assertEquals(AdaptiveOutcome.LOCAL, result.outcome)
+        assertFalse(probe.hasPendingStops())
+        val leftover = File(cacheDir, "hy2-probes").listFiles().orEmpty()
+        assertTrue("Expected zero leftover probe files on missing guard, found ${leftover.toList()}", leftover.isEmpty())
+    }
+
+    @Test
+    fun poolRejectsAutomaticNativeHy2WhenGuardIsMissingEvenIfGateOverridden() = runBlocking {
+        val libDir = tempFolder.newFolder("pool-no-guard")
+        val bin = File(libDir, "libhysteria2.so").apply { writeText("hy2") }
+        val dir = tempFolder.newFolder("pool-no-guard-cache")
+        val admission = ProbeAdmission(File(dir, ProbeAdmission.LOCK_FILE_NAME), Mutex())
+        val dummyBackend = object : ProbeSlotBackend {
+            override suspend fun executeXray(request: ProbeRunRequest): ProbeDoneResponse = error("unused")
+            override fun hasUnconfirmedCleanup(): Boolean = false
+            override fun close() {}
+        }
+        val pool = CandidateProbePool(
+            admission = admission,
+            xrayBackend = dummyBackend,
+            nativeProbe = NativeCandidateProbe("adaptive"),
+            nativeHy2Allowed = { true },
+            nowElapsedMs = { 100L },
+        )
+
+        val res = pool.runSingleNativeHy2Probe(
+            requestId = 1L,
+            binaryFile = bin,
+            cacheDir = dir,
+            rawConfigJson = validHy2Config("gecko"),
+            expiresElapsedMs = 5_000L,
+        )
+
+        assertEquals(AdaptiveOutcome.REJECTED, res.outcome)
+        assertEquals(EngineKind.NATIVE_HY2, res.actualEngine)
+        assertFalse(res.slotAcquired)
+        assertTrue(pool.isAllSlotsClean())
+        pool.close()
+    }
+
+    @Test
+    fun sweepsStaleDeadPidProbeFilesBeforeLaunchWhilePreservingActiveAndVpnFiles() = runBlocking {
+        val cacheDir = tempFolder.newFolder("sweep-cache")
+        val activeVpnFile = File(hy2Directory(cacheDir, probe = false), "active.json").apply {
+            writeText("""{"vpn":true}""")
+        }
+        val probeDir = hy2Directory(cacheDir, probe = true)
+        val deadOwnerFile = File(probeDir, "adaptive_p99991_dead.json").apply { writeText("{}") }
+        val aliveForeignFile = File(probeDir, "adaptive_p77777_alive.json").apply { writeText("{}") }
+        val otherOwnerFile = File(probeDir, "ui_p99992_other.json").apply { writeText("{}") }
+
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+        var deadExistedAtStart = true
+        var aliveExistedAtStart = false
+        var otherExistedAtStart = false
+
+        val result = probe.runTyped(
+            binaryFile = fakeBinary(),
+            cacheDir = cacheDir,
+            rawConfigJson = validHy2Config(),
+            startProcess = { _, _ ->
+                deadExistedAtStart = deadOwnerFile.exists()
+                aliveExistedAtStart = aliveForeignFile.exists()
+                otherExistedAtStart = otherOwnerFile.exists()
+                FakeChildProcess()
+            },
+            checkSocksReady = {},
+            probeRound = { _, _ -> ProbeRoundResult(ActiveProbe.success(20L), null, null, 10L, 30L) },
+            isPidAlive = { pid -> pid == 77777L },
+        )
+
+        assertEquals(AdaptiveOutcome.VERIFIED, result.outcome)
+        assertFalse("Dead-PID stale config for owner must be deleted before launch", deadExistedAtStart)
+        assertTrue("Alive-PID config must not be deleted", aliveExistedAtStart)
+        assertTrue("Different owner's file must not be touched by adaptive probe sweep", otherExistedAtStart)
+        assertEquals("""{"vpn":true}""", activeVpnFile.readText())
+    }
+
+    @Test
+    fun unconfirmedCleanupOnBindConflictBlocksRetryWithoutSpawningSecondChild() = runBlocking {
+        val cacheDir = tempFolder.newFolder("bind-retry-cleanup")
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+        val stuckChild = FakeChildProcess(exitsOnTerminate = false)
+        var spawns = 0
+
+        var openPortAttempts = 0
+        val result = probe.runTyped(
+            binaryFile = fakeBinary(),
+            cacheDir = cacheDir,
+            rawConfigJson = validHy2Config(),
+            startProcess = { _, _ ->
+                spawns++
+                stuckChild
+            },
+            checkSocksReady = {},
+            probeRound = { _, _ ->
+                throw java.net.BindException("SOCKS5: EADDRINUSE")
+            },
+            openPort = { start ->
+                withSocksPort(start = { auth ->
+                    openPortAttempts++
+                    start(auth)
+                })
+            },
+            terminate = { proc, grace -> terminateProcess(proc, grace) },
+        )
+
+        assertEquals(AdaptiveOutcome.CLEANUP_FAILED, result.outcome)
+        assertEquals("withSocksPort must enter retry and abort before spawning a second child", 2, openPortAttempts)
+        assertEquals("Must never spawn retry child while prior stop is unconfirmed", 1, spawns)
+        assertTrue(probe.hasPendingStops())
+
+        stuckChild.forceExit()
+        assertTrue(probe.retryPendingStops())
+        assertFalse(probe.hasPendingStops())
+        assertTrue(File(cacheDir, "hy2-probes").listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun runTypedClosesAllProcessStreamsEvenOnNormalCompletionAndError() = runBlocking {
+        val cacheDir = tempFolder.newFolder("streams-close")
+        val probe = NativeCandidateProbe(ownerPrefix = "adaptive")
+        val stdinClosed = AtomicBoolean(false)
+        val stdoutClosed = AtomicBoolean(false)
+        val stderrClosed = AtomicBoolean(false)
+
+        val trackedProc = object : Process() {
+            private val alive = AtomicBoolean(true)
+            override fun getOutputStream() = object : OutputStream() {
+                override fun write(b: Int) = Unit
+                override fun close() { stdinClosed.set(true) }
+            }
+            override fun getInputStream() = object : InputStream() {
+                override fun read(): Int = -1
+                override fun close() { stdoutClosed.set(true) }
+            }
+            override fun getErrorStream() = object : InputStream() {
+                override fun read(): Int = -1
+                override fun close() { stderrClosed.set(true) }
+            }
+            override fun waitFor(): Int = 0
+            override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = !alive.get()
+            override fun exitValue(): Int = 0
+            override fun destroy() { alive.set(false) }
+            override fun destroyForcibly(): Process { alive.set(false); return this }
+            override fun isAlive(): Boolean = alive.get()
+        }
+
+        val res = probe.runTyped(
+            binaryFile = fakeBinary(),
+            cacheDir = cacheDir,
+            rawConfigJson = validHy2Config(),
+            startProcess = { _, _ -> trackedProc },
+            checkSocksReady = {},
+            probeRound = { _, _ -> ProbeRoundResult(ActiveProbe.success(15L), null, null, 1L, 16L) },
+        )
+
+        assertEquals(AdaptiveOutcome.VERIFIED, res.outcome)
+        assertTrue("stdin must be closed", stdinClosed.get())
+        assertTrue("stdout must be closed", stdoutClosed.get())
+        assertTrue("stderr must be closed", stderrClosed.get())
+    }
 }

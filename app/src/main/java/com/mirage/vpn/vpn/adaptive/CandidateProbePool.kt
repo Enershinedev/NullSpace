@@ -1121,6 +1121,17 @@ internal class CandidateProbePool(
                 startedElapsedMs = null,
             )
         }
+        if (runner == null && !com.mirage.vpn.core.isHy2GuardAvailable(binaryFile)) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.REJECTED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+                slotAcquired = false,
+                startedElapsedMs = null,
+            )
+        }
         val probe = nativeProbe ?: return ProbeDoneResponse(
             requestId = requestId,
             outcome = AdaptiveOutcome.REJECTED,
