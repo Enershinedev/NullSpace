@@ -362,6 +362,18 @@ internal data class AdaptiveDecision(
         }
     }
 
+    // Plan validation may suspend in JNI. A command, consent or library change during
+    // that window must veto adoption while the old tunnel is still intact.
+    fun recheckAfterPlan(initial: AdaptivePreAdoptInput, live: AdaptivePreAdoptInput): AdaptivePreAdoptResult {
+        if (!AdaptiveLibraryStamp.matches(initial.library?.stamp, live.library?.stamp)) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.LIBRARY_STAMP_CHANGED)
+        }
+        if (initial.resolvedTunPolicy != live.resolvedTunPolicy) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.TUN_POLICY_CHANGED)
+        }
+        return validateBeforeNetworkLock(live)
+    }
+
     /**
      * Step 2 (must be invoked while holding `networkLock`, never doing disk/network/IPC I/O):
      * verifies tracker epochs, coordinator identity, ticket, physical link, bridge generation,

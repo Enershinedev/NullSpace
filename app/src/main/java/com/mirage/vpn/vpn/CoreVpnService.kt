@@ -1052,8 +1052,7 @@ class CoreVpnService : VpnService() {
                             )
                             return@withLock
                         }
-                        val validPreAdopt = preAdopt as AdaptivePreAdoptResult.Valid
-                        val preAdoptPlan = adaptiveDecision.verifyPlanBeforeAdopt(valid = validPreAdopt) { config ->
+                        val preAdoptPlan = adaptiveDecision.verifyPlanBeforeAdopt(valid = preAdopt as AdaptivePreAdoptResult.Valid) { config ->
                             nativeCall { xrayEngine.validateConfig(config) }
                         }
                         if (preAdoptPlan is AdaptivePreAdoptPlanResult.Rejected) {
@@ -1070,6 +1069,12 @@ class CoreVpnService : VpnService() {
                                     "detail" to preAdoptPlan.detail,
                                 ),
                             )
+                            return@withLock
+                        }
+                        val liveInput = buildAdaptivePreAdoptInput(adaptiveDecision)
+                        val validPreAdopt = adaptiveDecision.recheckAfterPlan(preAdoptInput, liveInput)
+                        if (validPreAdopt !is AdaptivePreAdoptResult.Valid) {
+                            liveInput.library?.settings?.let { adaptiveSession.narrowPolicy(it) }
                             return@withLock
                         }
                         val tracker = adaptiveLinkTracker

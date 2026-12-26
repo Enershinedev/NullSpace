@@ -37,6 +37,26 @@ import org.junit.Test
 import java.io.Closeable
 
 class AdaptiveDecisionTest {
+    @Test
+    fun finalGateRejectsChangesDuringPlanValidationBeforeAdopt() {
+        val f = createFixture()
+        val initial = f.preAdoptInput
+        val library = checkNotNull(initial.library)
+        fun rejected(live: AdaptivePreAdoptInput) =
+            (f.decision.recheckAfterPlan(initial, live) as AdaptivePreAdoptResult.Rejected).rejection
+
+        assertTrue(f.decision.recheckAfterPlan(initial, initial) is AdaptivePreAdoptResult.Valid)
+        assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, rejected(initial.copy(pendingStopId = 11L)))
+        assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, rejected(initial.copy(hasPendingStart = true)))
+        assertEquals(AdaptiveSwitchRejection.LIBRARY_STAMP_CHANGED, rejected(initial.copy(
+            library = library.copy(stamp = "new"), recheckedLibraryStamp = "new",
+        )))
+        assertEquals(AdaptiveSwitchRejection.POLICY_CHANGED, rejected(initial.copy(
+            library = library.copy(settings = library.settings.copy(adaptiveRecovery = false)),
+        )))
+        assertEquals(AdaptiveSwitchRejection.TRIAL_STALE, rejected(initial.copy(nowElapsedMs = 26_501L)))
+    }
+
 
     private fun vlessProfile(id: String, host: String, port: Int = 443, groupId: String = "g1"): VpnProfile {
         val rawUri = "vless://11111111-1111-1111-1111-111111111111@$host:$port" +
