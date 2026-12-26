@@ -48,6 +48,42 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class StopDelayAndLateWriteBarrierTest {
+    @Test
+    fun stopDoesNotWaitForFinalAutomaticRouteRead() {
+        val gate = VpnCommandGate { 100L }
+        val stamp = gate.captureStartStamp()
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        var afterRead = false
+        try {
+            val start = executor.submit<VpnStartDispatchResult> {
+                gate.dispatchStart(
+                    stamp = stamp,
+                    canCommit = {
+                        if (afterRead) {
+                            reading.countDown()
+                            check(release.await(5, TimeUnit.SECONDS))
+                        }
+                        true
+                    },
+                    readCommand = { afterRead = true; null },
+                    writeCommand = { error("Superseded START wrote a command") },
+                    deleteCommand = {},
+                    sendStart = { error("Superseded START dispatched") },
+                )
+            }
+            assertTrue(reading.await(2, TimeUnit.SECONDS))
+            val stop = executor.submit<Long> { gate.registerStopInMemory() }
+            assertTrue(stop.get(1, TimeUnit.SECONDS) > 0)
+            release.countDown()
+            assertEquals(VpnStartDispatchResult.Superseded, start.get(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
 
     @Test
     fun importBatchDoesNotBlockMainThreadWhenLibraryFileLockHeld() = runBlocking {

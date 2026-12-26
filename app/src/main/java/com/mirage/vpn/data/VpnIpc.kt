@@ -211,8 +211,9 @@ internal class VpnCommandGate(
                         return@withStorageSection true
                     }
                 }
+                // Automatic selection may query ConnectivityManager. Never block STOP on that Binder call.
+                if (!canCommit()) return@withStorageSection true
                 val allocatedId = synchronized(stateLock) {
-                    if (!canCommit()) return@synchronized null
                     if (stamp != null && (stamp.stopEpoch != stopEpoch || stamp.stopCommandId != latestStopId)) {
                         return@synchronized null
                     }
