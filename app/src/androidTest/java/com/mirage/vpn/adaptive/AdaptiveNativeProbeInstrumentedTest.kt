@@ -79,10 +79,22 @@ class AdaptiveNativeProbeInstrumentedTest {
                 val state = stat[rparen + 2]
                 if (state == 'Z' || state == 'X') continue
             }
-            val cmdline = runCatching {
-                File(entry, "cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
-            }.getOrDefault("")
-            if (cmdline.contains("libhysteria2.so") || cmdline.contains("libhy2guard.so")) {
+            val rawCmdline = runCatching { File(entry, "cmdline").readBytes() }.getOrNull() ?: continue
+            val nulIdx = rawCmdline.indexOf(0.toByte())
+            val argv0 = if (nulIdx >= 0) {
+                String(rawCmdline, 0, nulIdx, Charsets.UTF_8)
+            } else {
+                String(rawCmdline, Charsets.UTF_8)
+            }
+            val exeTarget = runCatching { Os.readlink(File(entry, "exe").absolutePath) }.getOrDefault("")
+            if (argv0.endsWith("/libhysteria2.so") ||
+                argv0 == "libhysteria2.so" ||
+                argv0.endsWith("/libhy2guard.so") ||
+                argv0 == "libhy2guard.so" ||
+                exeTarget.endsWith("/libhysteria2.so") ||
+                exeTarget.endsWith("/libhy2guard.so")
+            ) {
+                val cmdline = String(rawCmdline, Charsets.UTF_8).replace('\u0000', ' ').trim()
                 result[pid] = cmdline
             }
         }
