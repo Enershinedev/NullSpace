@@ -184,7 +184,7 @@ internal object CandidatePlanner {
                 // Diversity class: 0 = other endpoint & other known outer, 1 = other endpoint same outer, 2 = UNKNOWN, 3 = same endpoint.
                 { diversityClass(it, activeEndpointHost, activeOuter) },
                 // History priority within diversity class (lower rank = better; Int.MAX_VALUE = no history).
-                { historyRankFor(it, input.settings, input.historyRanks) },
+                { historyRankFor(it, input.settings, input.historyRanks, ledger) },
                 // Existing FailoverSelector order (already preserves library position then id).
                 { rankByProfileId[it.id] ?: Int.MAX_VALUE },
             ),
@@ -228,23 +228,25 @@ internal object CandidatePlanner {
                 inspectedCache[profile.id] = emptyList()
                 return emptyList()
             }
-            val engine = inspection.preferredEngine ?: run {
+            val preferredEngine = inspection.preferredEngine ?: run {
                 inspectedCache[profile.id] = emptyList()
                 return emptyList()
             }
-            if (!policy.isEngineAllowed(engine)) {
-                inspectedCache[profile.id] = emptyList()
-                return emptyList()
-            }
+            val fingerprint = AdaptiveHmac.profileFingerprint(profile)
+            val needsNativeBase = preferredEngine == EngineKind.XRAY_HY2 &&
+                profile.protocol == ProfileProtocol.HYSTERIA2 &&
+                fingerprint in ledger.nativeFallbackFingerprints
+            val baseEngine = if (needsNativeBase) EngineKind.NATIVE_HY2 else preferredEngine
             val endpointKey = inspection.endpointKey
                 ?: AdaptiveHmac.macHex("ep", normalizeEndpointHost(profile.address), profile.port.toString())
             val credentialKey = inspection.credentialKey ?: AdaptiveHmac.macHex("cred_fallback", profile.id)
-            val fingerprint = AdaptiveHmac.profileFingerprint(profile)
             val strategiesToConsider = strategyOrder.filter { strategyId ->
                 strategyId in inspection.allowedStrategies &&
                     policy.isStrategyAllowed(strategyId, requireAdaptiveRecovery = true)
             }
             val candidates = strategiesToConsider.mapNotNull { strategyId ->
+                val engine = if (strategyId == StrategyId.BASE) baseEngine else preferredEngine
+                if (!policy.isEngineAllowed(engine)) return@mapNotNull null
                 if (!input.allowCandidate(profile, strategyId)) return@mapNotNull null
                 PlannedCandidate(
                     key = CandidateKey(
@@ -435,12 +437,14 @@ internal object CandidatePlanner {
         profile: VpnProfile,
         settings: AppSettings,
         historyRanks: Map<CandidateKey, Int>,
+        ledger: SearchLedger,
     ): Int {
         if (historyRanks.isEmpty()) return Int.MAX_VALUE
         val fp = AdaptiveHmac.profileFingerprint(profile)
         val engine = when {
             profile.protocol != ProfileProtocol.HYSTERIA2 -> EngineKind.XRAY
             CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, settings) -> EngineKind.NATIVE_HY2
+            fp in ledger.nativeFallbackFingerprints -> EngineKind.NATIVE_HY2
             settings.hy2ViaXray -> EngineKind.XRAY_HY2
             else -> EngineKind.NATIVE_HY2
         }

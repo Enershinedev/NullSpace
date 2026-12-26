@@ -40,6 +40,8 @@ import com.mirage.vpn.core.isXrayConfigFailure
 import com.mirage.vpn.core.withSocksPort
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.AdaptiveRouteStaleException
+import com.mirage.vpn.core.NativeCandidateProbe
 import com.mirage.vpn.core.ProbeAdmission
 import com.mirage.vpn.core.ProbeAttemptEvent
 import com.mirage.vpn.core.ProbeDestination
@@ -70,6 +72,7 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveEnvironmentSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkEligibility
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkSnapshot
 import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
+import com.mirage.vpn.vpn.adaptive.AdaptiveNativeTrialPlanHelper
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePostAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
@@ -90,7 +93,9 @@ import com.mirage.vpn.vpn.adaptive.HeldReason
 import com.mirage.vpn.vpn.adaptive.HeldSearch
 import com.mirage.vpn.vpn.adaptive.MemoryPressure
 import com.mirage.vpn.vpn.adaptive.MessengerProbeSlotBackend
+import com.mirage.vpn.vpn.adaptive.NativeTrialPlanResult
 import com.mirage.vpn.vpn.adaptive.NetworkHint
+import com.mirage.vpn.vpn.adaptive.PrimaryNativeFallbackPolicy
 import com.mirage.vpn.vpn.adaptive.ProbeCleanupState
 import com.mirage.vpn.vpn.adaptive.ProbeDigest
 import com.mirage.vpn.vpn.adaptive.ProbePoolHolder
@@ -149,8 +154,9 @@ class CoreVpnService : VpnService() {
         // Shared across Service recreation in `:vpn` so late writes/broadcasts from a destroyed
         // instance can never overwrite a recreated instance's snapshot.
         private val stateWriteGate = VpnStateWriteGate()
-        // Probe pool generations and late unconfirmed-cleanup state survive Service recreation in `:vpn`.
+        // Probe pool generations, single native Hy2 runner, and late unconfirmed-cleanup state survive Service recreation in `:vpn`.
         private val probePoolLock = Any()
+        private val sharedNativeProbe = NativeCandidateProbe(ownerPrefix = "adaptive")
         @Volatile
         private var sharedProbePoolHolder: ProbePoolHolder? = null
         @Volatile
@@ -168,6 +174,8 @@ class CoreVpnService : VpnService() {
                             MessengerProbeSlotBackend(ctx, AdaptiveProbeService0::class.java),
                             MessengerProbeSlotBackend(ctx, AdaptiveProbeService1::class.java),
                         ),
+                        nativeProbe = sharedNativeProbe,
+                        nativeHy2Allowed = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
                         maxConcurrentSlots = {
                             activeProbePoolService?.effectiveMaxProbeSlots()
                                 ?: AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
@@ -1543,6 +1551,12 @@ class CoreVpnService : VpnService() {
         if (!accepted) return
         val tEngine = SystemClock.elapsedRealtime()
         VpnTiming.mark(opId, TimingStage.SOCKS_PORT_SELECTING)
+        val allowUnverifiedFallback = PrimaryNativeFallbackPolicy.allowUnverifiedPrimaryFallback(
+            isAdaptiveAdmission = adaptiveAdmission != null,
+            origin = origin,
+            isSessionAdaptive = adaptiveSession.isSessionAdaptive,
+            activeSessionEngine = adaptiveSession.state.activeKey?.engineKind,
+        )
         var admittedPlanKey: CandidateKey? = null
         val (plan, socksAuth) = withSocksPort(rollback = {
             stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
@@ -1555,7 +1569,13 @@ class CoreVpnService : VpnService() {
                 admittedPlanKey = verifiedKey
                 adaptivePlan
             } else {
-                prepareEngineAndConfig(profile, auth, settings, isolateControlTargets = false)
+                prepareEngineAndConfig(
+                    profile = profile,
+                    auth = auth,
+                    settings = settings,
+                    isolateControlTargets = false,
+                    allowNativeFallback = allowUnverifiedFallback,
+                )
             }
             VpnTiming.mark(opId, TimingStage.CONFIG_READY)
             try {
@@ -1563,12 +1583,17 @@ class CoreVpnService : VpnService() {
                 else if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
-                if (adaptiveAdmission != null) throw e
+                if (!allowUnverifiedFallback) throw e
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
                 stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
                 VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
-                prepared = prepareEngineAndConfig(profile, auth, settings.copy(hy2ViaXray = false), isolateControlTargets = false)
-                    .copy(fallbackReason = e.message)
+                prepared = prepareEngineAndConfig(
+                    profile = profile,
+                    auth = auth,
+                    settings = settings.copy(hy2ViaXray = false),
+                    isolateControlTargets = false,
+                    allowNativeFallback = true,
+                ).copy(fallbackReason = e.message)
                 VpnTiming.mark(opId, TimingStage.CONFIG_READY)
                 if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(hysteriaEngine, prepared.config, auth.port, opId)
@@ -1872,8 +1897,15 @@ class CoreVpnService : VpnService() {
         auth: SocksCredentials,
         settings: AppSettings,
         isolateControlTargets: Boolean = false,
+        allowNativeFallback: Boolean = true,
     ): EnginePlan {
-        val plan = planEngine(profile, settings, auth, isolateControlTargets = isolateControlTargets) { config ->
+        val plan = planEngine(
+            profile = profile,
+            settings = settings,
+            auth = auth,
+            isolateControlTargets = isolateControlTargets,
+            allowNativeFallback = allowNativeFallback,
+        ) { config ->
             xrayConfigured = true
             nativeCall {
                 xrayEngine.registerDialerController({ fd -> protect(fd) }, settings.dnsServer)
@@ -3108,20 +3140,7 @@ class CoreVpnService : VpnService() {
                     candidateKey = candidate.key,
                     profileId = trialProfile.id,
                 )
-                val nonce = ProbeDigest.generateNonce()
-                val nowMs = SystemClock.elapsedRealtime()
-                val request = ProbeRunRequest(
-                    requestId = requestId,
-                    profileId = trialProfile.id,
-                    strategyId = candidate.key.strategyId,
-                    expectedConfigDigest = ProbeDigest.profileConfigDigest(nonce, trialProfile),
-                    settingsDigest = ProbeDigest.settingsDigest(nonce, trialSettings),
-                    nonce = nonce,
-                    networkHandle = eligibility.networkHandle,
-                    expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
-                )
-                adaptiveTrialStarts.incrementAndGet()
-                val done = ensureAdaptiveProbePool().runSingleXrayProbe(request) { reqId, startedAtMs ->
+                val onTrialSlotAcquiredCallback: (Long, Long) -> Unit = { reqId, startedAtMs ->
                     if (reqId == requestId) {
                         val rt = runtimeRef
                         if (rt != null) {
@@ -3140,14 +3159,135 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 }
-                TrialExecutionResult(
-                    outcome = done.outcome,
-                    finishedElapsedMs = done.finishedElapsedMs,
-                    slotAcquired = done.slotAcquired,
-                    startedElapsedMs = done.startedElapsedMs,
-                    launchContext = launchContext,
-                    actualEngine = done.actualEngine,
-                )
+                if (candidate.key.engineKind == EngineKind.NATIVE_HY2) {
+                    val startEffectivePolicy = startPolicy.toEffectivePolicy(
+                        configuredMaxSlots = effectiveMaxProbeSlots(),
+                        nativeHy2GateEnabled = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+                    )
+                    if (!startEffectivePolicy.autoNativeHy2Allowed) {
+                        TrialExecutionResult(
+                            outcome = AdaptiveOutcome.REJECTED,
+                            finishedElapsedMs = SystemClock.elapsedRealtime(),
+                            slotAcquired = false,
+                            actualEngine = EngineKind.NATIVE_HY2,
+                        )
+                    } else if (adaptiveProbePoolHolder.cleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                        TrialExecutionResult(
+                            outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                            finishedElapsedMs = SystemClock.elapsedRealtime(),
+                            slotAcquired = false,
+                            actualEngine = EngineKind.NATIVE_HY2,
+                        )
+                    } else {
+                        val freshLib = runCatching { NullSpaceStorage.readLibrary(applicationContext) }.getOrNull()
+                        val freshProfile = freshLib?.second?.firstOrNull { it.id == trialProfile.id }
+                        val freshSettings = freshLib?.third
+                        val freshNarrowed = freshSettings?.let { startPolicy.narrowWith(it) }
+                        val freshEffectiveSettings = freshNarrowed?.toEffectiveSettings(freshSettings)
+                        val freshGroup = freshProfile?.let { fp ->
+                            freshLib.first.firstOrNull { it.id == fp.subscriptionId }
+                        }
+                        val verifyNonce = ProbeDigest.generateNonce()
+                        val digestsMatch = freshProfile != null &&
+                            freshSettings != null &&
+                            freshNarrowed != null &&
+                            freshEffectiveSettings != null &&
+                            freshNarrowed.adaptiveRecovery &&
+                            freshNarrowed.resetGeneration == startPolicy.resetGeneration &&
+                            freshNarrowed.effectiveSettingsDigest == startPolicy.effectiveSettingsDigest &&
+                            ProbeDigest.profileConfigDigest(verifyNonce, freshProfile) ==
+                            ProbeDigest.profileConfigDigest(verifyNonce, trialProfile) &&
+                            ProbeDigest.settingsDigest(verifyNonce, freshEffectiveSettings) ==
+                            ProbeDigest.settingsDigest(verifyNonce, trialSettings)
+                        if (!digestsMatch) {
+                            freshSettings?.let { adaptiveSession.narrowPolicy(it) }
+                            TrialExecutionResult(
+                                outcome = AdaptiveOutcome.STALE,
+                                finishedElapsedMs = SystemClock.elapsedRealtime(),
+                                slotAcquired = false,
+                                actualEngine = EngineKind.NATIVE_HY2,
+                            )
+                        } else {
+                            val freshEffectivePolicy = checkNotNull(freshNarrowed).toEffectivePolicy(
+                                configuredMaxSlots = effectiveMaxProbeSlots(),
+                                nativeHy2GateEnabled = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
+                            )
+                            val planned = AdaptiveNativeTrialPlanHelper.prepareNativeTrial(
+                                candidate = candidate,
+                                profile = checkNotNull(freshProfile),
+                                group = freshGroup,
+                                settings = checkNotNull(freshEffectiveSettings),
+                                effectivePolicy = freshEffectivePolicy,
+                                verifiedNeedsNativeFingerprints = adaptiveSession.state.ledger.nativeFallbackFingerprints,
+                            )
+                            when (planned) {
+                                is NativeTrialPlanResult.Rejected -> TrialExecutionResult(
+                                    outcome = planned.outcome,
+                                    finishedElapsedMs = SystemClock.elapsedRealtime(),
+                                    slotAcquired = false,
+                                    actualEngine = EngineKind.NATIVE_HY2,
+                                )
+                                is NativeTrialPlanResult.Ready -> {
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    val hy2Binary = File(applicationInfo.nativeLibraryDir, "libhysteria2.so")
+                                    adaptiveTrialStarts.incrementAndGet()
+                                    val done = ensureAdaptiveProbePool().runSingleNativeHy2Probe(
+                                        requestId = requestId,
+                                        binaryFile = hy2Binary,
+                                        cacheDir = applicationContext.cacheDir,
+                                        rawConfigJson = planned.rawConfigJson,
+                                        expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
+                                        requireDirectRoute = {
+                                            verifyNativeProbeDirectRoute(
+                                                opId = id,
+                                                sessionEpoch = sessionEpoch,
+                                                ownerEpoch = ownerEpoch,
+                                                tracker = tracker,
+                                                expectedLinkSnap = startLinkSnap,
+                                                expectedNetworkHandle = eligibility.networkHandle,
+                                                expectedCoordinator = startCoord,
+                                                expectedTicket = startTicket,
+                                                expectedBridgeGeneration = startBridgeGen,
+                                            )
+                                        },
+                                        onSlotAcquired = onTrialSlotAcquiredCallback,
+                                    )
+                                    TrialExecutionResult(
+                                        outcome = done.outcome,
+                                        finishedElapsedMs = done.finishedElapsedMs,
+                                        slotAcquired = done.slotAcquired,
+                                        startedElapsedMs = done.startedElapsedMs,
+                                        launchContext = launchContext,
+                                        actualEngine = done.actualEngine,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val nonce = ProbeDigest.generateNonce()
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val request = ProbeRunRequest(
+                        requestId = requestId,
+                        profileId = trialProfile.id,
+                        strategyId = candidate.key.strategyId,
+                        expectedConfigDigest = ProbeDigest.profileConfigDigest(nonce, trialProfile),
+                        settingsDigest = ProbeDigest.settingsDigest(nonce, trialSettings),
+                        nonce = nonce,
+                        networkHandle = eligibility.networkHandle,
+                        expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
+                    )
+                    adaptiveTrialStarts.incrementAndGet()
+                    val done = ensureAdaptiveProbePool().runSingleXrayProbe(request, onTrialSlotAcquiredCallback)
+                    TrialExecutionResult(
+                        outcome = done.outcome,
+                        finishedElapsedMs = done.finishedElapsedMs,
+                        slotAcquired = done.slotAcquired,
+                        startedElapsedMs = done.startedElapsedMs,
+                        launchContext = launchContext,
+                        actualEngine = done.actualEngine,
+                    )
+                }
             }
         },
         onPublish = { status ->
@@ -3280,6 +3420,47 @@ class CoreVpnService : VpnService() {
     }
 
     private fun ensureAdaptiveProbePool(): CandidateProbePool = adaptiveProbePoolHolder.getOrCreate()
+
+    private fun verifyNativeProbeDirectRoute(
+        opId: Long,
+        sessionEpoch: Long,
+        ownerEpoch: Long,
+        tracker: AdaptiveLinkTracker,
+        expectedLinkSnap: AdaptiveLinkSnapshot,
+        expectedNetworkHandle: Long,
+        expectedCoordinator: RecoveryCoordinator,
+        expectedTicket: RecoveryCoordinator.Ticket,
+        expectedBridgeGeneration: Long,
+    ) {
+        if (!commands.isCurrent(opId) ||
+            commands.hasPendingStart() ||
+            !adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch)
+        ) {
+            throw AdaptiveRouteStaleException("Owner or command superseded")
+        }
+        val physicalNetwork = synchronized(networkLock) {
+            val matches = recovery === expectedCoordinator &&
+                recovery.valid(expectedTicket) &&
+                bridgeGeneration == expectedBridgeGeneration &&
+                observedPhysicalNetwork?.networkHandle == expectedNetworkHandle
+            if (matches) observedPhysicalNetwork else null
+        } ?: throw AdaptiveRouteStaleException("Physical link or bridge changed")
+
+        val snap = tracker.snapshot()
+        if (snap.registrationEpoch != expectedLinkSnap.registrationEpoch ||
+            snap.linkEpoch != expectedLinkSnap.linkEpoch ||
+            snap.networkHandle != expectedNetworkHandle ||
+            snap.uidBlocked
+        ) {
+            throw AdaptiveRouteStaleException("Excluded-UID link changed")
+        }
+        val liveEligibility = tracker.evaluateLiveEligibility(physicalNetwork, expectedTicket)
+        if (liveEligibility !is AdaptiveLinkEligibility.Eligible ||
+            liveEligibility.networkHandle != expectedNetworkHandle
+        ) {
+            throw AdaptiveRouteStaleException("Excluded-UID route ineligible")
+        }
+    }
 
     private fun queryScreenOffOrPowerSave(): Boolean {
         val powerManager = getSystemService(PowerManager::class.java)
@@ -3675,6 +3856,7 @@ class CoreVpnService : VpnService() {
                 trackerSnapshot = snap,
                 physicalNetworkMatches = physicalNetwork != null,
                 liveLinkEligibility = liveEligibility,
+                nativeHy2Allowed = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
             ),
         )
         if (rejection != null) {

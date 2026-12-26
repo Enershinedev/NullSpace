@@ -261,7 +261,11 @@ internal object ProfileCapabilities {
             }
         }
 
-        val preferredEngine = if (!settings.hy2ViaXray || isGecko || hasEch) {
+        val preferredEngine = if (!settings.hy2ViaXray ||
+            isGecko ||
+            hasEch ||
+            Hysteria2XrayConverter.toXrayOutboundConfig(profile.configJson).isFailure
+        ) {
             EngineKind.NATIVE_HY2
         } else {
             EngineKind.XRAY_HY2

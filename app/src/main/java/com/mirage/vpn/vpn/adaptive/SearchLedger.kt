@@ -29,6 +29,7 @@ internal data class SearchLedger(
     val lastEmptyWaveAtElapsedMs: Long = 0L,
     val lastEmptyWaveJitterFraction: Double = 0.0,
     val nextGroupIndex: Int = 0,
+    val nativeFallbackFingerprints: Set<String> = emptySet(),
 ) {
     fun isAttemptedThisPass(key: CandidateKey): Boolean = key in attemptedThisPass
 
@@ -203,7 +204,26 @@ internal data class SearchLedger(
                     networkScoped = false,
                 )),
             )
-            AdaptiveOutcome.LOCAL, AdaptiveOutcome.CLEANUP_FAILED, AdaptiveOutcome.NEEDS_NATIVE -> this
+            AdaptiveOutcome.NEEDS_NATIVE -> {
+                val updatedPenalties = penalties + (key to KeyPenalty(
+                    blockedUntilElapsedMs = Long.MAX_VALUE,
+                    transportFailures = penalties[key]?.transportFailures ?: 0,
+                    permanentlyRejected = true,
+                    networkScoped = false,
+                ))
+                val updatedFallbacks = if (key.strategyId == com.mirage.vpn.data.StrategyId.BASE &&
+                    key.engineKind == com.mirage.vpn.data.EngineKind.XRAY_HY2
+                ) {
+                    nativeFallbackFingerprints + key.fingerprint
+                } else {
+                    nativeFallbackFingerprints
+                }
+                copy(
+                    penalties = updatedPenalties,
+                    nativeFallbackFingerprints = updatedFallbacks,
+                )
+            }
+            AdaptiveOutcome.LOCAL, AdaptiveOutcome.CLEANUP_FAILED -> this
         }
     }
 
@@ -275,11 +295,13 @@ internal data class SearchLedger(
             return copy(
                 attemptedThisPass = emptySet(),
                 penalties = penalties.filterValues { !it.permanentlyRejected },
+                nativeFallbackFingerprints = emptySet(),
             )
         }
         return copy(
             attemptedThisPass = attemptedThisPass.filterNotTo(LinkedHashSet()) { it.fingerprint in changedFingerprints },
             penalties = penalties.filterKeys { it.fingerprint !in changedFingerprints },
+            nativeFallbackFingerprints = nativeFallbackFingerprints - changedFingerprints,
         )
     }
 

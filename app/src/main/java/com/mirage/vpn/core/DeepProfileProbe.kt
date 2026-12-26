@@ -116,6 +116,7 @@ internal class DeepProfileProbe {
             { start -> withSocksPort(start = start) },
         armNativeWatchdog: ((Long) -> Unit)? = null,
         disarmNativeWatchdog: (() -> Unit)? = null,
+        allowNativeFallbackOnStartConfigFailure: Boolean = false,
     ): DeepProbeTypedResult {
         val startedMs = nowElapsedMs()
         if (cleanupFailed) {
@@ -187,19 +188,29 @@ internal class DeepProfileProbe {
                             finishedElapsedMs = fin,
                         )
                     }
-                    if (plan.nativeHy2) {
+                    if (remainingMs() <= 0L) {
                         val fin = nowElapsedMs()
                         return@openPort DeepProbeTypedResult(
-                            outcome = AdaptiveOutcome.NEEDS_NATIVE,
-                            actualEngine = EngineKind.NATIVE_HY2,
-                            elapsedMs = fin - startedMs,
+                            outcome = AdaptiveOutcome.TIMEOUT,
+                            actualEngine = engineKindForXray,
+                            elapsedMs = (fin - startedMs).coerceAtLeast(0L),
                             finishedElapsedMs = fin,
                         )
                     }
                     requireDirectRoute()
                     currentCoroutineContext().ensureActive()
+                    if (plan.nativeHy2) {
+                        val fin = nowElapsedMs()
+                        return@openPort DeepProbeTypedResult(
+                            outcome = AdaptiveOutcome.NEEDS_NATIVE,
+                            actualEngine = EngineKind.NATIVE_HY2,
+                            elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                            finishedElapsedMs = fin,
+                        )
+                    }
                     var startAttempted = false
                     var cleanupError = false
+                    var startConfigFailureNeedsNative = false
                     val innerResult = try {
                         val remBeforeStart = remainingMs()
                         if (remBeforeStart <= 0L) {
@@ -212,27 +223,37 @@ internal class DeepProfileProbe {
                             )
                         }
                         startAttempted = true
-                        try {
+                        val startedOk = try {
                             armNativeWatchdog?.invoke(remBeforeStart)
                             engine.start(plan.config, auth.port).getOrThrow()
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (allowNativeFallbackOnStartConfigFailure &&
+                                engineKindForXray == EngineKind.XRAY_HY2 &&
+                                isXrayConfigFailure(e)
+                            ) {
+                                startConfigFailureNeedsNative = true
+                                false
+                            } else {
+                                throw e
+                            }
                         } finally {
                             disarmNativeWatchdog?.invoke()
                         }
 
-                        val socksBudget = minOf(socksTimeoutMs, remainingMs())
-                        if (socksBudget <= 0L) {
+                        if (!startedOk && startConfigFailureNeedsNative) {
                             val fin = nowElapsedMs()
                             DeepProbeTypedResult(
-                                outcome = AdaptiveOutcome.TIMEOUT,
-                                actualEngine = engineKindForXray,
-                                elapsedMs = fin - startedMs,
+                                outcome = AdaptiveOutcome.NEEDS_NATIVE,
+                                actualEngine = EngineKind.NATIVE_HY2,
+                                elapsedMs = (fin - startedMs).coerceAtLeast(0L),
                                 finishedElapsedMs = fin,
                             )
                         } else {
-                            awaitSocks(auth, socksBudget)
-                            requireDirectRoute()
-                            val httpBudget = minOf(httpTimeoutMs, remainingMs())
-                            if (httpBudget <= 0L) {
+                            val socksBudget = minOf(socksTimeoutMs, remainingMs())
+                            if (socksBudget <= 0L) {
                                 val fin = nowElapsedMs()
                                 DeepProbeTypedResult(
                                     outcome = AdaptiveOutcome.TIMEOUT,
@@ -241,17 +262,30 @@ internal class DeepProfileProbe {
                                     finishedElapsedMs = fin,
                                 )
                             } else {
-                                val round = probeRound(auth, httpBudget)
-                                val fin = round.finishedElapsedMs.coerceAtLeast(startedMs)
+                                awaitSocks(auth, socksBudget)
                                 requireDirectRoute()
-                                val outcome = mapProbeVerdict(round.probe.verdict, round.cancelled)
-                                DeepProbeTypedResult(
-                                    outcome = outcome,
-                                    roundResult = round,
-                                    actualEngine = engineKindForXray,
-                                    elapsedMs = (fin - startedMs).coerceAtLeast(0L),
-                                    finishedElapsedMs = fin,
-                                )
+                                val httpBudget = minOf(httpTimeoutMs, remainingMs())
+                                if (httpBudget <= 0L) {
+                                    val fin = nowElapsedMs()
+                                    DeepProbeTypedResult(
+                                        outcome = AdaptiveOutcome.TIMEOUT,
+                                        actualEngine = engineKindForXray,
+                                        elapsedMs = fin - startedMs,
+                                        finishedElapsedMs = fin,
+                                    )
+                                } else {
+                                    val round = probeRound(auth, httpBudget)
+                                    val fin = round.finishedElapsedMs.coerceAtLeast(startedMs)
+                                    requireDirectRoute()
+                                    val outcome = mapProbeVerdict(round.probe.verdict, round.cancelled)
+                                    DeepProbeTypedResult(
+                                        outcome = outcome,
+                                        roundResult = round,
+                                        actualEngine = engineKindForXray,
+                                        elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                                        finishedElapsedMs = fin,
+                                    )
+                                }
                             }
                         }
                     } finally {
@@ -277,10 +311,17 @@ internal class DeepProfileProbe {
                             }
                         }
                     }
-                    if (cleanupError) {
-                        innerResult.copy(outcome = AdaptiveOutcome.CLEANUP_FAILED)
-                    } else {
-                        innerResult
+                    when {
+                        cleanupError || cleanupFailed -> innerResult.copy(outcome = AdaptiveOutcome.CLEANUP_FAILED)
+                        startConfigFailureNeedsNative && remainingMs() <= 0L -> innerResult.copy(
+                            outcome = AdaptiveOutcome.TIMEOUT,
+                            actualEngine = engineKindForXray,
+                        )
+                        startConfigFailureNeedsNative -> {
+                            requireDirectRoute()
+                            innerResult
+                        }
+                        else -> innerResult
                     }
                 }
             }

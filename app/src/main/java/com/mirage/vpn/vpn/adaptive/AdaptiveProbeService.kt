@@ -432,6 +432,7 @@ internal suspend fun runAdaptiveXrayProbe(
     openPort: suspend (suspend (SocksCredentials) -> DeepProbeTypedResult) -> DeepProbeTypedResult =
         { start -> withSocksPort(start = start) },
     startedMs: Long = nowElapsedMs(),
+    allowNativeFallbackOnStartConfigFailure: Boolean = false,
 ): ProbeDoneResponse {
     if (deepProbe.isCleanupFailed || watchdog.hasExpired) {
         deepProbe.markCleanupFailed()
@@ -485,6 +486,7 @@ internal suspend fun runAdaptiveXrayProbe(
                     } finally {
                         watchdog.disarm(requestId)
                     }
+                    check(!deepProbe.isCleanupFailed && !watchdog.hasExpired) { "Истёк срок ожидания JNI Xray" }
                     check(running) { "Временный Xray остановился" }
                 },
                 authenticate = { authenticateSocks(auth) },
@@ -500,6 +502,7 @@ internal suspend fun runAdaptiveXrayProbe(
         openPort = openPort,
         armNativeWatchdog = { timeoutMs -> watchdog.arm(requestId, timeoutMs) },
         disarmNativeWatchdog = { watchdog.disarm(requestId) },
+        allowNativeFallbackOnStartConfigFailure = allowNativeFallbackOnStartConfigFailure,
     )
 
     val finalOutcome = if (deepProbe.isCleanupFailed || watchdog.hasExpired) {
@@ -755,6 +758,8 @@ open class AdaptiveProbeService : Service() {
             requireDirectRoute = { verifyDirectNetwork(request.networkHandle) },
             nowElapsedMs = SystemClock::elapsedRealtime,
             startedMs = startedMs,
+            allowNativeFallbackOnStartConfigFailure = request.strategyId == StrategyId.BASE &&
+                engineKindForXray == EngineKind.XRAY_HY2,
         )
     }
 

@@ -27,8 +27,15 @@ internal object AdaptiveRuntimeFeatures {
     val enabled: Boolean
         get() = AdaptiveFeatures.enabled
 
+    @Volatile
+    private var debugAutoNativeHy2Override: Boolean? = null
+
     val automaticNativeHy2Enabled: Boolean
-        get() = AdaptiveFeatures.automaticNativeHy2Enabled
+        get() = if (BuildConfig.DEBUG) {
+            debugAutoNativeHy2Override ?: AdaptiveFeatures.automaticNativeHy2Enabled
+        } else {
+            AdaptiveFeatures.automaticNativeHy2Enabled
+        }
 
     @Volatile
     private var debugDryRunSearchOverride: Boolean = false
@@ -213,6 +220,12 @@ internal object AdaptiveRuntimeFeatures {
     fun setMaxProbeSlotsForTest(slots: Int?) {
         if (BuildConfig.DEBUG) {
             debugMaxProbeSlotsOverride = slots?.coerceIn(1, 2)
+        }
+    }
+
+    fun setAutomaticNativeHy2ForTest(enabled: Boolean?) {
+        if (BuildConfig.DEBUG) {
+            debugAutoNativeHy2Override = enabled
         }
     }
 

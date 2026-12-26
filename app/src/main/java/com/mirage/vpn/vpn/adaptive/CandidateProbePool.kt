@@ -696,15 +696,15 @@ internal class CandidateProbePool(
     private val admission: ProbeAdmission,
     private val xrayBackends: List<ProbeSlotBackend>,
     private val nativeProbe: NativeCandidateProbe? = null,
-    private val nativeHy2Allowed: () -> Boolean = { AdaptiveFeatures.automaticNativeHy2Enabled },
-    private val maxConcurrentSlots: () -> Int = { AdaptiveFeatures.maxProbeSlots },
+    private val nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
+    private val maxConcurrentSlots: () -> Int = { AdaptiveRuntimeFeatures.maxProbeSlots },
     private val nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     constructor(
         admission: ProbeAdmission,
         xrayBackend: ProbeSlotBackend,
         nativeProbe: NativeCandidateProbe? = null,
-        nativeHy2Allowed: () -> Boolean = { AdaptiveFeatures.automaticNativeHy2Enabled },
+        nativeHy2Allowed: () -> Boolean = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
         nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
     ) : this(
         admission = admission,
@@ -1110,6 +1110,17 @@ internal class CandidateProbePool(
         requireLease: Boolean,
         onSlotAcquired: ((requestId: Long, startedElapsedMs: Long) -> Unit)? = null,
     ): ProbeDoneResponse {
+        if (hasUnconfirmedCleanup()) {
+            return ProbeDoneResponse(
+                requestId = requestId,
+                outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                actualEngine = EngineKind.NATIVE_HY2,
+                elapsedBucket = 0,
+                finishedElapsedMs = nowElapsedMs(),
+                slotAcquired = false,
+                startedElapsedMs = null,
+            )
+        }
         if (!nativeHy2Allowed()) {
             return ProbeDoneResponse(
                 requestId = requestId,

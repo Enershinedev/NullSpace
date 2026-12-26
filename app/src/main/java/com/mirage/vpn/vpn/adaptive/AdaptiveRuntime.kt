@@ -831,6 +831,8 @@ internal class AdaptiveRuntime(
                                 liveState.ledger.nextProbeAllowedAt(nowBeforeLaunch, liveScreenOff) > nowBeforeLaunch
                             if (!isOwnerActive()) {
                                 TrialExecutionResult(AdaptiveOutcome.STALE, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
+                            } else if (probeCleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+                                TrialExecutionResult(AdaptiveOutcome.CLEANUP_FAILED, nowBeforeLaunch, slotAcquired = false, startedElapsedMs = null)
                             } else if (liveState.phase != AdaptivePhase.SEARCH ||
                                 trialInState == null ||
                                 trialInState.cancelling ||
@@ -846,7 +848,14 @@ internal class AdaptiveRuntime(
                                 try {
                                     val raw = runTrial(candidate, profile, effectiveSettings, requestId)
                                     val normalized = when {
-                                        raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed ->
+                                        raw.outcome == AdaptiveOutcome.CLEANUP_FAILED ||
+                                            probeCleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP ->
+                                            raw.copy(outcome = AdaptiveOutcome.CLEANUP_FAILED)
+                                        raw.outcome == AdaptiveOutcome.NEEDS_NATIVE &&
+                                            (!effectivePolicy.autoNativeHy2Allowed ||
+                                                candidate.key.strategyId != com.mirage.vpn.data.StrategyId.BASE ||
+                                                candidate.key.engineKind != EngineKind.XRAY_HY2 ||
+                                                profile.protocol != com.mirage.vpn.data.ProfileProtocol.HYSTERIA2) ->
                                             raw.copy(outcome = AdaptiveOutcome.REJECTED)
                                         raw.outcome == AdaptiveOutcome.VERIFIED &&
                                             raw.actualEngine != null &&
@@ -1122,6 +1131,16 @@ internal class AdaptiveRuntime(
     }
 
     private fun planNextWave(state: AdaptiveState, nowMs: Long): PlannedWave {
+        if (probeCleanupState() == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+            return PlannedWave(
+                candidates = emptyList(),
+                nextGroupIndex = state.ledger.nextGroupIndex,
+                passExhausted = false,
+                earliestUnblockAtMs = null,
+                anyEligibleInScope = false,
+                failureReason = AdaptiveReason.CLEANUP,
+            )
+        }
         val pressure = memoryPressure()
         if (pressure == MemoryPressure.CRITICAL) {
             return PlannedWave(

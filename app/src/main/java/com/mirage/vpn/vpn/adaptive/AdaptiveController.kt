@@ -55,6 +55,7 @@ internal data class AdaptiveState(
     val inFlight: Map<Long, ActiveTrial> = emptyMap(),
     val pendingWinner: PendingWinner? = null,
     val awaitingCleanupForAdmit: Boolean = false,
+    val waveHadNeedsNative: Boolean = false,
     val waveIndex: Int = 0,
     val attemptCount: Int = 0,
     val nextRetryAtElapsedMs: Long = 0L,
@@ -307,6 +308,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
             )
             return AdaptiveTransition(next, cancels + publishEffect(next))
@@ -378,6 +380,7 @@ internal class AdaptiveController(
             inFlight = emptyMap(),
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             nextRetryAtElapsedMs = 0L,
             trafficHeld = if (preserveHeld) state.trafficHeld else false,
             held = if (preserveHeld) state.held else false,
@@ -397,6 +400,7 @@ internal class AdaptiveController(
             inFlight = emptyMap(),
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             ledger = nextLedger,
         )
         return when (state.phase) {
@@ -462,6 +466,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
             )
             return AdaptiveTransition(next, cancels + publishEffect(next))
@@ -523,6 +528,7 @@ internal class AdaptiveController(
             inFlight = emptyMap(),
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             nextRetryAtElapsedMs = if (state.phase == AdaptivePhase.SEARCH) 0L else state.nextRetryAtElapsedMs,
         )
         return if (state.phase == AdaptivePhase.SEARCH && nextPhase == AdaptivePhase.HELD) {
@@ -571,6 +577,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger,
             )
@@ -607,6 +614,7 @@ internal class AdaptiveController(
             inFlight = emptyMap(),
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             nextRetryAtElapsedMs = 0L,
             ledger = updatedLedger,
         )
@@ -711,6 +719,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger.clearWaveBackoff(),
             )
@@ -823,6 +832,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger,
             )
@@ -857,6 +867,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger.clearWaveBackoff(),
             )
@@ -882,6 +893,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
                 ledger = updatedLedger,
             )
@@ -983,9 +995,16 @@ internal class AdaptiveController(
             }
         }
 
+        val nextWaveHadNeedsNative = state.waveHadNeedsNative ||
+            (event.outcome == AdaptiveOutcome.NEEDS_NATIVE &&
+                state.phase == AdaptivePhase.SEARCH &&
+                trial.candidate.key.strategyId == StrategyId.BASE &&
+                trial.candidate.key.engineKind == com.mirage.vpn.data.EngineKind.XRAY_HY2)
+
         val next = state.copy(
             inFlight = remainingInFlight,
             pendingWinner = winner,
+            waveHadNeedsNative = nextWaveHadNeedsNative,
             ledger = updatedLedger,
         )
 
@@ -999,6 +1018,7 @@ internal class AdaptiveController(
                 inFlight = emptyMap(),
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = 0L,
             )
             return AdaptiveTransition(blocked, cancels + publishEffect(blocked))
@@ -1053,6 +1073,7 @@ internal class AdaptiveController(
             inFlight = emptyMap(),
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             nextRetryAtElapsedMs = 0L,
         )
         return AdaptiveTransition(blocked, cancels + publishEffect(blocked))
@@ -1330,6 +1351,22 @@ internal class AdaptiveController(
             return AdaptiveTransition(current, prefixEffects)
         }
 
+        // B-11: NEEDS_NATIVE after confirmed Xray cleanup requires a separate verified native attempt
+        // with fresh policy, network, and budget checks (and H+H exclusion via CandidatePlanner).
+        if (current.waveHadNeedsNative &&
+            (current.held || current.controlConfirmedFailure) &&
+            current.linkUsable &&
+            !current.dozing
+        ) {
+            val followUpState = current.copy(
+                waveHadNeedsNative = false,
+                controlConfirmedFailure = false,
+                pendingWinner = null,
+                awaitingCleanupForAdmit = false,
+            )
+            return tryStartWaveOrWait(followUpState, nowElapsedMs, prefixEffects)
+        }
+
         // Wave finished with no usable winner -> BACKOFF.
         val nextLedger = current.ledger.recordEmptyWave(
             nowElapsedMs = nowElapsedMs,
@@ -1354,6 +1391,7 @@ internal class AdaptiveController(
             controlConfirmedFailure = false,
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             nextRetryAtElapsedMs = eligibleAt,
             ledger = nextLedger,
         )
@@ -1384,6 +1422,7 @@ internal class AdaptiveController(
                 reason = AdaptiveReason.BUDGET,
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 nextRetryAtElapsedMs = switchDue,
             )
             return AdaptiveTransition(
@@ -1408,6 +1447,7 @@ internal class AdaptiveController(
                 reason = AdaptiveReason.PATH_FAILURE,
                 pendingWinner = null,
                 awaitingCleanupForAdmit = false,
+                waveHadNeedsNative = false,
                 controlProbeRequestId = null,
                 controlConfirmedFailure = false,
                 nextRetryAtElapsedMs = eligibleAt,
@@ -1429,6 +1469,7 @@ internal class AdaptiveController(
             reason = AdaptiveReason.NONE,
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             controlProbeRequestId = null,
             controlConfirmedFailure = false,
             nextRetryAtElapsedMs = 0L,
@@ -1567,6 +1608,7 @@ internal class AdaptiveController(
             inFlight = inFlight,
             pendingWinner = null,
             awaitingCleanupForAdmit = false,
+            waveHadNeedsNative = false,
             waveIndex = state.waveIndex + 1,
             attemptCount = attempts,
             nextRetryAtElapsedMs = 0L,
