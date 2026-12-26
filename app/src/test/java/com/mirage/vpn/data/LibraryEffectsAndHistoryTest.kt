@@ -912,4 +912,175 @@ class LibraryEffectsAndHistoryTest {
             ).size,
         )
     }
+
+    @Test
+    fun b02_manualResetFailureWritingEffectsDoesNotAdvanceSettingsGeneration() {
+        val filesDir = folder.newFolder("files_b02_write_fail")
+        val noBackupDir = folder.newFolder("nobackup_b02_write_fail")
+        val initialSettings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L)
+        LibraryFileStore().saveSettingsUnlocked(filesDir, noBackupDir, initialSettings)
+
+        val failingOps = object : LibraryFileOps by RealLibraryFileOps {
+            override fun moveAtomic(from: File, to: File) {
+                if (to.name == "${LibraryFileStore.EFFECTS_FILE_NAME}.pending") {
+                    throw IOException("simulated failure writing pending effects")
+                }
+                RealLibraryFileOps.moveAtomic(from, to)
+            }
+        }
+        val store = LibraryFileStore(fileOps = failingOps)
+
+        val error = runCatching {
+            store.commitAdaptiveHistoryReset(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                readTrustedHistoryMinGeneration = { Result.success(1L) },
+            )
+        }.exceptionOrNull()
+
+        assertTrue("Expected IOException when staging effects fails", error is IOException)
+        val after = LibraryFileStore().readSettingsUnlocked(filesDir, noBackupDir, strict = true)
+        assertEquals(1L, after.adaptiveResetGeneration)
+        assertFalse(File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).exists())
+        assertFalse(File(filesDir, "settings.json.pending").exists())
+        assertFalse(File(filesDir, "${LibraryFileStore.EFFECTS_FILE_NAME}.pending").exists())
+        assertTrue(LibraryFileStore().readPendingEffects(filesDir, noBackupDir).isEmpty())
+    }
+
+    @Test
+    fun b02_manualResetCorruptEffectsJournalFailsBeforeAdvancingSettings() {
+        val filesDir = folder.newFolder("files_b02_corrupt_effects")
+        val noBackupDir = folder.newFolder("nobackup_b02_corrupt_effects")
+        val initialSettings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L)
+        LibraryFileStore().saveSettingsUnlocked(filesDir, noBackupDir, initialSettings)
+        File(filesDir, LibraryFileStore.EFFECTS_FILE_NAME).writeText("{corrupt", Charsets.UTF_8)
+
+        val error = runCatching {
+            LibraryFileStore().commitAdaptiveHistoryReset(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                readTrustedHistoryMinGeneration = { Result.success(1L) },
+            )
+        }.exceptionOrNull()
+
+        assertTrue("Expected PendingEffectsReadException", error is PendingEffectsReadException)
+        val after = LibraryFileStore().readSettingsUnlocked(filesDir, noBackupDir, strict = true)
+        assertEquals(1L, after.adaptiveResetGeneration)
+        assertFalse(File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).exists())
+        assertFalse(File(filesDir, "settings.json.pending").exists())
+    }
+
+    @Test
+    fun b02_manualResetCrashAfterCommitMarkerReplaysCleanupAndPreservesNewEntries() = runBlocking {
+        val filesDir = folder.newFolder("files_b02_crash_replay")
+        val noBackupDir = folder.newFolder("nobackup_b02_crash_replay")
+        val profile = testProfile("prof_b02")
+        val historyStore = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_000_000L },
+            nowElapsedMs = { 100_000L },
+        )
+        assertTrue(historyStore.clearAndAdvanceReset(1L))
+        val gen1Settings = AppSettings(adaptiveRemember = true, adaptiveResetGeneration = 1L)
+        LibraryFileStore().saveSettingsUnlocked(filesDir, noBackupDir, gen1Settings)
+        assertTrue(
+            historyStore.recordConfirmedSuccess(
+                profile = profile,
+                settings = gen1Settings,
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 120L,
+                expectedResetGeneration = 1L,
+                readLatestResetGeneration = { 1L },
+                readRememberEnabled = { true },
+            ),
+        )
+        assertEquals(1, historyStore.readRawEntriesForTest().size)
+
+        // Отказ при завершении коммита сразу после публикации .library.commit.
+        val crashAfterMarkerOps = object : LibraryFileOps by RealLibraryFileOps {
+            override fun moveAtomic(from: File, to: File) {
+                if (from.name.endsWith(".pending")) {
+                    throw IOException("simulated crash after commit marker")
+                }
+                RealLibraryFileOps.moveAtomic(from, to)
+            }
+        }
+        val crashingStore = LibraryFileStore(fileOps = crashAfterMarkerOps, completeCommitRetries = 1)
+        val commitError = runCatching {
+            crashingStore.commitAdaptiveHistoryReset(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                readTrustedHistoryMinGeneration = { historyStore.readTrustedMinGeneration() },
+            )
+        }.exceptionOrNull()
+        assertTrue(commitError is LibraryCommitPendingException)
+
+        // Перезапуск: новый владелец завершает коммит вместе с обязательством HISTORY_RESET(2).
+        val restartedStore = LibraryFileStore()
+        val (_, _, restartedSettings) = restartedStore.readLibrary(filesDir, noBackupDir)
+        assertEquals(2L, restartedSettings.adaptiveResetGeneration)
+        val pending = restartedStore.readPendingEffects(filesDir, noBackupDir)
+        assertEquals(1, pending.size)
+        assertEquals(PendingEffectKind.HISTORY_RESET, pending.single().kind)
+        assertEquals(2L, pending.single().historyResetGeneration)
+
+        // Старые ранги поколения 1 недоступны сразу при новом поколении настроек.
+        val oldRanks = historyStore.computeHistoryRanks(
+            profiles = listOf(profile),
+            settings = restartedSettings,
+            hint = testHint,
+            currentResetGeneration = restartedSettings.adaptiveResetGeneration,
+        )
+        assertTrue(oldRanks.isEmpty())
+
+        // До повтора очистки новая запись поколения 2 уже подтверждена.
+        val restartedHistory = StrategyHistoryStore(
+            noBackupDir = noBackupDir,
+            keyProvider = testKeyProvider,
+            fileIo = JvmHistoryFileIO,
+            nowWallMs = { 1_790_000_020_000L },
+            nowElapsedMs = { 200_000L },
+        )
+        assertTrue(
+            restartedHistory.recordConfirmedSuccess(
+                profile = profile,
+                settings = restartedSettings,
+                hint = testHint,
+                engine = EngineKind.XRAY,
+                strategy = StrategyId.BASE,
+                latencyMs = 75L,
+                expectedResetGeneration = 2L,
+                readLatestResetGeneration = { 2L },
+                readRememberEnabled = { true },
+            ),
+        )
+
+        // Повтор очистки через reconciler: обязательство закрыто, новая запись сохранена, старые ранги недоступны.
+        val reconciler = LibraryEffectsReconciler(
+            store = restartedStore,
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            resetHistory = { gen -> restartedHistory.clearAndAdvanceReset(gen) },
+        )
+        val report = reconciler.reconcile()
+        assertFalse(report.historyResetFailed)
+        assertTrue(restartedStore.readPendingEffects(filesDir, noBackupDir).isEmpty())
+        val rawAfter = restartedHistory.readRawEntriesForTest()
+        assertEquals(1, rawAfter.size)
+        assertEquals(1_790_000_020_000L, rawAfter.single().lastOkMs)
+        assertEquals(2L, restartedHistory.readTrustedMinGeneration().getOrThrow())
+        assertEquals(
+            1,
+            restartedHistory.computeHistoryRanks(
+                profiles = listOf(profile),
+                settings = restartedSettings,
+                hint = testHint,
+                currentResetGeneration = 2L,
+            ).size,
+        )
+    }
 }

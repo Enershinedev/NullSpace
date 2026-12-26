@@ -138,41 +138,33 @@ object NullSpaceStorage {
     )
 
     /**
-     * Increments `adaptiveResetGeneration` under the settings lock, then clears the
+     * Atomically commits incremented `adaptiveResetGeneration` together with the
+     * `HISTORY_RESET` pending effect under the library lock, then clears the
      * persistent strategy history under its own separate cross-process lock (spec 9.1).
      * Never nests library and history locks.
      */
     internal fun resetAdaptiveHistoryChecked(context: Context): HistoryResetOutcome {
-        val opId = java.util.UUID.randomUUID().toString()
-        val trustedHistoryFloorResult = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
-            .readTrustedMinGeneration()
-        if (trustedHistoryFloorResult.isFailure) {
-            throw java.io.IOException(
-                "Не удалось определить безопасное поколение сброса истории",
-                trustedHistoryFloorResult.exceptionOrNull(),
-            )
-        }
-        val trustedHistoryFloor = trustedHistoryFloorResult.getOrThrow().coerceAtLeast(0L)
-        val updated = withFileLock(context, "library") {
-            val current = readSettingsUnlocked(context, strict = true)
-            val floorGen = maxOf(current.adaptiveResetGeneration.coerceAtLeast(0L), trustedHistoryFloor)
-            val next = current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(floorGen))
-            saveSettingsUnlocked(context, next)
-            runCatching {
-                libraryStore.updatePendingEffects(
-                    context.filesDir,
-                    context.noBackupFilesDir,
-                    onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err))) },
-                ) { list ->
-                    list + PendingLibraryEffect(
-                        operationId = opId,
-                        kind = PendingEffectKind.HISTORY_RESET,
-                        historyResetGeneration = next.adaptiveResetGeneration,
-                    )
-                }
-            }
-            next
-        }
+        val committed = libraryStore.commitAdaptiveHistoryReset(
+            filesDir = context.filesDir,
+            noBackupDir = context.noBackupFilesDir,
+            readTrustedHistoryMinGeneration = {
+                com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
+                    .readTrustedMinGeneration()
+            },
+            onWarning = { msg, err ->
+                NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+            },
+            onDnsMigrated = { from, to ->
+                NullSpaceLogger.i(
+                    context,
+                    TAG,
+                    "Мягкая миграция DNS по умолчанию",
+                    mapOf("from" to from, "to" to to),
+                )
+            },
+        )
+        val updated = committed.settings
+        val opId = committed.operationId
         val cleared = com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir)
             .clearAndAdvanceReset(updated.adaptiveResetGeneration)
         if (cleared) {

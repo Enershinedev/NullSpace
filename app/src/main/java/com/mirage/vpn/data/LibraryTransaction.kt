@@ -639,6 +639,93 @@ internal class LibraryFileStore(
         updated
     }
 
+    internal data class HistoryResetCommit(
+        val operationId: String,
+        val settings: AppSettings,
+    )
+
+    internal fun commitAdaptiveHistoryReset(
+        filesDir: File,
+        noBackupDir: File?,
+        readTrustedHistoryMinGeneration: (() -> Result<Long>)? = null,
+        onWarning: (String, Throwable?) -> Unit = { _, _ -> },
+        onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
+    ): HistoryResetCommit {
+        // Читаем доверенный минимум поколения истории строго ВНЕ файловой блокировки библиотеки
+        // (spec 9.1: никогда не вкладывать замок истории и замок библиотеки друг в друга).
+        val trustedHistoryFloorResult = readTrustedHistoryMinGeneration?.invoke()
+            ?: noBackupDir?.let {
+                com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(
+                    noBackupDir = it,
+                    fileIo = com.mirage.vpn.vpn.adaptive.JvmHistoryFileIO,
+                ).readTrustedMinGeneration()
+            }
+            ?: Result.success(0L)
+        if (trustedHistoryFloorResult.isFailure) {
+            throw IOException(
+                "Не удалось определить безопасное поколение сброса истории",
+                trustedHistoryFloorResult.exceptionOrNull(),
+            )
+        }
+        val trustedHistoryFloor = trustedHistoryFloorResult.getOrThrow().coerceAtLeast(0L)
+        val operationId = UUID.randomUUID().toString()
+        return withFileLock(filesDir, noBackupDir, "library") {
+            // Маркера нет — очищаем следы прерванной подготовки предыдущей попытки.
+            for (name in COMMIT_FILES) {
+                val staged = File(filesDir, "$name.pending")
+                if (staged.exists() && !fileOps.delete(staged)) {
+                    throw IOException("Не удалось очистить временный файл $name.pending")
+                }
+            }
+            val markerTmp = File(filesDir, "$COMMIT_MARKER_NAME.tmp")
+            if (markerTmp.exists()) {
+                fileOps.delete(markerTmp)
+            }
+
+            val current = readSettingsUnlocked(
+                filesDir = filesDir,
+                noBackupDir = noBackupDir,
+                strict = true,
+                onWarning = onWarning,
+                onDnsMigrated = onDnsMigrated,
+            )
+            val floorGen = maxOf(current.adaptiveResetGeneration.coerceAtLeast(0L), trustedHistoryFloor)
+            val next = current.copy(adaptiveResetGeneration = nextAdaptiveResetGeneration(floorGen))
+            val newEffect = PendingLibraryEffect(
+                operationId = operationId,
+                kind = PendingEffectKind.HISTORY_RESET,
+                historyResetGeneration = next.adaptiveResetGeneration,
+            )
+            val existingEffects = readPendingEffectsUnlocked(filesDir, onWarning)
+            val mergedEffects = existingEffects + newEffect
+
+            try {
+                saveSettingsUnlocked(filesDir, noBackupDir, next, staged = true)
+                writeAtomic(
+                    File(filesDir, EFFECTS_FILE_NAME),
+                    PendingLibraryEffectsCodec.serialize(mergedEffects),
+                    staged = true,
+                )
+            } catch (err: Throwable) {
+                for (name in COMMIT_FILES) {
+                    val staged = File(filesDir, "$name.pending")
+                    if (staged.exists()) {
+                        runCatching { fileOps.delete(staged) }
+                    }
+                }
+                throw err
+            }
+
+            // Точка невозврата: поколение сброса и обязательство HISTORY_RESET публикуются вместе.
+            writeAtomic(
+                target = File(filesDir, COMMIT_MARKER_NAME),
+                content = formatCommitMarker(operationId),
+            )
+            completeCommit(filesDir, noBackupDir)
+            HistoryResetCommit(operationId = operationId, settings = next)
+        }
+    }
+
     fun editLibrary(
         filesDir: File,
         noBackupDir: File?,
