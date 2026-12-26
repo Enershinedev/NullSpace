@@ -186,8 +186,27 @@ internal class TunnelCommands(private val scope: CoroutineScope) {
 
     /** Adopt an operation that has finished preparing under the tunnel mutex. */
     @Synchronized
-    fun adopt(expected: Long, operation: Job, onAccepted: () -> Unit): Long? {
+    fun adopt(expected: Long, operation: Job, onAccepted: () -> Unit): Long? =
+        adopt(
+            expected = expected,
+            operation = operation,
+            rejectIfPendingStart = false,
+            canAccept = { true },
+            onAccepted = onAccepted,
+        )
+
+    /** Adopt an operation with optional pending-start and atomic state predicates. */
+    @Synchronized
+    fun adopt(
+        expected: Long,
+        operation: Job,
+        rejectIfPendingStart: Boolean = false,
+        canAccept: () -> Boolean = { true },
+        onAccepted: () -> Unit,
+    ): Long? {
         if (!isCurrent(expected)) return null
+        if (rejectIfPendingStart && activePendingId != 0L) return null
+        if (!canAccept()) return null
         return accept(operation, onAccepted)
     }
 

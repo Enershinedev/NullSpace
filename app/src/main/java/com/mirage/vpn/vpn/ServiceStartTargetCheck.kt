@@ -31,6 +31,9 @@ internal enum class StartOrigin {
 
     val allowsHeldTunRecoveryOnFailure: Boolean
         get() = this == INTERNAL_RECOVERY
+
+    val resetsExternalSession: Boolean
+        get() = this == USER_MANUAL || this == USER_AUTO_SELECT
 }
 
 internal data class VerifiedStartTarget(

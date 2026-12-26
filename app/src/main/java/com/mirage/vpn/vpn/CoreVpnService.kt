@@ -277,75 +277,8 @@ class CoreVpnService : VpnService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 VpnIpc.ACTION_MONITOR_CHANGED -> monitorWake.trySend(Unit)
-                ConnectionAlerts.RECONNECT, ConnectionAlerts.SWITCH -> {
-                    val snapshot = currentSnapshot
-                    val session = intent.identifier
-                    if (!snapshot.acceptsAlertAction(intent.action, session, activeSessionId)) return
-                    val profile = snapshot.profileId ?: return
-                    val id = snapshot.operationId
-                    val expectedPid = Process.myPid()
-                    if (intent.action == ConnectionAlerts.RECONNECT) {
-                        serviceScope.launch {
-                            val library = withContext(Dispatchers.IO) {
-                                runCatching { NullSpaceStorage.readLibrary(applicationContext) }
-                            }.getOrElse { err ->
-                                NullSpaceLogger.w(
-                                    applicationContext,
-                                    TAG,
-                                    "Переподключение из уведомления отклонено: ошибка чтения библиотеки",
-                                    mapOf("code" to LogSanitizer.classifyFailureCode(err)),
-                                )
-                                return@launch
-                            }
-                            commands.commit(id) {
-                                val current = currentSnapshot
-                                if (!current.acceptsAlertAction(ConnectionAlerts.RECONNECT, session, activeSessionId)) {
-                                    return@commit
-                                }
-                                when (
-                                    val plan = com.mirage.vpn.ui.ReconnectTargetPolicy.resolveAlertReconnect(
-                                        snapshot = current,
-                                        expectedSessionId = session,
-                                        activeSessionId = activeSessionId,
-                                        expectedServicePid = expectedPid,
-                                        profiles = library.second,
-                                        selectedProfileId = library.third.selectedProfileId,
-                                    )
-                                ) {
-                                    is com.mirage.vpn.ui.ReconnectPlan.StartExisting -> {
-                                        // Spec 9.2: manual Reconnect from notification creates a regular manual START on BASE.
-                                        requestStart(
-                                            plan.targetProfile.id,
-                                            expected = id,
-                                            isInternalReconnect = false,
-                                            origin = StartOrigin.USER_MANUAL,
-                                        )
-                                    }
-                                    com.mirage.vpn.ui.ReconnectPlan.EmptyLibrary -> {
-                                        NullSpaceLogger.w(
-                                            applicationContext,
-                                            TAG,
-                                            "Переподключение из уведомления пропущено: список серверов пуст",
-                                        )
-                                    }
-                                    null -> Unit
-                                }
-                            }
-                        }
-                    } else serviceScope.launch {
-                        val (_, profiles, settings) = withContext(Dispatchers.IO) {
-                            NullSpaceStorage.readLibrary(applicationContext)
-                        }
-                        commands.commit(id) {
-                            if (!currentSnapshot.acceptsAlertAction(ConnectionAlerts.SWITCH, session, activeSessionId)) return@commit
-                            val context = FailoverPingContext(recovery.link.pingNetworkType, settings.hy2ViaXray)
-                            val next = FailoverSelector.pickNextFailoverCandidate(profiles, setOf(profile), context)
-                            if (next != null) {
-                                requestStart(next.id, expected = id, failoverTriedIds = setOf(profile))
-                            } else confirmLoss(ConnectionHealth.EXHAUSTED, settings)
-                        }
-                    }
-                }
+                ConnectionAlerts.RECONNECT -> alertAdmission.onAlertReconnect(intent.identifier)
+                ConnectionAlerts.SWITCH -> alertAdmission.onAlertSwitch(intent.identifier)
                 VpnIpc.ACTION_REQUEST_STATE -> {
                     if (intent.hasExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER)) {
                         val active = intent.getBooleanExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER, false)
@@ -568,11 +501,88 @@ class CoreVpnService : VpnService() {
 
     private fun cancelReloads() {
         recoveryOwner.release()
+        activeAdaptiveRuntime?.closeOwner()
+        activeAdaptiveRuntime = null
         monitorJob?.cancel()
+        monitorJob = null
         heldSearchJob?.cancel()
+        heldSearchJob = null
         statsJob?.cancel()
+        statsJob = null
         stallSignal = null
         adaptiveMonitorOperation = null
+    }
+
+    private val alertAdmission: AlertCommandAdmission by lazy {
+        AlertCommandAdmission(
+            commands = commands,
+            scope = serviceScope,
+            ioDispatcher = Dispatchers.IO,
+            myPid = { Process.myPid() },
+            currentSnapshot = { currentSnapshot },
+            activeSessionId = { activeSessionId },
+            readLatestCommand = { runCatching { VpnIpc.readLatestCommand(applicationContext) } },
+            readLibraryWithStamp = { runCatching { NullSpaceStorage.readLibraryWithStamp(applicationContext) } },
+            readLibraryStamp = { runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) } },
+            resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
+            currentPingNetworkType = { recovery.link.pingNetworkType },
+            withTunnelLock = { block -> stateMutex.withLock { block() } },
+            onAlertStartAccepted = { onStartCommandAccepted(commandId = null, resetExternalSession = true) },
+            runAlertStart = { opId, previousOpId, target, failoverTriedIds ->
+                startRequestedProfile(
+                    expected = opId,
+                    profileId = target.profile.id,
+                    triedIds = failoverTriedIds,
+                    isInternalReconnect = false,
+                    retryFromHeldTun = false,
+                    origin = StartOrigin.USER_MANUAL,
+                    previousOp = previousOpId,
+                    queuedNs = VpnTiming.now(),
+                    verifiedTarget = target,
+                    lockHeld = true,
+                )
+            },
+            onSwitchExhausted = { settings -> confirmLoss(ConnectionHealth.EXHAUSTED, settings) },
+            onLibraryReadError = { action, err ->
+                NullSpaceLogger.w(
+                    applicationContext,
+                    TAG,
+                    "Команда из уведомления отклонена: ошибка чтения библиотеки",
+                    mapOf("action" to action, "code" to LogSanitizer.classifyFailureCode(err)),
+                )
+            },
+            onCommandReadError = { action, err ->
+                NullSpaceLogger.w(
+                    applicationContext,
+                    TAG,
+                    "Команда из уведомления отклонена: ошибка чтения очереди команд",
+                    mapOf("action" to action, "code" to LogSanitizer.classifyFailureCode(err)),
+                )
+            },
+            onEmptyLibrary = {
+                NullSpaceLogger.w(
+                    applicationContext,
+                    TAG,
+                    "Переподключение из уведомления пропущено: список серверов пуст",
+                )
+            },
+            onTargetRejected = { action, outcome ->
+                val code = when (outcome) {
+                    is ServiceStartVerificationOutcome.InvalidConfig -> LogSanitizer.classifyFailureCode(outcome.error)
+                    is ServiceStartVerificationOutcome.InvalidTunPolicy -> LogSanitizer.classifyFailureCode(outcome.error)
+                    is ServiceStartVerificationOutcome.ReadFailure -> LogSanitizer.classifyFailureCode(outcome.error)
+                    is ServiceStartVerificationOutcome.RejectedAutomatic -> outcome.reason.name
+                    is ServiceStartVerificationOutcome.MissingTarget -> "MISSING_TARGET"
+                    is ServiceStartVerificationOutcome.Valid -> "VALID"
+                }
+                NullSpaceLogger.w(
+                    applicationContext,
+                    TAG,
+                    "Команда из уведомления отклонена: цель не прошла проверку",
+                    mapOf("action" to action, "code" to code),
+                )
+            },
+        )
     }
 
     private val commandAdmission: ServiceCommandAdmission by lazy {
@@ -750,27 +760,30 @@ class CoreVpnService : VpnService() {
 
     private fun onStartCommandAccepted(commandId: Long?, resetExternalSession: Boolean) {
         commandId?.let { acceptedCommandId = it }
-        cancelReloads()
         if (resetExternalSession) {
             activeAdaptiveRuntime?.stopSession()
             activeAdaptiveRuntime = null
             adaptiveSession.terminate()
+            adaptiveSessionSourceFingerprint = ""
+            activeSessionId = null
             unregisterAdaptiveLinkTracker()
+            cancelReloads()
             alerts.clear()
             outage.recovered()
             promoteToForeground("Подключение...")
             budget = RecoveryBudget(SystemClock::elapsedRealtime)
+        } else {
+            cancelReloads()
         }
     }
 
     private fun onStopCommandAccepted(commandId: Long?) {
         commandId?.let { acceptedCommandId = it }
-        recoveryOwner.release()
-        heldSearchJob?.cancel()
-        heldSearchJob = null
         activeAdaptiveRuntime?.stopSession()
         activeAdaptiveRuntime = null
         adaptiveSession.terminate()
+        adaptiveSessionSourceFingerprint = ""
+        activeSessionId = null
         unregisterAdaptiveLinkTracker()
         cancelReloads()
         alerts.clear()
@@ -791,32 +804,36 @@ class CoreVpnService : VpnService() {
         dispatchedCommandId: Long = 0L,
         queuedNs: Long = VpnTiming.now(),
         expectedConfigDigest: String? = null,
-    ): Boolean = commands.submit(
-        startId = startId,
-        expected = expected,
-        commandId = commandId,
-        onAccepted = { onStartCommandAccepted(commandId, resetExternalSession = startId != null) },
-    ) { opId ->
-        if (receivedNs != 0L) {
-            if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
-            VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
-        }
+        resetExternalSession: Boolean? = null,
+    ): Boolean {
         val resolvedOrigin = origin ?: when {
             isInternalReconnect || retryFromHeldTun || automatic -> StartOrigin.INTERNAL_RECOVERY
             expectedConfigDigest != null -> StartOrigin.USER_AUTO_SELECT
             else -> StartOrigin.USER_MANUAL
         }
-        startRequestedProfile(
-            expected = opId,
-            profileId = profileId,
-            triedIds = failoverTriedIds,
-            isInternalReconnect = isInternalReconnect,
-            retryFromHeldTun = retryFromHeldTun,
-            origin = resolvedOrigin,
-            previousOp = expected,
-            queuedNs = queuedNs,
-            expectedConfigDigest = expectedConfigDigest,
-        )
+        val shouldResetSession = resetExternalSession ?: (startId != null || resolvedOrigin.resetsExternalSession)
+        return commands.submit(
+            startId = startId,
+            expected = expected,
+            commandId = commandId,
+            onAccepted = { onStartCommandAccepted(commandId, resetExternalSession = shouldResetSession) },
+        ) { opId ->
+            if (receivedNs != 0L) {
+                if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
+                VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
+            }
+            startRequestedProfile(
+                expected = opId,
+                profileId = profileId,
+                triedIds = failoverTriedIds,
+                isInternalReconnect = isInternalReconnect,
+                retryFromHeldTun = retryFromHeldTun,
+                origin = resolvedOrigin,
+                previousOp = expected,
+                queuedNs = queuedNs,
+                expectedConfigDigest = expectedConfigDigest,
+            )
+        }
     }
 
     private suspend fun startRequestedProfile(
@@ -1182,6 +1199,7 @@ class CoreVpnService : VpnService() {
                     } else {
                         StartOrigin.USER_MANUAL
                     },
+                    resetExternalSession = false,
                 )
             } else {
                 val temporary = !adaptiveColdStartWithoutTun &&
@@ -1445,6 +1463,27 @@ class CoreVpnService : VpnService() {
                 newActiveKey = actualKey,
                 nowElapsedMs = SystemClock.elapsedRealtime(),
             )
+        } else if (origin.resetsExternalSession) {
+            if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery) {
+                adaptiveSessionSourceFingerprint = AdaptiveHmac.profileFingerprint(profile)
+                adaptiveSession.startManualSession(
+                    rootProfileId = profile.id,
+                    rootGroupId = profile.subscriptionId,
+                    activeProfileId = profile.id,
+                    activeKey = AdaptiveRuntime.buildActiveCandidateKey(profile, settings),
+                    settings = settings,
+                    linkUsable = false,
+                    linkValidated = false,
+                    linkEpoch = 0L,
+                    linkStableAtElapsedMs = 0L,
+                    nowElapsedMs = SystemClock.elapsedRealtime(),
+                    initialSelectedProfileId = settings.selectedProfileId ?: profile.id,
+                    initialSourceFingerprint = adaptiveSessionSourceFingerprint,
+                )
+            } else if (adaptiveSession.isSessionAdaptive) {
+                adaptiveSessionSourceFingerprint = ""
+                adaptiveSession.terminate()
+            }
         } else if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
             !isInternalReconnect && !adaptiveSession.isSessionAdaptive
         ) {
@@ -1476,6 +1515,12 @@ class CoreVpnService : VpnService() {
             }
             val adaptiveActive = adaptiveSession.isSessionAdaptive
             val adaptiveState = adaptiveSession.state
+            val effectiveTrafficHeld = adaptiveActive && adaptiveState.trafficHeld && socksPort == 0
+            val effectiveAdaptivePhase = if (socksPort > 0 && adaptiveState.phase == AdaptivePhase.HELD) {
+                AdaptivePhase.WATCH
+            } else {
+                adaptiveState.phase
+            }
             publishState(
                 VpnStatusSnapshot(
                     state = VpnConnectionState.RUNNING,
@@ -1487,12 +1532,12 @@ class CoreVpnService : VpnService() {
                     networkNotice = plan.notice(),
                     failoverActive = settings.autoFailoverEnabled,
                     adaptiveActive = adaptiveActive,
-                    adaptivePhase = adaptiveState.phase,
+                    adaptivePhase = effectiveAdaptivePhase,
                     adaptiveReason = adaptiveState.reason,
                     strategy = adaptiveState.strategy,
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
-                    trafficHeld = adaptiveState.trafficHeld,
+                    trafficHeld = effectiveTrafficHeld,
                     appliedConfigDigest = settings.appliedTunnelConfigDigest(),
                     appliedProfileDigest = profile.connectionConfigDigest(settings.hy2ViaXray),
                     mtu = effectiveMtu,
@@ -1644,6 +1689,7 @@ class CoreVpnService : VpnService() {
         healthJob = null
         recoveryOwner.release()
         activeAdaptiveRuntime?.closeOwner()
+        activeAdaptiveRuntime = null
         monitorJob?.cancel()
         monitorJob = null
         heldSearchJob?.cancel()
@@ -1918,7 +1964,12 @@ class CoreVpnService : VpnService() {
                         }.onFailure { error ->
                             NullSpaceLogger.w(applicationContext, TAG, "Не удалось наблюдать сеть в режиме удержания", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
                         }
-                        startHeldSearch(op, settings.selectedProfileId)
+                        val started = commands.commit(op) {
+                            startHeldSearch(op, settings.selectedProfileId)
+                        }
+                        if (!started) {
+                            unregisterUnderlyingNetworkCallback()
+                        }
                     }
                 } else if (stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
                     // Only observe the physical link. There is no live bridge to hot-reload.
@@ -2010,13 +2061,17 @@ class CoreVpnService : VpnService() {
         val adaptiveSessionActive = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && adaptiveSession.isSessionAdaptive
         // Card 08c / spec 5.1: stop HeldSearch (and any previous monitor) before starting the live monitor.
         activeAdaptiveRuntime?.closeOwner()
+        activeAdaptiveRuntime = null
         heldSearchJob?.cancel()
         heldSearchJob = null
         monitorJob?.cancel()
+        val expectedSessionEpoch = if (adaptiveSessionActive) adaptiveSession.sessionEpoch else null
         recoveryOwner.claim(
             kind = RecoveryOwnerKind.MONITOR,
             operationId = id,
             transferAdaptiveEpoch = adaptiveSessionActive,
+            expectedSessionEpoch = expectedSessionEpoch,
+            canClaim = { !adaptiveSessionActive || adaptiveSession.isSessionAdaptive },
         ) { claimedOwnerEpoch ->
         serviceScope.launch {
             val monitor = ConnectionMonitor()
@@ -2509,7 +2564,7 @@ class CoreVpnService : VpnService() {
                 if (activeAdaptiveRuntime === adaptiveRuntime) {
                     activeAdaptiveRuntime = null
                 }
-                recoveryOwner.release(coroutineContext[Job])
+                coroutineContext[Job]?.let { recoveryOwner.release(it) }
             }
         }.also { monitorJob = it }
         }
@@ -2529,13 +2584,23 @@ class CoreVpnService : VpnService() {
             return
         }
         activeAdaptiveRuntime?.closeOwner()
+        activeAdaptiveRuntime = null
         monitorJob?.cancel()
         monitorJob = null
         heldSearchJob?.cancel()
+        val expectedSessionEpoch = adaptiveSession.sessionEpoch
         recoveryOwner.claim(
             kind = RecoveryOwnerKind.HELD_SEARCH,
             operationId = id,
             transferAdaptiveEpoch = true,
+            expectedSessionEpoch = expectedSessionEpoch,
+            canClaim = {
+                val st = adaptiveSession.state
+                adaptiveSession.isSessionAdaptive &&
+                    st.held &&
+                    st.phase != AdaptivePhase.OFF &&
+                    st.phase != AdaptivePhase.BLOCKED_LOCAL
+            },
         ) { claimedOwnerEpoch ->
             val powerManager = getSystemService(PowerManager::class.java)
             var latestTicket: RecoveryCoordinator.Ticket? = null
@@ -2548,7 +2613,7 @@ class CoreVpnService : VpnService() {
                 activeProfile = null,
                 sourceFingerprint = sessionState.activeKey?.fingerprint.orEmpty(),
                 currentSelectedAtPlan = { adaptiveSession.expectedSelectedProfileId ?: selectedAtPlan },
-                sessionEpoch = adaptiveSession.sessionEpoch,
+                sessionEpoch = expectedSessionEpoch,
                 ownerEpoch = claimedOwnerEpoch,
                 scope = serviceScope,
                 fromHeld = true,
@@ -2590,7 +2655,7 @@ class CoreVpnService : VpnService() {
                     if (activeAdaptiveRuntime === runtime) {
                         activeAdaptiveRuntime = null
                     }
-                    recoveryOwner.release(heldJobRef)
+                    heldJobRef?.let { recoveryOwner.release(it) }
                 },
                 onEnvironmentError = { err, attempt ->
                     NullSpaceLogger.w(

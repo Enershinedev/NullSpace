@@ -66,6 +66,8 @@ internal class RecoveryOwnerGate(
     @Volatile
     private var activeJob: Job? = null
 
+    private var claimSequence: Long = 0L
+
     val kind: RecoveryOwnerKind
         get() = activeKind
 
@@ -75,20 +77,31 @@ internal class RecoveryOwnerGate(
     /**
      * Cancels any existing consumer (monitor or held-search), transfers [AdaptiveSession]
      * ownership when [transferAdaptiveEpoch] is true, and registers [launchJob] as the sole owner.
+     *
+     * Note: [canClaim] is evaluated under [lock] and must only inspect leaf/volatile state
+     * (never acquiring `TunnelCommands` or `networkLock`).
      */
     fun claim(
         kind: RecoveryOwnerKind,
         operationId: Long,
         transferAdaptiveEpoch: Boolean,
+        expectedSessionEpoch: Long? = null,
+        canClaim: () -> Boolean = { true },
         launchJob: (ownerEpoch: Long) -> Job,
     ): Long {
         val previousJob: Job?
         val newOwnerEpoch: Long
+        val sequence: Long
         synchronized(lock) {
+            if (!canClaim()) return INVALID_OWNER_EPOCH
+            if (expectedSessionEpoch != null && session.sessionEpoch != expectedSessionEpoch) {
+                return INVALID_OWNER_EPOCH
+            }
             previousJob = activeJob
             activeJob = null
             activeKind = kind
             activeOperationId = operationId
+            sequence = ++claimSequence
             newOwnerEpoch = if (transferAdaptiveEpoch) {
                 session.transferOwnership()
             } else {
@@ -96,14 +109,47 @@ internal class RecoveryOwnerGate(
             }
         }
         previousJob?.cancel()
-        val job = launchJob(newOwnerEpoch)
-        synchronized(lock) {
-            if (activeKind == kind && activeOperationId == operationId && activeJob == null) {
-                activeJob = job
-            } else {
-                // Another claim or release superseded us while launching.
-                job.cancel()
+        val stillEligible = synchronized(lock) {
+            val valid = claimSequence == sequence &&
+                canClaim() &&
+                (expectedSessionEpoch == null || session.sessionEpoch == expectedSessionEpoch)
+            if (!valid && claimSequence == sequence) {
+                activeKind = RecoveryOwnerKind.NONE
+                activeOperationId = -1L
+                activeJob = null
             }
+            valid
+        }
+        if (!stillEligible) return INVALID_OWNER_EPOCH
+        val job = launchJob(newOwnerEpoch)
+        var superseded = false
+        synchronized(lock) {
+            if (claimSequence == sequence &&
+                activeKind == kind &&
+                activeOperationId == operationId &&
+                activeJob == null &&
+                canClaim() &&
+                (expectedSessionEpoch == null || session.sessionEpoch == expectedSessionEpoch)
+            ) {
+                if (job.isCompleted) {
+                    activeKind = RecoveryOwnerKind.NONE
+                    activeOperationId = -1L
+                } else {
+                    activeJob = job
+                }
+            } else {
+                // Another claim, release, or session invalidation superseded us while launching.
+                if (claimSequence == sequence) {
+                    activeKind = RecoveryOwnerKind.NONE
+                    activeOperationId = -1L
+                    activeJob = null
+                }
+                superseded = true
+            }
+        }
+        if (superseded) {
+            job.cancel()
+            return INVALID_OWNER_EPOCH
         }
         return newOwnerEpoch
     }
@@ -113,12 +159,17 @@ internal class RecoveryOwnerGate(
         val jobToCancel: Job?
         synchronized(lock) {
             if (expectedJob != null && activeJob !== expectedJob) return
+            claimSequence++
             jobToCancel = activeJob
             activeJob = null
             activeKind = RecoveryOwnerKind.NONE
             activeOperationId = -1L
         }
         jobToCancel?.cancel()
+    }
+
+    companion object {
+        const val INVALID_OWNER_EPOCH = -1L
     }
 }
 

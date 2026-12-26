@@ -596,6 +596,7 @@ internal class AdaptiveSession {
     }
 
     fun terminate() = synchronized(lock) {
+        currentSessionEpoch++
         currentOwnerEpoch++
         startedAsAdaptive = false
         policySnapshot = null
