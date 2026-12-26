@@ -7,6 +7,7 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.LibraryCommitPendingException
 import com.mirage.vpn.data.LibraryEdit
 import com.mirage.vpn.data.LibraryState
+import com.mirage.vpn.data.StopSessionAck
 import com.mirage.vpn.data.VpnSession
 import com.mirage.vpn.vpn.AutomaticCandidate
 import com.mirage.vpn.vpn.AutomaticSelectOutcome
@@ -39,6 +40,8 @@ internal class LibraryEdits(
     private val onCommitPending: (LibraryCommitPendingException) -> Unit = onFailure,
     private val writeForDelete: (suspend (VpnSession?, (LibraryState) -> LibraryState) -> LibraryEdit)? = null,
     private val onDeleteEffectHandled: suspend (String?) -> Unit = {},
+    private val stopSessionWithAck: (suspend (VpnSession) -> StopSessionAck)? = null,
+    private val onDeleteEffectResult: (suspend (String?, Boolean) -> Unit)? = null,
 ) {
     suspend fun commit(transform: (LibraryState) -> LibraryState): Result<LibraryEdit> =
         operationResult { write(transform) }.onFailure(::reportFailure)
@@ -51,13 +54,29 @@ internal class LibraryEdits(
         }.onFailure(::reportFailure)
         result.onSuccess { saved ->
             if (!saved.changed) return@onSuccess
-            if (session != null && session == activeSession() &&
+            val deletedActiveProfile = session != null &&
                 saved.before.profiles.any { it.id == session.profileId } &&
                 saved.after.profiles.none { it.id == session.profileId }
-            ) {
-                stopSession(session)
+            val clearStopSession = if (deletedActiveProfile && session == activeSession()) {
+                val ackSender = stopSessionWithAck
+                if (ackSender != null) {
+                    val ack = ackSender(session)
+                    ack == StopSessionAck.ACCEPTED ||
+                        ack == StopSessionAck.SESSION_MISMATCH ||
+                        activeSession() != session
+                } else {
+                    stopSession(session)
+                    true
+                }
+            } else {
+                true
             }
-            onDeleteEffectHandled(saved.operationId)
+            val resultHandler = onDeleteEffectResult
+            if (resultHandler != null) {
+                resultHandler(saved.operationId, clearStopSession)
+            } else if (clearStopSession) {
+                onDeleteEffectHandled(saved.operationId)
+            }
             onDeleted()
         }
     }

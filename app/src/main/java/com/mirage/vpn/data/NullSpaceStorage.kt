@@ -456,12 +456,17 @@ object NullSpaceStorage {
         }.getOrDefault(SubscriptionInfo())
     }
 
+    internal fun readVpnStateFile(file: File, strict: Boolean = false): VpnStatusSnapshot {
+        if (!file.exists()) return VpnStatusSnapshot()
+        val json = JSONObject(file.readText(Charsets.UTF_8))
+        return LibraryJsonCodec.parseVpnState(json, strict = strict)
+    }
+
     fun readVpnState(context: Context, strict: Boolean = false): VpnStatusSnapshot = withFileLock(context, "vpn_state") {
         val file = vpnStateFile(context)
         if (!file.exists()) return@withFileLock VpnStatusSnapshot()
         runCatching {
-            val json = JSONObject(file.readText(Charsets.UTF_8))
-            LibraryJsonCodec.parseVpnState(json)
+            readVpnStateFile(file, strict = strict)
         }.onFailure { err ->
             NullSpaceLogger.w(context, TAG, "Ошибка чтения vpn_state.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }

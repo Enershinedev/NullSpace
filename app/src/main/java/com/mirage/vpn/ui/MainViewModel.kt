@@ -189,14 +189,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Изменения библиотеки записаны, но применение не завершено. Повторите действие или перезапустите приложение.")
         },
         writeForDelete = { session, transform -> editLibrary(pendingStopSession = session, transform = transform) },
-        onDeleteEffectHandled = { opId ->
+        stopSessionWithAck = { session ->
+            withContext(Dispatchers.IO) {
+                VpnIpc.stopVpnSessionWithAck(appCtx, session)
+            }
+        },
+        onDeleteEffectResult = { opId, clearStopSession ->
             if (opId != null) {
                 withContext(Dispatchers.IO) {
                     runCatching {
                         NullSpaceStorage.updatePendingEffects(appCtx) { list ->
                             list.map { effect ->
                                 if (effect.operationId == opId) {
-                                    effect.copy(stopSession = null, notifyLibraryUpdated = false)
+                                    effect.copy(
+                                        stopSession = if (clearStopSession) null else effect.stopSession,
+                                        notifyLibraryUpdated = false,
+                                    )
                                 } else {
                                     effect
                                 }
@@ -629,22 +637,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     true
                 },
                 handleDeleteStop = { session ->
-                    when (
-                        com.mirage.vpn.data.DeleteSessionStopPolicy.evaluate(
-                            targetSession = session,
-                            readActiveSession = { runCatching { NullSpaceStorage.readVpnState(appCtx).activeSession() } },
-                            readProfilesStrict = { runCatching { NullSpaceStorage.readProfilesStrict(appCtx) } },
-                        )
-                    ) {
-                        com.mirage.vpn.data.DeleteStopDecision.STOP_SESSION -> {
-                            VpnIpc.stopVpnSession(appCtx, session)
-                            true
-                        }
-                        com.mirage.vpn.data.DeleteStopDecision.SKIP_PROFILE_PRESENT,
-                        com.mirage.vpn.data.DeleteStopDecision.SKIP_SESSION_MISMATCH,
-                        -> true
-                        com.mirage.vpn.data.DeleteStopDecision.RETRY_READ_ERROR -> false
-                    }
+                    com.mirage.vpn.data.DeleteSessionStopPolicy.execute(
+                        targetSession = session,
+                        readActiveSessionStrict = {
+                            runCatching { NullSpaceStorage.readVpnState(appCtx, strict = true).activeSession() }
+                        },
+                        readProfilesStrict = {
+                            runCatching { NullSpaceStorage.readProfilesStrict(appCtx) }
+                        },
+                        sendStopWithAck = { target ->
+                            VpnIpc.stopVpnSessionWithAck(appCtx, target)
+                        },
+                    )
                 },
             )
             reconciler.reconcile()

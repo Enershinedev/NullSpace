@@ -371,8 +371,11 @@ internal object LibraryJsonCodec {
         .put("appliedConfigDigest", snapshot.appliedConfigDigest ?: "")
         .put("appliedProfileDigest", snapshot.appliedProfileDigest ?: "")
 
-    fun parseVpnState(json: JSONObject): VpnStatusSnapshot {
+    fun parseVpnState(json: JSONObject, strict: Boolean = false): VpnStatusSnapshot {
         val state = VpnConnectionState.valueOf(json.getString("state"))
+        if (strict) {
+            validateVpnStateSessionFields(json, state)
+        }
         val rawPhase = if (json.has("adaptivePhase") && !json.isNull("adaptivePhase")) {
             json.opt("adaptivePhase") as? String
         } else null
@@ -423,6 +426,46 @@ internal object LibraryJsonCodec {
             appliedConfigDigest = json.optString("appliedConfigDigest", "").ifBlank { null },
             appliedProfileDigest = json.optString("appliedProfileDigest", "").ifBlank { null },
         )
+    }
+
+    private fun validateVpnStateSessionFields(json: JSONObject, state: VpnConnectionState) {
+        val active = state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING
+        val servicePid = parseOptionalExactLong(json, "servicePid")
+        if (servicePid != null && (servicePid < 0L || servicePid > Int.MAX_VALUE.toLong())) {
+            throw IllegalArgumentException("Повреждено поле servicePid")
+        }
+        val operationId = parseOptionalExactLong(json, "operationId")
+        if (operationId != null && operationId < 0L) {
+            throw IllegalArgumentException("Повреждено поле operationId")
+        }
+        val commandId = parseOptionalExactLong(json, "commandId")
+        if (commandId != null && commandId < 0L) {
+            throw IllegalArgumentException("Повреждено поле commandId")
+        }
+        val profileId = if (json.has("profileId") && !json.isNull("profileId")) {
+            json.opt("profileId") as? String
+                ?: throw IllegalArgumentException("Повреждено поле profileId")
+        } else {
+            null
+        }
+        if (active) {
+            if (profileId.isNullOrBlank() ||
+                servicePid == null || servicePid <= 0L ||
+                operationId == null || operationId <= 0L ||
+                commandId == null || commandId < 0L
+            ) {
+                throw IllegalArgumentException("Повреждён снимок активной сессии")
+            }
+        }
+    }
+
+    private fun parseOptionalExactLong(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return when (val v = obj.opt(key)) {
+            is Int -> v.toLong()
+            is Long -> v
+            else -> throw IllegalArgumentException("Повреждено числовое поле $key")
+        }
     }
 
     private fun strictBoolean(obj: JSONObject, key: String, default: Boolean): Boolean {

@@ -508,6 +508,33 @@ object VpnIpc {
         }
     }
 
+    internal const val STOP_SESSION_ACK_NONE = 0
+    internal const val STOP_SESSION_ACK_ACCEPTED = 1
+    internal const val STOP_SESSION_ACK_MISMATCH = 2
+    internal const val STOP_SESSION_ACK_RETRY = 3
+
+    private val ackHandlerThread by lazy {
+        android.os.HandlerThread("ns-ipc-ack").apply {
+            isDaemon = true
+            start()
+        }
+    }
+    private val ackHandler by lazy { android.os.Handler(ackHandlerThread.looper) }
+
+    internal fun encodeStopSessionAck(result: com.mirage.vpn.vpn.StopSessionResult): Int = when (result) {
+        com.mirage.vpn.vpn.StopSessionResult.ACCEPTED -> STOP_SESSION_ACK_ACCEPTED
+        com.mirage.vpn.vpn.StopSessionResult.SESSION_MISMATCH -> STOP_SESSION_ACK_MISMATCH
+        com.mirage.vpn.vpn.StopSessionResult.RETRY_READ_ERROR,
+        com.mirage.vpn.vpn.StopSessionResult.DEFERRED_PENDING_START,
+        -> STOP_SESSION_ACK_RETRY
+    }
+
+    internal fun decodeStopSessionAck(resultCode: Int): StopSessionAck = when (resultCode) {
+        STOP_SESSION_ACK_ACCEPTED -> StopSessionAck.ACCEPTED
+        STOP_SESSION_ACK_MISMATCH -> StopSessionAck.SESSION_MISMATCH
+        else -> StopSessionAck.NO_ACK
+    }
+
     internal fun stopVpnSession(context: Context, session: VpnSession) {
         context.sendBroadcast(Intent(ACTION_STOP_SESSION).setPackage(context.packageName).apply {
             putExtra(EXTRA_PROFILE_ID, session.profileId)
@@ -515,6 +542,41 @@ object VpnIpc {
             putExtra(EXTRA_OPERATION_ID, session.operationId)
             putExtra(EXTRA_COMMAND_ID, session.commandId)
         })
+    }
+
+    internal suspend fun stopVpnSessionWithAck(
+        context: Context,
+        session: VpnSession,
+        timeoutMs: Long = 2_000L,
+    ): StopSessionAck {
+        val deferred = kotlinx.coroutines.CompletableDeferred<StopSessionAck>()
+        val intent = Intent(ACTION_STOP_SESSION).setPackage(context.packageName).apply {
+            putExtra(EXTRA_PROFILE_ID, session.profileId)
+            putExtra(EXTRA_SERVICE_PID, session.servicePid)
+            putExtra(EXTRA_OPERATION_ID, session.operationId)
+            putExtra(EXTRA_COMMAND_ID, session.commandId)
+        }
+        val resultReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, resIntent: Intent?) {
+                deferred.complete(decodeStopSessionAck(resultCode))
+            }
+        }
+        return try {
+            context.sendOrderedBroadcast(
+                intent,
+                null,
+                resultReceiver,
+                ackHandler,
+                STOP_SESSION_ACK_NONE,
+                null,
+                null,
+            )
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: StopSessionAck.NO_ACK
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            StopSessionAck.NO_ACK
+        }
     }
 
     fun requestStateSync(context: Context, observeTraffic: Boolean? = null) {

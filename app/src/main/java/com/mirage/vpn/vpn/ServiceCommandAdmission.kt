@@ -8,6 +8,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
+internal enum class StopSessionResult {
+    ACCEPTED,
+    SESSION_MISMATCH,
+    RETRY_READ_ERROR,
+    DEFERRED_PENDING_START,
+}
+
 internal data class ServiceStartRequest(
     val profileId: String?,
     val expectedConfigDigest: String?,
@@ -395,29 +402,36 @@ internal class ServiceCommandAdmission(
         servicePid: Int,
         operationId: Long,
         commandId: Long,
-    ) {
-        val session = currentSnapshot().activeSession() ?: return
+    ): StopSessionResult {
+        val session = currentSnapshot().activeSession() ?: return StopSessionResult.SESSION_MISMATCH
         if (servicePid != myPid() ||
             session.profileId != profileId ||
             session.servicePid != servicePid ||
             session.operationId != operationId ||
             session.commandId != commandId
         ) {
-            return
+            return StopSessionResult.SESSION_MISMATCH
         }
         val diskResult = readLatestCommand()
         if (diskResult.isFailure) {
             onStopSessionReadError(diskResult.exceptionOrNull()!!)
-            return
+            return StopSessionResult.RETRY_READ_ERROR
         }
         val lastStart = diskResult.getOrNull()?.takeIf { !it.isStop }?.id
-        if (lastStart == null || lastStart <= session.commandId) {
-            submitStop(
-                initiator = "PROFILE_REMOVED",
-                expected = session.operationId,
-                cancelPendingStarts = false,
-                rejectIfPendingStart = true,
-            )
+        if (lastStart != null && lastStart > session.commandId) {
+            return StopSessionResult.DEFERRED_PENDING_START
+        }
+        val accepted = submitStop(
+            initiator = "PROFILE_REMOVED",
+            expected = session.operationId,
+            cancelPendingStarts = false,
+            rejectIfPendingStart = true,
+        )
+        if (accepted) return StopSessionResult.ACCEPTED
+        return if (commands.hasPendingStart()) {
+            StopSessionResult.DEFERRED_PENDING_START
+        } else {
+            StopSessionResult.SESSION_MISMATCH
         }
     }
 

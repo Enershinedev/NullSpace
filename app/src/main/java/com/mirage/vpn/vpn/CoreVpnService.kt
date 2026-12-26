@@ -362,12 +362,15 @@ class CoreVpnService : VpnService() {
                     commandAdmission.onCmdStop(id)
                 }
                 VpnIpc.ACTION_STOP_SESSION -> {
-                    commandAdmission.onStopSession(
+                    val result = commandAdmission.onStopSession(
                         profileId = intent.getStringExtra(VpnIpc.EXTRA_PROFILE_ID),
                         servicePid = intent.getIntExtra(VpnIpc.EXTRA_SERVICE_PID, 0),
                         operationId = intent.getLongExtra(VpnIpc.EXTRA_OPERATION_ID, 0L),
                         commandId = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0L),
                     )
+                    if (isOrderedBroadcast) {
+                        resultCode = VpnIpc.encodeStopSessionAck(result)
+                    }
                 }
             }
         }

@@ -280,6 +280,12 @@ internal enum class DeleteStopDecision {
     RETRY_READ_ERROR,
 }
 
+internal enum class StopSessionAck {
+    ACCEPTED,
+    SESSION_MISMATCH,
+    NO_ACK,
+}
+
 internal object DeleteSessionStopPolicy {
     fun evaluate(
         targetSession: VpnSession,
@@ -299,6 +305,29 @@ internal object DeleteSessionStopPolicy {
         } else {
             DeleteStopDecision.SKIP_SESSION_MISMATCH
         }
+    }
+
+    suspend fun execute(
+        targetSession: VpnSession,
+        readActiveSessionStrict: () -> Result<VpnSession?>,
+        readProfilesStrict: () -> Result<List<VpnProfile>>,
+        sendStopWithAck: suspend (VpnSession) -> StopSessionAck,
+    ): Boolean = when (evaluate(targetSession, readActiveSessionStrict, readProfilesStrict)) {
+        DeleteStopDecision.STOP_SESSION -> {
+            when (sendStopWithAck(targetSession)) {
+                StopSessionAck.ACCEPTED,
+                StopSessionAck.SESSION_MISMATCH,
+                -> true
+                StopSessionAck.NO_ACK -> {
+                    val after = readActiveSessionStrict()
+                    after.isSuccess && after.getOrNull() != targetSession
+                }
+            }
+        }
+        DeleteStopDecision.SKIP_PROFILE_PRESENT,
+        DeleteStopDecision.SKIP_SESSION_MISMATCH,
+        -> true
+        DeleteStopDecision.RETRY_READ_ERROR -> false
     }
 }
 
