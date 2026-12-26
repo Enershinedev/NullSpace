@@ -10,6 +10,7 @@ package com.mirage.vpn.data
 internal object StandCheckContract {
 
     const val SHELL_UID = 2000
+    const val FIRST_APPLICATION_UID = 10_000
 
     enum class StandMode(val argValue: String) {
         XRAY_VLESS("xray_vless"),
@@ -41,19 +42,70 @@ internal object StandCheckContract {
         data class Active(val mode: StandMode) : StandActivation()
     }
 
+    fun isRealTunTargetPath(path: String): Boolean {
+        val normalized = path.trim()
+        return normalized == "/dev/tun" ||
+            normalized == "/dev/net/tun" ||
+            normalized == "anon_inode:[tun]"
+    }
+
+    fun parseTunInterfaceFromFdInfo(rawFdInfo: String): String {
+        for (line in rawFdInfo.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("iff:")) {
+                return trimmed.substringAfter("iff:").trim()
+            }
+        }
+        return ""
+    }
+
     data class TunFdEvidence(
         val isRealOsDescriptor: Boolean,
         val fdNumber: Int,
+        val targetPath: String = "",
+        val ownerPid: Int = 0,
+        val interfaceName: String = "",
+        val isCharDevice: Boolean = true,
+        val tunEstablishGeneration: Long = 0L,
     ) {
         fun requireRealTunFd(label: String = "TUN") {
-            if (!isRealOsDescriptor || fdNumber < 0) {
+            if (!isRealOsDescriptor || fdNumber < 0 || !isCharDevice) {
                 throw AssertionError(
                     "$label handle is not a real OS TUN file descriptor " +
-                        "(isRealOsDescriptor=$isRealOsDescriptor, fd=$fdNumber). " +
+                        "(isRealOsDescriptor=$isRealOsDescriptor, fd=$fdNumber, isCharDevice=$isCharDevice). " +
                         "Model Closeable stubs cannot prove real TUN ownership.",
                 )
             }
+            if (targetPath.isNotEmpty() && !isRealTunTargetPath(targetPath)) {
+                throw AssertionError(
+                    "$label fd=$fdNumber does not point to a kernel TUN device (target='$targetPath').",
+                )
+            }
         }
+    }
+
+    fun isSameUnderlyingTun(before: TunFdEvidence, after: TunFdEvidence): Boolean {
+        if (!before.isRealOsDescriptor || !after.isRealOsDescriptor) return false
+        if (before.fdNumber < 0 || after.fdNumber < 0) return false
+        if (!before.isCharDevice || !after.isCharDevice) return false
+        if (before.ownerPid <= 0 || before.ownerPid != after.ownerPid) return false
+        if (before.fdNumber != after.fdNumber) return false
+        if (before.targetPath.isNotEmpty() && !isRealTunTargetPath(before.targetPath)) return false
+        if (after.targetPath.isNotEmpty() && !isRealTunTargetPath(after.targetPath)) return false
+        if (before.targetPath.isNotEmpty() && after.targetPath.isNotEmpty() && before.targetPath != after.targetPath) {
+            return false
+        }
+        if ((before.tunEstablishGeneration > 0L || after.tunEstablishGeneration > 0L) &&
+            before.tunEstablishGeneration != after.tunEstablishGeneration
+        ) {
+            return false
+        }
+        if (before.interfaceName.isNotEmpty() && after.interfaceName.isNotEmpty() &&
+            before.interfaceName != after.interfaceName
+        ) {
+            return false
+        }
+        return true
     }
 
     data class ProtectedUidRouteEvidence(
@@ -68,6 +120,11 @@ internal object StandCheckContract {
             if (observedClientUid == SHELL_UID) {
                 throw AssertionError(
                     "Shell invocation (UID $SHELL_UID) is NOT valid evidence of protected-UID TUN routing.",
+                )
+            }
+            if (observedClientUid < FIRST_APPLICATION_UID) {
+                throw AssertionError(
+                    "Non-application system UID ($observedClientUid) is NOT valid evidence of protected-UID TUN routing.",
                 )
             }
             if (observedClientUid == targetAppUid) {
@@ -101,6 +158,10 @@ internal object StandCheckContract {
         val socksPort: Int,
         val trafficHeld: Boolean,
         val health: ConnectionHealth,
+        val servicePid: Int = 0,
+        val adaptiveActive: Boolean = false,
+        val adaptivePhase: AdaptivePhase = AdaptivePhase.OFF,
+        val adaptiveTrialStarts: Long = 0L,
     )
 
     /**
@@ -114,7 +175,32 @@ internal object StandCheckContract {
         val protectedUidEvidence: ProtectedUidRouteEvidence,
         val protectedUidResponseConfirmed: Boolean,
         val tunFdPreservedAfterSwitch: Boolean = false,
+        val bridgeRunning: Boolean = false,
+        val offModeExpected: Boolean = false,
+        val adaptiveProcessesRunning: Boolean = false,
+        val adaptiveHistoryFileExists: Boolean = false,
     )
+
+    fun verifyOffModeInvariants(observation: StandIndependentObservation) {
+        val snap = observation.session
+        if (snap.adaptiveActive || snap.adaptivePhase != AdaptivePhase.OFF) {
+            throw AssertionError(
+                "OFF mode must keep adaptive recovery inactive (adaptiveActive=${snap.adaptiveActive}, " +
+                    "adaptivePhase=${snap.adaptivePhase}).",
+            )
+        }
+        if (snap.adaptiveTrialStarts > 0L) {
+            throw AssertionError(
+                "OFF mode must execute 0 adaptive probes, observed adaptiveTrialStarts=${snap.adaptiveTrialStarts}.",
+            )
+        }
+        if (observation.adaptiveProcessesRunning) {
+            throw AssertionError("OFF mode must not spawn :adaptive0/:adaptive1 processes.")
+        }
+        if (observation.adaptiveHistoryFileExists) {
+            throw AssertionError("OFF mode must not create adaptive-history-v1.json.")
+        }
+    }
 
     fun verifyModeOutcome(
         mode: StandMode,
@@ -130,6 +216,12 @@ internal object StandCheckContract {
                         "got state=${snap.state}, socksPort=${snap.socksPort}, trafficHeld=${snap.trafficHeld}.",
                 )
             }
+            if (observation.bridgeRunning) {
+                throw AssertionError("RESTORE mode requires TUN bridge (HEV) to be stopped.")
+            }
+            if (observation.offModeExpected) {
+                verifyOffModeInvariants(observation)
+            }
             return
         }
 
@@ -143,6 +235,15 @@ internal object StandCheckContract {
 
         observation.protectedUidEvidence.requireProtectedUidProof()
         observation.tunFdEvidence.requireRealTunFd("RealTunStand[${mode.argValue}]")
+        if (observation.tunFdEvidence.ownerPid > 0 &&
+            snap.servicePid > 0 &&
+            observation.tunFdEvidence.ownerPid != snap.servicePid
+        ) {
+            throw AssertionError(
+                "Mode '${mode.argValue}' TUN fd ownerPid=${observation.tunFdEvidence.ownerPid} " +
+                    "does not match active :vpn servicePid=${snap.servicePid}.",
+            )
+        }
 
         val isNewSession = snap.operationId > baselineOperationId ||
             (snap.sessionId.isNotBlank() && snap.sessionId != baselineSessionId)
@@ -150,6 +251,12 @@ internal object StandCheckContract {
             throw AssertionError(
                 "Mode '${mode.argValue}' observed stale session (opId=${snap.operationId} <= $baselineOperationId, " +
                     "sessionId unchanged). Prior HEALTHY state must not be accepted as a new mode result.",
+            )
+        }
+
+        if (!observation.bridgeRunning) {
+            throw AssertionError(
+                "Mode '${mode.argValue}' cannot succeed while TUN bridge (HEV) is stopped.",
             )
         }
 
@@ -193,6 +300,10 @@ internal object StandCheckContract {
             throw AssertionError(
                 "Mode '${mode.argValue}' lacks confirmed response from protected non-shell UID.",
             )
+        }
+
+        if (observation.offModeExpected) {
+            verifyOffModeInvariants(observation)
         }
     }
 

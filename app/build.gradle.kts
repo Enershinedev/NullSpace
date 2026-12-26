@@ -1,5 +1,8 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     id("com.android.application")
@@ -147,14 +150,82 @@ val verifyIsolatedAndroidTestManifests = tasks.register("verifyIsolatedAndroidTe
     }
 }
 
+val verifyIsolatedAndroidTestDex = tasks.register("verifyIsolatedAndroidTestDex") {
+    val apkFile = layout.buildDirectory.file(
+        "outputs/apk/androidTest/isolatedDebug/app-isolatedDebug-androidTest.apk",
+    )
+    val extraForbidden = providers.gradleProperty("forbiddenAndroidTestClasses")
+        .orElse("")
+        .map { raw -> raw.split(",").map(String::trim).filter(String::isNotEmpty) }
+    inputs.file(apkFile)
+    inputs.property("extraForbidden", extraForbidden)
+    doLast {
+        val file = apkFile.get().asFile
+        check(file.exists()) { "Missing androidTest APK: ${file.absolutePath}" }
+        val forbiddenPrefixes = listOf(
+            "Lcom/mirage/vpn/vpn/DeviceRecoveryCheck",
+        ) + extraForbidden.get().map { name ->
+            if (name.startsWith("L")) name else "L${name.replace('.', '/')}"
+        }
+        val requiredClasses = setOf(
+            "Lcom/mirage/vpn/IsolatedTestRunner;",
+            "Lcom/mirage/vpn/adaptive/RealTunStandTest;",
+            "Lcom/mirage/vpn/adaptive/ProtectedUidProbeService;",
+        )
+        val classes = mutableSetOf<String>()
+        ZipFile(file).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (!entry.name.matches(Regex("""classes\d*\.dex"""))) continue
+                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                val strIdsOff = bb.getInt(60)
+                val typeIdsOff = bb.getInt(68)
+                val classDefsSize = bb.getInt(96)
+                val classDefsOff = bb.getInt(100)
+                for (i in 0 until classDefsSize) {
+                    val typeIdx = bb.getInt(classDefsOff + i * 32)
+                    val strIdx = bb.getInt(typeIdsOff + typeIdx * 4)
+                    var pos = bb.getInt(strIdsOff + strIdx * 4)
+                    while ((bytes[pos].toInt() and 0x80) != 0) pos++
+                    pos++
+                    var end = pos
+                    while (bytes[end].toInt() != 0) end++
+                    classes.add(String(bytes, pos, end - pos, Charsets.UTF_8))
+                }
+            }
+        }
+        check(classes.isNotEmpty()) { "No DEX class_defs found in ${file.absolutePath}" }
+        val foundForbidden = classes.filter { cls ->
+            forbiddenPrefixes.any { prefix -> cls.startsWith(prefix) }
+        }.sorted()
+        check(foundForbidden.isEmpty()) {
+            "Forbidden classes found in isolatedDebugAndroidTest APK: $foundForbidden"
+        }
+        val missingRequired = requiredClasses - classes
+        check(missingRequired.isEmpty()) {
+            "Required classes missing from isolatedDebugAndroidTest APK: $missingRequired"
+        }
+    }
+}
+
 tasks.configureEach {
     if (name == "assembleIsolatedDebugAndroidTest") {
         dependsOn(verifyIsolatedAndroidTestManifests)
+        finalizedBy(verifyIsolatedAndroidTestDex)
     }
-    if (name == "compileIsolatedDebugAndroidTestKotlin" && this is org.gradle.api.tasks.SourceTask) {
-        // Exclude untracked local device scratch file from the official isolated androidTest APK
-        // without modifying or hiding any tracked test.
-        exclude("**/DeviceRecoveryCheck.kt")
+    if (name == "compileIsolatedDebugAndroidTestKotlin") {
+        if (this is org.gradle.api.tasks.SourceTask) {
+            exclude("**/DeviceRecoveryCheck.kt")
+        }
+        doLast {
+            outputs.files.files.filter { it.isDirectory }.forEach { dir ->
+                dir.walkTopDown()
+                    .filter { it.isFile && it.name.startsWith("DeviceRecoveryCheck") }
+                    .forEach { it.delete() }
+            }
+        }
     }
 }
 

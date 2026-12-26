@@ -299,6 +299,7 @@ object VpnIpc {
     const val ACTION_REQUEST_STATE = "com.mirage.vpn.action.REQUEST_STATE"
     const val ACTION_CMD_STOP = "com.mirage.vpn.action.CMD_STOP"
     internal const val ACTION_STOP_SESSION = "com.mirage.vpn.action.STOP_SESSION"
+    internal const val ACTION_ISOLATED_OBSERVE_TUN = "com.mirage.vpn.action.ISOLATED_OBSERVE_TUN"
     const val ACTION_STATE_CHANGED = "com.mirage.vpn.action.STATE_CHANGED"
     const val ACTION_TRAFFIC_STATS = "com.mirage.vpn.action.TRAFFIC_STATS"
     const val ACTION_LOGS_UPDATED = "com.mirage.vpn.action.LOGS_UPDATED"
@@ -346,6 +347,23 @@ object VpnIpc {
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
+
+    internal const val EXTRA_OBS_SERVICE_PID = "obs_service_pid"
+    internal const val EXTRA_OBS_OPERATION_ID = "obs_operation_id"
+    internal const val EXTRA_OBS_STATE = "obs_state"
+    internal const val EXTRA_OBS_ENGINE_NAME = "obs_engine_name"
+    internal const val EXTRA_OBS_SOCKS_PORT = "obs_socks_port"
+    internal const val EXTRA_OBS_TRAFFIC_HELD = "obs_traffic_held"
+    internal const val EXTRA_OBS_HEALTH = "obs_health"
+    internal const val EXTRA_OBS_ADAPTIVE_ACTIVE = "obs_adaptive_active"
+    internal const val EXTRA_OBS_ADAPTIVE_PHASE = "obs_adaptive_phase"
+    internal const val EXTRA_OBS_ADAPTIVE_TRIAL_STARTS = "obs_adaptive_trial_starts"
+    internal const val EXTRA_OBS_TUN_FD = "obs_tun_fd"
+    internal const val EXTRA_OBS_TUN_TARGET_PATH = "obs_tun_target_path"
+    internal const val EXTRA_OBS_TUN_IS_CHAR_DEVICE = "obs_tun_is_char_device"
+    internal const val EXTRA_OBS_TUN_IFACE_NAME = "obs_tun_iface_name"
+    internal const val EXTRA_OBS_TUN_ESTABLISH_GEN = "obs_tun_establish_gen"
+    internal const val EXTRA_OBS_BRIDGE_RUNNING = "obs_bridge_running"
 
     private val commandGate = VpnCommandGate(SystemClock::elapsedRealtimeNanos)
     internal val latestStopRequest = commandGate.latestStopRequest
@@ -687,6 +705,87 @@ object VpnIpc {
         } catch (_: Throwable) {
             StopSessionAck.NO_ACK
         }
+    }
+
+    internal data class IsolatedTunObservation(
+        val servicePid: Int,
+        val operationId: Long,
+        val state: VpnConnectionState,
+        val engineName: String,
+        val socksPort: Int,
+        val trafficHeld: Boolean,
+        val health: ConnectionHealth,
+        val adaptiveActive: Boolean,
+        val adaptivePhase: AdaptivePhase,
+        val adaptiveTrialStarts: Long,
+        val tunFd: Int,
+        val tunTargetPath: String,
+        val tunIsCharDevice: Boolean,
+        val tunInterfaceName: String,
+        val tunEstablishGeneration: Long,
+        val bridgeRunning: Boolean,
+    )
+
+    internal fun observeIsolatedTun(
+        context: Context,
+        timeoutMs: Long = 2_000L,
+    ): IsolatedTunObservation? {
+        if (!com.mirage.vpn.BuildConfig.DEBUG || context.packageName != TestIsolationGuard.ISOLATED_TEST_PACKAGE) {
+            return null
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val resultRef = java.util.concurrent.atomic.AtomicReference<IsolatedTunObservation?>(null)
+        val intent = Intent(ACTION_ISOLATED_OBSERVE_TUN).setPackage(context.packageName)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, resIntent: Intent?) {
+                val extras = getResultExtras(false)
+                if (resultCode == android.app.Activity.RESULT_OK && extras != null) {
+                    val state = runCatching {
+                        VpnConnectionState.valueOf(extras.getString(EXTRA_OBS_STATE).orEmpty())
+                    }.getOrNull()
+                    if (state != null) {
+                        resultRef.set(
+                            IsolatedTunObservation(
+                                servicePid = extras.getInt(EXTRA_OBS_SERVICE_PID, 0),
+                                operationId = extras.getLong(EXTRA_OBS_OPERATION_ID, 0L),
+                                state = state,
+                                engineName = extras.getString(EXTRA_OBS_ENGINE_NAME).orEmpty(),
+                                socksPort = extras.getInt(EXTRA_OBS_SOCKS_PORT, 0),
+                                trafficHeld = extras.getBoolean(EXTRA_OBS_TRAFFIC_HELD, false),
+                                health = ConnectionHealth.parse(extras.getString(EXTRA_OBS_HEALTH)),
+                                adaptiveActive = extras.getBoolean(EXTRA_OBS_ADAPTIVE_ACTIVE, false),
+                                adaptivePhase = AdaptivePhase.parseOrNull(extras.getString(EXTRA_OBS_ADAPTIVE_PHASE))
+                                    ?: AdaptivePhase.OFF,
+                                adaptiveTrialStarts = extras.getLong(EXTRA_OBS_ADAPTIVE_TRIAL_STARTS, 0L),
+                                tunFd = extras.getInt(EXTRA_OBS_TUN_FD, -1),
+                                tunTargetPath = extras.getString(EXTRA_OBS_TUN_TARGET_PATH).orEmpty(),
+                                tunIsCharDevice = extras.getBoolean(EXTRA_OBS_TUN_IS_CHAR_DEVICE, false),
+                                tunInterfaceName = extras.getString(EXTRA_OBS_TUN_IFACE_NAME).orEmpty(),
+                                tunEstablishGeneration = extras.getLong(EXTRA_OBS_TUN_ESTABLISH_GEN, 0L),
+                                bridgeRunning = extras.getBoolean(EXTRA_OBS_BRIDGE_RUNNING, false),
+                            ),
+                        )
+                    }
+                }
+                latch.countDown()
+            }
+        }
+        return runCatching {
+            context.sendOrderedBroadcast(
+                intent,
+                null,
+                receiver,
+                ackHandler,
+                android.app.Activity.RESULT_CANCELED,
+                null,
+                null,
+            )
+            if (latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                resultRef.get()
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     fun requestStateSync(context: Context, observeTraffic: Boolean? = null) {

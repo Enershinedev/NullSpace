@@ -134,7 +134,7 @@ class AdaptiveIpcTest {
         assertNotEquals(initial.stamp, afterLibraryEdit)
 
         val historyFile = File(context.noBackupFilesDir, AdaptiveLibraryStamp.HISTORY_FILE_NAME)
-        historyFile.writeText("""{"v":1}""")
+        historyFile.writeText("""{"v":1,"reset":3,"entries":[]}""")
         NullSpaceStorage.saveSettings(
             context,
             baseSettings.copy(adaptiveRecovery = true, adaptiveResetGeneration = 3L),

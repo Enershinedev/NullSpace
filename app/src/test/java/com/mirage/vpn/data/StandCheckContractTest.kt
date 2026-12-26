@@ -344,6 +344,7 @@ class StandCheckContractTest {
                         tunFdEvidence = validFd,
                         protectedUidEvidence = validUid,
                         protectedUidResponseConfirmed = true,
+                        bridgeRunning = true,
                     ),
                 )
             }.exceptionOrNull() is AssertionError,
@@ -358,6 +359,7 @@ class StandCheckContractTest {
                 tunFdEvidence = validFd,
                 protectedUidEvidence = validUid,
                 protectedUidResponseConfirmed = true,
+                bridgeRunning = true,
             ),
         )
 
@@ -375,6 +377,7 @@ class StandCheckContractTest {
                         protectedUidEvidence = validUid,
                         protectedUidResponseConfirmed = true,
                         tunFdPreservedAfterSwitch = false,
+                        bridgeRunning = true,
                     ),
                 )
             }.exceptionOrNull() is AssertionError,
@@ -390,7 +393,148 @@ class StandCheckContractTest {
                 protectedUidEvidence = validUid,
                 protectedUidResponseConfirmed = true,
                 tunFdPreservedAfterSwitch = true,
+                bridgeRunning = true,
             ),
+        )
+    }
+
+    @Test
+    fun b05_stoppedBridgeNonTunFdWrongUidAndOffProbesNeverPass() {
+        val validUid = StandCheckContract.ProtectedUidRouteEvidence(
+            targetAppUid = 10250,
+            observedClientUid = 10301,
+            directPathExcluded = true,
+        )
+        val realTunFd = StandCheckContract.TunFdEvidence(
+            isRealOsDescriptor = true,
+            fdNumber = 64,
+            targetPath = "/dev/tun",
+            ownerPid = 777,
+            interfaceName = "tun0",
+            isCharDevice = true,
+            tunEstablishGeneration = 1L,
+        )
+        val validSession = StandCheckContract.StandSessionSnapshot(
+            state = VpnConnectionState.RUNNING,
+            engineName = "Xray",
+            operationId = 2L,
+            sessionId = "777:2",
+            socksPort = 10808,
+            trafficHeld = false,
+            health = ConnectionHealth.HEALTHY,
+            servicePid = 777,
+            adaptiveActive = false,
+            adaptivePhase = AdaptivePhase.OFF,
+            adaptiveTrialStarts = 0L,
+        )
+
+        // 1) Stopped bridge (bridgeRunning = false) MUST fail even if session + fd + UID + response look valid.
+        val bridgeOffErr = runCatching {
+            StandCheckContract.verifyModeOutcome(
+                mode = StandCheckContract.StandMode.XRAY_VLESS,
+                baselineOperationId = 1L,
+                baselineSessionId = "777:1",
+                observation = StandCheckContract.StandIndependentObservation(
+                    hasIndependentSource = true,
+                    session = validSession,
+                    tunFdEvidence = realTunFd,
+                    protectedUidEvidence = validUid,
+                    protectedUidResponseConfirmed = true,
+                    bridgeRunning = false,
+                ),
+            )
+        }.exceptionOrNull()
+        assertTrue("Bridge OFF must fail", bridgeOffErr is AssertionError)
+
+        // 2) System non-app UID (< 10000) MUST fail.
+        val systemUidErr = runCatching {
+            validUid.copy(observedClientUid = 1000).requireProtectedUidProof()
+        }.exceptionOrNull()
+        assertTrue("System UID 1000 must fail", systemUidErr is AssertionError)
+
+        // 3) Non-TUN proc targetPath or non-char device or mismatched ownerPid MUST fail.
+        assertTrue(
+            runCatching {
+                realTunFd.copy(targetPath = "/dev/null").requireRealTunFd()
+            }.exceptionOrNull() is AssertionError,
+        )
+        assertTrue(
+            runCatching {
+                realTunFd.copy(isCharDevice = false).requireRealTunFd()
+            }.exceptionOrNull() is AssertionError,
+        )
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.XRAY_VLESS,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "777:1",
+                    observation = StandCheckContract.StandIndependentObservation(
+                        hasIndependentSource = true,
+                        session = validSession,
+                        tunFdEvidence = realTunFd.copy(ownerPid = 888),
+                        protectedUidEvidence = validUid,
+                        protectedUidResponseConfirmed = true,
+                        bridgeRunning = true,
+                    ),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+
+        // 4) isSameUnderlyingTun rejects reopened fd (incremented generation) and accepts identical live TUN fd.
+        assertTrue(StandCheckContract.isSameUnderlyingTun(realTunFd, realTunFd))
+        assertTrue(!StandCheckContract.isSameUnderlyingTun(realTunFd, realTunFd.copy(tunEstablishGeneration = 2L)))
+        assertTrue(!StandCheckContract.isSameUnderlyingTun(realTunFd, realTunFd.copy(fdNumber = 65)))
+        assertTrue(!StandCheckContract.isSameUnderlyingTun(realTunFd, realTunFd.copy(ownerPid = 778)))
+        assertEquals("tun0", StandCheckContract.parseTunInterfaceFromFdInfo("pos:\t0\nflags:\t02000002\niff:\ttun0\n"))
+
+        // 5) OFF mode invariants reject any adaptive activity, trial starts, adaptive processes, or history file.
+        val validOffObs = StandCheckContract.StandIndependentObservation(
+            hasIndependentSource = true,
+            session = validSession,
+            tunFdEvidence = realTunFd,
+            protectedUidEvidence = validUid,
+            protectedUidResponseConfirmed = true,
+            bridgeRunning = true,
+            offModeExpected = true,
+            adaptiveProcessesRunning = false,
+            adaptiveHistoryFileExists = false,
+        )
+        StandCheckContract.verifyModeOutcome(
+            mode = StandCheckContract.StandMode.XRAY_VLESS,
+            baselineOperationId = 1L,
+            baselineSessionId = "777:1",
+            observation = validOffObs,
+        )
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.XRAY_VLESS,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "777:1",
+                    observation = validOffObs.copy(session = validSession.copy(adaptiveTrialStarts = 1L)),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.XRAY_VLESS,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "777:1",
+                    observation = validOffObs.copy(adaptiveProcessesRunning = true),
+                )
+            }.exceptionOrNull() is AssertionError,
+        )
+        assertTrue(
+            runCatching {
+                StandCheckContract.verifyModeOutcome(
+                    mode = StandCheckContract.StandMode.XRAY_VLESS,
+                    baselineOperationId = 1L,
+                    baselineSessionId = "777:1",
+                    observation = validOffObs.copy(adaptiveHistoryFileExists = true),
+                )
+            }.exceptionOrNull() is AssertionError,
         )
     }
 }

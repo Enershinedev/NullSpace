@@ -37,7 +37,16 @@ class NetworkPolicyIntegrationTest {
             val error = runCatching { SubscriptionFetcher.fetchAndParse("invalid", isolated) }.exceptionOrNull()
             assertTrue(error is IllegalStateException && error.message.orEmpty().contains("отложено"))
         }
-        NullSpaceStorage.saveVpnState(isolated, VpnStatusSnapshot(state = VpnConnectionState.RUNNING, socksPort = 0))
+        NullSpaceStorage.saveVpnState(
+            isolated,
+            VpnStatusSnapshot(
+                state = VpnConnectionState.RUNNING,
+                profileId = "held_p1",
+                servicePid = android.os.Process.myPid(),
+                operationId = 1L,
+                socksPort = 0,
+            ),
+        )
         assertDeferred()
         NullSpaceStorage.saveVpnState(isolated, VpnStatusSnapshot())
         folder.newFile("vpn.command").writeText("start:123")

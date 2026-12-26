@@ -52,11 +52,17 @@ class AdaptiveAcceptanceTest {
             "${context.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
             "android.permission.CAMERA",
         )
-        val actual = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        val actualRaw = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        // Android 17 (API 37+) automatically synthesizes ACCESS_LOCAL_NETWORK for targetSdk <= 36 apps using INTERNET.
+        val actual = if (Build.VERSION.SDK_INT >= 37) {
+            actualRaw - "android.permission.ACCESS_LOCAL_NETWORK"
+        } else {
+            actualRaw
+        }
         assertEquals(expected, actual)
-        assertFalse("android.permission.READ_PHONE_STATE" in actual)
-        assertFalse("android.permission.ACCESS_WIFI_STATE" in actual)
-        assertFalse("android.permission.ACCESS_FINE_LOCATION" in actual)
+        assertFalse("android.permission.READ_PHONE_STATE" in actualRaw)
+        assertFalse("android.permission.ACCESS_WIFI_STATE" in actualRaw)
+        assertFalse("android.permission.ACCESS_FINE_LOCATION" in actualRaw)
     }
 
     /**

@@ -244,6 +244,9 @@ class CoreVpnService : VpnService() {
     private var activeBootstrapDns: String = NetworkValidators.DEFAULT_DNS_STRING
     private val tun = TunOwner<ParcelFileDescriptor>()
     private val tunInterface get() = tun.current
+    @Volatile private var tunEstablishCount: Long = 0L
+    private val adaptiveTrialStarts = java.util.concurrent.atomic.AtomicLong(0L)
+    private var isolatedObserveReceiverRegistered = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var observedPhysicalNetwork: Network? = null
@@ -358,6 +361,73 @@ class CoreVpnService : VpnService() {
         }
     }
 
+    private val isolatedObserveReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!BuildConfig.DEBUG ||
+                applicationContext.packageName != com.mirage.vpn.data.TestIsolationGuard.ISOLATED_TEST_PACKAGE ||
+                intent?.action != VpnIpc.ACTION_ISOLATED_OBSERVE_TUN
+            ) {
+                return
+            }
+            val pending = goAsync()
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    val snap = currentSnapshot
+                    val pfd = tunInterface
+                    val fd = runCatching {
+                        if (pfd != null && pfd.fileDescriptor.valid()) pfd.fd else -1
+                    }.getOrDefault(-1)
+                    val targetPath = if (fd >= 0) {
+                        runCatching { android.system.Os.readlink("/proc/self/fd/$fd") }.getOrDefault("")
+                    } else {
+                        ""
+                    }
+                    val isCharDevice = if (pfd != null && fd >= 0) {
+                        runCatching {
+                            android.system.OsConstants.S_ISCHR(
+                                android.system.Os.fstat(pfd.fileDescriptor).st_mode,
+                            )
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    val iffName = if (fd >= 0) {
+                        runCatching {
+                            com.mirage.vpn.data.StandCheckContract.parseTunInterfaceFromFdInfo(
+                                File("/proc/self/fdinfo/$fd").readText(),
+                            )
+                        }.getOrDefault("")
+                    } else {
+                        ""
+                    }
+                    val bridgeRunning = hevSession != null &&
+                        runCatching { HevTunnelBridge.isRunning() }.getOrDefault(false)
+                    val bundle = android.os.Bundle().apply {
+                        putInt(VpnIpc.EXTRA_OBS_SERVICE_PID, Process.myPid())
+                        putLong(VpnIpc.EXTRA_OBS_OPERATION_ID, snap.operationId)
+                        putString(VpnIpc.EXTRA_OBS_STATE, snap.state.name)
+                        putString(VpnIpc.EXTRA_OBS_ENGINE_NAME, snap.engineName)
+                        putInt(VpnIpc.EXTRA_OBS_SOCKS_PORT, snap.socksPort)
+                        putBoolean(VpnIpc.EXTRA_OBS_TRAFFIC_HELD, snap.trafficHeld)
+                        putString(VpnIpc.EXTRA_OBS_HEALTH, snap.health.name)
+                        putBoolean(VpnIpc.EXTRA_OBS_ADAPTIVE_ACTIVE, snap.adaptiveActive)
+                        putString(VpnIpc.EXTRA_OBS_ADAPTIVE_PHASE, snap.adaptivePhase.name)
+                        putLong(VpnIpc.EXTRA_OBS_ADAPTIVE_TRIAL_STARTS, adaptiveTrialStarts.get())
+                        putInt(VpnIpc.EXTRA_OBS_TUN_FD, fd)
+                        putString(VpnIpc.EXTRA_OBS_TUN_TARGET_PATH, targetPath)
+                        putBoolean(VpnIpc.EXTRA_OBS_TUN_IS_CHAR_DEVICE, isCharDevice)
+                        putString(VpnIpc.EXTRA_OBS_TUN_IFACE_NAME, iffName)
+                        putLong(VpnIpc.EXTRA_OBS_TUN_ESTABLISH_GEN, tunEstablishCount)
+                        putBoolean(VpnIpc.EXTRA_OBS_BRIDGE_RUNNING, bridgeRunning)
+                    }
+                    pending.setResult(android.app.Activity.RESULT_OK, null, bundle)
+                } finally {
+                    pending.finish()
+                }
+            }
+        }
+    }
+
     private val dozeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
@@ -405,6 +475,14 @@ class CoreVpnService : VpnService() {
             ConnectionAlerts.RECONNECT,
             ConnectionAlerts.SWITCH,
         )
+        if (BuildConfig.DEBUG && applicationContext.packageName == com.mirage.vpn.data.TestIsolationGuard.ISOLATED_TEST_PACKAGE) {
+            VpnIpc.registerInternalReceiver(
+                this,
+                isolatedObserveReceiver,
+                VpnIpc.ACTION_ISOLATED_OBSERVE_TUN,
+            )
+            isolatedObserveReceiverRegistered = true
+        }
         runCatching {
             ContextCompat.registerReceiver(
                 this,
@@ -456,6 +534,10 @@ class CoreVpnService : VpnService() {
         NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService уничтожается (onDestroy)", mapOf("state" to currentState.name))
         runCatching { unregisterReceiver(commandReceiver) }.onFailure { err ->
             NullSpaceLogger.w(applicationContext, TAG, "Ошибка unregisterReceiver(commandReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+        }
+        if (isolatedObserveReceiverRegistered) {
+            runCatching { unregisterReceiver(isolatedObserveReceiver) }
+            isolatedObserveReceiverRegistered = false
         }
         runCatching { unregisterReceiver(dozeReceiver) }.onFailure { err ->
             NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
@@ -1834,7 +1916,9 @@ class CoreVpnService : VpnService() {
             if (policy.includeOnly) builder.addAllowedApplication(pkg)
             else builder.addDisallowedApplication(pkg)
         }
-        return checkNotNull(builder.establish()) { "Android не разрешил создать VPN-интерфейс" }
+        val established = checkNotNull(builder.establish()) { "Android не разрешил создать VPN-интерфейс" }
+        tunEstablishCount++
+        return established
     }
 
     private fun startTrafficStatsLoop(profileName: String) {
@@ -2942,6 +3026,7 @@ class CoreVpnService : VpnService() {
                     networkHandle = eligibility.networkHandle,
                     expiresElapsedMs = nowMs + ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
                 )
+                adaptiveTrialStarts.incrementAndGet()
                 val done = ensureAdaptiveProbePool().runSingleXrayProbe(request) { reqId, startedAtMs ->
                     if (reqId == requestId) {
                         val rt = runtimeRef
