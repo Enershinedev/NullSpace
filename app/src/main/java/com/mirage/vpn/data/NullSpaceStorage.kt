@@ -29,7 +29,7 @@ object NullSpaceStorage {
 
     internal fun readPendingEffects(context: Context): List<PendingLibraryEffect> =
         libraryStore.readPendingEffects(context.filesDir, context.noBackupFilesDir) { msg, err ->
-            NullSpaceLogger.w(context, TAG, msg, throwable = err)
+            NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
 
     internal fun updatePendingEffects(
@@ -39,7 +39,7 @@ object NullSpaceStorage {
         libraryStore.updatePendingEffects(
             context.filesDir,
             context.noBackupFilesDir,
-            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err))) },
             transform = transform,
         )
 
@@ -87,7 +87,7 @@ object NullSpaceStorage {
             } else {
                 null
             },
-            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+            onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err))) },
             onDnsMigrated = { from, to ->
                 NullSpaceLogger.i(
                     context,
@@ -150,7 +150,7 @@ object NullSpaceStorage {
                 libraryStore.updatePendingEffects(
                     context.filesDir,
                     context.noBackupFilesDir,
-                    onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, throwable = err) },
+                    onWarning = { msg, err -> NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err))) },
                 ) { list ->
                     list + PendingLibraryEffect(
                         operationId = opId,
@@ -227,7 +227,7 @@ object NullSpaceStorage {
             }
             loaded
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения settings.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения settings.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrElse { if (strict) throw it else AppSettings() }
     }
 
@@ -334,7 +334,7 @@ object NullSpaceStorage {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
             LibraryJsonCodec.parseProfiles(arr)
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения profiles.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения profiles.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrElse { if (strict) throw it else emptyList() }
     }
 
@@ -357,7 +357,7 @@ object NullSpaceStorage {
             val arr = JSONArray(file.readText(Charsets.UTF_8))
             LibraryJsonCodec.parseSubscriptions(arr)
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscriptions.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscriptions.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrElse { if (strict) throw it else emptyList() }
     }
 
@@ -439,7 +439,7 @@ object NullSpaceStorage {
                 lastUpdatedMs = json.optLong("lastUpdatedMs", 0L),
             )
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscription.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения subscription.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrDefault(SubscriptionInfo())
     }
 
@@ -450,7 +450,7 @@ object NullSpaceStorage {
             val json = JSONObject(file.readText(Charsets.UTF_8))
             LibraryJsonCodec.parseVpnState(json)
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения vpn_state.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения vpn_state.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrElse { if (strict) throw it else VpnStatusSnapshot() }
     }
 
@@ -482,7 +482,7 @@ object NullSpaceStorage {
             val pass = json.optString("password", "")
             if (port <= 0) null else SocksCredentials(port, user, pass)
         }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения active_socks_auth.json", throwable = err)
+            NullSpaceLogger.w(context, TAG, "Ошибка чтения active_socks_auth.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }.getOrNull()
     }
 }

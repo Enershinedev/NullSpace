@@ -37,14 +37,6 @@ object LogSanitizer {
     private val uuidRegex = Regex(
         """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
     )
-    private val jsonSecretRegex = Regex(
-        """("(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|id|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*")([^"]*)(")""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val kvSecretRegex = Regex(
-        """(\b(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|fingerprint|networkKey|profileKey|policyKey)\s*[=:]\s*)([^\s,;'"&|]+)""",
-        RegexOption.IGNORE_CASE,
-    )
     private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""")
     private val hex64Regex = Regex("""\b[0-9a-fA-F]{64}\b""")
 
@@ -53,17 +45,40 @@ object LogSanitizer {
     private val safeStackFrameRegex = Regex("""^[ \t]+(?:at\s+[A-Za-z0-9_$.<>]+\([^)\r\n]*\)|\.\.\.\s+\d+\s+more)$""")
     private val suppressedPrefixRegex = Regex("""^[ \t]*Suppressed:\s+""")
     private val unclosedJsonSecretRegex = Regex(
-        """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|profileName|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"[^"]*$""",
+        """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|proxy-authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|newName|groupName|profile|rawUri|configJson|description|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"(?!(?:\*\*\*"|$))[^"]*$""",
     )
     private val residualAuthRegex = Regex("""(?i)\b(?:proxy-)?authorization\s*[=:]\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""")
+    private val residualAuthSchemeRegex = Regex("""(?i)\b(?:bearer|basic)\s+(?!\*\*\*(?:\s|$|[,;}\]&|]))\S""")
     private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2)://(?!<redacted>)""")
-    private val residualDigestParamRegex = Regex(
-        """(?i)\b(?:nonce|cnonce|opaque)\s*=\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""",
+    private val residualDigestSchemeRegex = Regex(
+        """(?i)\bdigest\s+(?:username|realm|nonce|uri|qop|nc|cnonce|response|opaque|algorithm)\s*=""",
     )
+    private val residualDigestParamRegex = Regex(
+        """(?i)\b(?:username|realm|nonce|cnonce|opaque|response)\s*=\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""",
+    )
+    private val unicodeEscapeRegex = Regex("""\\u([0-9a-fA-F]{4})""")
+    private val kvNextKeyBoundaryRegex = Regex("""\s+[A-Za-z][A-Za-z0-9_-]*\s*[=:]""")
 
     private val digestParamNames = setOf(
         "username", "realm", "nonce", "uri", "qop", "nc", "cnonce",
         "response", "opaque", "algorithm", "stale", "domain", "userhash", "charset",
+    )
+
+    private val secretFieldKeys = setOf(
+        "password", "pass", "auth", "obfs-password", "privatekey", "publickey",
+        "pbk", "sid", "shortid", "token", "secret", "authorization",
+        "proxy-authorization", "salamander", "seed", "ech", "echconfiglist",
+        "pinsha256", "pcs", "id", "sni", "servername", "username", "user",
+        "server", "address", "host", "profilename", "newname", "groupname",
+        "profile", "rawuri", "configjson", "description", "fingerprint",
+        "networkkey", "profilekey", "policykey",
+    )
+
+    private val spaceAllowingKvKeys = setOf(
+        "password", "pass", "auth", "obfs-password", "secret", "token",
+        "salamander", "username", "user", "profilename", "newname",
+        "groupname", "description", "profile", "servername", "sni",
+        "host", "server", "address",
     )
 
     internal val sensitiveParamKeys = setOf(
@@ -78,6 +93,25 @@ object LogSanitizer {
 
     fun redact(input: String): String {
         if (input.isEmpty()) return input
+        var out = redactPass(input)
+        if ('\\' !in out) return out
+
+        repeat(3) {
+            val prev = out
+            val wsDecoded = decodeUnicodeAndControlEscapes(out)
+            out = if (wsDecoded != out) redactPass(wsDecoded) else out
+            if (shouldDecodeQuoteEscapes(out)) {
+                val quoteDecoded = decodeQuoteEscapes(out)
+                if (quoteDecoded != out) {
+                    out = redactPass(quoteDecoded)
+                }
+            }
+            if (out == prev) return out
+        }
+        return out
+    }
+
+    private fun redactPass(input: String): String {
         var out = shareLinkRegex.replace(input) { m -> "${m.groupValues[1].lowercase()}://<redacted>" }
         out = httpUrlWithPathRegex.replace(out) { m ->
             val scheme = m.groupValues[1].lowercase()
@@ -87,19 +121,260 @@ object LogSanitizer {
             if (suffix.isNotEmpty() && suffix != "/") "$scheme://$host/<redacted>" else "$scheme://$host$suffix"
         }
         out = uuidRegex.replace(out, "<uuid>")
-        out = jsonSecretRegex.replace(out) { m -> "${m.groupValues[1]}***${m.groupValues[3]}" }
+        out = redactJsonSecrets(out)
         out = redactAuthorizationHeaders(out)
         out = redactStandaloneAuthSchemes(out)
-        out = kvSecretRegex.replace(out) { m -> "${m.groupValues[1]}***" }
+        out = redactKvSecrets(out)
         out = jwtRegex.replace(out, "<jwt>")
         out = hex64Regex.replace(out, "<hash>")
         return out
     }
 
+    private fun decodeUnicodeAndControlEscapes(input: String): String {
+        var s = input
+        if ("\\u" in s) {
+            s = unicodeEscapeRegex.replace(s) { m ->
+                val code = m.groupValues[1].toInt(16)
+                when {
+                    code == 0x09 -> "\t"
+                    code == 0x0A -> "\n"
+                    code == 0x0D -> "\r"
+                    code in 0x20..0x7E -> code.toChar().toString()
+                    else -> m.value
+                }
+            }
+        }
+        if ('\\' !in s) return s
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                when (s[i + 1]) {
+                    'n' -> {
+                        sb.append('\n')
+                        i += 2
+                        continue
+                    }
+                    'r' -> {
+                        sb.append('\r')
+                        i += 2
+                        continue
+                    }
+                    't' -> {
+                        sb.append('\t')
+                        i += 2
+                        continue
+                    }
+                    '/' -> {
+                        sb.append('/')
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun shouldDecodeQuoteEscapes(s: String): Boolean =
+        "\\\"" in s || "\\'" in s || "\\\\\"" in s
+
+    private fun decodeQuoteEscapes(s: String): String {
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                val next = s[i + 1]
+                if (next == '"' || next == '\'' || next == '\\') {
+                    sb.append(next)
+                    i += 2
+                    continue
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun redactJsonSecrets(input: String): String {
+        val len = input.length
+        var i = 0
+        var out: StringBuilder? = null
+        var lastCopied = 0
+
+        while (i < len) {
+            if (input[i] != '"') {
+                i++
+                continue
+            }
+            val keyStart = i + 1
+            var keyEnd = keyStart
+            while (keyEnd < len && input[keyEnd] != '"' && input[keyEnd] != '\r' && input[keyEnd] != '\n') {
+                if (input[keyEnd] == '\\') break
+                keyEnd++
+            }
+            if (keyEnd >= len || input[keyEnd] != '"' || keyEnd == keyStart) {
+                i++
+                continue
+            }
+            val key = input.substring(keyStart, keyEnd).lowercase(Locale.US)
+            if (key !in secretFieldKeys) {
+                i = keyEnd + 1
+                continue
+            }
+            var p = keyEnd + 1
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p >= len || input[p] != ':') {
+                i = keyEnd + 1
+                continue
+            }
+            p++
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p >= len || input[p] != '"') {
+                i = keyEnd + 1
+                continue
+            }
+            val valStart = p + 1
+            var q = valStart
+            while (q < len && input[q] != '\r' && input[q] != '\n') {
+                if (input[q] == '\\' && q + 1 < len) {
+                    q += 2
+                    continue
+                }
+                if (input[q] == '"') break
+                q++
+            }
+            val valIsAlreadyMasked = q - valStart == 3 &&
+                input.regionMatches(valStart, "***", 0, 3, ignoreCase = false)
+            if (valIsAlreadyMasked) {
+                i = if (q < len && input[q] == '"') q + 1 else q
+                continue
+            }
+            val sb = out ?: StringBuilder(len).also { out = it }
+            sb.append(input, lastCopied, valStart)
+            sb.append("***")
+            if (q < len && input[q] == '"') {
+                sb.append('"')
+                q++
+            }
+            lastCopied = q
+            i = q
+        }
+
+        val sb = out ?: return input
+        sb.append(input, lastCopied, len)
+        return sb.toString()
+    }
+
+    private fun redactKvSecrets(input: String): String {
+        val len = input.length
+        var i = 0
+        var out: StringBuilder? = null
+        var lastCopied = 0
+
+        while (i < len) {
+            val ch = input[i]
+            if (!ch.isLetter()) {
+                i++
+                continue
+            }
+            if (i > 0 && (isWordChar(input[i - 1]) || input[i - 1] == '-')) {
+                i++
+                continue
+            }
+            var keyEnd = i
+            while (keyEnd < len && (isWordChar(input[keyEnd]) || input[keyEnd] == '-')) {
+                keyEnd++
+            }
+            val key = input.substring(i, keyEnd).lowercase(Locale.US)
+            if (key == "id" || key !in secretFieldKeys) {
+                i = keyEnd
+                continue
+            }
+            var p = keyEnd
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p >= len || (input[p] != '=' && input[p] != ':')) {
+                i = keyEnd
+                continue
+            }
+            p++
+            while (p < len && isHorizontalWs(input[p])) p++
+            if (p >= len || input[p] == '\r' || input[p] == '\n') {
+                i = p
+                continue
+            }
+
+            val valStart = p
+            val qChar = input[p]
+            val valEnd: Int
+            if (qChar == '"' || qChar == '\'') {
+                var q = p + 1
+                while (q < len && input[q] != '\r' && input[q] != '\n') {
+                    if (input[q] == '\\' && q + 1 < len) {
+                        q += 2
+                        continue
+                    }
+                    if (input[q] == qChar) {
+                        q++
+                        break
+                    }
+                    q++
+                }
+                valEnd = q
+            } else if (key in spaceAllowingKvKeys) {
+                var q = p
+                while (q < len && input[q] !in ",;|&}\r\n]") {
+                    q++
+                }
+                val rawSliceEnd = q
+                val nextKey = kvNextKeyBoundaryRegex.find(input.substring(valStart, rawSliceEnd))
+                var candidateEnd = if (nextKey != null) valStart + nextKey.range.first else rawSliceEnd
+                while (candidateEnd > valStart && isHorizontalWs(input[candidateEnd - 1])) {
+                    candidateEnd--
+                }
+                valEnd = candidateEnd
+            } else {
+                var q = p
+                while (q < len && !input[q].isWhitespace() && input[q] !in ",;'\"&|}]") {
+                    q++
+                }
+                valEnd = q
+            }
+
+            if (valEnd <= valStart) {
+                i = keyEnd
+                continue
+            }
+            val alreadyMasked = valEnd - valStart == 3 &&
+                input.regionMatches(valStart, "***", 0, 3, ignoreCase = false)
+            if (alreadyMasked) {
+                i = valEnd
+                continue
+            }
+
+            val sb = out ?: StringBuilder(len).also { out = it }
+            sb.append(input, lastCopied, valStart)
+            sb.append("***")
+            lastCopied = valEnd
+            i = valEnd
+        }
+
+        val sb = out ?: return input
+        sb.append(input, lastCopied, len)
+        return sb.toString()
+    }
+
     internal fun hasSuspiciousResidualSecret(text: String): Boolean =
         unclosedJsonSecretRegex.containsMatchIn(text) ||
             residualAuthRegex.containsMatchIn(text) ||
+            residualAuthSchemeRegex.containsMatchIn(text) ||
             residualShareUriRegex.containsMatchIn(text) ||
+            residualDigestSchemeRegex.containsMatchIn(text) ||
             residualDigestParamRegex.containsMatchIn(text)
 
     internal fun sanitizeReadLines(lines: List<String>): List<String> {
@@ -326,24 +601,25 @@ object LogSanitizer {
             var isDigest = false
             var sawOnlyScheme = false
             val schemeStart = p
-            if (p < len && input[p] != '"' && input[p] != '\'') {
-                if (input.regionMatches(p, "digest", 0, 6, ignoreCase = true) &&
-                    (p + 6 >= len || input[p + 6].isWhitespace() || input[p + 6] == '"' || input[p + 6] == '\'')
+            val schemeProbePos = if (p < len && (input[p] == '"' || input[p] == '\'')) p + 1 else p
+            if (schemeProbePos < len) {
+                if (input.regionMatches(schemeProbePos, "digest", 0, 6, ignoreCase = true) &&
+                    (schemeProbePos + 6 >= len || input[schemeProbePos + 6].isWhitespace() || input[schemeProbePos + 6] == '"' || input[schemeProbePos + 6] == '\'')
                 ) {
                     isDigest = true
                     sawOnlyScheme = true
-                    p += 6
-                } else if (input.regionMatches(p, "bearer", 0, 6, ignoreCase = true) &&
+                    if (schemeProbePos == p) p += 6
+                } else if (schemeProbePos == p && input.regionMatches(p, "bearer", 0, 6, ignoreCase = true) &&
                     (p + 6 >= len || input[p + 6].isWhitespace() || input[p + 6] == '"' || input[p + 6] == '\'')
                 ) {
                     sawOnlyScheme = true
                     p += 6
-                } else if (input.regionMatches(p, "basic", 0, 5, ignoreCase = true) &&
+                } else if (schemeProbePos == p && input.regionMatches(p, "basic", 0, 5, ignoreCase = true) &&
                     (p + 5 >= len || input[p + 5].isWhitespace() || input[p + 5] == '"' || input[p + 5] == '\'')
                 ) {
                     sawOnlyScheme = true
                     p += 5
-                } else if (input.regionMatches(p, "***", 0, 3, ignoreCase = false) &&
+                } else if (schemeProbePos == p && input.regionMatches(p, "***", 0, 3, ignoreCase = false) &&
                     (p + 3 >= len || input[p + 3].isWhitespace() || input[p + 3] in ",;|}])&")
                 ) {
                     sawOnlyScheme = true
@@ -401,7 +677,15 @@ object LogSanitizer {
                         consumedValue = true
                         sawOnlyScheme = false
                     }
-                    ';', '|', '}', ']', '&' -> break
+                    ';' -> {
+                        if (isDigest && matchesDigestParamAt(input, p + 1)) {
+                            p++
+                            lastNonWs = p
+                        } else {
+                            break
+                        }
+                    }
+                    '|', '}', ']', '&' -> break
                     ',' -> {
                         if (isDigest || matchesDigestParamAt(input, p + 1)) {
                             isDigest = true
@@ -558,7 +842,15 @@ object LogSanitizer {
                             p++
                             lastNonWs = p
                         }
-                        ';', '|', '}', ']', '&' -> break
+                        ';' -> {
+                        if (isDigest && matchesDigestParamAt(input, p + 1)) {
+                            p++
+                            lastNonWs = p
+                        } else {
+                            break
+                        }
+                    }
+                    '|', '}', ']', '&' -> break
                         '\r', '\n' -> {
                             val nextLine = skipLineBreak(input, p)
                             if (nextLine < len && !startsWithNewEventOrStackBoundary(input, nextLine) &&
@@ -851,10 +1143,19 @@ object NullSpaceLogger {
         val base = "[$ts] [${level.label}] [$tag] [$threadName] $cleanMsg$paramSuffix"
         if (throwable == null) return base
 
-        val sw = StringWriter()
-        throwable.printStackTrace(PrintWriter(sw))
-        val stack = LogSanitizer.redact(sw.toString().trimEnd())
-        return "$base\n$stack"
+        val failureCode = LogSanitizer.classifyFailureCode(throwable)
+        val exceptionName = throwable.javaClass.simpleName.ifBlank { "Throwable" }
+        val causePart = throwable.cause?.let { " causeCode=${LogSanitizer.classifyFailureCode(it)}" }.orEmpty()
+        val suppressedPart = if (throwable.suppressed.isNotEmpty()) {
+            " suppressedCount=${throwable.suppressed.size}"
+        } else {
+            ""
+        }
+        val frames = throwable.stackTrace.take(12).joinToString("\n") { frame ->
+            "\tat ${frame.className}.${frame.methodName}(${frame.fileName ?: "Unknown Source"}:${frame.lineNumber})"
+        }
+        val headerLine = "errorCode=$failureCode exception=$exceptionName$causePart$suppressedPart"
+        return if (frames.isEmpty()) "$base\n$headerLine" else "$base\n$headerLine\n$frames"
     }
 
     fun log(

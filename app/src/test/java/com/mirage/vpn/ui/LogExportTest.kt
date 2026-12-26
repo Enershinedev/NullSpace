@@ -225,4 +225,53 @@ class LogExportTest {
         }
         assertTrue("First-write assertion must fail when raw entry contains synthetic marker", firstWriteCaught)
     }
+
+    @Test
+    fun legacyEscapedDigestPasswordSpacedNameBasicAndBearerNeverLeakToUiOrTxt() {
+        val markers = listOf(
+            "SYN_LEGACY_DIG_1",
+            "SYN_LEGACY_DIG_2",
+            "SYN_LEGACY_PWD_3",
+            "SYN_LEGACY_NAME_4",
+            "SYN_LEGACY_BASIC_5",
+            "SYN_LEGACY_BEARER_6",
+        )
+        val dir = tempFolder.newFolder("legacy-a02")
+        val logFile = dir.resolve("nullspace.log")
+        val legacyDiskContent = listOf(
+            """[2026-12-20 10:00:00.000] [ERROR] [NET] [w] {\"authorization\":\"Digest username=\\\"${markers[0]}\\\", response=\\\"${markers[1]}\\\"\"}""",
+            """[2026-12-20 10:00:01.000] [WARN ] [VPN] [w] {"password":"my \"${markers[2]}\" pass"} profileName="Мой ${markers[3]} сервер"""",
+            """[2026-12-20 10:00:02.000] [WARN ] [NET] [w] Basic ${markers[4]} Bearer ${markers[5]}""",
+            """[2026-12-20 10:00:03.000] [INFO ] [VPN] [w] stage=WATCH code=OK count=5""",
+        ).joinToString("\n")
+        logFile.writeText(legacyDiskContent, Charsets.UTF_8)
+
+        val writer = RotatingFileLogWriter(dir = dir, maxFileBytes = 64L * 1024L, maxArchives = 2)
+        val readLines = writer.readRecentLines(maxLines = 400)
+        val uiText = logDisplayLines(readLines).joinToString("\n")
+        val txtText = logExportText(readLines)
+
+        for (out in listOf(uiText, txtText)) {
+            for (marker in markers) {
+                assertFalse("Legacy marker $marker leaked: $out", out.contains(marker))
+            }
+            assertTrue(out.contains("stage=WATCH code=OK count=5"))
+        }
+
+        // Fresh write with escaped/quoted secrets must not leak onto disk either
+        val freshEntry = NullSpaceLogger.formatEntry(
+            level = LogLevel.ERROR,
+            tag = "NET",
+            message = """{\"password\":\"${markers[2]}\"} Authorization: Digest username="a \"${markers[0]}\"", response="${markers[1]}" profileName="Мой ${markers[3]} сервер" Basic ${markers[4]} Bearer ${markers[5]}""",
+            throwable = IllegalStateException("raw secret ${markers[2]} ${markers[5]}"),
+            nowMs = 1_700_000_300_000L,
+            threadName = "w",
+        )
+        writer.append(freshEntry)
+        val freshOnly = freshEntry
+        for (marker in markers) {
+            assertFalse("Fresh entry marker $marker leaked to disk: $freshOnly", freshOnly.contains(marker))
+        }
+        assertTrue(freshOnly.contains("errorCode=ILLEGAL_STATE"))
+    }
 }

@@ -52,7 +52,9 @@ class NullSpaceLoggerTest {
         assertTrue(entry.contains("mtu=1240"))
         assertTrue(entry.contains("token=***"))
         assertFalse(entry.contains("secret123"))
-        assertTrue(entry.contains("IllegalStateException: boom"))
+        assertTrue(entry.contains("errorCode=ILLEGAL_STATE"))
+        assertTrue(entry.contains("exception=IllegalStateException"))
+        assertFalse(entry.contains("boom"))
         assertTrue(Regex("""\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}]""").containsMatchIn(entry))
     }
 
@@ -333,5 +335,36 @@ class NullSpaceLoggerTest {
         val safeEvent = "[2026-12-20 10:02:00.000] [INFO ] [VPN] [w] stage=VERIFY code=OK count=3 elapsed=120ms"
         assertEquals(safeEvent, LogSanitizer.redact(safeEvent))
         assertEquals(safeEvent, LogSanitizer.redact(LogSanitizer.redact(safeEvent)))
+    }
+
+    @Test
+    fun sanitizerHandlesEscapedJsonNestedDigestQuotesSpacedNamesPasswordBasicAndBearer() {
+        val m = (1..17).map { "SYN_A02_M${it.toString().padStart(2, '0')}" }
+        val samples = listOf(
+            """Authorization: Digest username="a \"${m[0]}\"", realm="r \"${m[1]}\"", response="${m[2]}"""",
+            """{\"authorization\":\"Digest username=\\\"${m[3]}\\\", response=\\\"${m[4]}\\\"\"}""",
+            """{"password":"my \"${m[5]}\" pass"}""",
+            """{\"password\":\"${m[6]}\"}""",
+            """password="my ${m[7]} pass"""",
+            """password=my ${m[8]} | stage=OK""",
+            """profileName="Мой ${m[9]} сервер"""",
+            """profileName=Мой ${m[10]} сервер | stage=OK""",
+            """username="Ivan ${m[11]}"""",
+            """{\"authorization\":\"Basic ${m[12]}\"}""",
+            """{\u0022authorization\u0022:\u0022Bearer ${m[13]}\u0022}""",
+            """Authorization: "Bearer ${m[14]}"""",
+            """Basic ${m[15]}""",
+            """Bearer ${m[16]}""",
+        )
+
+        for (sample in samples) {
+            val cleaned = LogSanitizer.redact(sample)
+            for (marker in m) {
+                assertFalse("Marker $marker leaked in: $cleaned (from: $sample)", cleaned.contains(marker))
+            }
+            assertEquals("Not idempotent for: $cleaned", cleaned, LogSanitizer.redact(cleaned))
+        }
+        assertTrue(LogSanitizer.redact("""password=my ${m[8]} | stage=OK""").contains("stage=OK"))
+        assertTrue(LogSanitizer.redact("""profileName=Мой ${m[10]} сервер | stage=OK""").contains("stage=OK"))
     }
 }
