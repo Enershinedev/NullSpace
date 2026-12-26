@@ -249,4 +249,39 @@ class AdaptiveControllerTest {
         assertTrue("Expected multiple search probes over 2h outage", allLaunches.size >= 10)
         assertTrue("Expected bounded probes over 2h outage (<= 72)", allLaunches.size <= 72)
     }
+
+    @Test
+    fun cooldownBoundaryAfterDoubleFailureBlocksAt14999MsAndAllowsExactlyOneAt15000Ms() {
+        val candB = candidate("B")
+        val controller = AdaptiveController(
+            planWave = { _, _ -> PlannedWave(listOf(candB), 0, false, null, true) },
+        )
+        val base = 10_000L
+        var state = startSession(controller, now = base)
+
+        // Simulate double failure backoff with zero jitter: WAVE_BACKOFF_SCHEDULE_MS[1] = 15_000 ms.
+        val ledger = state.ledger
+            .recordEmptyWave(nowElapsedMs = 0L, screenOffOrPowerSave = false, jitterFraction = 0.0)
+            .recordEmptyWave(nowElapsedMs = base, screenOffOrPowerSave = false, jitterFraction = 0.0)
+        assertEquals(base + 15_000L, ledger.nextWaveAllowedAt(screenOffOrPowerSave = false))
+        state = state.copy(
+            phase = AdaptivePhase.BACKOFF,
+            reason = AdaptiveReason.BUDGET,
+            held = true,
+            nextRetryAtElapsedMs = base + 15_000L,
+            ledger = ledger,
+        )
+
+        // At 14999 ms elapsed since backoff start: launch is forbidden.
+        val earlyTr = controller.reduce(state, AdaptiveEvent.TimerWake, base + 14_999L)
+        assertEquals(AdaptivePhase.BACKOFF, earlyTr.state.phase)
+        assertTrue(earlyTr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().isEmpty())
+        val wake = earlyTr.effects.filterIsInstance<AdaptiveEffect.WakeAt>().single()
+        assertEquals(base + 15_000L, wake.atElapsedMs)
+
+        // At 15000 ms elapsed with available budget: exactly one launch is allowed.
+        val exactTr = controller.reduce(state, AdaptiveEvent.TimerWake, base + 15_000L)
+        assertEquals(AdaptivePhase.SEARCH, exactTr.state.phase)
+        assertEquals(1, exactTr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().size)
+    }
 }
