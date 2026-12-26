@@ -108,7 +108,7 @@
 
 ## Адаптивная диагностика и подготовка планов (доступ ограничен DEBUG)
 
-Пользовательский режим адаптивного восстановления по умолчанию выключен (`AppSettings.adaptiveRecovery = false`), доступ к переключателям и режиму ограничен `DEBUG` (`data/AdaptiveModels.kt`: `AdaptiveFeatures.enabled = BuildConfig.DEBUG`, `maxProbeSlots = 1`, `allowedStrategies = setOf(StrategyId.BASE)`, `automaticNativeHy2Enabled = false`) до завершения измерений `D+P` на стенде и реальных сетях.
+Адаптивное восстановление по умолчанию выключено. В DEBUG после явного включения доступен BASE. Дополнительно можно сохранить три независимых согласия версии 1. Старое поле adaptiveExperiments не даёт такого согласия. При восстановлении из копии допуски сбрасываются. Для совместимых профилей с согласием на эксперименты доступны E1, E2 и E3. E5 и E5b остаются лабораторными. Максимум один слот, автоматические native Hy2 и native non-BASE закрыты до стендовых проверок. В release пользовательское восстановление и лабораторные переключатели недоступны. Ниже также приведена история этапов внедрения.
 
 - `core/ActiveProbe.kt`, `core/LatencyTester.kt` (`probeRound`, `probeEndpointsRound`) и `vpn/adaptive/RoundEvidence.kt` сохраняют отдельные типизированные исходы обеих HTTPS-целей (стадия, вердикт, признак тайм-аута и отмены, монотонная длительность) без изменения правил существующего монитора и `VpnTiming`.
 - `core/adaptive/ProfileCapabilities.kt`, `core/adaptive/StrategyProjector.kt` и `core/adaptive/AdaptivePlan.kt` выполняют отбор совместимых профилей по повторному разбору `rawUri` и статическим диапазонам IANA IPv4/IPv6, неизменяемую проекцию `BASE` и опциональную изоляцию контрольных доменов в `parser/XrayConfigSanitizer.kt` (`isolateControlTargets = false` по умолчанию).

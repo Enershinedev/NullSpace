@@ -385,19 +385,19 @@ fun SettingsScreen(
                 if (showDebugControls) {
                     SwitchRow(
                         title = "Второй слот проверки (DEBUG)",
-                        subtitle = "Независимое согласие на дополнительный слот :adaptive1. Лимит сборки: ${AdaptiveFeatures.maxProbeSlots}",
+                        subtitle = "Сохраняет согласие на параллельную проверку. Лимит слотов в этой сборке — ${AdaptiveFeatures.maxProbeSlots}.",
                         checked = settings.hasDualSlotConsent(),
                         onCheckedChange = { onUpdateSettings(settings.withDualSlotConsent(it)) },
                     )
                     SwitchRow(
                         title = "Автопроверка нативной Hysteria 2 (DEBUG)",
-                        subtitle = "Независимое согласие для BASE через нативный процесс. Гейт сборки: ${if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) "открыт" else "закрыт"}",
+                        subtitle = "Сохраняет согласие для BASE. В этой сборке автопроверка ${if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) "доступна" else "недоступна"}.",
                         checked = settings.hasAutoNativeHy2Consent(),
                         onCheckedChange = { onUpdateSettings(settings.withAutoNativeHy2Consent(it)) },
                     )
                     SwitchRow(
                         title = "Экспериментальные стратегии (DEBUG)",
-                        subtitle = "Список: E1 (TLS_RECORD_1), E2 (TCP_WRITE_1), E3 (TLS_FP_FIREFOX), E5 (GECKO_XRAY), E5b (HY2_NO_PARROT). Исключены: E4, E4b, E6, E7 и REALITY.",
+                        subtitle = "Для совместимых профилей доступны E1 (TLS_RECORD_1), E2 (TCP_WRITE_1) и E3 (TLS_FP_FIREFOX). Только на стенде — E5 (GECKO_XRAY) и E5b (HY2_NO_PARROT).",
                         checked = settings.hasExperimentsConsent(),
                         onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
                     )
