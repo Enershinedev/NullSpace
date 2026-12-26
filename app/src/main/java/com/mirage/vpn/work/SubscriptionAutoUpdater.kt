@@ -58,10 +58,11 @@ object SubscriptionAutoUpdater {
                 fetchSubscription = { sub ->
                     SubscriptionFetcher.fetchAndParseCancellable(url = sub.url, context = appCtx)
                 },
-                editLibrary = { transform ->
+                editLibrary = { canCommitBeforeMarker, transform ->
                     val edit = NullSpaceStorage.editLibrary(
                         context = appCtx,
                         recordLibraryUpdatedEffect = true,
+                        canCommitBeforeMarker = canCommitBeforeMarker,
                         transform = transform,
                     )
                     if (edit.changed) {
@@ -112,7 +113,10 @@ object SubscriptionAutoUpdater {
         readSettings: () -> AppSettings,
         readSubscriptions: () -> List<SubscriptionGroup>,
         fetchSubscription: suspend (SubscriptionGroup) -> FetchedSubscriptionProfiles,
-        editLibrary: (transform: (LibraryState) -> LibraryState) -> Unit,
+        editLibrary: (
+            canCommitBeforeMarker: () -> Boolean,
+            transform: (LibraryState) -> LibraryState,
+        ) -> Unit,
         updateSettings: (transform: (AppSettings) -> AppSettings) -> Unit,
         syncDailySchedule: suspend (AppSettings, Boolean) -> AppSettings,
         notifyLibraryUpdated: () -> Unit,
@@ -160,9 +164,10 @@ object SubscriptionAutoUpdater {
         ctx.ensureActive()
 
         var updatedCount = 0
+        var libraryCommitted = false
         var abortedByStateChange = false
         if (fetchedResults.isNotEmpty()) {
-            editLibrary { current ->
+            editLibrary({ ctx.isActive }) { current ->
                 if (!ctx.isActive) {
                     throw CancellationException("Автообновление отменено до записи")
                 }
@@ -187,6 +192,7 @@ object SubscriptionAutoUpdater {
                     next ?: state
                 }
             }
+            libraryCommitted = updatedCount > 0
         } else {
             val latestSettings = readSettings()
             if (!latestSettings.autoUpdateEnabled ||
@@ -196,7 +202,18 @@ object SubscriptionAutoUpdater {
             }
         }
 
-        ctx.ensureActive()
+        var libraryUpdateNotified = false
+        fun finishLibraryNotificationOnce() {
+            if (libraryCommitted && !libraryUpdateNotified) {
+                libraryUpdateNotified = true
+                notifyLibraryUpdated()
+            }
+        }
+
+        if (!ctx.isActive) {
+            finishLibraryNotificationOnce()
+            ctx.ensureActive()
+        }
         if (abortedByStateChange) {
             return AutoUpdateRunResult(urlSubs.size, 0, failedCount, skipped = true)
         }
@@ -207,58 +224,65 @@ object SubscriptionAutoUpdater {
         val currentNowMs = nowMs()
         var settingsUpdated = false
         var dailyScheduleSnapshot: AppSettings? = null
-        updateSettings { latest ->
-            if (!ctx.isActive) {
-                throw CancellationException("Автообновление отменено до обновления настроек")
-            }
-            if (!latest.autoUpdateEnabled || latest.adaptiveResetGeneration != expectedResetGeneration) {
-                return@updateSettings latest
-            }
-            settingsUpdated = true
-            val saved = if (updatedCount > 0) latest.copy(lastAutoUpdateMs = currentNowMs) else latest
-            if (saved.autoUpdateMode == AutoUpdateMode.DAILY_TIME) {
-                dailyScheduleSnapshot = saved
-                saved
-            } else {
-                saved.copy(nextAutoUpdateMs = AutoUpdateScheduleCalc.computeNextRunMs(saved, currentNowMs))
-            }
-        }
-
-        val dailySnapshot = dailyScheduleSnapshot
-        if (settingsUpdated && dailySnapshot != null) {
-            ctx.ensureActive()
-            val expectedScheduleFp = com.mirage.vpn.data.LibraryFileStore.scheduleFingerprint(dailySnapshot)
-            val scheduled = syncDailySchedule(dailySnapshot, trigger == "workmanager")
-            ctx.ensureActive()
-            var resyncTarget: AppSettings? = null
+        try {
             updateSettings { latest ->
                 if (!ctx.isActive) {
-                    throw CancellationException("Автообновление отменено до записи времени следующего запуска")
+                    throw CancellationException("Автообновление отменено до обновления настроек")
                 }
-                val stillCurrent = latest.autoUpdateEnabled &&
-                    latest.adaptiveResetGeneration == expectedResetGeneration &&
-                    com.mirage.vpn.data.LibraryFileStore.scheduleFingerprint(latest) == expectedScheduleFp
-                if (stillCurrent) {
-                    latest.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs)
+                if (!latest.autoUpdateEnabled || latest.adaptiveResetGeneration != expectedResetGeneration) {
+                    return@updateSettings latest
+                }
+                settingsUpdated = true
+                val saved = if (updatedCount > 0) latest.copy(lastAutoUpdateMs = currentNowMs) else latest
+                if (saved.autoUpdateMode == AutoUpdateMode.DAILY_TIME) {
+                    dailyScheduleSnapshot = saved
+                    saved
                 } else {
-                    resyncTarget = latest
-                    latest
+                    saved.copy(nextAutoUpdateMs = AutoUpdateScheduleCalc.computeNextRunMs(saved, currentNowMs))
                 }
             }
-            val compensate = resyncTarget
-            if (compensate != null) {
-                try {
-                    syncDailySchedule(compensate, false)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    // Ошибку компенсационного снятия подхватит следующий reconcile / onResumeSync.
+
+            val dailySnapshot = dailyScheduleSnapshot
+            if (settingsUpdated && dailySnapshot != null) {
+                ctx.ensureActive()
+                val expectedScheduleFp = com.mirage.vpn.data.LibraryFileStore.scheduleFingerprint(dailySnapshot)
+                val scheduled = syncDailySchedule(dailySnapshot, trigger == "workmanager")
+                ctx.ensureActive()
+                var resyncTarget: AppSettings? = null
+                updateSettings { latest ->
+                    if (!ctx.isActive) {
+                        throw CancellationException("Автообновление отменено до записи времени следующего запуска")
+                    }
+                    val stillCurrent = latest.autoUpdateEnabled &&
+                        latest.adaptiveResetGeneration == expectedResetGeneration &&
+                        com.mirage.vpn.data.LibraryFileStore.scheduleFingerprint(latest) == expectedScheduleFp
+                    if (stillCurrent) {
+                        latest.copy(nextAutoUpdateMs = scheduled.nextAutoUpdateMs)
+                    } else {
+                        resyncTarget = latest
+                        latest
+                    }
+                }
+                val compensate = resyncTarget
+                if (compensate != null) {
+                    try {
+                        syncDailySchedule(compensate, false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // Ошибку компенсационного снятия подхватит следующий reconcile / onResumeSync.
+                    }
                 }
             }
+        } catch (cancelled: CancellationException) {
+            if (!ctx.isActive) {
+                finishLibraryNotificationOnce()
+            }
+            throw cancelled
         }
 
-        if (updatedCount > 0 && settingsUpdated) {
-            notifyLibraryUpdated()
+        if (libraryCommitted) {
+            finishLibraryNotificationOnce()
         }
 
         val durationMs = elapsedMs() - startMs

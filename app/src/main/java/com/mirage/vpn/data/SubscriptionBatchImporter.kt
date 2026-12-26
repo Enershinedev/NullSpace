@@ -6,9 +6,11 @@ import com.mirage.vpn.parser.FetchedSubscriptionProfiles
 import com.mirage.vpn.parser.ParsedBatchInput
 import com.mirage.vpn.parser.SubscriptionFetcher
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 
 internal sealed interface ImportUrlIntent {
     val normalizedUrl: String
@@ -46,9 +48,13 @@ internal object SubscriptionBatchImporter {
         readSettings: () -> AppSettings,
         readSubscriptions: () -> List<SubscriptionGroup>,
         fetchUrl: suspend (String) -> FetchedSubscriptionProfiles,
-        editLibrary: suspend (transform: (LibraryState) -> LibraryState) -> Unit,
+        editLibrary: suspend (
+            canCommitBeforeMarker: () -> Boolean,
+            transform: (LibraryState) -> LibraryState,
+        ) -> Unit,
         onUnrecognized: (ParsedBatchInput) -> Unit = {},
         onUrlFetchFailed: (Throwable) -> Unit = {},
+        onCommittedAfterEdit: suspend () -> Unit = {},
     ): BatchImportResult {
         val ctx = currentCoroutineContext()
         ctx.ensureActive()
@@ -136,7 +142,7 @@ internal object SubscriptionBatchImporter {
             var pendingSkippedManual = 0
             var pendingAbortedByReset = false
 
-            editLibrary { current ->
+            editLibrary({ ctx.isActive }) { current ->
                 if (!ctx.isActive) {
                     throw CancellationException("Импорт отменён до записи")
                 }
@@ -215,6 +221,13 @@ internal object SubscriptionBatchImporter {
             addedManual = pendingAddedManual
             skippedManual = pendingSkippedManual
             abortedByReset = pendingAbortedByReset
+
+            if (addedSubs > 0 || updatedSubs > 0 || addedManual > 0) {
+                withContext(NonCancellable) {
+                    onCommittedAfterEdit()
+                }
+            }
+            ctx.ensureActive()
         }
 
         val summaryReason = firstFailureReason ?: when {

@@ -247,7 +247,7 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 )
             }
 
@@ -293,7 +293,7 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 )
             }
 
@@ -342,7 +342,7 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 )
             }
 
@@ -384,7 +384,7 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 )
             }
 
@@ -400,7 +400,7 @@ class SubscriptionConcurrencyTest {
                         SubscriptionFetcher.DEFAULT_USER_AGENT,
                     )
                 },
-                editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
             )
             assertEquals(1, firstRes.addedSubs)
             allowReturn.complete(Unit)
@@ -429,7 +429,7 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 )
             }
             f2Started.await()
@@ -463,10 +463,10 @@ class SubscriptionConcurrencyTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform ->
+                    editLibrary = { canCommit, transform ->
                         enteredLock.complete(Unit)
                         releaseLock.await()
-                        store.editLibrary(dir, nb) { current ->
+                        store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit) { current ->
                             val next = transform(current)
                             if (next !== current) writes.incrementAndGet()
                             next

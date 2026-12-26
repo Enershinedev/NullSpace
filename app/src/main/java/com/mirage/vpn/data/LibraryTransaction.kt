@@ -498,6 +498,7 @@ internal class LibraryFileStore(
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
         recordLibraryUpdatedEffect: Boolean = false,
+        canCommitBeforeMarker: (() -> Boolean)? = null,
         readTrustedHistoryMinGeneration: (() -> Result<Long>)? = null,
         onWarning: (String, Throwable?) -> Unit = { _, _ -> },
         onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
@@ -581,6 +582,9 @@ internal class LibraryFileStore(
         val finalSettings = settings.copy(selectedProfileId = next.selectedProfileId)
         val baseEdit = LibraryEdit(current, next, committedSettings = finalSettings)
         if (replacementSettings == null && !baseEdit.changed) return@withFileLock baseEdit
+        if (canCommitBeforeMarker != null && !canCommitBeforeMarker()) {
+            throw CancellationException("Транзакция библиотеки отменена до подготовки")
+        }
 
         val operationId = UUID.randomUUID().toString()
         val edit = baseEdit.copy(operationId = operationId)
@@ -646,7 +650,20 @@ internal class LibraryFileStore(
         }
 
         // Точка невозврата: после появления маркера транзакция подлежит завершению.
-        writeAtomic(File(filesDir, COMMIT_MARKER_NAME), formatCommitMarker(operationId))
+        val markerPublished = writeAtomic(
+            target = File(filesDir, COMMIT_MARKER_NAME),
+            content = formatCommitMarker(operationId),
+            canCommitBeforeReplace = canCommitBeforeMarker,
+        )
+        if (!markerPublished) {
+            for (name in COMMIT_FILES) {
+                val staged = File(filesDir, "$name.pending")
+                if (staged.exists()) {
+                    runCatching { fileOps.delete(staged) }
+                }
+            }
+            throw CancellationException("Транзакция библиотеки отменена до публикации маркера")
+        }
         completeCommit(filesDir, noBackupDir)
         edit
     }

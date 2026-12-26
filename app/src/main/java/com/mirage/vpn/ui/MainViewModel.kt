@@ -55,6 +55,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -363,6 +364,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun editLibrary(
         pendingStopSession: VpnSession? = null,
         recordLibraryUpdatedEffect: Boolean = false,
+        canCommitBeforeMarker: (() -> Boolean)? = null,
         transform: (LibraryState) -> LibraryState,
     ): LibraryEdit = writes.withLock {
         val committedOnDisk = java.util.concurrent.atomic.AtomicReference<LibraryEdit?>(null)
@@ -372,14 +374,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     context = appCtx,
                     pendingStopSession = pendingStopSession,
                     recordLibraryUpdatedEffect = recordLibraryUpdatedEffect,
+                    canCommitBeforeMarker = canCommitBeforeMarker,
                     transform = transform,
                 ).also { committedOnDisk.set(it) }
             }
         } catch (cancelled: CancellationException) {
-            committedOnDisk.get()?.let { applyCommittedLibraryEdit(it) }
+            committedOnDisk.get()?.let { committed ->
+                applyCommittedLibraryEdit(committed)
+                if (recordLibraryUpdatedEffect && committed.changed) {
+                    completeLibraryUpdatedEffect(committed.operationId)
+                }
+            }
             throw cancelled
         }
         applyCommittedLibraryEdit(saved)
+        if (recordLibraryUpdatedEffect && saved.changed) {
+            completeLibraryUpdatedEffect(saved.operationId)
+        }
         saved
     }
 
@@ -391,16 +402,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settingsEdits.confirm(committed)
     }
 
-    private suspend fun markLibraryUpdatedNotified(operationId: String?) {
-        if (operationId == null) return
-        withContext(Dispatchers.IO) {
-            runCatching {
-                NullSpaceStorage.updatePendingEffects(appCtx) { list ->
-                    list.map { effect ->
-                        if (effect.operationId == operationId) {
-                            effect.copy(notifyLibraryUpdated = false)
-                        } else {
-                            effect
+    private suspend fun completeLibraryUpdatedEffect(operationId: String?) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            VpnIpc.notifyLibraryUpdated(appCtx)
+            if (operationId != null) {
+                runCatching {
+                    NullSpaceStorage.updatePendingEffects(appCtx) { list ->
+                        list.map { effect ->
+                            if (effect.operationId == operationId) {
+                                effect.copy(notifyLibraryUpdated = false)
+                            } else {
+                                effect
+                            }
                         }
                     }
                 }
@@ -866,7 +879,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             isBusy = true
             try {
-                var committedOperationId: String? = null
                 val result = com.mirage.vpn.data.SubscriptionBatchImporter.run(
                     rawInput = rawInput,
                     parseInput = { input -> withContext(Dispatchers.IO) { BatchImportParser.parse(input) } },
@@ -880,11 +892,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     },
-                    editLibrary = { transform ->
-                        val edit = editLibrary(recordLibraryUpdatedEffect = true, transform = transform)
-                        if (edit.changed) {
-                            committedOperationId = edit.operationId
-                        }
+                    editLibrary = { canCommitBeforeMarker, transform ->
+                        editLibrary(
+                            recordLibraryUpdatedEffect = true,
+                            canCommitBeforeMarker = canCommitBeforeMarker,
+                            transform = transform,
+                        )
                     },
                     onUnrecognized = { parsedBatch ->
                         NullSpaceLogger.w(
@@ -903,10 +916,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     },
                 )
-                if (committedOperationId != null) {
-                    VpnIpc.notifyLibraryUpdated(appCtx)
-                    markLibraryUpdatedNotified(committedOperationId)
-                }
                 showMessage(result.summary)
             } catch (error: CancellationException) {
                 throw error
@@ -928,32 +937,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(errors) {
             isBusy = true
             try {
-                val ctx = kotlinx.coroutines.currentCoroutineContext()
-                val (fetched, parsed) = withContext(Dispatchers.IO) {
-                    val res = SubscriptionFetcher.fetchAndParseCancellable(
-                        url = group.url,
-                        context = appCtx,
-                    )
-                    res.fetched to res.profiles
-                }
-                val saved = editLibrary(recordLibraryUpdatedEffect = true) { current ->
-                    ctx.ensureActive()
-                    val currentResetGeneration = NullSpaceStorage.readSettings(appCtx).adaptiveResetGeneration
-                    SubscriptionManager.refreshExisting(
-                        state = current,
-                        original = group,
-                        fetched = fetched,
-                        profiles = parsed,
-                        expectedResetGeneration = expectedResetGeneration,
-                        currentResetGeneration = currentResetGeneration,
-                    ) ?: throw com.mirage.vpn.parser.SafeSubscriptionException("Подписка удалена или уже обновлена")
-                }
-                if (saved.changed) {
-                    VpnIpc.notifyLibraryUpdated(appCtx)
-                    markLibraryUpdatedNotified(saved.operationId)
-                }
-                NullSpaceLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsed.size))
-                showMessage("Обновлено серверов: ${parsed.size}")
+                val parsedCount = com.mirage.vpn.data.SubscriptionRefreshCoordinator.run(
+                    group = group,
+                    expectedResetGeneration = expectedResetGeneration,
+                    fetchSubscription = { url ->
+                        withContext(Dispatchers.IO) {
+                            SubscriptionFetcher.fetchAndParseCancellable(
+                                url = url,
+                                context = appCtx,
+                            )
+                        }
+                    },
+                    readCurrentResetGeneration = { NullSpaceStorage.readSettings(appCtx).adaptiveResetGeneration },
+                    editLibrary = { canCommitBeforeMarker, transform ->
+                        editLibrary(
+                            recordLibraryUpdatedEffect = true,
+                            canCommitBeforeMarker = canCommitBeforeMarker,
+                            transform = transform,
+                        )
+                    },
+                )
+                NullSpaceLogger.i(appCtx, "Sub", "Подписка обновлена", mapOf("subId" to group.id, "count" to parsedCount))
+                showMessage("Обновлено серверов: $parsedCount")
             } catch (error: CancellationException) {
                 throw error
             } catch (e: LibraryCommitPendingException) {

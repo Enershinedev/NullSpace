@@ -129,9 +129,9 @@ class SubscriptionAutoUpdaterTest {
                                 SubscriptionFetcher.DEFAULT_USER_AGENT,
                             )
                         },
-                        editLibrary = { transform ->
+                        editLibrary = { canCommit, transform ->
                             libraryWrites.incrementAndGet()
-                            store.editLibrary(dir, nb, transform = transform)
+                            store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform)
                         },
                         updateSettings = { transform ->
                             settingsWrites.incrementAndGet()
@@ -190,7 +190,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ -> s },
                     notifyLibraryUpdated = { notifications.incrementAndGet() },
@@ -232,7 +232,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ -> s },
                     notifyLibraryUpdated = {},
@@ -278,7 +278,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform ->
                         settingsWrites.incrementAndGet()
                         updateStoreSettings(store, dir, nb, transform = transform)
@@ -329,7 +329,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform ->
                         settingsWrites.incrementAndGet()
                         updateStoreSettings(store, dir, nb, transform = transform)
@@ -393,7 +393,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ -> s },
                     notifyLibraryUpdated = {},
@@ -444,7 +444,7 @@ class SubscriptionAutoUpdaterTest {
                         fetcher = { u, _ -> FetchedSubscription(brokenBody, SubscriptionInfo(url = u, lastUpdatedMs = 500L)) },
                     )
                 },
-                editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                 updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                 syncDailySchedule = { s, _ -> s },
                 notifyLibraryUpdated = {},
@@ -482,8 +482,8 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform ->
-                        store.editLibrary(dir, nb, recordLibraryUpdatedEffect = true, transform = transform)
+                    editLibrary = { canCommit, transform ->
+                        store.editLibrary(dir, nb, recordLibraryUpdatedEffect = true, canCommitBeforeMarker = canCommit, transform = transform)
                     },
                     updateSettings = {
                         // Имитируем отмену worker сразу после фиксации библиотеки до notifyLibraryUpdated.
@@ -555,7 +555,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ ->
                         enteredScheduler.countDown()
@@ -626,7 +626,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ ->
                         scheduleCalls += (s.autoUpdateEnabled to s.autoUpdateDailyHour)
@@ -688,7 +688,7 @@ class SubscriptionAutoUpdaterTest {
                             SubscriptionFetcher.DEFAULT_USER_AGENT,
                         )
                     },
-                    editLibrary = { transform -> store.editLibrary(dir, nb, transform = transform) },
+                    editLibrary = { canCommit, transform -> store.editLibrary(dir, nb, canCommitBeforeMarker = canCommit, transform = transform) },
                     updateSettings = { transform -> updateStoreSettings(store, dir, nb, transform = transform) },
                     syncDailySchedule = { s, _ ->
                         schedulerStarted.complete(Unit)

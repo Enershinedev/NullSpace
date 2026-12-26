@@ -73,6 +73,7 @@ object NullSpaceStorage {
         replacementSettings: AppSettings? = null,
         pendingStopSession: VpnSession? = null,
         recordLibraryUpdatedEffect: Boolean = false,
+        canCommitBeforeMarker: (() -> Boolean)? = null,
         transformWithSettings: ((LibraryState, AppSettings) -> LibraryState)? = null,
         transform: (LibraryState) -> LibraryState = { it },
     ): LibraryEdit {
@@ -82,6 +83,7 @@ object NullSpaceStorage {
             replacementSettings = replacementSettings,
             pendingStopSession = pendingStopSession,
             recordLibraryUpdatedEffect = recordLibraryUpdatedEffect,
+            canCommitBeforeMarker = canCommitBeforeMarker,
             readTrustedHistoryMinGeneration = if (replacementSettings != null) {
                 { com.mirage.vpn.vpn.adaptive.StrategyHistoryStore(context.noBackupFilesDir).readTrustedMinGeneration() }
             } else {
