@@ -144,6 +144,43 @@ class CoreVpnService : VpnService() {
     companion object {
         // HEV and Xray are process singletons, including across Service recreation.
         private val stateMutex = Mutex()
+        // Probe pool generations and late unconfirmed-cleanup state survive Service recreation in `:vpn`.
+        private val probePoolLock = Any()
+        @Volatile
+        private var sharedProbePoolHolder: ProbePoolHolder? = null
+        @Volatile
+        private var activeProbePoolService: CoreVpnService? = null
+
+        private fun obtainProbePoolHolder(appContext: Context): ProbePoolHolder {
+            sharedProbePoolHolder?.let { return it }
+            return synchronized(probePoolLock) {
+                sharedProbePoolHolder?.let { return@synchronized it }
+                val ctx = appContext.applicationContext
+                ProbePoolHolder {
+                    CandidateProbePool(
+                        admission = ProbeAdmission.forContext(ctx),
+                        xrayBackends = listOf(
+                            MessengerProbeSlotBackend(ctx, AdaptiveProbeService0::class.java),
+                            MessengerProbeSlotBackend(ctx, AdaptiveProbeService1::class.java),
+                        ),
+                        maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
+                    ).also { pool ->
+                        pool.addOnSlotAcquiredListener { requestId, startedElapsedMs ->
+                            activeProbePoolService?.activeAdaptiveRuntime?.onTrialSlotAcquired(requestId, startedElapsedMs)
+                        }
+                    }
+                }.also { holder ->
+                    holder.addOnStateChangedListener {
+                        activeProbePoolService?.let { svc ->
+                            svc.activeAdaptiveRuntime?.onProbePoolStateChanged()
+                            svc.monitorWake.trySend(Unit)
+                        }
+                    }
+                    sharedProbePoolHolder = holder
+                }
+            }
+        }
+
         private const val TAG = "VPN"
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "nullspace_vpn_channel"
@@ -226,24 +263,8 @@ class CoreVpnService : VpnService() {
     }
     @Volatile private var activeAdaptiveRuntime: AdaptiveRuntime? = null
     @Volatile private var adaptiveLinkTracker: AdaptiveLinkTracker? = null
-    private val adaptiveProbePoolHolder = ProbePoolHolder {
-        CandidateProbePool(
-            admission = ProbeAdmission.forContext(applicationContext),
-            xrayBackends = listOf(
-                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService0::class.java),
-                MessengerProbeSlotBackend(applicationContext, AdaptiveProbeService1::class.java),
-            ),
-            maxConcurrentSlots = { AdaptiveRuntimeFeatures.maxProbeSlots },
-        ).also { pool ->
-            pool.addOnSlotReleasedListener {
-                activeAdaptiveRuntime?.onProbePoolStateChanged()
-                monitorWake.trySend(Unit)
-            }
-            pool.addOnSlotAcquiredListener { requestId, startedElapsedMs ->
-                activeAdaptiveRuntime?.onTrialSlotAcquired(requestId, startedElapsedMs)
-            }
-        }
-    }
+    private val adaptiveProbePoolHolder: ProbePoolHolder
+        get() = obtainProbePoolHolder(applicationContext)
     @Volatile private var stallSignal: HevTrafficSample? = null
     @Volatile private var trafficEvidence: HevActivityEvidence? = null
     @Volatile private var adaptiveMonitorOperation: Long? = null
@@ -341,6 +362,9 @@ class CoreVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        synchronized(probePoolLock) {
+            activeProbePoolService = this
+        }
         deviceIdle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             stateMutex.withLock {
@@ -424,7 +448,16 @@ class CoreVpnService : VpnService() {
         activeAdaptiveRuntime = null
         adaptiveSession.terminate()
         unregisterAdaptiveLinkTracker()
-        adaptiveProbePoolHolder.closeAndClear()
+        val shouldCloseProbePool = synchronized(probePoolLock) {
+            val owned = activeProbePoolService === this || activeProbePoolService == null
+            if (activeProbePoolService === this) {
+                activeProbePoolService = null
+            }
+            owned
+        }
+        if (shouldCloseProbePool) {
+            sharedProbePoolHolder?.closeAndClear()
+        }
         commands.close()
         alerts.clear()
         serviceScope.cancel()

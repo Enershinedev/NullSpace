@@ -40,8 +40,9 @@ internal enum class ProbeCleanupState {
 
 /**
  * Thread-safe lazy holder for a single shared [CandidateProbePool] instance.
- * Preserves any previously observed unconfirmed-cleanup state across close/recreate
- * so recreating the pool can never bypass an unconfirmed native/worker cleanup.
+ * Preserves active/closing generations and any late unconfirmed-cleanup state
+ * across close/recreate so recreating the pool can never bypass an in-flight
+ * probe or an unconfirmed native/worker cleanup.
  */
 internal class ProbePoolHolder(
     private val factory: () -> CandidateProbePool,
@@ -51,45 +52,166 @@ internal class ProbePoolHolder(
     @Volatile
     private var instance: CandidateProbePool? = null
 
-    @Volatile
-    private var unconfirmedCleanupSticky: Boolean = false
+    private val retiringPools = CopyOnWriteArrayList<CandidateProbePool>()
+
+    private val unconfirmedCleanupSticky = AtomicBoolean(false)
+
+    private val onStateChangedListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addOnStateChangedListener(listener: () -> Unit): AutoCloseable {
+        onStateChangedListeners.add(listener)
+        return AutoCloseable { onStateChangedListeners.remove(listener) }
+    }
+
+    private fun notifyStateChanged() {
+        for (listener in onStateChangedListeners) {
+            runCatching { listener() }
+        }
+    }
 
     fun getOrNull(): CandidateProbePool? = instance
 
-    fun hasUnconfirmedCleanup(): Boolean =
-        unconfirmedCleanupSticky || (instance?.hasUnconfirmedCleanup() == true)
+    internal fun latchUnconfirmedCleanup() {
+        val newlyLatched = unconfirmedCleanupSticky.compareAndSet(false, true)
+        instance?.markUnconfirmedCleanupLocal()
+        if (newlyLatched) {
+            notifyStateChanged()
+        }
+    }
 
-    fun isAllSlotsClean(): Boolean =
-        !unconfirmedCleanupSticky && (instance?.isAllSlotsClean() ?: true)
+    internal fun onPoolSlotReleased(pool: CandidateProbePool) {
+        if (pool.localHasUnconfirmedCleanup()) {
+            latchUnconfirmedCleanup()
+        }
+        notifyStateChanged()
+    }
+
+    internal fun onPoolDrained(pool: CandidateProbePool) {
+        if (pool.localHasUnconfirmedCleanup()) {
+            latchUnconfirmedCleanup()
+        }
+        if (pool.isClosedAndDrained() && retiringPools.remove(pool)) {
+            notifyStateChanged()
+        }
+    }
+
+    internal fun otherPoolsCleanupState(except: CandidateProbePool): ProbeCleanupState {
+        if (unconfirmedCleanupSticky.get()) return ProbeCleanupState.UNCONFIRMED_CLEANUP
+        var anyBusy = false
+        val current = instance
+        if (current != null && current !== except) {
+            if (current.localHasUnconfirmedCleanup()) {
+                latchUnconfirmedCleanup()
+                return ProbeCleanupState.UNCONFIRMED_CLEANUP
+            }
+            if (current.localCleanupState() == ProbeCleanupState.BUSY) {
+                anyBusy = true
+            }
+        }
+        for (retiring in retiringPools) {
+            if (retiring === except) continue
+            if (retiring.localHasUnconfirmedCleanup()) {
+                latchUnconfirmedCleanup()
+                return ProbeCleanupState.UNCONFIRMED_CLEANUP
+            }
+            if (!retiring.isClosedAndDrained()) {
+                anyBusy = true
+            }
+        }
+        return if (anyBusy) ProbeCleanupState.BUSY else ProbeCleanupState.CLEAN
+    }
+
+    fun hasUnconfirmedCleanup(): Boolean {
+        if (unconfirmedCleanupSticky.get()) return true
+        if (instance?.localHasUnconfirmedCleanup() == true) {
+            latchUnconfirmedCleanup()
+            return true
+        }
+        for (retiring in retiringPools) {
+            if (retiring.localHasUnconfirmedCleanup()) {
+                latchUnconfirmedCleanup()
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isAllSlotsClean(): Boolean = cleanupState() == ProbeCleanupState.CLEAN
 
     fun cleanupState(): ProbeCleanupState {
-        if (unconfirmedCleanupSticky) return ProbeCleanupState.UNCONFIRMED_CLEANUP
-        return instance?.cleanupState() ?: ProbeCleanupState.CLEAN
+        if (hasUnconfirmedCleanup()) return ProbeCleanupState.UNCONFIRMED_CLEANUP
+        var anyBusy = false
+        val currentState = instance?.localCleanupState()
+        if (currentState == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+            latchUnconfirmedCleanup()
+            return ProbeCleanupState.UNCONFIRMED_CLEANUP
+        }
+        if (currentState == ProbeCleanupState.BUSY) {
+            anyBusy = true
+        }
+        for (retiring in retiringPools) {
+            if (retiring.localHasUnconfirmedCleanup()) {
+                latchUnconfirmedCleanup()
+                return ProbeCleanupState.UNCONFIRMED_CLEANUP
+            }
+            if (!retiring.isClosedAndDrained()) {
+                anyBusy = true
+            }
+        }
+        return if (anyBusy) ProbeCleanupState.BUSY else ProbeCleanupState.CLEAN
     }
 
     fun getOrCreate(): CandidateProbePool {
         instance?.let { return it }
         return synchronized(lock) {
             instance?.let { return@synchronized it }
+            for (retiring in retiringPools) {
+                if (retiring.localHasUnconfirmedCleanup()) {
+                    unconfirmedCleanupSticky.set(true)
+                }
+            }
             factory().also { created ->
-                if (unconfirmedCleanupSticky) {
-                    created.markUnconfirmedCleanup()
+                created.attachToHolder(this)
+                if (unconfirmedCleanupSticky.get()) {
+                    created.markUnconfirmedCleanupLocal()
                 }
                 instance = created
+                if (unconfirmedCleanupSticky.get()) {
+                    created.markUnconfirmedCleanupLocal()
+                }
             }
         }
     }
 
     fun closeAndClear() {
         val pool = synchronized(lock) {
-            val current = instance
-            if (current?.hasUnconfirmedCleanup() == true) {
-                unconfirmedCleanupSticky = true
+            for (retiring in retiringPools) {
+                if (retiring.localHasUnconfirmedCleanup()) {
+                    unconfirmedCleanupSticky.set(true)
+                }
             }
-            instance = null
+            val current = instance
+            if (current != null) {
+                if (current.localHasUnconfirmedCleanup()) {
+                    unconfirmedCleanupSticky.set(true)
+                }
+                if (!retiringPools.contains(current)) {
+                    retiringPools.add(current)
+                }
+                instance = null
+            }
             current
         }
-        pool?.close()
+        if (pool != null) {
+            pool.close()
+            onPoolDrained(pool)
+        } else {
+            for (retiring in retiringPools) {
+                if (retiring.isClosedAndDrained() || retiring.localHasUnconfirmedCleanup()) {
+                    onPoolDrained(retiring)
+                }
+            }
+        }
     }
 }
 
@@ -587,10 +709,18 @@ internal class CandidateProbePool(
     private var waveSessionCount = 0
     private var sharedLease: ProbeAdmission.ProbeLease? = null
     private var closed = false
+    private var backendsCloseClaimed = false
+    private var backendsFinishedClosing = false
     private val backendsClosed = AtomicBoolean(false)
     private val stickyUnconfirmedCleanup = AtomicBoolean(false)
+    @Volatile
+    private var attachedHolder: ProbePoolHolder? = null
     private val onSlotReleasedListeners = CopyOnWriteArrayList<() -> Unit>()
     private val onSlotAcquiredListeners = CopyOnWriteArrayList<(requestId: Long, startedElapsedMs: Long) -> Unit>()
+
+    internal fun attachToHolder(holder: ProbePoolHolder) {
+        attachedHolder = holder
+    }
 
     fun addOnSlotReleasedListener(listener: () -> Unit): AutoCloseable {
         onSlotReleasedListeners.add(listener)
@@ -656,23 +786,60 @@ internal class CandidateProbePool(
         }
     }
 
-    fun markUnconfirmedCleanup() {
+    internal fun markUnconfirmedCleanupLocal() {
         stickyUnconfirmedCleanup.set(true)
     }
 
-    fun hasUnconfirmedCleanup(): Boolean =
+    fun markUnconfirmedCleanup() {
+        stickyUnconfirmedCleanup.set(true)
+        attachedHolder?.latchUnconfirmedCleanup()
+    }
+
+    internal fun localHasUnconfirmedCleanup(): Boolean =
         stickyUnconfirmedCleanup.get() ||
             xrayBackends.any { it.hasUnconfirmedCleanup() } ||
             (nativeProbe?.hasPendingStops() == true)
 
-    fun isAllSlotsClean(): Boolean = synchronized(poolLock) {
-        activeCount == 0 && xraySlotBusy.none { it } && !nativeSlotBusy && !hasUnconfirmedCleanup()
+    fun hasUnconfirmedCleanup(): Boolean {
+        if (localHasUnconfirmedCleanup()) {
+            stickyUnconfirmedCleanup.set(true)
+            attachedHolder?.latchUnconfirmedCleanup()
+            return true
+        }
+        return attachedHolder?.otherPoolsCleanupState(this) == ProbeCleanupState.UNCONFIRMED_CLEANUP
     }
 
-    fun cleanupState(): ProbeCleanupState = synchronized(poolLock) {
+    internal fun localCleanupState(): ProbeCleanupState = synchronized(poolLock) {
         when {
-            hasUnconfirmedCleanup() -> ProbeCleanupState.UNCONFIRMED_CLEANUP
-            activeCount > 0 || xraySlotBusy.any { it } || nativeSlotBusy -> ProbeCleanupState.BUSY
+            localHasUnconfirmedCleanup() -> ProbeCleanupState.UNCONFIRMED_CLEANUP
+            activeCount > 0 || waveSessionCount > 0 || xraySlotBusy.any { it } || nativeSlotBusy -> ProbeCleanupState.BUSY
+            closed && !backendsFinishedClosing -> ProbeCleanupState.BUSY
+            else -> ProbeCleanupState.CLEAN
+        }
+    }
+
+    internal fun isClosedAndDrained(): Boolean = synchronized(poolLock) {
+        closed &&
+            activeCount == 0 &&
+            waveSessionCount == 0 &&
+            xraySlotBusy.none { it } &&
+            !nativeSlotBusy &&
+            backendsFinishedClosing
+    }
+
+    fun isAllSlotsClean(): Boolean = cleanupState() == ProbeCleanupState.CLEAN
+
+    fun cleanupState(): ProbeCleanupState {
+        val local = localCleanupState()
+        if (local == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+            stickyUnconfirmedCleanup.set(true)
+            attachedHolder?.latchUnconfirmedCleanup()
+            return ProbeCleanupState.UNCONFIRMED_CLEANUP
+        }
+        val external = attachedHolder?.otherPoolsCleanupState(this) ?: ProbeCleanupState.CLEAN
+        return when {
+            external == ProbeCleanupState.UNCONFIRMED_CLEANUP -> ProbeCleanupState.UNCONFIRMED_CLEANUP
+            local == ProbeCleanupState.BUSY || external == ProbeCleanupState.BUSY -> ProbeCleanupState.BUSY
             else -> ProbeCleanupState.CLEAN
         }
     }
@@ -681,7 +848,9 @@ internal class CandidateProbePool(
 
     fun openWave(): WaveSession? {
         synchronized(poolLock) {
-            if (closed || hasUnconfirmedCleanup()) return null
+            if (closed) return null
+            val external = attachedHolder?.otherPoolsCleanupState(this) ?: ProbeCleanupState.CLEAN
+            if (localHasUnconfirmedCleanup() || external != ProbeCleanupState.CLEAN) return null
             if (sharedLease == null) {
                 val lease = admission.tryAcquire() ?: return null
                 sharedLease = lease
@@ -693,10 +862,18 @@ internal class CandidateProbePool(
 
     private fun releaseWaveSession() {
         var closeBackendsNow = false
+        var unconfirmedBeforeRelease = false
         val leaseToClose = synchronized(poolLock) {
+            if (localHasUnconfirmedCleanup()) {
+                stickyUnconfirmedCleanup.set(true)
+                unconfirmedBeforeRelease = true
+            }
             if (waveSessionCount > 0) waveSessionCount--
             if (waveSessionCount == 0 && activeCount == 0) {
-                closeBackendsNow = closed
+                if (closed && !backendsCloseClaimed) {
+                    backendsCloseClaimed = true
+                    closeBackendsNow = true
+                }
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -704,10 +881,12 @@ internal class CandidateProbePool(
                 null
             }
         }
-        leaseToClose?.close()
-        if (closeBackendsNow) {
-            closeBackendsOnce()
-        }
+        finishReleaseOrClose(
+            released = false,
+            closeBackendsNow = closeBackendsNow,
+            leaseToClose = leaseToClose,
+            unconfirmedBeforeRelease = unconfirmedBeforeRelease,
+        )
     }
 
     suspend fun runSingleXrayProbe(
@@ -749,7 +928,14 @@ internal class CandidateProbePool(
 
     private fun tryAcquireXraySlot(requireLease: Boolean): SlotAcquireResult = synchronized(poolLock) {
         if (closed) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
-        if (hasUnconfirmedCleanup()) return SlotAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
+        val external = attachedHolder?.otherPoolsCleanupState(this) ?: ProbeCleanupState.CLEAN
+        if (localHasUnconfirmedCleanup() || external == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+            stickyUnconfirmedCleanup.set(true)
+            return SlotAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
+        }
+        if (external == ProbeCleanupState.BUSY) {
+            return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        }
         val limit = maxConcurrentSlots().coerceIn(1, xrayBackends.size.coerceAtMost(2))
         if (activeCount >= limit) return SlotAcquireResult.Failed(AdaptiveOutcome.BUSY)
         val freeIdx = (0 until minOf(limit, xrayBackends.size)).firstOrNull { !xraySlotBusy[it] }
@@ -768,7 +954,12 @@ internal class CandidateProbePool(
     private fun releaseXraySlot(slotIndex: Int, token: Long) {
         var released = false
         var closeBackendsNow = false
+        var unconfirmedBeforeRelease = false
         val leaseToClose = synchronized(poolLock) {
+            if (localHasUnconfirmedCleanup()) {
+                stickyUnconfirmedCleanup.set(true)
+                unconfirmedBeforeRelease = true
+            }
             if (slotIndex in xraySlotBusy.indices && xraySlotBusy[slotIndex] && xraySlotTokens[slotIndex] == token) {
                 xraySlotBusy[slotIndex] = false
                 xraySlotTokens[slotIndex] = 0L
@@ -776,7 +967,10 @@ internal class CandidateProbePool(
                 released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
-                closeBackendsNow = closed
+                if (closed && !backendsCloseClaimed) {
+                    backendsCloseClaimed = true
+                    closeBackendsNow = true
+                }
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -784,18 +978,24 @@ internal class CandidateProbePool(
                 null
             }
         }
-        leaseToClose?.close()
-        if (released) {
-            notifySlotReleased()
-        }
-        if (closeBackendsNow) {
-            closeBackendsOnce()
-        }
+        finishReleaseOrClose(
+            released = released,
+            closeBackendsNow = closeBackendsNow,
+            leaseToClose = leaseToClose,
+            unconfirmedBeforeRelease = unconfirmedBeforeRelease,
+        )
     }
 
     private fun tryAcquireNativeSlot(requireLease: Boolean): NativeAcquireResult = synchronized(poolLock) {
         if (closed) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
-        if (hasUnconfirmedCleanup()) return NativeAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
+        val external = attachedHolder?.otherPoolsCleanupState(this) ?: ProbeCleanupState.CLEAN
+        if (localHasUnconfirmedCleanup() || external == ProbeCleanupState.UNCONFIRMED_CLEANUP) {
+            stickyUnconfirmedCleanup.set(true)
+            return NativeAcquireResult.Failed(AdaptiveOutcome.CLEANUP_FAILED)
+        }
+        if (external == ProbeCleanupState.BUSY) {
+            return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
+        }
         val limit = maxConcurrentSlots().coerceIn(1, 2)
         if (activeCount >= limit || nativeSlotBusy) return NativeAcquireResult.Failed(AdaptiveOutcome.BUSY)
         if (requireLease && sharedLease == null) {
@@ -812,7 +1012,12 @@ internal class CandidateProbePool(
     private fun releaseNativeSlot(token: Long) {
         var released = false
         var closeBackendsNow = false
+        var unconfirmedBeforeRelease = false
         val leaseToClose = synchronized(poolLock) {
+            if (localHasUnconfirmedCleanup()) {
+                stickyUnconfirmedCleanup.set(true)
+                unconfirmedBeforeRelease = true
+            }
             if (nativeSlotBusy && nativeSlotToken == token) {
                 nativeSlotBusy = false
                 nativeSlotToken = 0L
@@ -820,7 +1025,10 @@ internal class CandidateProbePool(
                 released = true
             }
             if (activeCount == 0 && waveSessionCount == 0) {
-                closeBackendsNow = closed
+                if (closed && !backendsCloseClaimed) {
+                    backendsCloseClaimed = true
+                    closeBackendsNow = true
+                }
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -828,13 +1036,12 @@ internal class CandidateProbePool(
                 null
             }
         }
-        leaseToClose?.close()
-        if (released) {
-            notifySlotReleased()
-        }
-        if (closeBackendsNow) {
-            closeBackendsOnce()
-        }
+        finishReleaseOrClose(
+            released = released,
+            closeBackendsNow = closeBackendsNow,
+            leaseToClose = leaseToClose,
+            unconfirmedBeforeRelease = unconfirmedBeforeRelease,
+        )
     }
 
     private suspend fun executeOnXraySlot(
@@ -859,10 +1066,14 @@ internal class CandidateProbePool(
         return try {
             onSlotAcquired?.let { runCatching { it(request.requestId, startedAtMs) } }
             notifySlotAcquired(request.requestId, startedAtMs)
-            xrayBackends[slot.slotIndex].executeXray(request).copy(
+            val response = xrayBackends[slot.slotIndex].executeXray(request).copy(
                 slotAcquired = true,
                 startedElapsedMs = startedAtMs,
             )
+            if (response.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+                markUnconfirmedCleanup()
+            }
+            response
         } finally {
             releaseXraySlot(slot.slotIndex, slot.token)
         }
@@ -932,7 +1143,7 @@ internal class CandidateProbePool(
                     requireDirectRoute = requireDirectRoute,
                 )
             }
-            ProbeDoneResponse(
+            val response = ProbeDoneResponse(
                 requestId = requestId,
                 outcome = typed.outcome,
                 actualEngine = EngineKind.NATIVE_HY2,
@@ -941,6 +1152,10 @@ internal class CandidateProbePool(
                 slotAcquired = true,
                 startedElapsedMs = startedAtMs,
             )
+            if (response.outcome == AdaptiveOutcome.CLEANUP_FAILED) {
+                markUnconfirmedCleanup()
+            }
+            response
         } finally {
             releaseNativeSlot(token)
         }
@@ -948,10 +1163,18 @@ internal class CandidateProbePool(
 
     fun close() {
         var closeBackendsNow = false
+        var unconfirmedBeforeClose = false
         val leaseToClose = synchronized(poolLock) {
+            if (localHasUnconfirmedCleanup()) {
+                stickyUnconfirmedCleanup.set(true)
+                unconfirmedBeforeClose = true
+            }
             closed = true
             if (activeCount == 0 && waveSessionCount == 0) {
-                closeBackendsNow = true
+                if (!backendsCloseClaimed) {
+                    backendsCloseClaimed = true
+                    closeBackendsNow = true
+                }
                 val l = sharedLease
                 sharedLease = null
                 l
@@ -959,17 +1182,52 @@ internal class CandidateProbePool(
                 null
             }
         }
-        leaseToClose?.close()
+        finishReleaseOrClose(
+            released = false,
+            closeBackendsNow = closeBackendsNow,
+            leaseToClose = leaseToClose,
+            unconfirmedBeforeRelease = unconfirmedBeforeClose,
+        )
+    }
+
+    private fun finishReleaseOrClose(
+        released: Boolean,
+        closeBackendsNow: Boolean,
+        leaseToClose: ProbeAdmission.ProbeLease?,
+        unconfirmedBeforeRelease: Boolean,
+    ) {
+        if (unconfirmedBeforeRelease || localHasUnconfirmedCleanup()) {
+            stickyUnconfirmedCleanup.set(true)
+            attachedHolder?.latchUnconfirmedCleanup()
+        }
+        leaseToClose?.let { runCatching { it.close() } }
         if (closeBackendsNow) {
             closeBackendsOnce()
+            if (localHasUnconfirmedCleanup()) {
+                stickyUnconfirmedCleanup.set(true)
+                attachedHolder?.latchUnconfirmedCleanup()
+            }
+            attachedHolder?.onPoolDrained(this)
+        }
+        if (released) {
+            notifySlotReleased()
+            attachedHolder?.onPoolSlotReleased(this)
+        }
+        if (closeBackendsNow) {
+            onSlotReleasedListeners.clear()
+            onSlotAcquiredListeners.clear()
         }
     }
 
     private fun closeBackendsOnce() {
         if (backendsClosed.compareAndSet(false, true)) {
-            onSlotReleasedListeners.clear()
-            onSlotAcquiredListeners.clear()
-            xrayBackends.forEach { it.close() }
+            try {
+                xrayBackends.forEach { runCatching { it.close() } }
+            } finally {
+                synchronized(poolLock) {
+                    backendsFinishedClosing = true
+                }
+            }
         }
     }
 

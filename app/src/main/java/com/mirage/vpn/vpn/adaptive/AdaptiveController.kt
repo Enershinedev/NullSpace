@@ -268,7 +268,31 @@ internal class AdaptiveController(
             return handlePolicyNarrowed(state, nowElapsedMs)
         }
 
-        // 3. Local fault from any live state -> REPAIR or BLOCKED_LOCAL.
+        // 3. Blocked local stays blocked until manual STOP/START (confirmed stop).
+        if (state.phase == AdaptivePhase.BLOCKED_LOCAL) {
+            return when (event) {
+                is AdaptiveEvent.PowerStateChanged -> AdaptiveTransition(
+                    state.copy(screenOffOrPowerSave = event.screenOffOrPowerSave),
+                    emptyList(),
+                )
+                is AdaptiveEvent.DozeChanged -> AdaptiveTransition(
+                    state.copy(dozing = event.dozing),
+                    emptyList(),
+                )
+                is AdaptiveEvent.LinkChanged -> AdaptiveTransition(
+                    state.copy(
+                        linkUsable = event.usable,
+                        linkValidated = event.validated,
+                        linkEpoch = event.linkEpoch,
+                        linkStableAtElapsedMs = event.stableAtElapsedMs,
+                    ),
+                    emptyList(),
+                )
+                else -> AdaptiveTransition(state, emptyList())
+            }
+        }
+
+        // 4. Local fault from any live state -> REPAIR or BLOCKED_LOCAL.
         if (event is AdaptiveEvent.LocalFault) {
             val cancels = cancelAllTrials(state, "local_fault")
             val nextPhase = if (event.cleanupConfirmed) AdaptivePhase.REPAIR else AdaptivePhase.BLOCKED_LOCAL
@@ -287,7 +311,7 @@ internal class AdaptiveController(
             return AdaptiveTransition(next, cancels + publishEffect(next))
         }
 
-        // 4. Power state update (screen off / battery saver).
+        // 5. Power state update (screen off / battery saver).
         if (event is AdaptiveEvent.PowerStateChanged) {
             return AdaptiveTransition(
                 state.copy(screenOffOrPowerSave = event.screenOffOrPowerSave),
@@ -295,17 +319,17 @@ internal class AdaptiveController(
             )
         }
 
-        // 5. Doze transition.
+        // 6. Doze transition.
         if (event is AdaptiveEvent.DozeChanged) {
             return handleDozeChanged(state, event.dozing, nowElapsedMs)
         }
 
-        // 6. Link change.
+        // 7. Link change.
         if (event is AdaptiveEvent.LinkChanged) {
             return handleLinkChanged(state, event, nowElapsedMs)
         }
 
-        // 7. Library mutation.
+        // 8. Library mutation.
         if (event is AdaptiveEvent.LibraryChanged) {
             val nextLedger = state.ledger.onLibraryChanged(event.changedFingerprints)
             val next = state.copy(ledger = nextLedger)
@@ -314,11 +338,6 @@ internal class AdaptiveController(
             } else {
                 AdaptiveTransition(next, emptyList())
             }
-        }
-
-        // 8. Blocked local stays blocked until manual STOP/START.
-        if (state.phase == AdaptivePhase.BLOCKED_LOCAL) {
-            return AdaptiveTransition(state, emptyList())
         }
 
         return when (event) {
@@ -520,6 +539,17 @@ internal class AdaptiveController(
         event: AdaptiveEvent.LinkChanged,
         nowElapsedMs: Long,
     ): AdaptiveTransition {
+        if (state.phase == AdaptivePhase.BLOCKED_LOCAL) {
+            return AdaptiveTransition(
+                state.copy(
+                    linkUsable = event.usable,
+                    linkValidated = event.validated,
+                    linkEpoch = event.linkEpoch,
+                    linkStableAtElapsedMs = event.stableAtElapsedMs,
+                ),
+                emptyList(),
+            )
+        }
         val cancels = cancelAllTrials(state, "link_changed")
         val updatedLedger = if (event.linkEpoch != state.linkEpoch) {
             state.ledger.onNetworkChanged()
