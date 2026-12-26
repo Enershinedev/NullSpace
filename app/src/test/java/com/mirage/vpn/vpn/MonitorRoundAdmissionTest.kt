@@ -37,6 +37,64 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MonitorRoundAdmissionTest {
+    @Test
+    fun routeUnknownAllowsExistingSocks204WithoutAdaptiveActions() = runBlocking {
+        val now = 10_000L
+        val coordinator = RecoveryCoordinator { now }
+        coordinator.update(PhysicalLink("wifi", "WIFI", validated = true, signature = "a"))
+        val commands = TunnelCommands(this)
+        val ready = CompletableDeferred<Long>()
+        assertTrue(commands.submit { ready.complete(it) })
+        val profile = vlessProfile("A", "node.example.org")
+        val settings = AppSettings(adaptiveRecovery = true, autoFailoverEnabled = true)
+        val session = AdaptiveSession()
+        session.startManualSession(
+            "A", "g1", "A", AdaptiveRuntime.buildActiveCandidateKey(profile, settings), settings,
+            linkUsable = false, linkValidated = false, linkEpoch = 1L, linkStableAtElapsedMs = 0L,
+        )
+        val state = session.state.copy(reason = AdaptiveReason.ROUTE_UNKNOWN)
+        assertTrue(session.updateState(session.sessionEpoch, session.ownerEpoch, state))
+        assertTrue(MonitorRoundAdmission.canCheckExistingTunnel(state))
+        assertTrue(MonitorRoundAdmission.canCheckExistingTunnel(state.copy(reason = AdaptiveReason.NO_LINK)))
+        for (excluded in listOf(
+            state.copy(reason = AdaptiveReason.PORTAL), state.copy(dozing = true),
+            state.copy(held = true), state.copy(trafficHeld = true), state.copy(awaitingVerification = true),
+            state.copy(phase = AdaptivePhase.REPAIR), state.copy(phase = AdaptivePhase.SEARCH),
+        )) assertFalse(MonitorRoundAdmission.canCheckExistingTunnel(excluded))
+
+        val context = MonitorRoundContext(
+            ready.await(), coordinator.take(), CoordinatorIdentity(coordinator), 10L,
+            session.sessionEpoch, session.ownerEpoch, 1L, session.policy?.effectiveSettingsDigest,
+            adaptiveActive = false, healthOnly = true,
+        )
+        var health = ConnectionHealth.CHECKING
+        val monitor = ConnectionMonitor()
+        fun apply(verdict: ProbeVerdict, epoch: Long = 1L) = MonitorRoundAdmission.applyLocked(
+            context, coordinator, 10L, epoch, session, monitor, Outage(), RecoveryBudget({ now }, { 0L }),
+            commands, verdict, coordinator.revision, regular = true, initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = "B", profileId = "A", startedAsAdaptive = true, stall = true,
+            attempted = false, isRunning = { true }, currentHealth = { health }, onPublishHealth = { health = it },
+            onConfirmLoss = { health = it },
+        )
+        assertTrue(apply(ProbeVerdict.SUCCESS, 2L) is MonitorRoundApplyResult.Rejected)
+        assertEquals(ConnectionHealth.CHECKING, health)
+        val success = apply(ProbeVerdict.SUCCESS) as MonitorRoundApplyResult.Applied
+        assertEquals(ConnectionHealth.HEALTHY, health)
+        assertFalse(success.adaptiveFollowUpAllowed)
+        assertFalse(success.promoteSelectedProfile)
+        assertEquals(state, session.state)
+        apply(ProbeVerdict.TRANSPORT)
+        val failure = apply(ProbeVerdict.TRANSPORT) as MonitorRoundApplyResult.Applied
+        assertEquals(ConnectionHealth.PATH_UNAVAILABLE, health)
+        assertNull(failure.fault)
+        assertNull(failure.failover)
+        assertFalse(failure.adaptiveFollowUpAllowed)
+        session.transferOwnership()
+        assertTrue(apply(ProbeVerdict.SUCCESS) is MonitorRoundApplyResult.Rejected)
+        assertEquals(ConnectionHealth.PATH_UNAVAILABLE, health)
+        commands.close()
+    }
+
 
     private fun vlessProfile(id: String, host: String): VpnProfile {
         val rawUri = "vless://11111111-1111-1111-1111-111111111111@$host:443" +

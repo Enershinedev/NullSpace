@@ -2506,6 +2506,9 @@ class CoreVpnService : VpnService() {
                 }
                 if (ticket == null) continue
                 quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
+                val healthOnly = settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized &&
+                    settings.monitorEnabled && ticket.present && currentSnapshot.socksPort > 0 &&
+                    MonitorRoundAdmission.canCheckExistingTunnel(adaptiveSession.state)
                 val adaptiveSearchActive = settingsReadOk &&
                     adaptiveRuntime != null &&
                     adaptiveSession.isSearchAuthorized &&
@@ -2618,7 +2621,7 @@ class CoreVpnService : VpnService() {
                         wait = 0L
                         continue
                     }
-                    if (!MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
+                    if (!healthOnly && !MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
                         wait = adaptiveRuntime.nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
                         continue
                     }
@@ -2639,6 +2642,7 @@ class CoreVpnService : VpnService() {
                         linkEpoch = liveLinkEpochAtStart,
                         policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
                         adaptiveActive = adaptiveSearchAtStart,
+                        healthOnly = healthOnly,
                     )
                 }
                 val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(

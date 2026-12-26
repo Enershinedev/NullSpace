@@ -7,6 +7,8 @@ import com.mirage.vpn.core.ProbeRoundResult
 import com.mirage.vpn.core.ProbeStage
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
+import com.mirage.vpn.vpn.adaptive.AdaptiveState
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.ConnectionHealth
@@ -34,6 +36,7 @@ internal data class MonitorRoundContext(
     val linkEpoch: Long,
     val policyDigest: String?,
     val adaptiveActive: Boolean,
+    val healthOnly: Boolean = false,
 )
 
 internal enum class MonitorRoundRejection {
@@ -97,6 +100,12 @@ internal sealed class MonitorRoundApplyResult {
  *   and never invoke adaptive search, promotion, or history consumers.
  */
 internal object MonitorRoundAdmission {
+    // The excluded UID route gates candidate trials, not HTTPS over the running local SOCKS.
+    fun canCheckExistingTunnel(state: AdaptiveState): Boolean =
+        state.phase == AdaptivePhase.WAIT_LINK && !state.dozing && !state.held &&
+            !state.trafficHeld && !state.awaitingVerification &&
+            (state.reason == AdaptiveReason.ROUTE_UNKNOWN || state.reason == AdaptiveReason.NO_LINK)
+
     /**
      * Resolves whether regular periodic probes should run, strictly separating:
      * - historical session origin (`startedAsAdaptive`) — suppresses legacy failover after BASE,
@@ -147,7 +156,7 @@ internal object MonitorRoundAdmission {
         if (!bridgeAlive) {
             return MonitorRoundCheck.Rejected(MonitorRoundRejection.BRIDGE_LOST)
         }
-        if (context.adaptiveActive) {
+        if (context.adaptiveActive || context.healthOnly) {
             if (!adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch)) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.OWNER_CHANGED)
             }
@@ -161,7 +170,12 @@ internal object MonitorRoundAdmission {
             ) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.POLICY_CHANGED)
             }
-            if (!isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
+            val allowed = if (context.healthOnly) {
+                !context.adaptiveActive && context.ticket.present && canCheckExistingTunnel(adaptiveSession.state)
+            } else {
+                isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)
+            }
+            if (!allowed) {
                 return MonitorRoundCheck.Rejected(MonitorRoundRejection.PHASE_DISALLOWED)
             }
         }
@@ -250,7 +264,7 @@ internal object MonitorRoundAdmission {
                 ?: return@commit
             onAdmittedSample(result)
 
-            var fault = RecoveryCoordinator.transportFault(
+            var fault = if (context.healthOnly) null else RecoveryCoordinator.transportFault(
                 context.ticket,
                 verdict,
                 stall && !initialAutoFailoverEnabled,
@@ -279,7 +293,7 @@ internal object MonitorRoundAdmission {
                     }
                     ConnectionHealth.HEALTHY -> {
                         recordVerifiedProbeStart = true
-                        promoteSelectedProfile = if (startedAsAdaptive) {
+                        promoteSelectedProfile = if (startedAsAdaptive || context.healthOnly) {
                             false
                         } else {
                             outage.canPromote(initialSelectedProfileId, profileId)
@@ -311,7 +325,7 @@ internal object MonitorRoundAdmission {
                             effectiveAttempted = true
                         }
                         if (regular) onConfirmLoss(result)
-                        if (!startedAsAdaptive && initialAutoFailoverEnabled && !effectiveAttempted) {
+                        if (!context.healthOnly && !startedAsAdaptive && initialAutoFailoverEnabled && !effectiveAttempted) {
                             failover = FailoverDecision(recovery, context.ticket, profileId, outage.tried)
                         }
                     }
