@@ -497,6 +497,69 @@ internal class LibraryFileStore(
         return true
     }
 
+    internal fun selectAutomaticProfile(
+        filesDir: File,
+        noBackupDir: File?,
+        candidate: com.mirage.vpn.vpn.AutomaticCandidate,
+        readCurrentBoundary: () -> com.mirage.vpn.vpn.NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit = {},
+        beforeReplaceHook: (() -> Unit)? = null,
+        onWarning: (String, Throwable?) -> Unit = { _, _ -> },
+        onDnsMigrated: (from: String, to: String) -> Unit = { _, _ -> },
+    ): com.mirage.vpn.vpn.AutomaticSelectOutcome = withFileLock(filesDir, noBackupDir, "settings") {
+        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+        val currentSettings = readSettingsUnlocked(filesDir, noBackupDir, strict = true, onWarning = onWarning, onDnsMigrated = onDnsMigrated)
+        val profiles = readProfilesUnlocked(filesDir, strict = true, onWarning = onWarning)
+        val liveBoundary = readCurrentBoundary()
+        val verified = com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
+            profiles = profiles,
+            settings = currentSettings,
+            candidate = candidate,
+            currentBoundary = liveBoundary,
+        )
+        val valid = when (verified) {
+            is com.mirage.vpn.vpn.CandidateVerificationResult.Valid -> verified
+            is com.mirage.vpn.vpn.CandidateVerificationResult.Rejected ->
+                return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Rejected(verified.reason)
+        }
+        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+        val updated = currentSettings.copy(selectedProfileId = valid.profile.id)
+        var rejectedByNetwork = false
+        val committed = saveSettingsUnlocked(
+            filesDir = filesDir,
+            noBackupDir = noBackupDir,
+            settings = updated,
+            canCommitBeforeReplace = {
+                beforeReplaceHook?.invoke()
+                if (!canCommit()) {
+                    false
+                } else {
+                    val preReplaceBoundary = readCurrentBoundary()
+                    if (!preReplaceBoundary.isSameRouteAs(candidate.boundary) ||
+                        preReplaceBoundary.pingContext.routeStability == com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED
+                    ) {
+                        rejectedByNetwork = true
+                        false
+                    } else {
+                        true
+                    }
+                }
+            },
+        )
+        if (!committed) {
+            return@withFileLock if (rejectedByNetwork) {
+                com.mirage.vpn.vpn.AutomaticSelectOutcome.Rejected(
+                    com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED,
+                )
+            } else {
+                com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
+            }
+        }
+        onCommittedOnDisk(updated)
+        com.mirage.vpn.vpn.AutomaticSelectOutcome.Committed(updated, valid.profile, valid.configDigest)
+    }
+
     fun readLibrary(
         filesDir: File,
         noBackupDir: File?,

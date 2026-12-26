@@ -281,28 +281,39 @@ object NullSpaceStorage {
         currentBoundary: com.mirage.vpn.vpn.NetworkMeasurementBoundary,
         canCommit: () -> Boolean,
         onCommittedOnDisk: (AppSettings) -> Unit = {},
-    ): com.mirage.vpn.vpn.AutomaticSelectOutcome = withFileLock(context, "settings") {
-        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
-        val currentSettings = readSettingsUnlocked(context, strict = true)
-        val profiles = readProfilesUnlocked(context, strict = true)
-        val verified = com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
-            profiles = profiles,
-            settings = currentSettings,
-            candidate = candidate,
-            currentBoundary = currentBoundary,
-        )
-        val valid = when (verified) {
-            is com.mirage.vpn.vpn.CandidateVerificationResult.Valid -> verified
-            is com.mirage.vpn.vpn.CandidateVerificationResult.Rejected ->
-                return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Rejected(verified.reason)
-        }
-        if (!canCommit()) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
-        val updated = currentSettings.copy(selectedProfileId = valid.profile.id)
-        val committed = saveSettingsUnlocked(context, updated, canCommitBeforeReplace = canCommit)
-        if (!committed) return@withFileLock com.mirage.vpn.vpn.AutomaticSelectOutcome.Cancelled
-        onCommittedOnDisk(updated)
-        com.mirage.vpn.vpn.AutomaticSelectOutcome.Committed(updated, valid.profile, valid.configDigest)
-    }
+    ): com.mirage.vpn.vpn.AutomaticSelectOutcome = selectAutomaticProfile(
+        context = context,
+        candidate = candidate,
+        readCurrentBoundary = { currentBoundary },
+        canCommit = canCommit,
+        onCommittedOnDisk = onCommittedOnDisk,
+    )
+
+    internal fun selectAutomaticProfile(
+        context: Context,
+        candidate: com.mirage.vpn.vpn.AutomaticCandidate,
+        readCurrentBoundary: () -> com.mirage.vpn.vpn.NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit = {},
+    ): com.mirage.vpn.vpn.AutomaticSelectOutcome = libraryStore.selectAutomaticProfile(
+        filesDir = context.filesDir,
+        noBackupDir = context.noBackupFilesDir,
+        candidate = candidate,
+        readCurrentBoundary = readCurrentBoundary,
+        canCommit = canCommit,
+        onCommittedOnDisk = onCommittedOnDisk,
+        onWarning = { msg, err ->
+            NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+        },
+        onDnsMigrated = { from, to ->
+            NullSpaceLogger.i(
+                context,
+                TAG,
+                "Мягкая миграция DNS по умолчанию",
+                mapOf("from" to from, "to" to to),
+            )
+        },
+    )
 
     private fun saveSettingsUnlocked(
         context: Context,

@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -206,6 +207,12 @@ internal class AutomaticSelectionPersister(
         canCommit: () -> Boolean,
         onCommittedOnDisk: (AppSettings) -> Unit,
     ) -> AutomaticSelectOutcome)? = null,
+    private val persistOnIoWithLiveBoundary: (suspend (
+        candidate: AutomaticCandidate,
+        readCurrentBoundary: () -> NetworkMeasurementBoundary,
+        canCommit: () -> Boolean,
+        onCommittedOnDisk: (AppSettings) -> Unit,
+    ) -> AutomaticSelectOutcome)? = null,
 ) {
     suspend fun commitAndPublish(
         generation: Long,
@@ -215,18 +222,39 @@ internal class AutomaticSelectionPersister(
         if (!isStillCurrentOnMain(generation)) return AutomaticSelectOutcome.Cancelled
         return writes.withLock {
             if (!isStillCurrentOnMain(generation)) return@withLock AutomaticSelectOutcome.Cancelled
-            val currentBoundary = (readCurrentBoundary ?: readCurrentBoundaryOnMain)()
+            val boundaryReader = readCurrentBoundary ?: readCurrentBoundaryOnMain
+            val currentBoundary = boundaryReader()
+            if (!currentBoundary.isSameRouteAs(candidate.boundary) ||
+                currentBoundary.pingContext.routeStability == com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED
+            ) {
+                return@withLock AutomaticSelectOutcome.Rejected(
+                    com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED,
+                )
+            }
             val committedOnDisk = java.util.concurrent.atomic.AtomicReference<AppSettings?>(null)
             val outcome = try {
                 withContext(ioDispatcher) {
+                    val ioContext = coroutineContext
+                    val canCommitOnIo = { ioContext.isActive && isStillCurrentOnIo(generation) }
+                    val livePersister = persistOnIoWithLiveBoundary
                     val hookPersister = persistOnIoWithCommitHook
-                    if (hookPersister != null) {
-                        hookPersister(candidate, currentBoundary, { isStillCurrentOnIo(generation) }) { saved ->
-                            committedOnDisk.set(saved)
+                    when {
+                        livePersister != null -> {
+                            livePersister(candidate, boundaryReader, canCommitOnIo) { saved ->
+                                committedOnDisk.set(saved)
+                            }
                         }
-                    } else {
-                        persistOnIo(candidate, currentBoundary) { isStillCurrentOnIo(generation) }.also { res ->
-                            if (res is AutomaticSelectOutcome.Committed) committedOnDisk.set(res.settings)
+
+                        hookPersister != null -> {
+                            hookPersister(candidate, currentBoundary, canCommitOnIo) { saved ->
+                                committedOnDisk.set(saved)
+                            }
+                        }
+
+                        else -> {
+                            persistOnIo(candidate, currentBoundary, canCommitOnIo).also { res ->
+                                if (res is AutomaticSelectOutcome.Committed) committedOnDisk.set(res.settings)
+                            }
                         }
                     }
                 }
@@ -241,7 +269,7 @@ internal class AutomaticSelectionPersister(
                     // Never roll back over a newer manual selection staged while IO was in flight.
                     settingsEdits.confirm(outcome.settings)
                     if (!isStillCurrentOnMain(generation)) return@withLock outcome
-                    val postBoundary = (readCurrentBoundary ?: readCurrentBoundaryOnMain)()
+                    val postBoundary = boundaryReader()
                     val committedCandidate = candidate.copy(profile = outcome.profile)
                     val postCheck = com.mirage.vpn.vpn.AutomaticStartVerification.verifyForSelection(
                         profiles = listOf(outcome.profile),
@@ -255,6 +283,7 @@ internal class AutomaticSelectionPersister(
                     val expectation = com.mirage.vpn.vpn.AutomaticStartExpectation.fromCandidate(
                         candidate = committedCandidate,
                         configDigest = outcome.configDigest,
+                        selectionGeneration = generation,
                     )
                     val published = automaticConnection.publish(
                         id = generation,

@@ -58,8 +58,8 @@ internal data class AutomaticCandidate(
 )
 
 /**
- * Минимальные безопасные ожидания автовыбора для проверки в `:vpn` без передачи
- * физических идентификаторов сети и без сравнения ревизий независимых процессов.
+ * Неизменяемые ожидания автовыбора (включая поколение и ревизию/хендл сети),
+ * передаваемые через IPC в `:vpn` для проверки актуальности перед запуском.
  */
 internal data class AutomaticStartExpectation(
     val expectedConfigDigest: String,
@@ -68,9 +68,16 @@ internal data class AutomaticStartExpectation(
     val expectedMeasuredAtMs: Long? = null,
     val expectedMethod: PingMethod? = null,
     val hasNetworkExpectation: Boolean = false,
+    val selectionGeneration: Long = 0L,
+    val expectedNetworkRevision: Long? = null,
+    val expectedNetworkHandle: Long? = null,
 ) {
     companion object {
-        fun fromCandidate(candidate: AutomaticCandidate, configDigest: String): AutomaticStartExpectation =
+        fun fromCandidate(
+            candidate: AutomaticCandidate,
+            configDigest: String,
+            selectionGeneration: Long = 0L,
+        ): AutomaticStartExpectation =
             AutomaticStartExpectation(
                 expectedConfigDigest = configDigest,
                 expectedNetworkType = candidate.boundary.pingContext.networkType,
@@ -78,6 +85,9 @@ internal data class AutomaticStartExpectation(
                 expectedMeasuredAtMs = candidate.profile.pingMeasurement?.measuredAtMs,
                 expectedMethod = candidate.profile.pingMeasurement?.method,
                 hasNetworkExpectation = true,
+                selectionGeneration = selectionGeneration,
+                expectedNetworkRevision = candidate.boundary.routeSnapshot?.revision,
+                expectedNetworkHandle = candidate.boundary.routeSnapshot?.networkHandle,
             )
     }
 }
@@ -163,7 +173,11 @@ internal object AutomaticStartVerification {
         currentNetworkType: PingNetworkType? = null,
         checkCurrentNetwork: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        currentNetworkHandle: Long? = null,
     ): CandidateVerificationResult {
+        if (expectedConfigDigest.isBlank()) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
+        }
         val target = profileId ?: settings.selectedProfileId
             ?: return CandidateVerificationResult.Rejected(CandidateRejectionReason.PROFILE_MISSING)
         val current = profiles.firstOrNull { it.id == target }
@@ -216,6 +230,10 @@ internal object AutomaticStartVerification {
                 if (checkCurrentNetwork && currentNetworkType != null) {
                     return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
                 }
+            }
+            val expectedHandle = expectation.expectedNetworkHandle
+            if (checkCurrentNetwork && expectedHandle != null && currentNetworkHandle != expectedHandle) {
+                return CandidateVerificationResult.Rejected(CandidateRejectionReason.NETWORK_CHANGED)
             }
         }
         return CandidateVerificationResult.Valid(current, expectedConfigDigest)

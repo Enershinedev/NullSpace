@@ -726,8 +726,8 @@ class CoreVpnService : VpnService() {
             return ServiceStartVerificationOutcome.ReadFailure(libraryResult.exceptionOrNull() ?: Exception())
         }
         val library = libraryResult.getOrThrow()
-        val currentNet = if (automaticExpectation?.hasNetworkExpectation == true) {
-            com.mirage.vpn.core.currentPingNetworkType(applicationContext)
+        val currentNetInfo = if (automaticExpectation?.hasNetworkExpectation == true) {
+            com.mirage.vpn.core.currentPingNetworkInfo(applicationContext)
         } else {
             null
         }
@@ -738,7 +738,8 @@ class CoreVpnService : VpnService() {
             expectedConfigDigest = expectedConfigDigest,
             libraryStamp = library.stamp,
             automaticExpectation = automaticExpectation,
-            currentNetworkType = currentNet,
+            currentNetworkType = currentNetInfo?.type,
+            currentNetworkHandle = currentNetInfo?.networkHandle,
             checkCurrentNetwork = automaticExpectation?.hasNetworkExpectation == true,
             resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
         )

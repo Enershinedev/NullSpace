@@ -209,11 +209,15 @@ object VpnIpc {
 
     const val EXTRA_COMMAND_ID = "extra_command_id"
     internal const val EXTRA_EXPECTED_CONFIG_DIGEST = "extra_expected_config_digest"
+    internal const val EXTRA_AUTO_START = "extra_auto_start"
     internal const val EXTRA_AUTO_HAS_NETWORK = "extra_auto_has_network"
     internal const val EXTRA_AUTO_NETWORK_TYPE = "extra_auto_network_type"
     internal const val EXTRA_AUTO_FROM_CURRENT_RUN = "extra_auto_from_current_run"
     internal const val EXTRA_AUTO_MEASURED_AT_MS = "extra_auto_measured_at_ms"
     internal const val EXTRA_AUTO_PING_METHOD = "extra_auto_ping_method"
+    internal const val EXTRA_AUTO_SELECTION_GENERATION = "extra_auto_selection_generation"
+    internal const val EXTRA_AUTO_NETWORK_REVISION = "extra_auto_network_revision"
+    internal const val EXTRA_AUTO_NETWORK_HANDLE = "extra_auto_network_handle"
     private const val EXTRA_ALWAYS_ON = "extra_always_on"
     private const val EXTRA_LOCKDOWN = "extra_lockdown"
     private const val EXTRA_FAILOVER = "extra_failover"
@@ -313,12 +317,79 @@ object VpnIpc {
         }
     }.getOrDefault(false)
 
+    internal data class RawAutomaticStartFields(
+        val isAutoStart: Boolean = false,
+        val expectedConfigDigest: String? = null,
+        val hasNetworkExpectation: Boolean = false,
+        val expectedNetworkTypeName: String? = null,
+        val fromCurrentRun: Boolean = false,
+        val expectedMeasuredAtMs: Long? = null,
+        val expectedMethodName: String? = null,
+        val selectionGeneration: Long = 0L,
+        val expectedNetworkRevision: Long? = null,
+        val expectedNetworkHandle: Long? = null,
+    )
+
+    internal fun toAutomaticStartFields(
+        expectedConfigDigest: String? = null,
+        automaticExpectation: com.mirage.vpn.vpn.AutomaticStartExpectation? = null,
+        isAutomaticStart: Boolean = false,
+    ): RawAutomaticStartFields? {
+        val isAuto = isAutomaticStart || automaticExpectation != null || !expectedConfigDigest.isNullOrBlank()
+        if (!isAuto) return null
+        val digest = automaticExpectation?.expectedConfigDigest?.ifBlank { null }
+            ?: expectedConfigDigest?.ifBlank { null }
+        return RawAutomaticStartFields(
+            isAutoStart = true,
+            expectedConfigDigest = digest,
+            hasNetworkExpectation = automaticExpectation?.hasNetworkExpectation ?: isAutomaticStart,
+            expectedNetworkTypeName = automaticExpectation?.expectedNetworkType?.name,
+            fromCurrentRun = automaticExpectation?.fromCurrentRun ?: false,
+            expectedMeasuredAtMs = automaticExpectation?.expectedMeasuredAtMs,
+            expectedMethodName = automaticExpectation?.expectedMethod?.name,
+            selectionGeneration = automaticExpectation?.selectionGeneration ?: 0L,
+            expectedNetworkRevision = automaticExpectation?.expectedNetworkRevision,
+            expectedNetworkHandle = automaticExpectation?.expectedNetworkHandle,
+        )
+    }
+
+    internal fun parseAutomaticExpectationFields(
+        fields: RawAutomaticStartFields,
+    ): com.mirage.vpn.vpn.AutomaticStartExpectation? {
+        val digest = fields.expectedConfigDigest?.ifBlank { null }
+        val hasAnyAutoMarker = fields.isAutoStart ||
+            digest != null ||
+            fields.hasNetworkExpectation ||
+            fields.selectionGeneration > 0L ||
+            fields.expectedNetworkRevision != null ||
+            fields.expectedNetworkHandle != null
+        if (!hasAnyAutoMarker) return null
+        val networkType = fields.expectedNetworkTypeName?.let { raw ->
+            runCatching { PingNetworkType.valueOf(raw) }.getOrNull()
+        }
+        val method = fields.expectedMethodName?.let { raw ->
+            runCatching { PingMethod.valueOf(raw) }.getOrNull()
+        }
+        return com.mirage.vpn.vpn.AutomaticStartExpectation(
+            expectedConfigDigest = digest.orEmpty(),
+            expectedNetworkType = networkType,
+            fromCurrentRun = fields.fromCurrentRun,
+            expectedMeasuredAtMs = fields.expectedMeasuredAtMs?.takeIf { it > 0L },
+            expectedMethod = method,
+            hasNetworkExpectation = fields.hasNetworkExpectation || fields.isAutoStart,
+            selectionGeneration = fields.selectionGeneration.coerceAtLeast(0L),
+            expectedNetworkRevision = fields.expectedNetworkRevision,
+            expectedNetworkHandle = fields.expectedNetworkHandle,
+        )
+    }
+
     internal fun startVpnIfCurrent(
         context: Context,
         profileId: String,
         stamp: VpnStartStamp?,
         expectedConfigDigest: String? = null,
         automaticExpectation: com.mirage.vpn.vpn.AutomaticStartExpectation? = null,
+        isAutomaticStart: Boolean = false,
         canCommit: () -> Boolean = { true },
     ): VpnStartDispatchResult = commandGate.dispatchStart(
         stamp = stamp,
@@ -327,20 +398,28 @@ object VpnIpc {
         writeCommand = { remember(context, it) },
         deleteCommand = { commandFile(context).delete() },
         sendStart = { id ->
+            val autoFields = toAutomaticStartFields(
+                expectedConfigDigest = expectedConfigDigest,
+                automaticExpectation = automaticExpectation,
+                isAutomaticStart = isAutomaticStart,
+            )
             val intent = Intent(context, CoreVpnService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_PROFILE_ID, profileId)
                 putExtra(EXTRA_COMMAND_ID, id)
-                val digest = automaticExpectation?.expectedConfigDigest ?: expectedConfigDigest
-                if (!digest.isNullOrBlank()) {
-                    putExtra(EXTRA_EXPECTED_CONFIG_DIGEST, digest)
-                }
-                if (automaticExpectation != null) {
-                    putExtra(EXTRA_AUTO_HAS_NETWORK, automaticExpectation.hasNetworkExpectation)
-                    automaticExpectation.expectedNetworkType?.let { putExtra(EXTRA_AUTO_NETWORK_TYPE, it.name) }
-                    putExtra(EXTRA_AUTO_FROM_CURRENT_RUN, automaticExpectation.fromCurrentRun)
-                    automaticExpectation.expectedMeasuredAtMs?.let { putExtra(EXTRA_AUTO_MEASURED_AT_MS, it) }
-                    automaticExpectation.expectedMethod?.let { putExtra(EXTRA_AUTO_PING_METHOD, it.name) }
+                if (autoFields != null) {
+                    putExtra(EXTRA_AUTO_START, true)
+                    autoFields.expectedConfigDigest?.let { putExtra(EXTRA_EXPECTED_CONFIG_DIGEST, it) }
+                    putExtra(EXTRA_AUTO_HAS_NETWORK, autoFields.hasNetworkExpectation)
+                    autoFields.expectedNetworkTypeName?.let { putExtra(EXTRA_AUTO_NETWORK_TYPE, it) }
+                    putExtra(EXTRA_AUTO_FROM_CURRENT_RUN, autoFields.fromCurrentRun)
+                    autoFields.expectedMeasuredAtMs?.let { putExtra(EXTRA_AUTO_MEASURED_AT_MS, it) }
+                    autoFields.expectedMethodName?.let { putExtra(EXTRA_AUTO_PING_METHOD, it) }
+                    if (autoFields.selectionGeneration > 0L) {
+                        putExtra(EXTRA_AUTO_SELECTION_GENERATION, autoFields.selectionGeneration)
+                    }
+                    autoFields.expectedNetworkRevision?.let { putExtra(EXTRA_AUTO_NETWORK_REVISION, it) }
+                    autoFields.expectedNetworkHandle?.let { putExtra(EXTRA_AUTO_NETWORK_HANDLE, it) }
                 }
             }
             checkNotNull(ContextCompat.startForegroundService(context, intent))
@@ -348,23 +427,28 @@ object VpnIpc {
     )
 
     internal fun parseAutomaticExpectation(intent: Intent?): com.mirage.vpn.vpn.AutomaticStartExpectation? {
-        val digest = intent?.getStringExtra(EXTRA_EXPECTED_CONFIG_DIGEST)?.ifBlank { null } ?: return null
-        val hasNetwork = intent.getBooleanExtra(EXTRA_AUTO_HAS_NETWORK, false)
-        val networkType = intent.getStringExtra(EXTRA_AUTO_NETWORK_TYPE)?.let { raw ->
-            runCatching { PingNetworkType.valueOf(raw) }.getOrNull()
-        }
-        val fromCurrentRun = intent.getBooleanExtra(EXTRA_AUTO_FROM_CURRENT_RUN, false)
-        val measuredAtMs = intent.getLongExtra(EXTRA_AUTO_MEASURED_AT_MS, 0L).takeIf { it > 0L }
-        val method = intent.getStringExtra(EXTRA_AUTO_PING_METHOD)?.let { raw ->
-            runCatching { PingMethod.valueOf(raw) }.getOrNull()
-        }
-        return com.mirage.vpn.vpn.AutomaticStartExpectation(
-            expectedConfigDigest = digest,
-            expectedNetworkType = networkType,
-            fromCurrentRun = fromCurrentRun,
-            expectedMeasuredAtMs = measuredAtMs,
-            expectedMethod = method,
-            hasNetworkExpectation = hasNetwork,
+        if (intent == null) return null
+        return parseAutomaticExpectationFields(
+            RawAutomaticStartFields(
+                isAutoStart = intent.getBooleanExtra(EXTRA_AUTO_START, false),
+                expectedConfigDigest = intent.getStringExtra(EXTRA_EXPECTED_CONFIG_DIGEST),
+                hasNetworkExpectation = intent.getBooleanExtra(EXTRA_AUTO_HAS_NETWORK, false),
+                expectedNetworkTypeName = intent.getStringExtra(EXTRA_AUTO_NETWORK_TYPE),
+                fromCurrentRun = intent.getBooleanExtra(EXTRA_AUTO_FROM_CURRENT_RUN, false),
+                expectedMeasuredAtMs = intent.getLongExtra(EXTRA_AUTO_MEASURED_AT_MS, 0L).takeIf { it > 0L },
+                expectedMethodName = intent.getStringExtra(EXTRA_AUTO_PING_METHOD),
+                selectionGeneration = intent.getLongExtra(EXTRA_AUTO_SELECTION_GENERATION, 0L),
+                expectedNetworkRevision = if (intent.hasExtra(EXTRA_AUTO_NETWORK_REVISION)) {
+                    intent.getLongExtra(EXTRA_AUTO_NETWORK_REVISION, 0L)
+                } else {
+                    null
+                },
+                expectedNetworkHandle = if (intent.hasExtra(EXTRA_AUTO_NETWORK_HANDLE)) {
+                    intent.getLongExtra(EXTRA_AUTO_NETWORK_HANDLE, 0L)
+                } else {
+                    null
+                },
+            ),
         )
     }
 

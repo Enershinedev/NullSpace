@@ -118,20 +118,36 @@ class MainActivity : ComponentActivity() {
             },
             canShowPermissionPrompt = { lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
             dispatchStart = { profileId, stamp, expectedConfigDigest, canCommit ->
-                val expectation = if (expectedConfigDigest != null) {
-                    viewModel.currentAutomaticStart()?.expectation
-                } else {
-                    null
-                }
                 VpnIpc.startVpnIfCurrent(
                     context = applicationContext,
                     profileId = profileId,
                     stamp = stamp,
                     canCommit = canCommit,
                     expectedConfigDigest = expectedConfigDigest,
-                    automaticExpectation = expectation,
                 )
             },
+            dispatchStartWithAutomatic = { profileId, stamp, automatic, canCommit ->
+                val immutableExpectation = automatic?.expectation
+                    ?: automatic?.let { req ->
+                        com.mirage.vpn.vpn.AutomaticStartExpectation(
+                            expectedConfigDigest = req.expectedConfigDigest.orEmpty(),
+                            hasNetworkExpectation = true,
+                            selectionGeneration = req.generation,
+                            expectedNetworkRevision = req.candidate?.boundary?.routeSnapshot?.revision,
+                            expectedNetworkHandle = req.candidate?.boundary?.routeSnapshot?.networkHandle,
+                        )
+                    }
+                VpnIpc.startVpnIfCurrent(
+                    context = applicationContext,
+                    profileId = profileId,
+                    stamp = stamp,
+                    canCommit = canCommit,
+                    expectedConfigDigest = automatic?.expectedConfigDigest,
+                    automaticExpectation = immutableExpectation,
+                    isAutomaticStart = automatic != null,
+                )
+            },
+            isAutomaticCurrentForCommit = viewModel::isAutomaticRequestCurrentForCommitOnIo,
             onMessage = { msg -> pendingUiNotice.value = msg },
             onDispatchFailure = { profileId, err ->
                 val msg = err.message ?: "Не удалось запустить VPN-сервис"

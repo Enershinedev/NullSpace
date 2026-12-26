@@ -283,6 +283,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistOnIoWithCommitHook = { candidate, currentBoundary, canCommit, onCommittedOnDisk ->
             NullSpaceStorage.selectAutomaticProfile(appCtx, candidate, currentBoundary, canCommit, onCommittedOnDisk)
         },
+        persistOnIoWithLiveBoundary = { candidate, readCurrentBoundary, canCommit, onCommittedOnDisk ->
+            NullSpaceStorage.selectAutomaticProfile(appCtx, candidate, readCurrentBoundary, canCommit, onCommittedOnDisk)
+        },
         onMessage = ::showMessage,
         onFailure = { err ->
             NullSpaceLogger.w(appCtx, "UI", "Не удалось сохранить выбранный сервер", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
@@ -1221,6 +1224,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    internal fun isAutomaticRequestCurrentForCommitOnIo(
+        request: AutomaticConnection.Request,
+    ): Boolean {
+        val stopId = VpnIpc.latestStopRequest.value
+        if (!automaticConnection.isClaimedCurrentThreadSafe(request, stopId)) return false
+        val candidate = request.candidate ?: return false
+        val observer = automaticConnection.currentRouteObserverThreadSafe(request.generation, stopId)
+            ?: return false
+        val currentBoundary = NetworkMeasurementBoundary.fromSnapshot(
+            snapshot = observer.observe(),
+            hy2ViaXray = candidate.boundary.pingContext.hy2ViaXray,
+        )
+        return currentBoundary.isSameRouteAs(candidate.boundary) &&
+            currentBoundary.pingContext.routeStability != com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED
+    }
+
     fun autoSelectFastest() {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
         val currentProfiles = profiles
@@ -1230,6 +1249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelAutoSelection()
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
+        val hy2ViaXrayAtStart = settings.hy2ViaXray
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             var batchSession: PingBatchWriter.Session? = null
             try {
@@ -1240,7 +1260,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val currentBoundary: () -> NetworkMeasurementBoundary = {
                     NetworkMeasurementBoundary.fromSnapshot(
                         snapshot = routeTracker.observe(),
-                        hy2ViaXray = settings.hy2ViaXray,
+                        hy2ViaXray = hy2ViaXrayAtStart,
                     )
                 }
                 val findResult = automaticConnection.findFastestResult(

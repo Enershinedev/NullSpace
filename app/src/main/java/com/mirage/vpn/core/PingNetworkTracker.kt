@@ -23,10 +23,11 @@ data class PingRouteSnapshot(
     val validated: Boolean,
     val revision: Long,
     val tracked: Boolean = true,
+    val networkHandle: Long? = null,
 ) {
     fun compareWith(end: PingRouteSnapshot): PingRouteStability {
         if (!tracked || !end.tracked) {
-            if (tracked != end.tracked || networkKey != end.networkKey) {
+            if (tracked != end.tracked || networkKey != end.networkKey || networkHandle != end.networkHandle) {
                 return PingRouteStability.ROUTE_CHANGED
             }
             return when {
@@ -38,6 +39,7 @@ data class PingRouteSnapshot(
         }
         if (revision != end.revision ||
             networkKey != end.networkKey ||
+            networkHandle != end.networkHandle ||
             validated != end.validated ||
             type != end.type
         ) {
@@ -56,9 +58,9 @@ data class PingRouteSnapshot(
     /** Эфемерный маркер маршрута в памяти (не сохраняется в библиотеке и не пишется на диск). */
     val ephemeralToken: String
         get() = if (!tracked) {
-            "untracked:key=${networkKey?.hashCode() ?: 0}:${type?.name ?: "UNKNOWN"}:$validated"
+            "untracked:key=${networkKey?.hashCode() ?: 0}:h=${networkHandle ?: 0L}:${type?.name ?: "UNKNOWN"}:$validated"
         } else {
-            "rev=$revision:key=${networkKey?.hashCode() ?: 0}:type=${type?.name ?: "UNKNOWN"}:v=$validated"
+            "rev=$revision:key=${networkKey?.hashCode() ?: 0}:h=${networkHandle ?: 0L}:type=${type?.name ?: "UNKNOWN"}:v=$validated"
         }
 }
 
@@ -78,22 +80,24 @@ internal class PingRouteMonitor(
         val networkKey: Any?,
         val type: PingNetworkType?,
         val validated: Boolean,
+        val networkHandle: Long? = null,
     )
 
     private val lock = Any()
     private var revision = 0L
     private var hasLastObserved = false
     private var lastObservedKey: Any? = null
+    private var lastObservedHandle: Long? = null
     private var lastObservedType: PingNetworkType? = null
     private var lastObservedValidated = false
     private var initialCallbackPending = true
     private var awaitingInitialCapsKey: Any? = null
 
-    fun onNetworkAvailable(networkKey: Any?) {
+    fun onNetworkAvailable(networkKey: Any?, networkHandle: Long? = null) {
         synchronized(lock) {
             if (initialCallbackPending) {
                 initialCallbackPending = false
-                if (hasLastObserved && lastObservedKey == networkKey) {
+                if (hasLastObserved && lastObservedKey == networkKey && lastObservedHandle == networkHandle) {
                     // Начальная доставка onAvailable для уже прочитанной активной сети не рвёт стабильность.
                     awaitingInitialCapsKey = networkKey
                     return
@@ -102,6 +106,7 @@ internal class PingRouteMonitor(
                 revision++
                 hasLastObserved = true
                 lastObservedKey = networkKey
+                lastObservedHandle = networkHandle
                 lastObservedType = null
                 lastObservedValidated = false
                 return
@@ -110,6 +115,7 @@ internal class PingRouteMonitor(
             revision++
             hasLastObserved = true
             lastObservedKey = networkKey
+            lastObservedHandle = networkHandle
             lastObservedType = null
             lastObservedValidated = false
         }
@@ -122,6 +128,7 @@ internal class PingRouteMonitor(
             revision++
             if (lastObservedKey == networkKey) {
                 lastObservedKey = null
+                lastObservedHandle = null
                 lastObservedType = null
                 lastObservedValidated = false
                 hasLastObserved = true
@@ -129,7 +136,12 @@ internal class PingRouteMonitor(
         }
     }
 
-    fun onCapabilitiesChanged(networkKey: Any?, type: PingNetworkType?, validated: Boolean) {
+    fun onCapabilitiesChanged(
+        networkKey: Any?,
+        type: PingNetworkType?,
+        validated: Boolean,
+        networkHandle: Long? = null,
+    ) {
         synchronized(lock) {
             initialCallbackPending = false
             val isInitialCaps = awaitingInitialCapsKey != null && awaitingInitialCapsKey == networkKey
@@ -137,6 +149,7 @@ internal class PingRouteMonitor(
             if (isInitialCaps &&
                 hasLastObserved &&
                 lastObservedKey == networkKey &&
+                lastObservedHandle == networkHandle &&
                 lastObservedType == type &&
                 lastObservedValidated == validated
             ) {
@@ -144,12 +157,14 @@ internal class PingRouteMonitor(
             }
             if (!hasLastObserved ||
                 lastObservedKey != networkKey ||
+                lastObservedHandle != networkHandle ||
                 lastObservedType != type ||
                 lastObservedValidated != validated
             ) {
                 revision++
                 hasLastObserved = true
                 lastObservedKey = networkKey
+                lastObservedHandle = networkHandle
                 lastObservedType = type
                 lastObservedValidated = validated
             }
@@ -167,6 +182,7 @@ internal class PingRouteMonitor(
                 validated = raw?.validated == true,
                 revision = rev,
                 tracked = false,
+                networkHandle = raw?.networkHandle,
             )
         }
         val beforeRev = synchronized(lock) { revision }
@@ -180,6 +196,7 @@ internal class PingRouteMonitor(
                 revision++
                 hasLastObserved = true
                 lastObservedKey = effective?.networkKey
+                lastObservedHandle = effective?.networkHandle
                 lastObservedType = effective?.type
                 lastObservedValidated = effectiveValidated
                 return PingRouteSnapshot(
@@ -188,16 +205,19 @@ internal class PingRouteMonitor(
                     validated = effectiveValidated,
                     revision = revision,
                     tracked = true,
+                    networkHandle = effective?.networkHandle,
                 )
             }
             if (hasLastObserved && (
                     lastObservedKey != effective?.networkKey ||
+                        lastObservedHandle != effective?.networkHandle ||
                         lastObservedType != effective?.type ||
                         lastObservedValidated != effectiveValidated
                     )
             ) {
                 revision++
                 lastObservedKey = effective?.networkKey
+                lastObservedHandle = effective?.networkHandle
                 lastObservedType = effective?.type
                 lastObservedValidated = effectiveValidated
                 return PingRouteSnapshot(
@@ -206,10 +226,12 @@ internal class PingRouteMonitor(
                     validated = effectiveValidated,
                     revision = revision,
                     tracked = true,
+                    networkHandle = effective?.networkHandle,
                 )
             }
             hasLastObserved = true
             lastObservedKey = effective?.networkKey
+            lastObservedHandle = effective?.networkHandle
             lastObservedType = effective?.type
             lastObservedValidated = effectiveValidated
             return PingRouteSnapshot(
@@ -218,6 +240,7 @@ internal class PingRouteMonitor(
                 validated = effectiveValidated,
                 revision = currentRev,
                 tracked = true,
+                networkHandle = effective?.networkHandle,
             )
         }
     }
@@ -236,21 +259,41 @@ private fun NetworkCapabilities.pingNetworkType(): PingNetworkType? {
     ).singleOrNull { (transport, _) -> hasTransport(transport) }?.second
 }
 
-internal fun currentPingNetworkType(context: Context): PingNetworkType? =
+internal data class CurrentPingNetworkInfo(
+    val type: PingNetworkType?,
+    val networkHandle: Long?,
+    val validated: Boolean,
+)
+
+internal fun currentPingNetworkInfo(context: Context): CurrentPingNetworkInfo =
     runCatching {
-        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val network = manager.activeNetwork ?: return null
-        manager.getNetworkCapabilities(network)?.pingNetworkType()
-    }.getOrNull()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+            ?: return CurrentPingNetworkInfo(null, null, false)
+        val network = manager.activeNetwork
+            ?: return CurrentPingNetworkInfo(null, null, false)
+        val caps = manager.getNetworkCapabilities(network)
+        val direct = caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val validated = caps?.isValidatedDirectRoute() == true
+        CurrentPingNetworkInfo(
+            type = caps?.pingNetworkType(),
+            networkHandle = if (direct) network.networkHandle else null,
+            validated = validated,
+        )
+    }.getOrElse { CurrentPingNetworkInfo(null, null, false) }
+
+internal fun currentPingNetworkType(context: Context): PingNetworkType? =
+    currentPingNetworkInfo(context).type
 
 private fun readActiveRouteState(manager: ConnectivityManager?): PingRouteMonitor.RawRouteState? {
     if (manager == null) return null
     val network = manager.activeNetwork ?: return null
     val caps = manager.getNetworkCapabilities(network)
+    val direct = caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     return PingRouteMonitor.RawRouteState(
         networkKey = network,
         type = caps?.pingNetworkType(),
         validated = caps?.isValidatedDirectRoute() == true,
+        networkHandle = if (direct) network.networkHandle else null,
     )
 }
 
@@ -267,7 +310,9 @@ internal class PingNetworkTracker(context: Context) : AutoCloseable, PingRouteOb
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            monitor.onNetworkAvailable(network)
+            val caps = runCatching { manager?.getNetworkCapabilities(network) }.getOrNull()
+            val direct = caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            monitor.onNetworkAvailable(network, if (direct) network.networkHandle else null)
         }
 
         override fun onLost(network: Network) {
@@ -275,10 +320,12 @@ internal class PingNetworkTracker(context: Context) : AutoCloseable, PingRouteOb
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val direct = !networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             monitor.onCapabilitiesChanged(
                 networkKey = network,
                 type = networkCapabilities.pingNetworkType(),
                 validated = networkCapabilities.isValidatedDirectRoute(),
+                networkHandle = if (direct) network.networkHandle else null,
             )
         }
     }

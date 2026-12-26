@@ -75,20 +75,22 @@ internal object ServiceStartTargetCheck {
         currentNetworkType: com.mirage.vpn.data.PingNetworkType? = null,
         checkCurrentNetwork: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        currentNetworkHandle: Long? = null,
     ): StartTargetCheckResult {
         val targetId = requestedProfileId ?: settings.selectedProfileId
         val digest = automaticExpectation?.expectedConfigDigest ?: expectedConfigDigest
-        if (digest != null) {
+        if (digest != null || automaticExpectation != null) {
             return when (
                 val automatic = AutomaticStartVerification.verifyForServiceStart(
                     profiles = profiles,
                     settings = settings,
                     profileId = targetId,
-                    expectedConfigDigest = digest,
+                    expectedConfigDigest = digest.orEmpty(),
                     expectation = automaticExpectation,
                     currentNetworkType = currentNetworkType,
                     checkCurrentNetwork = checkCurrentNetwork,
                     nowMs = nowMs,
+                    currentNetworkHandle = currentNetworkHandle,
                 )
             ) {
                 is CandidateVerificationResult.Valid -> StartTargetCheckResult.Valid(automatic.profile, settings)
@@ -118,6 +120,7 @@ internal object ServiceStartTargetCheck {
         currentNetworkType: com.mirage.vpn.data.PingNetworkType? = null,
         checkCurrentNetwork: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        currentNetworkHandle: Long? = null,
         resolveTunPolicy: (AppSettings) -> TunPolicy,
     ): ServiceStartVerificationOutcome {
         val target = when (
@@ -130,6 +133,7 @@ internal object ServiceStartTargetCheck {
                 currentNetworkType = currentNetworkType,
                 checkCurrentNetwork = checkCurrentNetwork,
                 nowMs = nowMs,
+                currentNetworkHandle = currentNetworkHandle,
             )
         ) {
             is StartTargetCheckResult.Valid -> basic

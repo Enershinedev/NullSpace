@@ -34,14 +34,21 @@ internal class AutomaticConnection {
         val expectation: AutomaticStartExpectation? = null,
     )
 
+    private data class BoundRouteTracker(
+        val generation: Long,
+        val observer: PingRouteObserver,
+        val closer: AutoCloseable,
+    )
+
     @Volatile
     private var generation = 0L
 
     @Volatile
     private var stopIdAtStart: Long? = null
     private var startedWithVpn = false
-    private var activeRouteObserver: PingRouteObserver? = null
-    private var activeRouteCloser: AutoCloseable? = null
+
+    @Volatile
+    private var activeRouteTracker: BoundRouteTracker? = null
 
     fun attachRouteTracker(id: Long, observer: PingRouteObserver, closer: AutoCloseable): Boolean {
         if (!isCurrent(id)) {
@@ -49,23 +56,30 @@ internal class AutomaticConnection {
             return false
         }
         closeRouteTracker()
-        activeRouteObserver = observer
-        activeRouteCloser = closer
+        activeRouteTracker = BoundRouteTracker(id, observer, closer)
         return true
     }
 
     fun currentRouteObserver(id: Long): PingRouteObserver? =
-        if (isCurrent(id)) activeRouteObserver else null
+        if (isCurrent(id)) activeRouteTracker?.takeIf { it.generation == id }?.observer else null
+
+    fun currentRouteObserverThreadSafe(id: Long, currentStopId: Long): PingRouteObserver? =
+        if (isCurrentThreadSafe(id, currentStopId)) {
+            activeRouteTracker?.takeIf { it.generation == id }?.observer
+        } else {
+            null
+        }
 
     private fun closeRouteTracker() {
-        val closer = activeRouteCloser
-        activeRouteObserver = null
-        activeRouteCloser = null
-        if (closer != null) runCatching { closer.close() }
+        val prev = activeRouteTracker
+        activeRouteTracker = null
+        if (prev != null) runCatching { prev.closer.close() }
     }
 
     var pending by mutableStateOf<Request?>(null)
         private set
+
+    @Volatile
     var claimed: Request? = null
         private set
     var isPinging by mutableStateOf(false)
@@ -93,6 +107,9 @@ internal class AutomaticConnection {
         val initialStopId = stopIdAtStart ?: return false
         return id == generation && currentStopId == initialStopId
     }
+
+    fun isClaimedCurrentThreadSafe(request: Request, currentStopId: Long): Boolean =
+        isCurrentThreadSafe(request.generation, currentStopId) && claimed == request
 
     suspend fun findFastest(
         id: Long,

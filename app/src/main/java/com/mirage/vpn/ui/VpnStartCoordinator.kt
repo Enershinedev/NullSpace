@@ -43,6 +43,13 @@ internal class VpnStartCoordinator(
     private val persistSelectionBeforeStart: (suspend (profileId: String, canCommit: () -> Boolean) -> Boolean)? = null,
     private val resolveProfileConfigDigest: (profileId: String) -> String? = { null },
     private val verifyAutomaticCandidate: ((AutomaticConnection.Request) -> CandidateVerificationResult)? = null,
+    private val dispatchStartWithAutomatic: (suspend (
+        profileId: String,
+        stamp: VpnStartStamp,
+        automatic: AutomaticConnection.Request?,
+        canCommit: () -> Boolean,
+    ) -> VpnStartDispatchResult)? = null,
+    private val isAutomaticCurrentForCommit: ((AutomaticConnection.Request) -> Boolean)? = null,
 ) {
     private enum class PermissionKind {
         NOTIFICATION,
@@ -179,8 +186,17 @@ internal class VpnStartCoordinator(
         return true
     }
 
-    private fun isCurrentForCommit(intent: StartIntent): Boolean =
-        !closed && activeGeneration == intent.generation && isStopStampCurrent(intent.stopStamp)
+    private fun isCurrentForCommit(intent: StartIntent): Boolean {
+        if (closed || activeGeneration != intent.generation || !isStopStampCurrent(intent.stopStamp)) {
+            return false
+        }
+        val automatic = intent.automatic
+        if (automatic != null) {
+            val checker = isAutomaticCurrentForCommit
+            if (checker != null && !checker(automatic)) return false
+        }
+        return true
+    }
 
     private fun clearActiveIntent() {
         val previous = activeIntent
@@ -297,14 +313,26 @@ internal class VpnStartCoordinator(
             return
         }
         if (!verifyAutomaticOrInvalidate(intent)) return
+        val immutableAutomatic = intent.automatic
         preparationJob = scope.launch {
             val result = withContext(ioDispatcher) {
-                dispatchStart(
-                    intent.profileId,
-                    intent.stopStamp,
-                    intent.automatic?.expectedConfigDigest,
-                ) {
-                    isCurrentForCommit(intent)
+                val automaticDispatcher = dispatchStartWithAutomatic
+                if (automaticDispatcher != null) {
+                    automaticDispatcher(
+                        intent.profileId,
+                        intent.stopStamp,
+                        immutableAutomatic,
+                    ) {
+                        isCurrentForCommit(intent)
+                    }
+                } else {
+                    dispatchStart(
+                        intent.profileId,
+                        intent.stopStamp,
+                        immutableAutomatic?.expectedConfigDigest,
+                    ) {
+                        isCurrentForCommit(intent)
+                    }
                 }
             }
             val stillCurrent = !closed &&
