@@ -53,6 +53,7 @@ internal data class TunPolicy(
 // Owned exclusively under CoreVpnService.stateMutex. Failed establishment must
 // leave the old descriptor available for the next recovery attempt or STOP.
 internal class TunOwner<T : java.io.Closeable> {
+    @Volatile
     var current: T? = null
         private set
     private var policy: TunPolicy? = null

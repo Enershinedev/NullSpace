@@ -1,16 +1,23 @@
 package com.mirage.vpn.vpn
 
+import com.mirage.vpn.core.ActiveProbe
+import com.mirage.vpn.core.ProbeAttemptOutcome
+import com.mirage.vpn.core.ProbeDestination
+import com.mirage.vpn.core.ProbeRoundResult
+import com.mirage.vpn.core.ProbeStage
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.ConnectionHealth
+import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntime
 import com.mirage.vpn.vpn.adaptive.AdaptiveSession
 import com.mirage.vpn.vpn.adaptive.CoordinatorIdentity
 import com.mirage.vpn.vpn.adaptive.RoundEvidence
 import com.mirage.vpn.vpn.adaptive.StableConfirmationTracker
 import com.mirage.vpn.vpn.adaptive.StablePathToken
+import kotlinx.coroutines.CancellationException
 
 /**
  * Immutable context captured BEFORE a monitor HTTPS probe round starts.
@@ -33,6 +40,7 @@ internal enum class MonitorRoundRejection {
     COORDINATOR_CHANGED,
     TICKET_INVALID,
     BRIDGE_CHANGED,
+    BRIDGE_LOST,
     OWNER_CHANGED,
     LINK_EPOCH_CHANGED,
     POLICY_CHANGED,
@@ -48,7 +56,8 @@ internal sealed class MonitorRoundCheck {
             get() = reason == MonitorRoundRejection.TICKET_INVALID ||
                 reason == MonitorRoundRejection.COORDINATOR_CHANGED ||
                 reason == MonitorRoundRejection.LINK_EPOCH_CHANGED ||
-                reason == MonitorRoundRejection.BRIDGE_CHANGED
+                reason == MonitorRoundRejection.BRIDGE_CHANGED ||
+                reason == MonitorRoundRejection.BRIDGE_LOST
     }
 }
 
@@ -124,6 +133,7 @@ internal object MonitorRoundAdmission {
         currentBridgeGeneration: Long,
         currentLinkEpoch: Long,
         adaptiveSession: AdaptiveSession,
+        bridgeAlive: Boolean = true,
     ): MonitorRoundCheck {
         if (!context.coordinatorIdentity.matches(recovery)) {
             return MonitorRoundCheck.Rejected(MonitorRoundRejection.COORDINATOR_CHANGED)
@@ -133,6 +143,9 @@ internal object MonitorRoundAdmission {
         }
         if (currentBridgeGeneration != context.bridgeGeneration) {
             return MonitorRoundCheck.Rejected(MonitorRoundRejection.BRIDGE_CHANGED)
+        }
+        if (!bridgeAlive) {
+            return MonitorRoundCheck.Rejected(MonitorRoundRejection.BRIDGE_LOST)
         }
         if (context.adaptiveActive) {
             if (!adaptiveSession.isOwnerCurrent(context.sessionEpoch, context.ownerEpoch)) {
@@ -157,7 +170,9 @@ internal object MonitorRoundAdmission {
 
     /**
      * Production main-monitor round applier invoked under `networkLock`.
-     * Performs admission validation, `monitor.sample`, and atomic `commands.commit(opId)` state update.
+     * Performs admission validation, re-validates context inside atomic `commands.commit(opId)`
+     * before `monitor.sample` and state publication, and prevents false `HEALTHY`/`RESTORED`
+     * when the bridge or round context changed before commit.
      */
     fun applyLocked(
         context: MonitorRoundContext,
@@ -180,6 +195,9 @@ internal object MonitorRoundAdmission {
         attempted: Boolean,
         isRunning: () -> Boolean,
         currentHealth: () -> ConnectionHealth,
+        bridgeAlive: Boolean = true,
+        currentBridgeGenerationProvider: () -> Long = { currentBridgeGeneration },
+        currentLinkEpochProvider: () -> Long = { currentLinkEpoch },
         onBeforeSample: () -> Unit = {},
         onAdmittedSample: (ConnectionHealth) -> Unit = {},
         onConfirmLoss: (ConnectionHealth) -> Unit = {},
@@ -190,9 +208,10 @@ internal object MonitorRoundAdmission {
         val admissionCheck = checkLocked(
             context = context,
             recovery = recovery,
-            currentBridgeGeneration = currentBridgeGeneration,
-            currentLinkEpoch = currentLinkEpoch,
+            currentBridgeGeneration = currentBridgeGenerationProvider(),
+            currentLinkEpoch = currentLinkEpochProvider(),
             adaptiveSession = adaptiveSession,
+            bridgeAlive = bridgeAlive,
         )
         if (admissionCheck is MonitorRoundCheck.Rejected) {
             if (admissionCheck.shouldResetMonitor) {
@@ -203,13 +222,32 @@ internal object MonitorRoundAdmission {
                 shouldResetMonitor = admissionCheck.shouldResetMonitor,
             )
         }
-        onBeforeSample()
-        val result = monitor.sample(revision, recovery.revision, context.ticket.ready, verdict)
-            ?: return MonitorRoundApplyResult.Skipped
 
+        var commitRejected: MonitorRoundApplyResult.Rejected? = null
         var appliedResult: MonitorRoundApplyResult.Applied? = null
         commands.commit(context.opId) {
             if (!isRunning()) return@commit
+            val commitCheck = checkLocked(
+                context = context,
+                recovery = recovery,
+                currentBridgeGeneration = currentBridgeGenerationProvider(),
+                currentLinkEpoch = currentLinkEpochProvider(),
+                adaptiveSession = adaptiveSession,
+                bridgeAlive = bridgeAlive,
+            )
+            if (commitCheck is MonitorRoundCheck.Rejected) {
+                if (commitCheck.shouldResetMonitor) {
+                    monitor.reset()
+                }
+                commitRejected = MonitorRoundApplyResult.Rejected(
+                    reason = commitCheck.reason,
+                    shouldResetMonitor = commitCheck.shouldResetMonitor,
+                )
+                return@commit
+            }
+            onBeforeSample()
+            val result = monitor.sample(revision, recovery.revision, context.ticket.ready, verdict)
+                ?: return@commit
             onAdmittedSample(result)
 
             var fault = RecoveryCoordinator.transportFault(
@@ -298,6 +336,7 @@ internal object MonitorRoundAdmission {
                 adaptiveFollowUpAllowed = context.adaptiveActive && fault == null && !commands.hasPendingStart(),
             )
         }
+        commitRejected?.let { return it }
         return appliedResult ?: MonitorRoundApplyResult.Skipped
     }
 
@@ -435,4 +474,108 @@ internal object MonitorRoundAdmission {
         adaptiveRuntime.drainEvents(nowRoundMs)
         return adaptiveRuntime.nextWaitMs(nowRoundMs, fallbackWaitMs)
     }
+}
+
+/**
+ * Holds back initial post-connect / post-reload / post-repair verification probes until
+ * [notBeforeElapsedMs] has elapsed even when `monitorWake` fires early.
+ * Local faults (`peek.local`) always bypass the delay so repair runs immediately.
+ */
+internal class MonitorInitialDelayGate(
+    initialNotBeforeElapsedMs: Long = 0L,
+) {
+    private var notBeforeElapsedMs: Long = initialNotBeforeElapsedMs
+
+    fun arm(notBeforeElapsedMs: Long) {
+        this.notBeforeElapsedMs = maxOf(this.notBeforeElapsedMs, notBeforeElapsedMs)
+    }
+
+    fun remainingMs(nowElapsedMs: Long): Long {
+        val deadline = notBeforeElapsedMs
+        if (deadline <= 0L) return 0L
+        val remaining = deadline - nowElapsedMs
+        if (remaining <= 0L) {
+            notBeforeElapsedMs = 0L
+            return 0L
+        }
+        return remaining
+    }
+
+    fun resolveWakeLocked(
+        recovery: RecoveryCoordinator,
+        nowElapsedMs: Long,
+    ): Pair<RecoveryCoordinator.Ticket?, Long> {
+        val peek = recovery.peek()
+        if (peek.local) {
+            return recovery.take() to 0L
+        }
+        val recoveryWait = recovery.delayMs()
+        if (recoveryWait in 1L until Long.MAX_VALUE) {
+            val initialRemaining = remainingMs(nowElapsedMs)
+            return null to maxOf(recoveryWait, initialRemaining)
+        }
+        if (recoveryWait == Long.MAX_VALUE) {
+            return recovery.take() to Long.MAX_VALUE
+        }
+        val initialRemaining = remainingMs(nowElapsedMs)
+        if (initialRemaining > 0L) {
+            return null to initialRemaining
+        }
+        return recovery.take() to 0L
+    }
+}
+
+/**
+ * Executes a tunnel probe round and independently re-verifies the TUN/HEV bridge outside locks
+ * after a 204 SOCKS5 response (which bypasses HEV), preventing false `SUCCESS`/`RESTORED`
+ * when HEV dies before HTTP 204 completes.
+ */
+internal suspend fun executeTunnelProbeRound(
+    startedElapsedMs: Long,
+    nowElapsedMs: () -> Long,
+    prepareAuth: suspend () -> SocksCredentials?,
+    runProbe: suspend (SocksCredentials) -> ProbeRoundResult,
+    checkBridgeAfterSuccess: suspend () -> Boolean,
+    onOutcome: ((ProbeAttemptOutcome) -> Unit)? = null,
+    onBridgeLostAfterSuccess: (() -> Unit)? = null,
+): ProbeRoundResult {
+    val auth = prepareAuth()
+    if (auth == null) {
+        val failure = ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
+        val outcome = failure.toAttemptOutcome(ProbeDestination.PRIMARY)
+        onOutcome?.invoke(outcome)
+        val finishedMs = nowElapsedMs().coerceAtLeast(startedElapsedMs)
+        return ProbeRoundResult(
+            probe = failure,
+            primary = outcome,
+            secondary = null,
+            startedElapsedMs = startedElapsedMs,
+            finishedElapsedMs = finishedMs,
+        )
+    }
+    val result = runProbe(auth)
+    if (result.probe.verdict == ProbeVerdict.SUCCESS) {
+        val bridgeAlive = try {
+            checkBridgeAfterSuccess()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (!bridgeAlive) {
+            onBridgeLostAfterSuccess?.invoke()
+            val failure = ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Мост TUN не запущен"))
+            val outcome = failure.toAttemptOutcome(ProbeDestination.PRIMARY)
+            onOutcome?.invoke(outcome)
+            val finishedMs = nowElapsedMs().coerceAtLeast(result.finishedElapsedMs)
+            return ProbeRoundResult(
+                probe = failure,
+                primary = outcome,
+                secondary = null,
+                startedElapsedMs = result.startedElapsedMs,
+                finishedElapsedMs = finishedMs,
+            )
+        }
+    }
+    return result
 }

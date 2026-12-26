@@ -2093,45 +2093,60 @@ class CoreVpnService : VpnService() {
         }
     }
 
+    private suspend fun isBridgeAliveOutsideLock(): Boolean = try {
+        withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
+            nativeCall {
+                val tunValid = runCatching { tunInterface?.fileDescriptor?.valid() == true }.getOrDefault(false)
+                tunValid && HevTunnelBridge.isRunning()
+            }
+        } == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
+
     private suspend fun probeTunnel(
         id: Long,
         onAttempt: ((ProbeDestination, ProbeAttemptEvent) -> Unit)?,
         onOutcome: ((com.mirage.vpn.core.ProbeAttemptOutcome) -> Unit)? = null,
+        onBridgeLostAfterSuccess: (() -> Unit)? = null,
     ): com.mirage.vpn.core.ProbeRoundResult {
-        // A successful HTTP exchange bypasses HEV. Verify local resources independently.
+        // A successful HTTP exchange bypasses HEV. Verify local resources independently before and after 204.
         val startedMs = SystemClock.elapsedRealtime()
-        val auth = stateMutex.withLock {
-            if (!commands.isCurrent(id)) throw CancellationException()
-            val alive = try {
-                withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
-                    nativeCall { localFault(checkSocks = false) == null }
-                } == true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            }
-            if (!alive) {
-                val failure = ActiveProbe.failure(ProbeStage.LOCAL, IllegalStateException("Туннель не готов"))
-                val outcome = failure.toAttemptOutcome(ProbeDestination.PRIMARY)
-                onOutcome?.invoke(outcome)
-                val finishedMs = SystemClock.elapsedRealtime().coerceAtLeast(startedMs)
-                return com.mirage.vpn.core.ProbeRoundResult(
-                    probe = failure,
-                    primary = outcome,
-                    secondary = null,
-                    startedElapsedMs = startedMs,
-                    finishedElapsedMs = finishedMs,
-                )
-            }
-            activeSocksAuth
-        }
-        return LatencyTester.probeRound(
-            creds = auth,
-            timeoutMs = POST_RELOAD_VERIFY_TIMEOUT_MS,
+        return executeTunnelProbeRound(
+            startedElapsedMs = startedMs,
             nowElapsedMs = SystemClock::elapsedRealtime,
-            onAttempt = onAttempt,
+            prepareAuth = {
+                stateMutex.withLock {
+                    if (!commands.isCurrent(id)) throw CancellationException()
+                    val alive = try {
+                        withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
+                            nativeCall { localFault(checkSocks = false) == null }
+                        } == true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!alive) null else activeSocksAuth
+                }
+            },
+            runProbe = { auth ->
+                LatencyTester.probeRound(
+                    creds = auth,
+                    timeoutMs = POST_RELOAD_VERIFY_TIMEOUT_MS,
+                    nowElapsedMs = SystemClock::elapsedRealtime,
+                    onAttempt = onAttempt,
+                    onOutcome = onOutcome,
+                )
+            },
+            checkBridgeAfterSuccess = {
+                if (!commands.isCurrent(id)) throw CancellationException()
+                isBridgeAliveOutsideLock()
+            },
             onOutcome = onOutcome,
+            onBridgeLostAfterSuccess = onBridgeLostAfterSuccess,
         )
     }
 
@@ -2163,6 +2178,7 @@ class CoreVpnService : VpnService() {
         serviceScope.launch {
             val monitor = ConnectionMonitor()
             var quality = if (initial.qualityDiagnosticsEnabled) ConnectionQualityObserver(connectStartMs) else null
+            val initialDelayGate = MonitorInitialDelayGate(SystemClock.elapsedRealtime() + POST_RELOAD_VERIFY_DELAY_MS)
             var wait = POST_RELOAD_VERIFY_DELAY_MS
             var attempted = false
             var stall = false
@@ -2220,12 +2236,12 @@ class CoreVpnService : VpnService() {
                         stall = false
                         lastVerifiedProbeStart = null
                     }
-                    wait = recovery.delayMs()
-                    if (wait in 1 until Long.MAX_VALUE) {
-                        null to recovery.peek()
-                    } else {
-                        val taken = recovery.take()
+                    val (taken, nextWait) = initialDelayGate.resolveWakeLocked(recovery, SystemClock.elapsedRealtime())
+                    wait = nextWait
+                    if (taken != null) {
                         taken to taken
+                    } else {
+                        null to recovery.peek()
                     }
                 }
                 if (!commands.isCurrent(id)) break
@@ -2306,6 +2322,7 @@ class CoreVpnService : VpnService() {
                             if (adaptiveSessionActive) stableTracker.onFailure()
                             verify = true
                             stall = false
+                            initialDelayGate.arm(SystemClock.elapsedRealtime() + POST_RELOAD_VERIFY_DELAY_MS)
                         }
                         RepairResult.NONE -> {
                             adaptiveRuntime?.onRepairFinished(repaired = false, nowMs = SystemClock.elapsedRealtime())
@@ -2375,6 +2392,16 @@ class CoreVpnService : VpnService() {
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
                 val liveLinkEpochAtStart = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: latestAdaptiveLinkSnapshot.linkEpoch
+                if (settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized) {
+                    if (liveLinkEpochAtStart != latestAdaptiveLinkSnapshot.linkEpoch) {
+                        wait = 0L
+                        continue
+                    }
+                    if (!MonitorRoundAdmission.isAdaptivePhaseAllowedForMainRound(adaptiveSession.state.phase)) {
+                        wait = adaptiveRuntime.nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
+                        continue
+                    }
+                }
                 val adaptiveSearchAtStart = settingsReadOk &&
                     adaptiveRuntime != null &&
                     adaptiveSession.isSearchAuthorized &&
@@ -2405,6 +2432,7 @@ class CoreVpnService : VpnService() {
                     } else null,
                 )
                 var roundEvidence: RoundEvidence? = null
+                val probeBridgeLost = java.util.concurrent.atomic.AtomicBoolean(false)
                 val task = async(start = CoroutineStart.LAZY) {
                     VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision, roundId = roundId)
                     try {
@@ -2412,6 +2440,7 @@ class CoreVpnService : VpnService() {
                             id = id,
                             onAttempt = evidenceCollector::onAttemptEvent,
                             onOutcome = evidenceCollector::recordOutcome,
+                            onBridgeLostAfterSuccess = { probeBridgeLost.set(true) },
                         )
                         roundEvidence = evidenceCollector.finish(roundResult)
                         roundResult.probe
@@ -2441,6 +2470,16 @@ class CoreVpnService : VpnService() {
                 }
                 val probeFinishedNs = VpnTiming.now()
                 ensureActive()
+                val bridgeAliveAfterProbe = if (probeBridgeLost.get()) {
+                    false
+                } else if (probe.verdict == ProbeVerdict.SUCCESS) {
+                    isBridgeAliveOutsideLock()
+                } else {
+                    true
+                }
+                if (!bridgeAliveAfterProbe) {
+                    signalLocalFailure(id)
+                }
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var qualityWarning: QualityWarning? = null
                 var qualityEntry: QualityHistoryEntry? = null
@@ -2469,6 +2508,9 @@ class CoreVpnService : VpnService() {
                         attempted = attempted,
                         isRunning = { currentState == VpnConnectionState.RUNNING },
                         currentHealth = { currentSnapshot.health },
+                        bridgeAlive = bridgeAliveAfterProbe,
+                        currentBridgeGenerationProvider = { bridgeGeneration },
+                        currentLinkEpochProvider = { adaptiveLinkTracker?.snapshot()?.linkEpoch ?: roundContext.linkEpoch },
                         onBeforeSample = {
                             if (verdict != ProbeVerdict.SUCCESS && !currentSnapshot.health.failed) {
                                 NullSpaceLogger.d(applicationContext, TAG, "Проверка соединения не прошла", mapOf(
@@ -2596,6 +2638,7 @@ class CoreVpnService : VpnService() {
                             quality?.resetLatency()
                             socksSuccessRecorded = false
                             monitor.reset()
+                            initialDelayGate.arm(SystemClock.elapsedRealtime() + POST_RELOAD_VERIFY_DELAY_MS)
                             wait = POST_RELOAD_VERIFY_DELAY_MS
                         }
                         RepairResult.NONE -> {

@@ -36,6 +36,10 @@ internal class DeepProfileProbe {
     val isCleanupFailed: Boolean
         get() = cleanupFailed
 
+    internal fun markCleanupFailed() {
+        cleanupFailed = true
+    }
+
     suspend fun run(
         engine: ProxyCoreEngine,
         prepare: suspend (SocksCredentials) -> EnginePlan,
@@ -142,11 +146,29 @@ internal class DeepProfileProbe {
         val timedResult = try {
             withTimeoutOrNull(totalTimeoutMs) {
                 val running = try {
-                    armNativeWatchdog?.invoke(remainingMs().coerceAtLeast(1_000L))
+                    armNativeWatchdog?.invoke(remainingMs())
                     engine.isRunning()
                 } finally {
                     disarmNativeWatchdog?.invoke()
                 }
+                if (cleanupFailed) {
+                    val fin = nowElapsedMs()
+                    return@withTimeoutOrNull DeepProbeTypedResult(
+                        outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                        elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                        finishedElapsedMs = fin,
+                    )
+                }
+                if (remainingMs() <= 0L) {
+                    val fin = nowElapsedMs()
+                    return@withTimeoutOrNull DeepProbeTypedResult(
+                        outcome = AdaptiveOutcome.TIMEOUT,
+                        actualEngine = engineKindForXray,
+                        elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                        finishedElapsedMs = fin,
+                    )
+                }
+                currentCoroutineContext().ensureActive()
                 if (running) {
                     val fin = nowElapsedMs()
                     return@withTimeoutOrNull DeepProbeTypedResult(
@@ -157,6 +179,14 @@ internal class DeepProfileProbe {
                 }
                 openPort { auth ->
                     val plan = prepare(auth)
+                    if (cleanupFailed) {
+                        val fin = nowElapsedMs()
+                        return@openPort DeepProbeTypedResult(
+                            outcome = AdaptiveOutcome.CLEANUP_FAILED,
+                            elapsedMs = (fin - startedMs).coerceAtLeast(0L),
+                            finishedElapsedMs = fin,
+                        )
+                    }
                     if (plan.nativeHy2) {
                         val fin = nowElapsedMs()
                         return@openPort DeepProbeTypedResult(
@@ -183,7 +213,7 @@ internal class DeepProfileProbe {
                         }
                         startAttempted = true
                         try {
-                            armNativeWatchdog?.invoke(remBeforeStart + cleanupTimeoutMs)
+                            armNativeWatchdog?.invoke(remBeforeStart)
                             engine.start(plan.config, auth.port).getOrThrow()
                         } finally {
                             disarmNativeWatchdog?.invoke()
@@ -227,11 +257,13 @@ internal class DeepProfileProbe {
                     } finally {
                         if (startAttempted) {
                             withContext(NonCancellable) {
+                                val cleanupStartedMs = nowElapsedMs()
                                 val stopped = withTimeoutOrNull(cleanupTimeoutMs) {
                                     try {
                                         armNativeWatchdog?.invoke(cleanupTimeoutMs)
                                         engine.stopChecked()
-                                        true
+                                        currentCoroutineContext().ensureActive()
+                                        (nowElapsedMs() - cleanupStartedMs) < cleanupTimeoutMs && !cleanupFailed
                                     } catch (_: Exception) {
                                         false
                                     } finally {
@@ -265,8 +297,12 @@ internal class DeepProfileProbe {
             DeepProbeTypedResult(AdaptiveOutcome.REJECTED, elapsedMs = fin - startedMs, finishedElapsedMs = fin)
         } catch (_: Exception) {
             val fin = nowElapsedMs()
-            val outcome = if (cleanupFailed) AdaptiveOutcome.CLEANUP_FAILED else AdaptiveOutcome.LOCAL
-            DeepProbeTypedResult(outcome, elapsedMs = fin - startedMs, finishedElapsedMs = fin)
+            val outcome = when {
+                cleanupFailed -> AdaptiveOutcome.CLEANUP_FAILED
+                remainingMs() <= 0L -> AdaptiveOutcome.TIMEOUT
+                else -> AdaptiveOutcome.LOCAL
+            }
+            DeepProbeTypedResult(outcome, actualEngine = engineKindForXray, elapsedMs = (fin - startedMs).coerceAtLeast(0L), finishedElapsedMs = fin)
         }
 
         if (cleanupFailed) {

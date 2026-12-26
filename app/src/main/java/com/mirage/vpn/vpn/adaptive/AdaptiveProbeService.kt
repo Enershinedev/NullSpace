@@ -15,18 +15,23 @@ import android.os.RemoteException
 import android.os.SystemClock
 import com.mirage.vpn.core.AdaptivePlanRejectedException
 import com.mirage.vpn.core.AdaptiveRouteStaleException
+import com.mirage.vpn.core.DeepProbeTypedResult
 import com.mirage.vpn.core.DeepProfileProbe
 import com.mirage.vpn.core.EnginePlan
 import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.ProbeRoundResult
+import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.core.adaptive.AdaptivePlan
 import com.mirage.vpn.core.adaptive.AdaptivePlanResult
 import com.mirage.vpn.core.awaitAuthenticatedSocks
+import com.mirage.vpn.core.withSocksPort
 import com.mirage.vpn.data.AdaptiveOutcome
 import com.mirage.vpn.data.EngineKind
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.SocksCredentials
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -50,33 +55,49 @@ internal class NativeWatchdog(
     private val processNameProvider: () -> String = { runCatching { Application.getProcessName() }.getOrDefault("") },
     private val nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val onKillSelf: () -> Unit = { Process.killProcess(Process.myPid()) },
+    private val onExpired: ((Long) -> Unit)? = null,
 ) {
     private val lock = Object()
     private var armedRequestId: Long? = null
     private var deadlineElapsedMs: Long = 0L
     private var stopped = false
+    @Volatile
+    private var expired = false
+
+    val hasExpired: Boolean
+        get() = expired
 
     private val workerThread = Thread({
-        synchronized(lock) {
-            while (!stopped) {
-                val reqId = armedRequestId
-                if (reqId == null) {
-                    runCatching { lock.wait() }
-                    continue
-                }
-                val remaining = deadlineElapsedMs - nowElapsedMs()
-                if (remaining > 0L) {
-                    runCatching { lock.wait(remaining) }
-                    continue
-                }
-                if (armedRequestId == reqId) {
-                    armedRequestId = null
-                    val procName = processNameProvider()
-                    if (procName.endsWith(expectedProcessSuffix)) {
-                        onKillSelf()
+        while (true) {
+            val expiredReqId: Long? = synchronized(lock) {
+                while (!stopped) {
+                    val reqId = armedRequestId
+                    if (reqId == null) {
+                        runCatching { lock.wait() }
+                        continue
+                    }
+                    val remaining = deadlineElapsedMs - nowElapsedMs()
+                    if (remaining > 0L) {
+                        runCatching { lock.wait(remaining) }
+                        continue
+                    }
+                    if (armedRequestId == reqId) {
+                        armedRequestId = null
+                        expired = true
+                        return@synchronized reqId
                     }
                 }
+                null
             }
+            if (expiredReqId != null) {
+                runCatching { onExpired?.invoke(expiredReqId) }
+                val procName = processNameProvider()
+                if (procName.endsWith(expectedProcessSuffix)) {
+                    onKillSelf()
+                }
+                continue
+            }
+            if (synchronized(lock) { stopped }) break
         }
     }, "adaptive-xray-watchdog").apply {
         isDaemon = true
@@ -84,10 +105,14 @@ internal class NativeWatchdog(
     }
 
     fun arm(requestId: Long, timeoutMs: Long) {
+        armUntil(requestId, nowElapsedMs() + timeoutMs.coerceAtLeast(0L))
+    }
+
+    fun armUntil(requestId: Long, deadlineElapsedMs: Long) {
         synchronized(lock) {
             if (stopped) return
             armedRequestId = requestId
-            deadlineElapsedMs = nowElapsedMs() + timeoutMs.coerceAtLeast(100L)
+            this.deadlineElapsedMs = deadlineElapsedMs
             lock.notifyAll()
         }
     }
@@ -242,6 +267,10 @@ internal class AdaptiveProbeWorker(
                 rejectOutcome = AdaptiveOutcome.LOCAL
                 token = 0L
                 entry = null
+            } else if (isCleanupFailed()) {
+                rejectOutcome = AdaptiveOutcome.CLEANUP_FAILED
+                token = 0L
+                entry = null
             } else if (current != null && !current.job.isCompleted) {
                 rejectOutcome = AdaptiveOutcome.BUSY
                 token = 0L
@@ -375,6 +404,120 @@ internal class AdaptiveProbeWorker(
 }
 
 /**
+ * Runs a single isolated Xray probe while propagating the shared probe deadline to every
+ * blocking JNI call (`isRunning`, bootstrap DNS / `validateConfig`, `start`, `awaitSocks`
+ * `checkEngine`, and `stopChecked`) and latching `CLEANUP_FAILED` if cleanup or watchdog expires.
+ */
+internal suspend fun runAdaptiveXrayProbe(
+    requestId: Long,
+    expiresElapsedMs: Long,
+    deepProbe: DeepProfileProbe,
+    engine: ProxyCoreEngine,
+    engineKindForXray: EngineKind,
+    watchdog: NativeWatchdog,
+    preparePlan: suspend (SocksCredentials) -> AdaptivePlanResult,
+    authenticateSocks: (SocksCredentials) -> Unit,
+    probeRound: suspend (SocksCredentials, Long) -> ProbeRoundResult,
+    requireDirectRoute: () -> Unit,
+    nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
+    totalProbeTimeoutMs: Long = ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS,
+    socksTimeoutMs: Long = ProbeProtocol.SOCKS_TIMEOUT_MS,
+    httpTimeoutMs: Long = ProbeProtocol.HTTP_TARGET_TIMEOUT_MS,
+    cleanupTimeoutMs: Long = ProbeProtocol.CLEANUP_TIMEOUT_MS,
+    openPort: suspend (suspend (SocksCredentials) -> DeepProbeTypedResult) -> DeepProbeTypedResult =
+        { start -> withSocksPort(start = start) },
+    startedMs: Long = nowElapsedMs(),
+): ProbeDoneResponse {
+    if (deepProbe.isCleanupFailed || watchdog.hasExpired) {
+        deepProbe.markCleanupFailed()
+        return ProbeDoneResponse(
+            requestId = requestId,
+            outcome = AdaptiveOutcome.CLEANUP_FAILED,
+            actualEngine = null,
+            elapsedBucket = 0,
+            finishedElapsedMs = startedMs,
+        )
+    }
+    val nowBeforeProbe = nowElapsedMs()
+    val remainingBudgetMs = (expiresElapsedMs - nowBeforeProbe)
+        .coerceAtMost(totalProbeTimeoutMs)
+    if (remainingBudgetMs <= 0L) {
+        val fin = nowElapsedMs()
+        return ProbeDoneResponse(
+            requestId = requestId,
+            outcome = AdaptiveOutcome.TIMEOUT,
+            actualEngine = null,
+            elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
+            finishedElapsedMs = fin,
+        )
+    }
+    val probeDeadlineMs = nowBeforeProbe + remainingBudgetMs
+
+    val typedResult = deepProbe.runTyped(
+        engine = engine,
+        engineKindForXray = engineKindForXray,
+        prepare = { auth ->
+            val planResult = try {
+                watchdog.armUntil(requestId, probeDeadlineMs)
+                preparePlan(auth)
+            } finally {
+                watchdog.disarm(requestId)
+            }
+            when (planResult) {
+                is AdaptivePlanResult.Rejected -> throw AdaptivePlanRejectedException(planResult.reason)
+                is AdaptivePlanResult.Ready -> EnginePlan(
+                    config = planResult.config,
+                    nativeHy2 = planResult.engineKind == EngineKind.NATIVE_HY2,
+                    fallbackReason = planResult.fallbackReason,
+                )
+            }
+        },
+        awaitSocks = { auth, timeoutMs ->
+            val socksDeadlineMs = minOf(nowElapsedMs() + timeoutMs, probeDeadlineMs)
+            awaitAuthenticatedSocks(
+                timeoutMs = timeoutMs,
+                nowMs = nowElapsedMs,
+                checkEngine = {
+                    val running = try {
+                        watchdog.armUntil(requestId, socksDeadlineMs)
+                        engine.isRunning()
+                    } finally {
+                        watchdog.disarm(requestId)
+                    }
+                    check(running) { "Временный Xray остановился" }
+                },
+                authenticate = { authenticateSocks(auth) },
+            )
+        },
+        probeRound = probeRound,
+        requireDirectRoute = requireDirectRoute,
+        nowElapsedMs = nowElapsedMs,
+        totalTimeoutMs = remainingBudgetMs,
+        socksTimeoutMs = socksTimeoutMs,
+        httpTimeoutMs = httpTimeoutMs,
+        cleanupTimeoutMs = cleanupTimeoutMs,
+        openPort = openPort,
+        armNativeWatchdog = { timeoutMs -> watchdog.arm(requestId, timeoutMs) },
+        disarmNativeWatchdog = { watchdog.disarm(requestId) },
+    )
+
+    val finalOutcome = if (deepProbe.isCleanupFailed || watchdog.hasExpired) {
+        deepProbe.markCleanupFailed()
+        AdaptiveOutcome.CLEANUP_FAILED
+    } else {
+        typedResult.outcome
+    }
+
+    return ProbeDoneResponse(
+        requestId = requestId,
+        outcome = finalOutcome,
+        actualEngine = typedResult.actualEngine,
+        elapsedBucket = ProbeProtocol.elapsedBucketOf(typedResult.elapsedMs),
+        finishedElapsedMs = typedResult.finishedElapsedMs,
+    )
+}
+
+/**
  * Bound service running temporary Xray candidate probes in an isolated `:adaptiveN` process.
  * Holds exactly one [XrayCoreEngine] and allows at most one active `RUN` request at a time.
  */
@@ -393,12 +536,15 @@ open class AdaptiveProbeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        watchdog = NativeWatchdog(expectedProcessSuffix = expectedProcessSuffix)
+        watchdog = NativeWatchdog(
+            expectedProcessSuffix = expectedProcessSuffix,
+            onExpired = { deepProbe.markCleanupFailed() },
+        )
         worker = AdaptiveProbeWorker(
             scope = scope,
             dispatcher = Dispatchers.IO,
             nowElapsedMs = SystemClock::elapsedRealtime,
-            isCleanupFailed = { deepProbe.isCleanupFailed },
+            isCleanupFailed = { deepProbe.isCleanupFailed || watchdog.hasExpired },
             onDisarmWatchdog = { reqId -> watchdog.disarm(reqId) },
             runProbe = { req, startedMs -> runProbeOnIo(req, startedMs) },
         )
@@ -520,55 +666,26 @@ open class AdaptiveProbeService : Service() {
             EngineKind.XRAY
         }
 
-        val remainingBudgetMs = (request.expiresElapsedMs - SystemClock.elapsedRealtime())
-            .coerceAtMost(ProbeProtocol.TOTAL_PROBE_TIMEOUT_MS)
-        if (remainingBudgetMs <= 0L) {
-            val fin = SystemClock.elapsedRealtime()
-            return ProbeDoneResponse(
-                requestId = request.requestId,
-                outcome = AdaptiveOutcome.TIMEOUT,
-                actualEngine = null,
-                elapsedBucket = ProbeProtocol.elapsedBucketOf(fin - startedMs),
-                finishedElapsedMs = fin,
-            )
-        }
-
-        val typedResult = deepProbe.runTyped(
+        return runAdaptiveXrayProbe(
+            requestId = request.requestId,
+            expiresElapsedMs = request.expiresElapsedMs,
+            deepProbe = deepProbe,
             engine = engine,
             engineKindForXray = engineKindForXray,
-            prepare = { auth ->
+            watchdog = watchdog,
+            preparePlan = { auth ->
                 engine.ensureBootstrapDnsForUiProcess(settings.dnsServer)
-                val planResult = try {
-                    watchdog.arm(request.requestId, remainingBudgetMs + ProbeProtocol.CLEANUP_TIMEOUT_MS)
-                    AdaptivePlan.build(
-                        profile = profile,
-                        settings = settings,
-                        auth = auth,
-                        strategy = request.strategyId,
-                        group = group,
-                        isolateControlTargets = true,
-                        validate = engine::validateConfig,
-                    )
-                } finally {
-                    watchdog.disarm(request.requestId)
-                }
-                when (planResult) {
-                    is AdaptivePlanResult.Rejected -> throw AdaptivePlanRejectedException(planResult.reason)
-                    is AdaptivePlanResult.Ready -> EnginePlan(
-                        config = planResult.config,
-                        nativeHy2 = planResult.engineKind == EngineKind.NATIVE_HY2,
-                        fallbackReason = planResult.fallbackReason,
-                    )
-                }
-            },
-            awaitSocks = { auth, timeoutMs ->
-                awaitAuthenticatedSocks(
-                    timeoutMs = timeoutMs,
-                    nowMs = SystemClock::elapsedRealtime,
-                    checkEngine = { check(engine.isRunning()) { "Временный Xray остановился" } },
-                    authenticate = { Socks5Client.checkReady(auth) },
+                AdaptivePlan.build(
+                    profile = profile,
+                    settings = settings,
+                    auth = auth,
+                    strategy = request.strategyId,
+                    group = group,
+                    isolateControlTargets = true,
+                    validate = engine::validateConfig,
                 )
             },
+            authenticateSocks = { auth -> Socks5Client.checkReady(auth) },
             probeRound = { auth, timeoutMs ->
                 LatencyTester.probeRound(
                     creds = auth,
@@ -578,20 +695,7 @@ open class AdaptiveProbeService : Service() {
             },
             requireDirectRoute = { verifyDirectNetwork(request.networkHandle) },
             nowElapsedMs = SystemClock::elapsedRealtime,
-            totalTimeoutMs = remainingBudgetMs,
-            socksTimeoutMs = ProbeProtocol.SOCKS_TIMEOUT_MS,
-            httpTimeoutMs = ProbeProtocol.HTTP_TARGET_TIMEOUT_MS,
-            cleanupTimeoutMs = ProbeProtocol.CLEANUP_TIMEOUT_MS,
-            armNativeWatchdog = { timeoutMs -> watchdog.arm(request.requestId, timeoutMs) },
-            disarmNativeWatchdog = { watchdog.disarm(request.requestId) },
-        )
-
-        return ProbeDoneResponse(
-            requestId = request.requestId,
-            outcome = typedResult.outcome,
-            actualEngine = typedResult.actualEngine,
-            elapsedBucket = ProbeProtocol.elapsedBucketOf(typedResult.elapsedMs),
-            finishedElapsedMs = typedResult.finishedElapsedMs,
+            startedMs = startedMs,
         )
     }
 
