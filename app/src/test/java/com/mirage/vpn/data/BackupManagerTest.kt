@@ -910,4 +910,83 @@ class BackupManagerTest {
             assertFalse("Must not leak uuid: $msg", msg.contains(secretUuid))
         }
     }
+
+    @Test
+    fun a03_outboundDepthBoundaryAndChain8000With1mStack() {
+        fun buildChainConfig(maxEdgeIndex: Int): String {
+            val outbounds = JSONArray()
+            for (i in 0..maxEdgeIndex) {
+                val ob = JSONObject()
+                    .put("tag", "hop-$i")
+                    .put("protocol", "socks")
+                    .put(
+                        "settings",
+                        JSONObject().put(
+                            "servers",
+                            JSONArray().put(
+                                JSONObject().put("address", "198.51.100.1").put("port", 1080),
+                            ),
+                        ),
+                    )
+                if (i < maxEdgeIndex) {
+                    ob.put("streamSettings", JSONObject().put("sockopt", JSONObject().put("dialerProxy", "hop-${i + 1}")))
+                }
+                outbounds.put(ob)
+            }
+            return JSONObject().put("outbounds", outbounds).toString()
+        }
+
+        fun backupWithChain(id: String, configJson: String): ByteArray = backup(
+            profiles = JSONArray()
+                .put(profile("ok-1"))
+                .put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("name", id)
+                        .put("protocol", ProfileProtocol.XRAY_JSON.name)
+                        .put("configJson", configJson),
+                ),
+        ).toString().toByteArray(Charsets.UTF_8)
+
+        // Exact boundary: 16 edges (17 outbounds) is accepted.
+        val valid16Bytes = backupWithChain("chain-16", buildChainConfig(16))
+        val valid16 = ByteArrayInputStream(valid16Bytes).use(BackupManager::readBackup)
+        assertEquals(2, valid16.profiles.size)
+
+        // Exceeding boundary: 17 edges (18 outbounds) is rejected with controlled error before preview/write.
+        val invalid17Bytes = backupWithChain("chain-17", buildChainConfig(17))
+        var preview17 = false
+        val err17 = runCatching {
+            ByteArrayInputStream(invalid17Bytes).use(BackupManager::readBackup)
+            preview17 = true
+        }.exceptionOrNull()
+        assertTrue("Expected IllegalArgumentException for depth 17, got $err17", err17 is IllegalArgumentException)
+        assertFalse(preview17)
+        assertTrue(err17?.message.orEmpty().contains("Профиль №2"))
+
+        // Chain of 8000 edges on a 1 MiB stack must fail cleanly without StackOverflowError.
+        val invalid8000Bytes = backupWithChain("chain-8000", buildChainConfig(8000))
+        var threadResult: Throwable? = null
+        var preview8000 = false
+        val worker = Thread(
+            null,
+            {
+                threadResult = try {
+                    ByteArrayInputStream(invalid8000Bytes).use(BackupManager::readBackup)
+                    preview8000 = true
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+            },
+            "a03-depth-8000",
+            1L * 1024 * 1024,
+        )
+        worker.start()
+        worker.join()
+        assertFalse("StackOverflowError must not occur", threadResult is StackOverflowError)
+        assertTrue("Expected IllegalArgumentException for chain 8000, got $threadResult", threadResult is IllegalArgumentException)
+        assertFalse(preview8000)
+        assertTrue(threadResult?.message.orEmpty().contains("Профиль №2"))
+    }
 }

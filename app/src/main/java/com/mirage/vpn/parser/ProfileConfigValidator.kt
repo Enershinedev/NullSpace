@@ -229,28 +229,57 @@ internal object ProfileConfigValidator {
         }
 
         // Cycle and excessive-depth detection over retained outbound dependency links.
-        val visiting = BooleanArray(retained.size)
-        val memoDepth = IntArray(retained.size) { -1 }
+        val state = ByteArray(retained.size) // 0 = unvisited, 1 = visiting, 2 = done
+        val memoDepth = IntArray(retained.size)
+        val stackNode = IntArray(MAX_DEPENDENCY_DEPTH + 1)
+        val stackRefIdx = IntArray(MAX_DEPENDENCY_DEPTH + 1)
+        val stackMaxChild = IntArray(MAX_DEPENDENCY_DEPTH + 1)
 
-        fun checkDepth(idx: Int): Int {
-            if (visiting[idx]) fail(label, CAT_OUTBOUND_CYCLE)
-            val cached = memoDepth[idx]
-            if (cached >= 0) return cached
-            visiting[idx] = true
-            var maxChildDepth = 0
-            for (ref in outboundRefs[idx]) {
-                val nextIdx = indexByTag[ref] ?: continue
-                val childDepth = 1 + checkDepth(nextIdx)
-                if (childDepth > MAX_DEPENDENCY_DEPTH) fail(label, CAT_OUTBOUND_CYCLE)
-                if (childDepth > maxChildDepth) maxChildDepth = childDepth
+        for (start in retained.indices) {
+            if (state[start] != 0.toByte()) continue
+            var top = 0
+            state[start] = 1
+            stackNode[0] = start
+            stackRefIdx[0] = 0
+            stackMaxChild[0] = 0
+
+            while (top >= 0) {
+                val idx = stackNode[top]
+                val refs = outboundRefs[idx]
+                val rIdx = stackRefIdx[top]
+                if (rIdx < refs.size) {
+                    stackRefIdx[top] = rIdx + 1
+                    val nextIdx = indexByTag[refs[rIdx]] ?: continue
+                    when (state[nextIdx]) {
+                        1.toByte() -> fail(label, CAT_OUTBOUND_CYCLE)
+                        2.toByte() -> {
+                            val childDepth = 1 + memoDepth[nextIdx]
+                            if (childDepth > MAX_DEPENDENCY_DEPTH || top + childDepth > MAX_DEPENDENCY_DEPTH) {
+                                fail(label, CAT_OUTBOUND_CYCLE)
+                            }
+                            if (childDepth > stackMaxChild[top]) stackMaxChild[top] = childDepth
+                        }
+                        else -> {
+                            if (top + 1 > MAX_DEPENDENCY_DEPTH) fail(label, CAT_OUTBOUND_CYCLE)
+                            top++
+                            state[nextIdx] = 1
+                            stackNode[top] = nextIdx
+                            stackRefIdx[top] = 0
+                            stackMaxChild[top] = 0
+                        }
+                    }
+                } else {
+                    val depth = stackMaxChild[top]
+                    state[idx] = 2
+                    memoDepth[idx] = depth
+                    top--
+                    if (top >= 0) {
+                        val childDepth = 1 + depth
+                        if (childDepth > MAX_DEPENDENCY_DEPTH) fail(label, CAT_OUTBOUND_CYCLE)
+                        if (childDepth > stackMaxChild[top]) stackMaxChild[top] = childDepth
+                    }
+                }
             }
-            visiting[idx] = false
-            memoDepth[idx] = maxChildDepth
-            return maxChildDepth
-        }
-
-        for (idx in retained.indices) {
-            checkDepth(idx)
         }
 
         return inspected
