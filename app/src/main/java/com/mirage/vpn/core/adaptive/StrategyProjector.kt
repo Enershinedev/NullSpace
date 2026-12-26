@@ -12,6 +12,8 @@ internal sealed class ProjectionResult {
     data class Accepted(
         val profile: VpnProfile,
         val strategyId: StrategyId,
+        val allowGeckoInXray: Boolean = false,
+        val disableChromeParrotInXray: Boolean = false,
     ) : ProjectionResult()
 
     data class Rejected(val reason: String) : ProjectionResult()
@@ -68,7 +70,11 @@ internal object StrategyProjector {
         }
         if (settings.hy2ViaXray) {
             // Spec 6.3: for XH mode, pass typed option to converter instead of mutating native JSON.
-            return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.HY2_NO_PARROT)
+            return ProjectionResult.Accepted(
+                profile = profile,
+                strategyId = StrategyId.HY2_NO_PARROT,
+                disableChromeParrotInXray = true,
+            )
         }
         val updatedRoot = JSONObject(profile.configJson)
         val hadQuic = updatedRoot.has("quic")
@@ -109,7 +115,11 @@ internal object StrategyProjector {
             return ProjectionResult.Rejected("profile_ineligible_for_gecko_xray")
         }
         // Spec 6.3: do not inject Xray fields into native Hy2 JSON; pass typed option to converter instead.
-        return ProjectionResult.Accepted(profile = profile, strategyId = StrategyId.GECKO_XRAY)
+        return ProjectionResult.Accepted(
+            profile = profile,
+            strategyId = StrategyId.GECKO_XRAY,
+            allowGeckoInXray = true,
+        )
     }
 
     private fun applyFirefoxFingerprint(profile: VpnProfile): ProjectionResult {

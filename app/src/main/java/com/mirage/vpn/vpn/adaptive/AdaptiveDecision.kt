@@ -1,5 +1,8 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.core.CoreValidationResult
+import com.mirage.vpn.core.adaptive.AdaptivePlan
+import com.mirage.vpn.core.adaptive.AdaptivePlanResult
 import com.mirage.vpn.core.adaptive.ProfileCapabilities
 import com.mirage.vpn.data.AdaptiveHmac
 import com.mirage.vpn.data.AdaptiveLibrarySnapshot
@@ -8,6 +11,8 @@ import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EngineKind
+import com.mirage.vpn.data.SocksCredentials
+import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.vpn.RecoveryCoordinator
 import com.mirage.vpn.vpn.TunPolicy
@@ -25,6 +30,9 @@ internal enum class AdaptiveSwitchRejection(val reason: AdaptiveReason) {
     PROFILE_INELIGIBLE(AdaptiveReason.NO_CANDIDATES),
     STRATEGY_DISALLOWED(AdaptiveReason.POLICY_CHANGED),
     NATIVE_HY2_DISABLED(AdaptiveReason.POLICY_CHANGED),
+    ENGINE_MISMATCH(AdaptiveReason.POLICY_CHANGED),
+    KEY_MISMATCH(AdaptiveReason.POLICY_CHANGED),
+    PROJECTION_MISMATCH(AdaptiveReason.POLICY_CHANGED),
     SCOPE_VIOLATION(AdaptiveReason.POLICY_CHANGED),
     USER_SELECTION_CHANGED(AdaptiveReason.POLICY_CHANGED),
     POLICY_CHANGED(AdaptiveReason.POLICY_CHANGED),
@@ -66,9 +74,21 @@ internal sealed class AdaptivePreAdoptResult {
         val effectiveSettings: AppSettings,
         val effectivePolicy: AdaptivePolicySnapshot,
         val resolvedTunPolicy: TunPolicy,
+        val targetGroup: SubscriptionGroup? = null,
+        val nowEpochSec: Long = 0L,
+        val nativeHy2Allowed: Boolean = false,
     ) : AdaptivePreAdoptResult()
 
     data class Rejected(val rejection: AdaptiveSwitchRejection) : AdaptivePreAdoptResult()
+}
+
+internal sealed class AdaptivePreAdoptPlanResult {
+    data class Ready(val plan: AdaptivePlanResult.Ready) : AdaptivePreAdoptPlanResult()
+
+    data class Rejected(
+        val rejection: AdaptiveSwitchRejection,
+        val detail: String,
+    ) : AdaptivePreAdoptPlanResult()
 }
 
 internal data class AdaptiveNetworkCheckInput(
@@ -170,6 +190,9 @@ internal data class AdaptiveDecision(
         if (candidate.key.engineKind == EngineKind.NATIVE_HY2 && !input.nativeHy2Allowed) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.NATIVE_HY2_DISABLED)
         }
+        if (token.candidateKey != candidate.key) {
+            return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.KEY_MISMATCH)
+        }
 
         // User selection check.
         if (library.settings.selectedProfileId != token.selectedAtPlan) {
@@ -270,7 +293,72 @@ internal data class AdaptiveDecision(
             effectiveSettings = effectiveSettings,
             effectivePolicy = narrowed,
             resolvedTunPolicy = resolvedTunPolicy,
+            targetGroup = group,
+            nowEpochSec = input.nowEpochSec,
+            nativeHy2Allowed = input.nativeHy2Allowed,
         )
+    }
+
+    /**
+     * Step 1b (under `stateMutex`, BEFORE `commitIfCurrentLocked` and BEFORE stopping core A):
+     * runs the exact same [AdaptivePlan.build] builder used by probes and verifies that the
+     * projected config, `actualEngine`, and `CandidateKey` match [candidate.key] and [token.candidateKey].
+     */
+    suspend fun verifyPlanBeforeAdopt(
+        valid: AdaptivePreAdoptResult.Valid,
+        auth: SocksCredentials? = PRECHECK_SOCKS_CREDENTIALS,
+        ephemeralAddress: String? = null,
+        validate: suspend (String) -> CoreValidationResult,
+    ): AdaptivePreAdoptPlanResult {
+        if (token.candidateKey != candidate.key) {
+            return AdaptivePreAdoptPlanResult.Rejected(
+                AdaptiveSwitchRejection.KEY_MISMATCH,
+                "token_candidate_key_mismatch",
+            )
+        }
+        val effectivePolicy = valid.effectivePolicy.toEffectivePolicy(
+            nativeHy2GateEnabled = valid.nativeHy2Allowed,
+        )
+        val built = AdaptivePlan.build(
+            profile = valid.targetProfile,
+            settings = valid.effectiveSettings,
+            auth = auth,
+            strategy = candidate.key.strategyId,
+            group = valid.targetGroup,
+            nowEpochSec = valid.nowEpochSec,
+            isolateControlTargets = true,
+            ephemeralAddress = ephemeralAddress,
+            effectivePolicy = effectivePolicy,
+            requireAdaptiveRecovery = true,
+            expectedKey = candidate.key,
+            validate = validate,
+        )
+        return when (built) {
+            is AdaptivePlanResult.Rejected -> {
+                val rejection = when {
+                    built.reason.startsWith("engine_mismatch:") ||
+                        built.reason == "gecko_xray_fallback_rejected" ||
+                        built.reason == "hy2_no_parrot_xh_fallback_rejected" -> AdaptiveSwitchRejection.ENGINE_MISMATCH
+                    built.reason == "candidate_key_mismatch" -> AdaptiveSwitchRejection.KEY_MISMATCH
+                    built.reason == "native_hy2_disabled" -> AdaptiveSwitchRejection.NATIVE_HY2_DISABLED
+                    else -> AdaptiveSwitchRejection.PROJECTION_MISMATCH
+                }
+                AdaptivePreAdoptPlanResult.Rejected(rejection, built.reason)
+            }
+            is AdaptivePlanResult.Ready -> {
+                when {
+                    built.engineKind != candidate.key.engineKind -> AdaptivePreAdoptPlanResult.Rejected(
+                        AdaptiveSwitchRejection.ENGINE_MISMATCH,
+                        "engine_mismatch:${built.engineKind.name}!=${candidate.key.engineKind.name}",
+                    )
+                    built.candidateKey != candidate.key || built.candidateKey != token.candidateKey -> AdaptivePreAdoptPlanResult.Rejected(
+                        AdaptiveSwitchRejection.KEY_MISMATCH,
+                        "candidate_key_mismatch",
+                    )
+                    else -> AdaptivePreAdoptPlanResult.Ready(built)
+                }
+            }
+        }
     }
 
     /**
@@ -498,6 +586,12 @@ internal data class AdaptiveDecision(
         "AdaptiveDecision(token=$token, candidate=$candidate, validated=$wasValidated)"
 
     companion object {
+        internal val PRECHECK_SOCKS_CREDENTIALS = SocksCredentials(
+            port = 10808,
+            username = "ns-precheck",
+            password = "ns-precheck",
+        )
+
         /**
          * Builds an [AdaptiveDecision] from a verified trial ONLY when the original launch context
          * captured before running the trial still matches the live coordinator, ticket, link, bridge,
@@ -647,4 +741,7 @@ internal data class AdaptiveAdmission<T>(
     val effectivePolicy: AdaptivePolicySnapshot,
     val effectiveSettings: AppSettings,
     val adoptedOwnerEpoch: Long = decision.token.ownerEpoch,
+    val targetGroup: SubscriptionGroup? = null,
+    val planNowEpochSec: Long = 0L,
+    val nativeHy2Allowed: Boolean = false,
 )

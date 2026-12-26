@@ -49,6 +49,7 @@ internal data class TrialExecutionResult(
         outcome != AdaptiveOutcome.CANCELLED),
     val startedElapsedMs: Long? = null,
     val launchContext: TrialLaunchContext? = null,
+    val actualEngine: EngineKind? = null,
 )
 
 /**
@@ -844,10 +845,14 @@ internal class AdaptiveRuntime(
                                 val trialDispatchMs = nowElapsedMs()
                                 try {
                                     val raw = runTrial(candidate, profile, effectiveSettings, requestId)
-                                    val normalized = if (raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed) {
-                                        raw.copy(outcome = AdaptiveOutcome.REJECTED)
-                                    } else {
-                                        raw
+                                    val normalized = when {
+                                        raw.outcome == AdaptiveOutcome.NEEDS_NATIVE && !effectivePolicy.autoNativeHy2Allowed ->
+                                            raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                                        raw.outcome == AdaptiveOutcome.VERIFIED &&
+                                            raw.actualEngine != null &&
+                                            raw.actualEngine != candidate.key.engineKind ->
+                                            raw.copy(outcome = AdaptiveOutcome.REJECTED)
+                                        else -> raw
                                     }
                                     val observedStart = acquiredSlotStarts[requestId]
                                     if (observedStart != null) {
@@ -1244,17 +1249,26 @@ internal class AdaptiveRuntime(
         const val CRITICAL_MEMORY_RETRY_MS = 60_000L
         const val LIBRARY_READ_ERROR_RETRY_MS = 5_000L
 
-        fun buildActiveCandidateKey(profile: VpnProfile, settings: AppSettings): CandidateKey {
-            val inspection = ProfileCapabilities.inspect(profile, settings, group = null, nowEpochSec = 0L)
-            val engine = inspection.preferredEngine ?: if (CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, settings)) {
-                EngineKind.NATIVE_HY2
-            } else {
-                EngineKind.XRAY
+        fun buildActiveCandidateKey(
+            profile: VpnProfile,
+            settings: AppSettings,
+            actualEngine: EngineKind? = null,
+            strategyId: com.mirage.vpn.data.StrategyId = com.mirage.vpn.data.StrategyId.BASE,
+            ephemeralAddressKey: String? = null,
+        ): CandidateKey {
+            val engine = actualEngine ?: run {
+                val inspection = ProfileCapabilities.inspect(profile, settings, group = null, nowEpochSec = 0L)
+                inspection.preferredEngine ?: if (CandidateProbePool.shouldRouteDirectlyToNativeHy2(profile, settings)) {
+                    EngineKind.NATIVE_HY2
+                } else {
+                    EngineKind.XRAY
+                }
             }
             return CandidateKey(
                 fingerprint = AdaptiveHmac.profileFingerprint(profile),
-                strategyId = com.mirage.vpn.data.StrategyId.BASE,
+                strategyId = strategyId,
                 engineKind = engine,
+                ephemeralAddressKey = ephemeralAddressKey,
             )
         }
     }

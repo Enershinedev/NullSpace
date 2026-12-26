@@ -1051,6 +1051,37 @@ internal class StrategyHistoryWriter(
  * settings generation) and enforces live authorization on both enqueue and final write.
  */
 internal object AdaptiveHistoryDispatch {
+    fun dispatchConfirmedSuccess(
+        activeProfile: VpnProfile?,
+        activeKey: CandidateKey?,
+        liveSettings: AppSettings,
+        linkSnapshot: AdaptiveLinkSnapshot,
+        carrierSource: CarrierHintSource,
+        latencyMs: Long?,
+        expectedResetGeneration: Long,
+        isAuthorized: () -> Boolean,
+        writer: StrategyHistoryWriter,
+    ): Boolean {
+        if (activeProfile == null || activeKey == null) return false
+        if (activeKey.fingerprint != AdaptiveHmac.profileFingerprint(activeProfile)) return false
+        val hint = NetworkHint.fromLinkSnapshot(
+            snapshot = linkSnapshot,
+            allowCarrierHint = liveSettings.adaptiveCarrierHint,
+            carrierSource = carrierSource,
+        ) ?: return false
+        writer.recordConfirmedSuccess(
+            profile = activeProfile,
+            settings = liveSettings,
+            hint = hint,
+            engine = activeKey.engineKind,
+            strategy = activeKey.strategyId,
+            latencyMs = latencyMs,
+            expectedResetGeneration = expectedResetGeneration,
+            isAuthorized = isAuthorized,
+        )
+        return true
+    }
+
     fun dispatchConfirmedDoubleFailure(
         adaptiveSession: AdaptiveSession,
         sessionEpoch: Long,
@@ -1064,6 +1095,7 @@ internal object AdaptiveHistoryDispatch {
         writer: StrategyHistoryWriter,
     ): Boolean {
         if (activeProfile == null || activeKey == null) return false
+        if (activeKey.fingerprint != AdaptiveHmac.profileFingerprint(activeProfile)) return false
         val currentPolicy = adaptiveSession.policy ?: return false
         if (!currentPolicy.adaptiveRecovery || !currentPolicy.adaptiveRemember) return false
         if (!adaptiveSession.isOwnerCurrent(sessionEpoch, ownerEpoch) || !isCommandCurrent()) return false

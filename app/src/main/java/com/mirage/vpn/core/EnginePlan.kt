@@ -1,6 +1,7 @@
 package com.mirage.vpn.core
 
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.EngineKind
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.VpnProfile
@@ -11,6 +12,12 @@ internal data class EnginePlan(
     val nativeHy2: Boolean,
     val fallbackReason: String? = null,
 ) {
+    fun actualEngineKind(protocol: ProfileProtocol): EngineKind = when {
+        nativeHy2 -> EngineKind.NATIVE_HY2
+        protocol == ProfileProtocol.HYSTERIA2 -> EngineKind.XRAY_HY2
+        else -> EngineKind.XRAY
+    }
+
     fun notice(): String {
         if (!nativeHy2) return ""
         return buildString {
@@ -45,6 +52,7 @@ internal suspend fun planEngine(
     isolateControlTargets: Boolean,
     allowGeckoInXray: Boolean = false,
     disableChromeParrotInXray: Boolean = false,
+    allowNativeFallback: Boolean = true,
     validate: suspend (String) -> CoreValidationResult,
 ): EnginePlan {
     val hy2 = profile.protocol == ProfileProtocol.HYSTERIA2
@@ -59,6 +67,7 @@ internal suspend fun planEngine(
         allowGecko = allowGeckoInXray,
         disableChromeParrot = disableChromeParrotInXray,
     ).getOrElse {
+        if (!allowNativeFallback) throw ProfileConfigException(it.message ?: "Ошибка конвертации Hy2", it)
         return EnginePlan(raw, true, it.message ?: "Ошибка конвертации Hy2")
     } else raw
     val config = try {
@@ -70,7 +79,7 @@ internal suspend fun planEngine(
     }
     val validation = validate(config)
     if (validation.ok) return EnginePlan(config, false)
-    if (hy2) return EnginePlan(raw, true, validation.message)
+    if (hy2 && allowNativeFallback) return EnginePlan(raw, true, validation.message)
     throw ProfileConfigException("Ошибка конфига Xray: ${validation.message}")
 }
 

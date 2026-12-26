@@ -470,11 +470,7 @@ internal suspend fun runAdaptiveXrayProbe(
             }
             when (planResult) {
                 is AdaptivePlanResult.Rejected -> throw AdaptivePlanRejectedException(planResult.reason)
-                is AdaptivePlanResult.Ready -> EnginePlan(
-                    config = planResult.config,
-                    nativeHy2 = planResult.engineKind == EngineKind.NATIVE_HY2,
-                    fallbackReason = planResult.fallbackReason,
-                )
+                is AdaptivePlanResult.Ready -> planResult.toEnginePlan()
             }
         },
         awaitSocks = { auth, timeoutMs ->

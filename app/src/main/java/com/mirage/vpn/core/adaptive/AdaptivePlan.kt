@@ -1,6 +1,7 @@
 package com.mirage.vpn.core.adaptive
 
 import com.mirage.vpn.core.CoreValidationResult
+import com.mirage.vpn.core.EnginePlan
 import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.planEngine
@@ -27,7 +28,13 @@ internal sealed class AdaptivePlanResult {
         val candidateKey: CandidateKey,
         val outerTransport: OuterTransport,
         val fallbackReason: String? = null,
-    ) : AdaptivePlanResult()
+    ) : AdaptivePlanResult() {
+        fun toEnginePlan(): EnginePlan = EnginePlan(
+            config = config,
+            nativeHy2 = engineKind == EngineKind.NATIVE_HY2,
+            fallbackReason = fallbackReason,
+        )
+    }
 
     data class Rejected(val reason: String) : AdaptivePlanResult()
 }
@@ -46,6 +53,7 @@ internal object AdaptivePlan {
         ephemeralAddress: String? = null,
         effectivePolicy: AdaptiveEffectivePolicy? = null,
         requireAdaptiveRecovery: Boolean = false,
+        expectedKey: CandidateKey? = null,
         validate: suspend (String) -> CoreValidationResult,
     ): AdaptivePlanResult {
         val policy = effectivePolicy ?: AdaptiveEffectivePolicy.resolve(settings)
@@ -53,6 +61,15 @@ internal object AdaptivePlan {
             return AdaptivePlanResult.Rejected("adaptive_recovery_disabled")
         }
         val effectiveSettings = policy.applyTo(settings)
+        val profileFingerprint = AdaptiveHmac.profileFingerprint(profile)
+        if (expectedKey != null) {
+            if (expectedKey.strategyId != strategy || expectedKey.fingerprint != profileFingerprint) {
+                return AdaptivePlanResult.Rejected("candidate_key_mismatch")
+            }
+            if (!policy.isEngineAllowed(expectedKey.engineKind)) {
+                return AdaptivePlanResult.Rejected("native_hy2_disabled")
+            }
+        }
         val inspection = ProfileCapabilities.inspect(profile, effectiveSettings, group, nowEpochSec)
         if (!inspection.eligible) {
             return AdaptivePlanResult.Rejected(inspection.rejectionReason ?: "profile_ineligible")
@@ -80,8 +97,8 @@ internal object AdaptivePlan {
                 settings = effectiveSettings,
                 auth = auth,
                 isolateControlTargets = isolateControlTargets,
-                allowGeckoInXray = strategy == StrategyId.GECKO_XRAY,
-                disableChromeParrotInXray = strategy == StrategyId.HY2_NO_PARROT && effectiveSettings.hy2ViaXray,
+                allowGeckoInXray = projection.allowGeckoInXray,
+                disableChromeParrotInXray = projection.disableChromeParrotInXray,
                 validate = validate,
             )
         } catch (e: ProfileConfigException) {
@@ -95,10 +112,12 @@ internal object AdaptivePlan {
             return AdaptivePlanResult.Rejected("hy2_no_parrot_xh_fallback_rejected")
         }
 
-        val actualEngine = when {
-            plan.nativeHy2 -> EngineKind.NATIVE_HY2
-            profile.protocol == ProfileProtocol.HYSTERIA2 -> EngineKind.XRAY_HY2
-            else -> EngineKind.XRAY
+        val actualEngine = plan.actualEngineKind(profile.protocol)
+        if (expectedKey != null && actualEngine != expectedKey.engineKind) {
+            return AdaptivePlanResult.Rejected("engine_mismatch:${actualEngine.name}!=${expectedKey.engineKind.name}")
+        }
+        if (expectedKey != null && !policy.isEngineAllowed(actualEngine)) {
+            return AdaptivePlanResult.Rejected("native_hy2_disabled")
         }
 
         var primaryTag: String? = null
@@ -118,11 +137,14 @@ internal object AdaptivePlan {
         }
 
         val key = CandidateKey(
-            fingerprint = AdaptiveHmac.profileFingerprint(profile),
+            fingerprint = profileFingerprint,
             strategyId = strategy,
             engineKind = actualEngine,
             ephemeralAddressKey = ephemeralAddress?.let { AdaptiveHmac.macHex("eph", it) },
         )
+        if (expectedKey != null && key != expectedKey) {
+            return AdaptivePlanResult.Rejected("candidate_key_mismatch")
+        }
         return AdaptivePlanResult.Ready(
             engineKind = actualEngine,
             config = plan.config,

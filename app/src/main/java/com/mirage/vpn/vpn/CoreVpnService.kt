@@ -49,8 +49,8 @@ import com.mirage.vpn.core.LatencyTester
 import com.mirage.vpn.core.currentPingNetworkType
 import com.mirage.vpn.core.ProxyCoreEngine
 import com.mirage.vpn.core.XrayCoreEngine
-import com.mirage.vpn.core.adaptive.ProjectionResult
-import com.mirage.vpn.core.adaptive.StrategyProjector
+import com.mirage.vpn.core.adaptive.AdaptivePlan
+import com.mirage.vpn.core.adaptive.AdaptivePlanResult
 import com.mirage.vpn.core.stopChecked
 import com.mirage.vpn.data.AdaptiveHmac
 import com.mirage.vpn.data.AdaptiveLibraryStamp
@@ -73,6 +73,7 @@ import com.mirage.vpn.vpn.adaptive.AdaptiveLinkTracker
 import com.mirage.vpn.vpn.adaptive.AdaptiveNetworkCheckInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePostAdoptInput
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptInput
+import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptPlanResult
 import com.mirage.vpn.vpn.adaptive.AdaptivePreAdoptResult
 import com.mirage.vpn.vpn.adaptive.AdaptiveProbeService0
 import com.mirage.vpn.vpn.adaptive.AdaptiveProbeService1
@@ -1044,6 +1045,25 @@ class CoreVpnService : VpnService() {
                             return@withLock
                         }
                         val validPreAdopt = preAdopt as AdaptivePreAdoptResult.Valid
+                        val preAdoptPlan = adaptiveDecision.verifyPlanBeforeAdopt(valid = validPreAdopt) { config ->
+                            nativeCall { xrayEngine.validateConfig(config) }
+                        }
+                        if (preAdoptPlan is AdaptivePreAdoptPlanResult.Rejected) {
+                            if (preAdoptPlan.rejection == AdaptiveSwitchRejection.NATIVE_HY2_DISABLED) {
+                                preAdoptInput.library?.settings?.let { adaptiveSession.narrowPolicy(it) }
+                            }
+                            NullSpaceLogger.d(
+                                applicationContext,
+                                TAG,
+                                "Адаптивная смена отклонена при сверке плана до остановки ядра",
+                                mapOf(
+                                    "op" to expected,
+                                    "reason" to preAdoptPlan.rejection.name,
+                                    "detail" to preAdoptPlan.detail,
+                                ),
+                            )
+                            return@withLock
+                        }
                         val tracker = adaptiveLinkTracker
                         val adoptResult = synchronized(networkLock) {
                             val networkInput = AdaptiveNetworkCheckInput(
@@ -1093,6 +1113,9 @@ class CoreVpnService : VpnService() {
                             effectivePolicy = validPreAdopt.effectivePolicy,
                             effectiveSettings = validPreAdopt.effectiveSettings,
                             adoptedOwnerEpoch = adopted.adoptedOwnerEpoch,
+                            targetGroup = validPreAdopt.targetGroup,
+                            planNowEpochSec = validPreAdopt.nowEpochSec,
+                            nativeHy2Allowed = validPreAdopt.nativeHy2Allowed,
                         )
                         adaptiveAdmission = admission
                         val profile = validPreAdopt.targetProfile
@@ -1442,24 +1465,17 @@ class CoreVpnService : VpnService() {
         val sid = generateSessionId()
         val effectiveMtu = policy.mtu
         val isHy2 = profile.protocol == ProfileProtocol.HYSTERIA2
-        val initialEngineName = if (isHy2 && !settings.hy2ViaXray) hysteriaEngine.name else xrayEngine.name
-        val projectedProfile = if (adaptiveAdmission != null) {
-            when (
-                val proj = StrategyProjector.project(
-                    profile = profile,
-                    strategy = adaptiveAdmission.decision.candidate.key.strategyId,
-                    settings = settings,
-                    effectivePolicy = adaptiveAdmission.effectivePolicy.toEffectivePolicy(),
-                    requireAdaptiveRecovery = true,
-                )
-            ) {
-                is ProjectionResult.Accepted -> proj.profile
-                is ProjectionResult.Rejected -> throw ProfileConfigException("Адаптивная проекция отклонена: ${proj.reason}")
+        val initialEngineName = if (adaptiveAdmission != null) {
+            if (adaptiveAdmission.decision.candidate.key.engineKind == EngineKind.NATIVE_HY2) {
+                hysteriaEngine.name
+            } else {
+                xrayEngine.name
             }
+        } else if (isHy2 && !settings.hy2ViaXray) {
+            hysteriaEngine.name
         } else {
-            profile
+            xrayEngine.name
         }
-        val isolateControlTargets = adaptiveAdmission != null
 
         val accepted = commands.commit(opId) {
             activeSessionId = sid
@@ -1527,21 +1543,19 @@ class CoreVpnService : VpnService() {
         if (!accepted) return
         val tEngine = SystemClock.elapsedRealtime()
         VpnTiming.mark(opId, TimingStage.SOCKS_PORT_SELECTING)
+        var admittedPlanKey: CandidateKey? = null
         val (plan, socksAuth) = withSocksPort(rollback = {
             stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
         }) { auth ->
             if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
             else if (origin.requiresObservedNetworkReady) ensureReady(opId)
             VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
-            var prepared = prepareEngineAndConfig(projectedProfile, auth, settings, isolateControlTargets)
-            val admissionNativeHy2Allowed = adaptiveAdmission?.effectivePolicy?.toEffectivePolicy()?.autoNativeHy2Allowed == true
-            if (adaptiveAdmission != null && prepared.nativeHy2 && !admissionNativeHy2Allowed) {
-                throw ProfileConfigException("Автоматический native Hysteria 2 отключён")
-            }
-            if (adaptiveAdmission != null && prepared.nativeHy2 &&
-                adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE
-            ) {
-                throw ProfileConfigException("Недопустимый переход на native для стратегии")
+            var prepared = if (adaptiveAdmission != null) {
+                val (adaptivePlan, verifiedKey) = prepareAdaptiveEngineAndConfig(profile, auth, adaptiveAdmission)
+                admittedPlanKey = verifiedKey
+                adaptivePlan
+            } else {
+                prepareEngineAndConfig(profile, auth, settings, isolateControlTargets = false)
             }
             VpnTiming.mark(opId, TimingStage.CONFIG_READY)
             try {
@@ -1549,16 +1563,14 @@ class CoreVpnService : VpnService() {
                 else if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(if (prepared.nativeHy2) hysteriaEngine else xrayEngine, prepared.config, auth.port, opId)
             } catch (e: Exception) {
+                if (adaptiveAdmission != null) throw e
                 if (e is CancellationException || !isHy2 || prepared.nativeHy2 || !isXrayConfigFailure(e)) throw e
-                if (adaptiveAdmission != null && !admissionNativeHy2Allowed) throw e
-                if (adaptiveAdmission != null && adaptiveAdmission.decision.candidate.key.strategyId != StrategyId.BASE) throw e
                 stopInternalLocked(keepTun = true, observeNetwork = origin.preservesNetworkObserverOnReplace)
                 VpnTiming.mark(opId, TimingStage.CONFIG_PREPARING)
-                prepared = prepareEngineAndConfig(projectedProfile, auth, settings.copy(hy2ViaXray = false), isolateControlTargets)
+                prepared = prepareEngineAndConfig(profile, auth, settings.copy(hy2ViaXray = false), isolateControlTargets = false)
                     .copy(fallbackReason = e.message)
                 VpnTiming.mark(opId, TimingStage.CONFIG_READY)
-                if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
-                else if (origin.requiresObservedNetworkReady) ensureReady(opId)
+                if (origin.requiresObservedNetworkReady) ensureReady(opId)
                 startEngine(hysteriaEngine, prepared.config, auth.port, opId)
             }
             waitForSocksPort(auth, checkNotNull(activeEngine), timeoutMs = 4_000)
@@ -1617,21 +1629,32 @@ class CoreVpnService : VpnService() {
         check(nativeCall { engine.isRunning() }) { "Ядро остановилось при запуске HEV" }
         if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
 
-        if (adaptiveAdmission != null) {
-            val actualEngineKind = when {
-                plan.nativeHy2 -> EngineKind.NATIVE_HY2
-                isHy2 -> EngineKind.XRAY_HY2
-                else -> EngineKind.XRAY
+        val actualEngineKind = plan.actualEngineKind(profile.protocol)
+        val activeCandidateKey = if (adaptiveAdmission != null) {
+            checkNotNull(admittedPlanKey) { "Отсутствует подтверждённый CandidateKey адаптивного плана" }
+        } else {
+            val existingKey = adaptiveSession.state.activeKey
+            val profileFp = AdaptiveHmac.profileFingerprint(profile)
+            if (isInternalReconnect &&
+                !origin.resetsExternalSession &&
+                adaptiveSession.isSessionAdaptive &&
+                existingKey != null &&
+                existingKey.fingerprint == profileFp
+            ) {
+                existingKey.copy(engineKind = actualEngineKind)
+            } else {
+                AdaptiveRuntime.buildActiveCandidateKey(
+                    profile = profile,
+                    settings = settings,
+                    actualEngine = actualEngineKind,
+                )
             }
-            val actualKey = CandidateKey(
-                fingerprint = AdaptiveHmac.profileFingerprint(profile),
-                strategyId = adaptiveAdmission.decision.candidate.key.strategyId,
-                engineKind = actualEngineKind,
-            )
+        }
+        if (adaptiveAdmission != null) {
             adaptiveSession.markSwitchSucceeded(
                 expectedSessionEpoch = adaptiveAdmission.decision.token.sessionEpoch,
                 newActiveProfileId = profile.id,
-                newActiveKey = actualKey,
+                newActiveKey = activeCandidateKey,
                 nowElapsedMs = SystemClock.elapsedRealtime(),
             )
         } else if (origin.resetsExternalSession) {
@@ -1641,7 +1664,7 @@ class CoreVpnService : VpnService() {
                     rootProfileId = profile.id,
                     rootGroupId = profile.subscriptionId,
                     activeProfileId = profile.id,
-                    activeKey = AdaptiveRuntime.buildActiveCandidateKey(profile, settings),
+                    activeKey = activeCandidateKey,
                     settings = settings,
                     linkUsable = false,
                     linkValidated = false,
@@ -1663,7 +1686,7 @@ class CoreVpnService : VpnService() {
                 rootProfileId = profile.id,
                 rootGroupId = profile.subscriptionId,
                 activeProfileId = profile.id,
-                activeKey = AdaptiveRuntime.buildActiveCandidateKey(profile, settings),
+                activeKey = activeCandidateKey,
                 settings = settings,
                 linkUsable = false,
                 linkValidated = false,
@@ -1722,7 +1745,15 @@ class CoreVpnService : VpnService() {
             startTrafficStatsLoop(profile.name)
             startHealthLoop(sid)
             val qualityEngine = if (plan.nativeHy2) PingEngine.NATIVE_HY2 else PingEngine.XRAY
-            startConnectionMonitor(profile, settings, opId, qualityEngine, connectStartMs)
+            startConnectionMonitor(
+                profile = profile,
+                initial = settings,
+                id = opId,
+                qualityEngine = qualityEngine,
+                connectStartMs = connectStartMs,
+                actualEngine = actualEngineKind,
+                activeCandidateKey = activeCandidateKey,
+            )
             NullSpaceLogger.i(applicationContext, TAG, "Туннель активен", mapOf("sid" to sid, "mtu" to effectiveMtu, "engine" to displayEngineName, "totalMs" to totalMs))
         }
         if (commands.isCurrent(opId)) NullSpaceLogger.logHealthSnapshot(applicationContext, "start", sid)
@@ -1781,6 +1812,59 @@ class CoreVpnService : VpnService() {
             ))
             if (stopSelfResult(latestStartId)) stopForegroundCompat()
         }
+    }
+
+    private suspend fun prepareAdaptiveEngineAndConfig(
+        profile: VpnProfile,
+        auth: SocksCredentials,
+        admission: AdaptiveAdmission<ParcelFileDescriptor>,
+    ): Pair<EnginePlan, CandidateKey> {
+        val expectedKey = admission.decision.candidate.key
+        val effectiveSettings = admission.effectiveSettings
+        val effectivePolicy = admission.effectivePolicy.toEffectivePolicy(
+            nativeHy2GateEnabled = admission.nativeHy2Allowed,
+        )
+        val built = AdaptivePlan.build(
+            profile = profile,
+            settings = effectiveSettings,
+            auth = auth,
+            strategy = expectedKey.strategyId,
+            group = admission.targetGroup,
+            nowEpochSec = admission.planNowEpochSec,
+            isolateControlTargets = true,
+            effectivePolicy = effectivePolicy,
+            requireAdaptiveRecovery = true,
+            expectedKey = expectedKey,
+            validate = { config ->
+                xrayConfigured = true
+                nativeCall {
+                    xrayEngine.registerDialerController({ fd -> protect(fd) }, effectiveSettings.dnsServer)
+                    xrayEngine.validateConfig(config)
+                }
+            },
+        )
+        val ready = when (built) {
+            is AdaptivePlanResult.Ready -> built
+            is AdaptivePlanResult.Rejected -> throw ProfileConfigException("Адаптивный план отклонён: ${built.reason}")
+        }
+        if (ready.engineKind != expectedKey.engineKind || ready.candidateKey != expectedKey) {
+            throw ProfileConfigException("Несовпадение ядра или ключа адаптивного плана")
+        }
+        val plan = ready.toEnginePlan()
+        if (plan.nativeHy2) {
+            if (xrayConfigured) {
+                nativeCall { xrayEngine.registerDialerController(null) }
+                xrayConfigured = false
+            }
+            hysteriaEngine.socksAuth = auth
+            NullSpaceLogger.w(
+                applicationContext,
+                TAG,
+                plan.notice(),
+                mapOf("reason" to LogSanitizer.classifyFallbackReason(plan.fallbackReason)),
+            )
+        }
+        return plan to ready.candidateKey
     }
 
     private suspend fun prepareEngineAndConfig(
@@ -2251,6 +2335,8 @@ class CoreVpnService : VpnService() {
         id: Long,
         qualityEngine: PingEngine,
         connectStartMs: Long,
+        actualEngine: EngineKind,
+        activeCandidateKey: CandidateKey,
     ) {
         val profileId = profile.id
         val adaptiveSessionActive = AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && adaptiveSession.isSessionAdaptive
@@ -2286,7 +2372,10 @@ class CoreVpnService : VpnService() {
             var seenDozeExits = dozeExits
             val powerManager = getSystemService(PowerManager::class.java)
             val activeKey = if (adaptiveSessionActive) {
-                AdaptiveRuntime.buildActiveCandidateKey(profile, initial)
+                check(activeCandidateKey.engineKind == actualEngine) {
+                    "Несовпадение actualEngine и activeCandidateKey в мониторе"
+                }
+                activeCandidateKey
             } else {
                 null
             }
@@ -2300,6 +2389,7 @@ class CoreVpnService : VpnService() {
                     id = id,
                     activeProfileId = profile.id,
                     activeProfile = profile,
+                    activeKey = activeKey,
                     sourceFingerprint = AdaptiveHmac.profileFingerprint(profile),
                     currentSelectedAtPlan = { adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId },
                     sessionEpoch = adaptiveSession.sessionEpoch,
@@ -2768,23 +2858,17 @@ class CoreVpnService : VpnService() {
                         isRoundCurrent = isRoundCurrent,
                         readLiveSettings = { runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull() },
                         onRecordHistorySuccess = { liveSettings, expectedGen, isAuthorized ->
-                            val hint = NetworkHint.fromLinkSnapshot(
-                                snapshot = latestAdaptiveLinkSnapshot,
-                                allowCarrierHint = liveSettings.adaptiveCarrierHint,
+                            com.mirage.vpn.vpn.adaptive.AdaptiveHistoryDispatch.dispatchConfirmedSuccess(
+                                activeProfile = profile,
+                                activeKey = activeKey,
+                                liveSettings = liveSettings,
+                                linkSnapshot = latestAdaptiveLinkSnapshot,
                                 carrierSource = carrierHintSource,
+                                latencyMs = admittedEvidence.durationMs,
+                                expectedResetGeneration = expectedGen,
+                                isAuthorized = isAuthorized,
+                                writer = strategyHistoryWriter,
                             )
-                            if (hint != null) {
-                                strategyHistoryWriter.recordConfirmedSuccess(
-                                    profile = profile,
-                                    settings = liveSettings,
-                                    hint = hint,
-                                    engine = activeKey.engineKind,
-                                    strategy = activeKey.strategyId,
-                                    latencyMs = admittedEvidence.durationMs,
-                                    expectedResetGeneration = expectedGen,
-                                    isAuthorized = isAuthorized,
-                                )
-                            }
                         },
                         onPromoteProfile = { _, expectedGen, isAuthorized ->
                             val expectedSelected = adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId
@@ -2930,6 +3014,7 @@ class CoreVpnService : VpnService() {
         id: Long,
         activeProfileId: String,
         activeProfile: VpnProfile?,
+        activeKey: CandidateKey? = null,
         sourceFingerprint: String,
         currentSelectedAtPlan: () -> String?,
         sessionEpoch: Long,
@@ -3061,6 +3146,7 @@ class CoreVpnService : VpnService() {
                     slotAcquired = done.slotAcquired,
                     startedElapsedMs = done.startedElapsedMs,
                     launchContext = launchContext,
+                    actualEngine = done.actualEngine,
                 )
             }
         },
@@ -3174,7 +3260,7 @@ class CoreVpnService : VpnService() {
                 sessionEpoch = sessionEpoch,
                 ownerEpoch = ownerEpoch,
                 activeProfile = activeProfile,
-                activeKey = adaptiveSession.state.activeKey,
+                activeKey = activeKey ?: adaptiveSession.state.activeKey,
                 linkSnapshot = currentLinkSnapshot(),
                 carrierSource = carrierHintSource,
                 readLiveSettings = { runCatching { NullSpaceStorage.readSettings(applicationContext) }.getOrNull() },
