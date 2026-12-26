@@ -11,6 +11,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -38,6 +39,17 @@ private const val sent = "840 КБ/с"
 
 @Composable
 internal fun HomeStudyPreview(study: HomeStudy, connected: Boolean) {
+    StudyLayout(if (connected) 1f else 0f) {
+        when (study) {
+            HomeStudy.Quiet -> Quiet(connected)
+            HomeStudy.Orbit -> Orbit(connected)
+            HomeStudy.Pulse -> Pulse(connected)
+        }
+    }
+}
+
+@Composable
+internal fun StudyLayout(live: Float, hero: @Composable ColumnScope.() -> Unit) {
     NullSpaceTheme {
         Column(Modifier.fillMaxSize().background(ProfileStyle.background).padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -50,13 +62,9 @@ internal fun HomeStudyPreview(study: HomeStudy, connected: Boolean) {
             }
             Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center) {
-                when (study) {
-                    HomeStudy.Quiet -> Quiet(connected)
-                    HomeStudy.Orbit -> Orbit(connected)
-                    HomeStudy.Pulse -> Pulse(connected)
-                }
+                hero()
             }
-            ProfileAndActions(connected)
+            ProfileAndActions(live)
             Spacer(Modifier.height(40.dp))
             Navigation()
         }
@@ -94,10 +102,10 @@ private fun Quiet(connected: Boolean) {
 }
 
 @Composable
-private fun DividerTick() = Spacer(Modifier.width(1.dp).height(15.dp).background(ProfileStyle.line))
+internal fun DividerTick() = Spacer(Modifier.width(1.dp).height(15.dp).background(ProfileStyle.line))
 
 @Composable
-private fun Rate(down: Boolean, value: String, size: Int = 14) {
+internal fun Rate(down: Boolean, value: String, size: Int = 14) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         Arrow(down, if (down) ProfileStyle.mint else ProfileStyle.accent)
         ProfileText(value, size, if (size == 14) ProfileStyle.dim else ProfileStyle.text)
@@ -255,7 +263,7 @@ private fun TrafficPlot(connected: Boolean) {
 }
 
 @Composable
-private fun ProfileAndActions(connected: Boolean) {
+private fun ProfileAndActions(live: Float) {
     Row(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically) {
         ProfileText("Профиль", 16, bold = true)
@@ -265,8 +273,13 @@ private fun ProfileAndActions(connected: Boolean) {
         ProfileText("Сменить", 14, ProfileStyle.accent)
     }
     ProfileSlice(first = true, last = true, separate = false) {
-        ProfileEntry(sample, ProfileRole(true, ConnectionPresentation.CONNECTED.takeIf { connected }),
-            testing = false, group = "Север")
+        Box {
+            if (live < 1f) ProfileEntry(sample, ProfileRole(true), testing = false, group = "Север")
+            if (live > 0f) Box(Modifier.alpha(live).background(ProfileStyle.surface, ProfileStyle.rowShape)) {
+                ProfileEntry(sample, ProfileRole(true, ConnectionPresentation.CONNECTED),
+                    testing = false, group = "Север")
+            }
+        }
     }
     Spacer(Modifier.height(18.dp))
     Column(Modifier.fillMaxWidth().background(ProfileStyle.surface, RoundedCornerShape(ProfileStyle.radius))
