@@ -1121,15 +1121,17 @@ class MainViewModel(application: Application, private val savedState: SavedState
             is PingScope.Subscription -> current.filter { it.subscriptionId == scope.groupId }
             is PingScope.Single -> current.filter { it.id == scope.profileId }
             PingScope.UnreachableOnly -> current.filter { it.pingStatus == PingStatus.INCONCLUSIVE }
-            PingScope.InconclusiveOnly -> current.filter { it.pingStatus == PingStatus.INCONCLUSIVE }
+            PingScope.InconclusiveOnly -> {
+                val retryIds = pingProgressTracker.retryIds()
+                current.filter { it.id in retryIds }
+            }
             PingScope.Favorites -> current.filter { it.isFavorite }
         }
-        startUrlTest(targets, label = scope.toString(), mode = mode, scope = scope)
+        startUrlTest(targets, mode, scope)
     }
 
-    fun startUrlTest(
+    private fun startUrlTest(
         targets: List<VpnProfile>,
-        label: String,
         mode: PingScanMode = PingScanMode.FAST,
         scope: PingScope = PingScope.All,
     ) {
@@ -1182,13 +1184,16 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         }
                     },
                     onPhaseChange = { phase ->
-                        if (manualPingTracker.isCurrent(runId)) {
+                        if (manualPingTracker.isCurrent(runId) && phase != com.mirage.vpn.core.PingBatchPhase.COMPLETED) {
                             pingProgressTracker.onPhaseChange(runId, phase)
                         }
                     },
                 )
-                batchSession.finishAndFlush(results)
-                pingProgressTracker.complete(runId, results)
+                if (batchSession.finishAndFlush(results) == null) {
+                    pingProgressTracker.fail(runId, "Не удалось сохранить часть результатов проверки")
+                } else {
+                    pingProgressTracker.complete(runId, results)
+                }
             } catch (error: CancellationException) {
                 batchSession.stopAcceptingAndFlushAsync()
                 pingProgressTracker.cancel(runId)
@@ -1224,6 +1229,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         if (current.pingStatus != PingStatus.INCONCLUSIVE) return
         val probeSettings = settings
         if (current.protocol == ProfileProtocol.HYSTERIA2 && !probeSettings.hy2ViaXray) return
+        pingProgressTracker.dismiss()
         val runId = manualPingTracker.begin(setOf(current.id))
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
@@ -1390,6 +1396,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             return
         }
         cancelAutoSelection()
+        pingProgressTracker.dismiss()
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
         val hy2ViaXrayAtStart = settings.hy2ViaXray
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {

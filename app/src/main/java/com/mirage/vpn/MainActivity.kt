@@ -27,7 +27,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import com.mirage.vpn.core.PingScope
+import com.mirage.vpn.core.PingScanMode
+import com.mirage.vpn.ui.PinnedPingStatus
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Scaffold
@@ -606,7 +609,10 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                 ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
+                    Column(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()) {
+                        if (currentTab == NullSpaceTab.HOME || currentTab == NullSpaceTab.PICKER) {
+                            PinnedPingStatus(viewModel)
+                        }
                         when (currentTab) {
                             NullSpaceTab.HOME, NullSpaceTab.PICKER, NullSpaceTab.LIBRARY, NullSpaceTab.SERVERS -> HomeScreen(
                                 screen = currentTab,
@@ -672,7 +678,7 @@ class MainActivity : ComponentActivity() {
                                 hy2ViaXray = settings.hy2ViaXray,
                                 onDeepProfileTest = viewModel::startDeepProfileTest,
                                 onPingSingleProfile = { profile ->
-                                    viewModel.startUrlTest(listOf(profile), label = profile.name)
+                                    viewModel.startPartialUrlTest(PingScope.Single(profile.id, profile.name))
                                 },
                                 onToggleSubscriptionCollapsed = viewModel::toggleSubscriptionCollapsed,
                                 onToggleSubscriptionFavorite = viewModel::toggleSubscriptionFavorite,
@@ -680,22 +686,18 @@ class MainActivity : ComponentActivity() {
                                 onDeleteSubscription = viewModel::deleteSubscription,
                                 onRefreshSubscription = viewModel::refreshSingleSubscription,
                                 onPingSubscription = { group ->
-                                    val groupProfiles = profiles.filter { it.subscriptionId == group.id }
-                                    viewModel.startUrlTest(groupProfiles, label = group.name)
+                                    viewModel.startPartialUrlTest(PingScope.Subscription(group.id, group.name))
                                 },
                                 onChangeSubscriptionSort = viewModel::setSubscriptionSort,
                                 onImportClipboard = { importFromClipboard() },
                                 onImportBatch = viewModel::importBatch,
-                                onPingAll = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.All, com.mirage.vpn.core.PingScanMode.FAST) },
+                                onPingAll = { viewModel.startPartialUrlTest(PingScope.All, PingScanMode.FAST) },
                                 onCancelPing = viewModel::cancelUrlTest,
                                 onActiveTunnelTest = viewModel::testActiveTunnel,
                                 onCopied = { viewModel.showMessage("Скопировано в буфер") },
-                                pingProgress = viewModel.pingProgress,
-                                onDismissPingSummary = viewModel::dismissPingSummary,
-                                onPingDeepAll = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.All, com.mirage.vpn.core.PingScanMode.DEEP) },
-                                onPingUnreachable = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.UnreachableOnly, com.mirage.vpn.core.PingScanMode.DEEP) },
-                                onPingInconclusive = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.InconclusiveOnly, com.mirage.vpn.core.PingScanMode.DEEP) },
-                                onPingFavorites = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.Favorites, com.mirage.vpn.core.PingScanMode.FAST) },
+                                onPingDeepAll = { viewModel.startPartialUrlTest(PingScope.All, PingScanMode.DEEP) },
+                                onPingUnreachable = { viewModel.startPartialUrlTest(PingScope.UnreachableOnly, PingScanMode.DEEP) },
+                                onPingFavorites = { viewModel.startPartialUrlTest(PingScope.Favorites, PingScanMode.FAST) },
                             )
 
                             NullSpaceTab.SETTINGS -> SettingsScreen(
@@ -746,20 +748,6 @@ class MainActivity : ComponentActivity() {
                                 onCopied = {
                                     viewModel.showMessage("Логи скопированы в буфер")
                                 },
-                            )
-                        }
-                        if (currentTab == NullSpaceTab.HOME && viewModel.pingProgress.isVisible) {
-                            com.mirage.vpn.ui.PingProgressCard(
-                                progress = viewModel.pingProgress,
-                                onCancel = viewModel::cancelUrlTest,
-                                onRetryInconclusive = {
-                                    viewModel.startPartialUrlTest(
-                                        com.mirage.vpn.core.PingScope.InconclusiveOnly,
-                                        com.mirage.vpn.core.PingScanMode.DEEP,
-                                    )
-                                },
-                                onDismiss = viewModel::dismissPingSummary,
-                                modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.TopCenter),
                             )
                         }
                     }

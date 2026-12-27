@@ -15,6 +15,30 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicLong
 
 class PingProgressTrackerTest {
+    @Test fun retryIsLimitedToUncertainResultsFromThisRun() {
+        val tracker = PingProgressTracker()
+        tracker.begin(1, 1)
+        tracker.onBatchResult(1, mapOf("old" to PingProbeResult(null)))
+        tracker.begin(2, 3)
+        tracker.onBatchResult(2, mapOf(
+            "good" to PingProbeResult(12),
+            "skip" to PingProbeResult(null, outcomeKind = PingOutcomeKind.NO_INTERNET),
+            "bad" to PingProbeResult(null, failure = PingFailure.CONFIG_ERROR),
+        ))
+        tracker.complete(2)
+        assertEquals(setOf("skip"), tracker.retryIds())
+        assertEquals(1, tracker.snapshot.offlineCount)
+        assertTrue(tracker.snapshot.summaryText().contains("без сети"))
+    }
+
+    @Test fun lateCompletionCannotResurrectCancelledRun() {
+        val tracker = PingProgressTracker()
+        tracker.begin(1, 3)
+        tracker.cancel()
+        tracker.complete(1)
+        assertEquals(PingUiPhase.CANCELLED, tracker.snapshot.phase)
+    }
+
 
     @Test
     fun progressIsMonotonicNeverDuplicatesAndHits100OnlyOnComplete() {

@@ -8,6 +8,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalConfiguration
+import com.mirage.vpn.core.PingScope
+import com.mirage.vpn.core.PingScanMode
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -34,6 +40,24 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+
+// Read the frequently changing snapshot here, outside HomeScreen's recomposition scope.
+@Composable
+internal fun PinnedPingStatus(viewModel: MainViewModel) {
+    val progress = viewModel.pingProgress
+    if (progress.isVisible) {
+        PingProgressCard(
+            progress = progress,
+            onCancel = viewModel::cancelUrlTest,
+            onRetryInconclusive = { viewModel.startPartialUrlTest(PingScope.InconclusiveOnly, PingScanMode.DEEP) },
+            onDismiss = viewModel::dismissPingSummary,
+            modifier = Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.45f)
+                .verticalScroll(rememberScrollState()),
+        )
+    } else if (viewModel.isPinging) {
+        TextButton(onClick = viewModel::cancelUrlTest) { Text("Остановить проверку") }
+    }
+}
 
 /**
  * Компактный блок прогресса URL-теста в космическом стиле NullSpace.
@@ -84,10 +108,10 @@ internal fun PingProgressCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = progress.phase.title,
+                    text = "${progress.phase.title} · ${progress.scopeLabel}",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -169,10 +193,9 @@ internal fun PingProgressCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (progress.inconclusiveCount > 0 && progress.phase != PingUiPhase.ERROR) {
                         TextButton(onClick = onRetryInconclusive) {

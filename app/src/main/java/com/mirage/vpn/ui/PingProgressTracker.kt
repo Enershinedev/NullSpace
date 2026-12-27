@@ -33,6 +33,7 @@ data class PingProgressSnapshot(
     val reachableCount: Int = 0,
     val unreachableCount: Int = 0,
     val inconclusiveCount: Int = 0,
+    val offlineCount: Int = 0,
     val bestLatencyMs: Long? = null,
     val progressFraction: Float = 0f,
     val percent: Int = 0,
@@ -46,6 +47,7 @@ data class PingProgressSnapshot(
 
     fun etaLabel(): String? = when {
         phase == PingUiPhase.WAITING_NETWORK -> "Ожидание подключения…"
+        phase == PingUiPhase.RETRYING -> "Проверка по второй цели"
         !isActive -> null
         etaSeconds == null -> "Расчёт времени…"
         etaSeconds <= 1 -> "Осталось менее 2 сек"
@@ -61,6 +63,7 @@ data class PingProgressSnapshot(
         PingUiPhase.COMPLETED -> buildString {
             append("Проверка завершена за ${elapsedSeconds.coerceAtLeast(1)} сек. ")
             append("Доступно $reachableCount из $totalCount серверов.")
+            if (offlineCount > 0) append(" Пропущено без сети — $offlineCount.")
             bestLatencyMs?.let { append(" Лучший результат — $it мс.") }
         }
         PingUiPhase.CANCELLED -> buildString {
@@ -83,7 +86,7 @@ data class PingProgressSnapshot(
  *  - скачков ETA (EMA-сглаживание с минимальным интервалом пересчёта 1 с).
  */
 internal class PingProgressTracker(
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val lock = Any()
     private var currentRunId = 0L
@@ -177,7 +180,7 @@ internal class PingProgressTracker(
     fun complete(runId: Long, finalResults: Map<String, PingProbeResult> = emptyMap()) {
         val next = synchronized(lock) {
             if (runId != currentRunId) return
-            if (lastSnapshot.phase == PingUiPhase.COMPLETED) return
+            if (!lastSnapshot.isActive) return
             if (finalResults.isNotEmpty() && lastSnapshot.isActive) {
                 finalResults.forEach { (id, result) ->
                     val kind = result.resolvedOutcomeKind()
@@ -208,10 +211,17 @@ internal class PingProgressTracker(
 
     fun fail(runId: Long, message: String) {
         val next = synchronized(lock) {
-            if (runId != currentRunId) return
+            if (runId != currentRunId || !lastSnapshot.isActive) return
             buildTerminalLocked(PingUiPhase.ERROR, errorMessage = message).also { lastSnapshot = it }
         }
         snapshot = next
+    }
+
+    fun retryIds(): Set<String> = synchronized(lock) {
+        outcomes.filterValues { kind ->
+            kind != PingOutcomeKind.REACHABLE && kind != PingOutcomeKind.UNREACHABLE &&
+                kind != PingOutcomeKind.CONFIG_ERROR
+        }.keys
     }
 
     fun dismiss() {
@@ -277,6 +287,7 @@ internal class PingProgressTracker(
         val elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L)
         return lastSnapshot.copy(
             phase = PingUiPhase.COMPLETED,
+            offlineCount = outcomes.values.count { it == PingOutcomeKind.NO_INTERNET },
             completedCount = completed,
             reachableCount = reachable,
             unreachableCount = unreachable,
@@ -318,7 +329,7 @@ internal class PingProgressTracker(
         now: Long,
         phase: PingUiPhase,
     ): Int? {
-        if (phase == PingUiPhase.WAITING_NETWORK || phase == PingUiPhase.PREPARING) return null
+        if (phase != PingUiPhase.RUNNING) return null
         val remaining = (total - completed).coerceAtLeast(0)
         if (remaining == 0) return null
         val enoughSamples = completed >= 3 || (total > 0 && completed * 10 >= total)

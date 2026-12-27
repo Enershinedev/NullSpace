@@ -95,11 +95,8 @@ fun HomeScreen(
     onCancelPing: () -> Unit,
     onActiveTunnelTest: () -> Unit,
     onCopied: () -> Unit,
-    pingProgress: PingProgressSnapshot = PingProgressSnapshot(),
-    onDismissPingSummary: () -> Unit = {},
     onPingDeepAll: () -> Unit = {},
     onPingUnreachable: () -> Unit = {},
-    onPingInconclusive: () -> Unit = {},
     onPingFavorites: () -> Unit = {},
 ) {
     val picking = screen == NullSpaceTab.PICKER
@@ -199,7 +196,6 @@ fun HomeScreen(
         contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
-            top = if (home && pingProgress.isVisible) 132.dp else 0.dp,
             bottom = 16.dp,
         ),
     ) {
@@ -230,10 +226,6 @@ fun HomeScreen(
             item("progress") {
                 Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
             }
-        } else if (isPinging && !pingProgress.isVisible) {
-            item("progress") {
-                TextButton(onCancelPing) { Text("Остановить проверку") }
-            }
         }
         if (home && (groups.isNotEmpty() || filtering)) item("subscriptions") {
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -257,7 +249,7 @@ fun HomeScreen(
                     Action("Быстрая проверка всех", !isPinging && profiles.isNotEmpty(), onPingAll)
                     Action("Глубокая проверка всех", !isPinging && profiles.isNotEmpty(), onPingDeepAll)
                     Action(
-                        "Проверить недоступные",
+                        "Проверить без подтверждения доступа",
                         !isPinging && profiles.any { it.pingStatus == PingStatus.INCONCLUSIVE },
                         onPingUnreachable,
                     )
