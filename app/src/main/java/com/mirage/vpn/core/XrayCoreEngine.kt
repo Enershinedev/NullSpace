@@ -109,7 +109,60 @@ data class PingProbeResult(
     val failure: PingFailure = PingFailure.INCONCLUSIVE,
     val routeStability: PingRouteStability? = null,
     val routeSnapshot: PingRouteSnapshot? = null,
+    val outcomeKind: PingOutcomeKind? = null,
+    val timedOut: Boolean = false,
+    val isRetry: Boolean = false,
 )
+
+/**
+ * Ограниченный потокобезопасный LRU-кэш результатов `testXray` по SHA-256 конфига.
+ * Исключает повторные дорогостоящие JNI-вызовы валидации при массовых/повторных пингах.
+ */
+internal class ConfigValidationCache(
+    private val maxEntries: Int = 512,
+    private val ttlMs: Long = 15L * 60L * 1_000L,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private data class Entry(val result: CoreValidationResult, val storedAtMs: Long)
+
+    private val map = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+            size > maxEntries
+    }
+
+    fun get(config: String): CoreValidationResult? {
+        val key = sha256(config)
+        val now = nowMs()
+        synchronized(map) {
+            val entry = map[key] ?: return null
+            if (now - entry.storedAtMs !in 0L..ttlMs) {
+                map.remove(key)
+                return null
+            }
+            return entry.result
+        }
+    }
+
+    fun put(config: String, result: CoreValidationResult) {
+        val key = sha256(config)
+        val now = nowMs()
+        synchronized(map) {
+            map[key] = Entry(result, now)
+        }
+    }
+
+    fun clear() {
+        synchronized(map) { map.clear() }
+    }
+
+    internal fun size(): Int = synchronized(map) { map.size }
+
+    private fun sha256(input: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}
 
 internal data class XrayPingTarget(val config: String, val outboundTag: String)
 
@@ -171,6 +224,7 @@ class XrayCoreEngine internal constructor(
 
     private val mutex = Mutex()
     private val initLock = Any()
+    private val validationCache = ConfigValidationCache()
 
     @Volatile
     private var seqInitialized = false
@@ -246,7 +300,9 @@ class XrayCoreEngine internal constructor(
 
     override suspend fun validateConfig(config: String): CoreValidationResult =
         withContext(Dispatchers.IO) {
+            validationCache.get(config)?.let { return@withContext it }
             mutex.withLock {
+                validationCache.get(config)?.let { return@withLock it }
                 val payload = XrayInvokeCodec.buildXrayJsonPayload(config)
                 invokeMethod("testXray", payload).fold(
                     onSuccess = {
@@ -258,7 +314,9 @@ class XrayCoreEngine internal constructor(
                             message = error.message ?: "Ошибка валидации",
                         )
                     },
-                )
+                ).also { result ->
+                    validationCache.put(config, result)
+                }
             }
         }
 
