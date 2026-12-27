@@ -1,0 +1,389 @@
+package com.mirage.vpn.vpn
+
+import android.util.AtomicFile
+import com.mirage.vpn.data.PingEngine
+import com.mirage.vpn.data.PingNetworkType
+import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.VpnProfile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import kotlin.math.abs
+import kotlin.math.pow
+
+/**
+ * Агрегированная история качества профиля для конкретного типа сети и VPN-ядра.
+ * Не хранит SSID/BSSID/IMSI, адреса серверов или чувствительные данные.
+ * Доля успешных проверок [successCount]/[failureCount] НЕ является измерением потери пакетов.
+ */
+internal data class ServerQualityRecord(
+    val profileKeyHash: String,
+    val configDigest: String,
+    val networkType: PingNetworkType,
+    val engine: PingEngine,
+    val emaLatencyMs: Double? = null,
+    val latencyJitterMs: Double = 0.0,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val recentConnectMs: Double? = null,
+    val recentDrops: Int = 0,
+    val recoverySuccesses: Int = 0,
+    val recoveryAttempts: Int = 0,
+    val lastSuccessAtMs: Long = 0L,
+    val lastFailureAtMs: Long = 0L,
+    val cooldownUntilMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+) {
+    val totalChecks: Int get() = successCount + failureCount
+}
+
+/**
+ * Система ранжирования серверов по шкале [0.0..100.0] (выше = лучше).
+ * Поддерживает:
+ *  - экспоненциальное затухание старых ошибок/замеров (half-life 24 ч);
+ *  - временный штраф (cooldown) после недавнего обрыва;
+ *  - инвалидацию при изменении критических параметров профиля (`configDigest`);
+ *  - защиту от переключения между близкими кандидатами (гистерезис);
+ *  - корректную работу при пустой истории (возвращает `null`).
+ */
+internal class ServerQualityScorer(
+    private val maxRecords: Int = MAX_RECORDS,
+    private val ttlMs: Long = TTL_MS,
+    private val halfLifeMs: Long = HALF_LIFE_MS,
+    private val cooldownDurationMs: Long = COOLDOWN_DURATION_MS,
+) {
+    private val records = LinkedHashMap<String, ServerQualityRecord>()
+
+    private fun keyOf(profileKeyHash: String, network: PingNetworkType, engine: PingEngine): String =
+        "$profileKeyHash|${network.name}|${engine.name}"
+
+    @Synchronized
+    fun size(): Int = records.size
+
+    @Synchronized
+    fun snapshot(): List<ServerQualityRecord> = records.values.toList()
+
+    @Synchronized
+    fun recordProbe(
+        profile: VpnProfile,
+        hy2ViaXray: Boolean,
+        network: PingNetworkType,
+        engine: PingEngine,
+        latencyMs: Long?,
+        nowMs: Long,
+        connectDurationMs: Long? = null,
+    ) {
+        val digest = profile.connectionConfigDigest(hy2ViaXray)
+        val profileHash = hashKey(profile.id, digest)
+        val mapKey = keyOf(profileHash, network, engine)
+        val prev = records[mapKey]?.takeIf {
+            it.configDigest == digest && isRecent(it.updatedAtMs, nowMs)
+        }
+        val next = if (latencyMs != null && latencyMs >= 0L) {
+            val prevEma = prev?.emaLatencyMs
+            val ema = prevEma?.let { it * 0.65 + latencyMs * 0.35 } ?: latencyMs.toDouble()
+            val sampleJitter = prevEma?.let { abs(latencyMs - it) } ?: 0.0
+            val jitter = prev?.let { it.latencyJitterMs * 0.7 + sampleJitter * 0.3 } ?: 0.0
+            val connectEma = if (connectDurationMs != null && connectDurationMs >= 0L) {
+                prev?.recentConnectMs?.let { it * 0.6 + connectDurationMs * 0.4 } ?: connectDurationMs.toDouble()
+            } else {
+                prev?.recentConnectMs
+            }
+            ServerQualityRecord(
+                profileKeyHash = profileHash,
+                configDigest = digest,
+                networkType = network,
+                engine = engine,
+                emaLatencyMs = ema,
+                latencyJitterMs = jitter,
+                successCount = (prev?.successCount ?: 0) + 1,
+                failureCount = prev?.failureCount ?: 0,
+                recentConnectMs = connectEma,
+                recentDrops = (prev?.recentDrops ?: 0).coerceAtLeast(0),
+                recoverySuccesses = prev?.recoverySuccesses ?: 0,
+                recoveryAttempts = prev?.recoveryAttempts ?: 0,
+                lastSuccessAtMs = nowMs,
+                lastFailureAtMs = prev?.lastFailureAtMs ?: 0L,
+                cooldownUntilMs = if (nowMs >= (prev?.cooldownUntilMs ?: 0L)) 0L else prev!!.cooldownUntilMs,
+                updatedAtMs = nowMs,
+            )
+        } else {
+            ServerQualityRecord(
+                profileKeyHash = profileHash,
+                configDigest = digest,
+                networkType = network,
+                engine = engine,
+                emaLatencyMs = prev?.emaLatencyMs,
+                latencyJitterMs = prev?.latencyJitterMs ?: 0.0,
+                successCount = prev?.successCount ?: 0,
+                failureCount = (prev?.failureCount ?: 0) + 1,
+                recentConnectMs = prev?.recentConnectMs,
+                recentDrops = prev?.recentDrops ?: 0,
+                recoverySuccesses = prev?.recoverySuccesses ?: 0,
+                recoveryAttempts = prev?.recoveryAttempts ?: 0,
+                lastSuccessAtMs = prev?.lastSuccessAtMs ?: 0L,
+                lastFailureAtMs = nowMs,
+                cooldownUntilMs = maxOf(prev?.cooldownUntilMs ?: 0L, nowMs + cooldownDurationMs / 2),
+                updatedAtMs = nowMs,
+            )
+        }
+        putAndPruneLocked(mapKey, next, nowMs)
+    }
+
+    @Synchronized
+    fun recordDrop(
+        profile: VpnProfile,
+        hy2ViaXray: Boolean,
+        network: PingNetworkType,
+        engine: PingEngine,
+        nowMs: Long,
+    ) {
+        val digest = profile.connectionConfigDigest(hy2ViaXray)
+        val profileHash = hashKey(profile.id, digest)
+        val mapKey = keyOf(profileHash, network, engine)
+        val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
+        val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
+            recentDrops = (prev?.recentDrops ?: 0) + 1,
+            lastFailureAtMs = nowMs,
+            cooldownUntilMs = nowMs + cooldownDurationMs,
+            updatedAtMs = nowMs,
+        )
+        putAndPruneLocked(mapKey, next, nowMs)
+    }
+
+    @Synchronized
+    fun recordRecovery(
+        profile: VpnProfile,
+        hy2ViaXray: Boolean,
+        network: PingNetworkType,
+        engine: PingEngine,
+        succeeded: Boolean,
+        nowMs: Long,
+    ) {
+        val digest = profile.connectionConfigDigest(hy2ViaXray)
+        val profileHash = hashKey(profile.id, digest)
+        val mapKey = keyOf(profileHash, network, engine)
+        val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
+        val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
+            recoveryAttempts = (prev?.recoveryAttempts ?: 0) + 1,
+            recoverySuccesses = (prev?.recoverySuccesses ?: 0) + if (succeeded) 1 else 0,
+            lastSuccessAtMs = if (succeeded) nowMs else (prev?.lastSuccessAtMs ?: 0L),
+            cooldownUntilMs = if (succeeded) 0L else maxOf(prev?.cooldownUntilMs ?: 0L, nowMs + cooldownDurationMs),
+            updatedAtMs = nowMs,
+        )
+        putAndPruneLocked(mapKey, next, nowMs)
+    }
+
+    /**
+     * Вычисляет оценку качества [0.0..100.0] для профиля в указанных сетевых условиях.
+     * Возвращает `null`, если подходящей свежей истории нет.
+     */
+    @Synchronized
+    fun scoreFor(
+        profile: VpnProfile,
+        hy2ViaXray: Boolean,
+        network: PingNetworkType?,
+        engine: PingEngine = defaultEngineFor(profile, hy2ViaXray),
+        nowMs: Long = System.currentTimeMillis(),
+    ): Double? {
+        if (network == null) return null
+        val digest = profile.connectionConfigDigest(hy2ViaXray)
+        val profileHash = hashKey(profile.id, digest)
+        val record = records[keyOf(profileHash, network, engine)] ?: return null
+        if (record.configDigest != digest || !isRecent(record.updatedAtMs, nowMs)) return null
+
+        val ageMs = (nowMs - record.updatedAtMs).coerceAtLeast(0L)
+        val decay = 0.5.pow(ageMs.toDouble() / halfLifeMs.toDouble())
+
+        // 1. Базовая оценка задержки (до 45 баллов).
+        val effectiveLatency = record.emaLatencyMs ?: profile.latencyMs?.toDouble()
+        val latencyScore = if (effectiveLatency != null) {
+            (45.0 * (1.0 - (effectiveLatency / 2_000.0).coerceIn(0.0, 1.0)))
+        } else {
+            20.0
+        }
+
+        // 2. Стабильность (малый джиттер, до 15 баллов).
+        val jitterPenalty = (record.latencyJitterMs / 400.0).coerceIn(0.0, 1.0) * 15.0
+        val jitterScore = 15.0 - jitterPenalty
+
+        // 3. Доля успешных проверок (до 25 баллов; НЕ packet loss!).
+        val total = record.totalChecks
+        val checkReliability = if (total > 0) {
+            // Сглаживание Лапласа к 0.5 при малом числе наблюдений.
+            val smoothedRate = (record.successCount + 1.0) / (total + 2.0)
+            25.0 * smoothedRate
+        } else {
+            12.5
+        }
+
+        // 4. Успешность восстановлений (до 10 баллов) и скорость подключения (до 5 баллов).
+        val recoveryScore = if (record.recoveryAttempts > 0) {
+            10.0 * (record.recoverySuccesses.toDouble() / record.recoveryAttempts.toDouble())
+        } else {
+            6.0
+        }
+        val connectScore = record.recentConnectMs?.let {
+            5.0 * (1.0 - (it / 5_000.0).coerceIn(0.0, 1.0))
+        } ?: 2.5
+
+        // 5. Затухающие штрафы за недавние обрывы и cooldown.
+        val dropAgeMs = (nowMs - record.lastFailureAtMs).coerceAtLeast(0L)
+        val dropDecay = if (record.lastFailureAtMs > 0L) 0.5.pow(dropAgeMs.toDouble() / halfLifeMs.toDouble()) else 0.0
+        val dropPenalty = (record.recentDrops * 8.0 * dropDecay).coerceAtMost(30.0)
+        val cooldownPenalty = if (record.cooldownUntilMs > nowMs) {
+            val remainingRatio = ((record.cooldownUntilMs - nowMs).toDouble() / cooldownDurationMs.toDouble()).coerceIn(0.0, 1.0)
+            20.0 * remainingRatio
+        } else {
+            0.0
+        }
+
+        // 6. Небольшой приоритет избранного (+5 баллов).
+        val favoriteBonus = if (profile.isFavorite) 5.0 else 0.0
+
+        val raw = (latencyScore + jitterScore + checkReliability + recoveryScore + connectScore) * (0.8 + 0.2 * decay)
+        return (raw + favoriteBonus - dropPenalty - cooldownPenalty).coerceIn(0.0, 100.0)
+    }
+
+    /**
+     * Защита от постоянного переключения между близкими кандидатами (гистерезис).
+     */
+    fun shouldSwitchCandidate(
+        currentScore: Double?,
+        candidateScore: Double?,
+        minAdvantage: Double = DEFAULT_SWITCH_HYSTERESIS,
+    ): Boolean {
+        if (candidateScore == null) return false
+        if (currentScore == null) return true
+        return candidateScore - currentScore >= minAdvantage
+    }
+
+    @Synchronized
+    fun encode(): String = JSONArray().apply {
+        records.values.forEach { r ->
+            put(
+                JSONObject()
+                    .put("k", r.profileKeyHash)
+                    .put("d", r.configDigest)
+                    .put("n", r.networkType.name)
+                    .put("e", r.engine.name)
+                    .put("ema", r.emaLatencyMs ?: JSONObject.NULL)
+                    .put("jit", r.latencyJitterMs)
+                    .put("ok", r.successCount)
+                    .put("fail", r.failureCount)
+                    .put("conn", r.recentConnectMs ?: JSONObject.NULL)
+                    .put("drops", r.recentDrops)
+                    .put("rOk", r.recoverySuccesses)
+                    .put("rAll", r.recoveryAttempts)
+                    .put("lastOk", r.lastSuccessAtMs)
+                    .put("lastFail", r.lastFailureAtMs)
+                    .put("cool", r.cooldownUntilMs)
+                    .put("upd", r.updatedAtMs),
+            )
+        }
+    }.toString()
+
+    @Synchronized
+    fun loadFromJson(raw: String, nowMs: Long = System.currentTimeMillis()) {
+        records.clear()
+        val arr = JSONArray(raw)
+        val start = maxOf(0, arr.length() - maxRecords)
+        for (i in start until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val k = obj.optString("k").takeIf(HEX64::matches) ?: continue
+            val d = obj.optString("d").takeIf(HEX64::matches) ?: continue
+            val n = PingNetworkType.entries.firstOrNull { it.name == obj.optString("n") } ?: continue
+            val e = PingEngine.entries.firstOrNull { it.name == obj.optString("e") } ?: continue
+            val upd = obj.optLong("upd", 0L)
+            if (!isRecent(upd, nowMs)) continue
+            val ema = if (obj.isNull("ema")) null else obj.optDouble("ema").takeIf { it >= 0.0 && it.isFinite() }
+            val conn = if (obj.isNull("conn")) null else obj.optDouble("conn").takeIf { it >= 0.0 && it.isFinite() }
+            val rec = ServerQualityRecord(
+                profileKeyHash = k,
+                configDigest = d,
+                networkType = n,
+                engine = e,
+                emaLatencyMs = ema,
+                latencyJitterMs = obj.optDouble("jit", 0.0).coerceAtLeast(0.0),
+                successCount = obj.optInt("ok", 0).coerceAtLeast(0),
+                failureCount = obj.optInt("fail", 0).coerceAtLeast(0),
+                recentConnectMs = conn,
+                recentDrops = obj.optInt("drops", 0).coerceAtLeast(0),
+                recoverySuccesses = obj.optInt("rOk", 0).coerceAtLeast(0),
+                recoveryAttempts = obj.optInt("rAll", 0).coerceAtLeast(0),
+                lastSuccessAtMs = obj.optLong("lastOk", 0L).coerceAtLeast(0L),
+                lastFailureAtMs = obj.optLong("lastFail", 0L).coerceAtLeast(0L),
+                cooldownUntilMs = obj.optLong("cool", 0L).coerceAtLeast(0L),
+                updatedAtMs = upd,
+            )
+            records[keyOf(k, n, e)] = rec
+        }
+    }
+
+    private fun putAndPruneLocked(mapKey: String, record: ServerQualityRecord, nowMs: Long) {
+        records.entries.removeAll { it.value.updatedAtMs <= 0L || (nowMs > it.value.updatedAtMs && nowMs - it.value.updatedAtMs >= ttlMs) }
+        records.remove(mapKey)
+        records[mapKey] = record
+        while (records.size > maxRecords) {
+            val eldest = records.entries.iterator().next().key
+            records.remove(eldest)
+        }
+    }
+
+    private fun isRecent(atMs: Long, nowMs: Long): Boolean =
+        atMs in 1..nowMs && nowMs - atMs < ttlMs
+
+    companion object {
+        internal const val MAX_RECORDS = 256
+        internal const val TTL_MS = 14L * 24L * 60L * 60L * 1_000L
+        internal const val HALF_LIFE_MS = 24L * 60L * 60L * 1_000L
+        internal const val COOLDOWN_DURATION_MS = 10L * 60L * 1_000L
+        internal const val DEFAULT_SWITCH_HYSTERESIS = 15.0
+        private val HEX64 = Regex("[0-9a-f]{64}")
+
+        fun defaultEngineFor(profile: VpnProfile, hy2ViaXray: Boolean): PingEngine =
+            if (profile.protocol == ProfileProtocol.HYSTERIA2 && !hy2ViaXray) PingEngine.NATIVE_HY2 else PingEngine.XRAY
+
+        internal fun hashKey(profileId: String, configDigest: String): String {
+            val bytes = "$profileId:$configDigest".toByteArray(StandardCharsets.UTF_8)
+            return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        }
+    }
+}
+
+/**
+ * Атомарное файловое хранилище агрегированных метрик качества в `noBackupFilesDir`.
+ */
+internal class ServerQualityStore(directory: File) {
+    private val file = AtomicFile(File(directory, FILE_NAME))
+
+    fun load(nowMs: Long = System.currentTimeMillis()): ServerQualityScorer {
+        val scorer = ServerQualityScorer()
+        runCatching {
+            if (file.baseFile.exists() && file.baseFile.length() <= MAX_FILE_BYTES) {
+                scorer.loadFromJson(file.readFully().toString(Charsets.UTF_8), nowMs)
+            }
+        }
+        return scorer
+    }
+
+    fun save(scorer: ServerQualityScorer) {
+        runCatching {
+            val stream = file.startWrite()
+            try {
+                stream.write(scorer.encode().toByteArray(Charsets.UTF_8))
+                file.finishWrite(stream)
+            } catch (e: Exception) {
+                file.failWrite(stream)
+                throw e
+            }
+        }
+    }
+
+    companion object {
+        internal const val FILE_NAME = "vpn_quality_metrics.json"
+        private const val MAX_FILE_BYTES = 256L * 1024L
+    }
+}

@@ -21,9 +21,10 @@ object FailoverSelector {
         context: FailoverPingContext,
         fromCurrentRun: Boolean = false,
         excludeIds: Set<String> = emptySet(),
+        qualityScorer: ServerQualityScorer? = null,
     ): VpnProfile? {
         if (context.routeStability == PingRouteStability.ROUTE_CHANGED) return null
-        return profiles
+        val eligible = profiles
             .asSequence()
             .filter { it.id !in excludeIds }
             .filter { profile ->
@@ -33,36 +34,59 @@ object FailoverSelector {
                 compatible && (rank == Rank.CURRENT_NETWORK ||
                     (fromCurrentRun && context.networkType == null && rank == Rank.UNKNOWN_NETWORK))
             }
-            .minByOrNull { it.latencyMs!! }
+            .toList()
+        if (eligible.isEmpty()) return null
+        val hy2 = context.hy2ViaXray ?: true
+        if (qualityScorer != null && context.networkType != null) {
+            return eligible.minWithOrNull(
+                compareByDescending<VpnProfile> {
+                    qualityScorer.scoreFor(it, hy2, context.networkType, nowMs = context.nowMs) ?: Double.NEGATIVE_INFINITY
+                }.thenBy { it.latencyMs!! },
+            )
+        }
+        return eligible.minByOrNull { it.latencyMs!! }
     }
 
     internal fun orderedForFailover(
         profiles: List<VpnProfile>,
         excludeIds: Set<String> = emptySet(),
         pingContext: FailoverPingContext = FailoverPingContext(),
-    ): List<VpnProfile> = profiles
-        .withIndex()
-        .filter { it.value.id !in excludeIds }
-        .mapNotNull { indexed -> rank(indexed.value, pingContext)?.let { indexed to it } }
-        .sortedWith(
-            compareBy<Pair<IndexedValue<VpnProfile>, Rank>> { it.second }
-                .thenBy {
-                    if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
-                        if (it.first.value.isFavorite) 0L else 1L
-                    } else {
-                        it.first.value.latencyMs ?: Long.MAX_VALUE
+        qualityScorer: ServerQualityScorer? = null,
+    ): List<VpnProfile> {
+        val hy2 = pingContext.hy2ViaXray ?: true
+        return profiles
+            .withIndex()
+            .filter { it.value.id !in excludeIds }
+            .mapNotNull { indexed -> rank(indexed.value, pingContext)?.let { indexed to it } }
+            .sortedWith(
+                compareBy<Pair<IndexedValue<VpnProfile>, Rank>> { it.second }
+                    .thenByDescending {
+                        if (qualityScorer != null && pingContext.networkType != null) {
+                            qualityScorer.scoreFor(it.first.value, hy2, pingContext.networkType, nowMs = pingContext.nowMs)
+                                ?: Double.NEGATIVE_INFINITY
+                        } else {
+                            Double.NEGATIVE_INFINITY
+                        }
                     }
-                }
-                .thenBy { it.first.index }
-                .thenBy { it.first.value.id },
-        )
-        .map { it.first.value }
+                    .thenBy {
+                        if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
+                            if (it.first.value.isFavorite) 0L else 1L
+                        } else {
+                            it.first.value.latencyMs ?: Long.MAX_VALUE
+                        }
+                    }
+                    .thenBy { it.first.index }
+                    .thenBy { it.first.value.id },
+            )
+            .map { it.first.value }
+    }
 
     internal fun pickNextFailoverCandidate(
         profiles: List<VpnProfile>,
         excludeIds: Set<String>,
         pingContext: FailoverPingContext = FailoverPingContext(),
-    ): VpnProfile? = orderedForFailover(profiles, excludeIds, pingContext).firstOrNull()
+        qualityScorer: ServerQualityScorer? = null,
+    ): VpnProfile? = orderedForFailover(profiles, excludeIds, pingContext, qualityScorer).firstOrNull()
 
     private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED, INCONCLUSIVE }
 

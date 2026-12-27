@@ -1405,21 +1405,24 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         hy2ViaXray = hy2ViaXrayAtStart,
                     )
                 }
-                val findResult = automaticConnection.findFastestResult(
+                val qualityStore = com.mirage.vpn.vpn.ServerQualityStore(appCtx.noBackupFilesDir)
+                val qualityScorer = withContext(Dispatchers.IO) { qualityStore.load() }
+                val findResult = automaticConnection.findFastestTieredResult(
                     id = generation,
                     profiles = currentProfiles,
                     boundary = currentBoundary,
+                    qualityScorer = qualityScorer,
                     test = { candidates ->
                         val session = pingBatchWriter.openSession(candidates.associateBy { it.id })
                         batchSession = session
                         activeAutoPingSession = session
-                        LatencyTester.testProfilesInternal(
+                        LatencyTester.testProfilesWithMode(
                             context = appCtx,
                             xrayEngine = xrayEngine,
                             profiles = candidates,
                             settings = settings,
-                            maxConcurrency = 5,
-                            timeoutSec = 4,
+                            mode = PingScanMode.FAST,
+                            maxConcurrency = 2,
                             onProfileStarting = { ids ->
                                 automaticConnection.updateTestingProfiles(generation, started = ids)
                             },
@@ -1430,11 +1433,24 @@ class MainViewModel(application: Application, private val savedState: SavedState
                                 }
                             },
                             routeObserver = routeTracker,
+                            qualityScoreOf = { profile ->
+                                val net = currentBoundary().pingContext.networkType
+                                qualityScorer.scoreFor(profile, hy2ViaXrayAtStart, net)
+                            },
                         )
                     },
                     apply = { results, tested ->
                         cancelAutoSelectionIfStopped()
                         coroutineContext.ensureActive()
+                        val nowMs = System.currentTimeMillis()
+                        results.forEach { (pid, res) ->
+                            val prof = tested[pid] ?: return@forEach
+                            val net = res.measurement?.networkType ?: return@forEach
+                            val eng = res.measurement.engine
+                                ?: com.mirage.vpn.vpn.ServerQualityScorer.defaultEngineFor(prof, hy2ViaXrayAtStart)
+                            qualityScorer.recordProbe(prof, hy2ViaXrayAtStart, net, eng, res.delayMs, nowMs)
+                        }
+                        withContext(Dispatchers.IO) { qualityStore.save(qualityScorer) }
                         val session = batchSession
                         if (session != null) {
                             session.finishAndFlush(results) ?: emptyList()
@@ -1460,6 +1476,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
                             candidate = findResult.candidate,
                             readCurrentBoundary = currentBoundary,
                         )
+                        if (outcome !is AutomaticSelectOutcome.Rejected && findResult.partialSearch) {
+                            showMessage("Найден быстрый сервер (проверено ${findResult.checkedCount} из ${findResult.totalCount})")
+                        }
                         if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
                             val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
                                 "Сеть изменилась во время проверки, повторите автовыбор"
