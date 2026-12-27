@@ -134,9 +134,9 @@ internal fun classifyPingError(
 }
 
 internal fun PingProbeResult.resolvedOutcomeKind(): PingOutcomeKind {
+    if (routeStability == PingRouteStability.ROUTE_CHANGED) return PingOutcomeKind.ROUTE_CHANGED
     outcomeKind?.let { return it }
     if (delayMs != null && delayMs >= 0L) return PingOutcomeKind.REACHABLE
-    if (routeStability == PingRouteStability.ROUTE_CHANGED) return PingOutcomeKind.ROUTE_CHANGED
     if (timedOut) return PingOutcomeKind.TIMEOUT
     return classifyPingError(error, failure, routeStability)
 }

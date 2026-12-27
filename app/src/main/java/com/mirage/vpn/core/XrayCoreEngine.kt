@@ -315,7 +315,7 @@ class XrayCoreEngine internal constructor(
                         )
                     },
                 ).also { result ->
-                    validationCache.put(config, result)
+                    if (result.ok) validationCache.put(config, result)
                 }
             }
         }

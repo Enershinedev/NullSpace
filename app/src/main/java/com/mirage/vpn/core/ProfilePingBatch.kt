@@ -78,7 +78,7 @@ internal suspend fun runProfilePingBatchV2(
     onPhaseChange: (PingBatchPhase) -> Unit = {},
     routeObserver: PingRouteObserver? = null,
     networkWaitStepMs: Long = 500L,
-    nowMs: () -> Long = System::currentTimeMillis,
+    nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     maxConcurrentXrayBatches: Int = 1,
 ): Map<String, PingProbeResult> = coroutineScope {
     if (profiles.isEmpty()) {
@@ -98,7 +98,7 @@ internal suspend fun runProfilePingBatchV2(
     val nativeQueue = Channel<VpnProfile>(Channel.UNLIMITED)
     val progress = Channel<PingProgress>(Channel.BUFFERED)
     val retryCandidates = ArrayList<PreparedXrayPing>()
-    val retryLock = Any()
+    var retrying = false
     val networkLostAborted = AtomicBoolean(false)
     val routeChangedDuringRun = AtomicBoolean(false)
     val initialRoute = routeObserver?.observe()
@@ -180,7 +180,7 @@ internal suspend fun runProfilePingBatchV2(
                 if (snap.compareWith(initial) == PingRouteStability.ROUTE_CHANGED) {
                     routeChangedDuringRun.set(true)
                 }
-                onPhaseChange(PingBatchPhase.RUNNING)
+                onPhaseChange(if (retrying) PingBatchPhase.RETRYING else PingBatchPhase.RUNNING)
                 return true
             }
         }
@@ -246,10 +246,15 @@ internal suspend fun runProfilePingBatchV2(
         while (true) {
             val first = xrayQueue.receiveCatching().getOrNull() ?: break
             val batch = mutableListOf(first)
-            for (i in 1 until currentBatchSize) {
-                // Не блокируем отправку неполного батча, если очередь уже пуста при fast-режиме?
-                // Ждём заполнения до currentBatchSize или закрытия канала для максимальной утилизации libXray pingBatch.
-                batch.add(xrayQueue.receiveCatching().getOrNull() ?: break)
+            val deadline = System.nanoTime() + 80_000_000L
+            while (batch.size < currentBatchSize) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) break
+                val next = select<PreparedXrayPing?> {
+                    xrayQueue.onReceiveCatching { it.getOrNull() }
+                    onTimeout((remaining + 999_999L) / 1_000_000L) { null }
+                } ?: break
+                batch.add(next)
             }
             ensureActive()
             if (networkLostAborted.get() || !awaitNetworkIfLost()) {
@@ -284,7 +289,7 @@ internal suspend fun runProfilePingBatchV2(
                     kind != PingOutcomeKind.NO_INTERNET &&
                     kind != PingOutcomeKind.CANCELLED
                 ) {
-                    synchronized(retryLock) { retryCandidates.add(item) }
+                    retryCandidates.add(item)
                 }
             }
             progress.send(PingProgress.Finished(finishedMap, isRetry = false))
@@ -298,27 +303,23 @@ internal suspend fun runProfilePingBatchV2(
         }
 
         // Отдельная фаза повторных попыток по альтернативной цели (не тормозит основной проход).
-        val retrySnapshot = synchronized(retryLock) {
-            val copy = retryCandidates.toList()
-            retryCandidates.clear()
-            copy
-        }
         val maxRetries = (profiles.size * scanConfig.maxRetryRatio).toInt().coerceAtLeast(1)
         val toRetry = if (scanConfig.mode == PingScanMode.DEEP) {
-            retrySnapshot
+            retryCandidates
         } else {
-            retrySnapshot.take(maxRetries)
+            retryCandidates.take(maxRetries)
         }
         if (probeXrayRetry != null && toRetry.isNotEmpty() && !networkLostAborted.get() && !routeChangedDuringRun.get()) {
+            retrying = true
             onPhaseChange(PingBatchPhase.RETRYING)
             var idx = 0
             while (idx < toRetry.size) {
                 ensureActive()
-                if (networkLostAborted.get() || !awaitNetworkIfLost()) break
+                if (networkLostAborted.get() || !awaitNetworkIfLost() || routeChangedDuringRun.get()) break
                 val end = (idx + maxBatchSize).coerceAtMost(toRetry.size)
                 val retryBatch = toRetry.subList(idx, end)
                 idx = end
-                progress.send(PingProgress.Started(retryBatch.mapTo(linkedSetOf()) { it.profile.id }))
+                // Failed FAST retries leave the primary result intact.
                 val retried = try {
                     probeXrayRetry(retryBatch)
                 } catch (e: Exception) {
@@ -327,6 +328,7 @@ internal suspend fun runProfilePingBatchV2(
                 }
                 if (retried.size != retryBatch.size) continue
                 ensureActive()
+                if (retried.any { it.resolvedOutcomeKind() == PingOutcomeKind.ROUTE_CHANGED }) break
                 val upgrades = LinkedHashMap<String, PingProbeResult>()
                 for (i in retryBatch.indices) {
                     val res = retried[i]

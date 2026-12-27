@@ -19,9 +19,22 @@ import java.io.File
 
 class XrayRouteTest {
 
+    @Test fun onlySuccessfulValidationIsCached() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        val bridge = object : FakeXrayNativeBridge() {
+            override fun invoke(requestJson: String): String =
+                if (++calls == 1) """{"success":false,"error":"temporary"}""" else super.invoke(requestJson)
+        }
+        val engine = XrayCoreEngine(null, bridge)
+        assertFalse(engine.validateConfig("{}").ok)
+        assertTrue(engine.validateConfig("{}").ok)
+        assertTrue(engine.validateConfig("{}").ok)
+        assertEquals(2, calls)
+    }
+
     private val baseVless = """{"outbounds":[{"tag":"vpn-main","protocol":"vless","settings":{"vnext":[{"address":"vpn.example.test","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]}}]}"""
 
-    private class FakeXrayNativeBridge : XrayNativeBridge {
+    private open class FakeXrayNativeBridge : XrayNativeBridge {
         var initCount = 0
         var registeredController: DialerController? = null
         val setDnsCalls = mutableListOf<Pair<DialerController, String>>()

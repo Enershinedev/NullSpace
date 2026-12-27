@@ -79,6 +79,31 @@ class AdaptiveNativeProbeTest {
     }
 
     @Test
+    fun concurrentWorkersKeepBothConfigsUntilLaunchAndCleanUp() = runBlocking {
+        val probe = NativeCandidateProbe("ui")
+        val binary = fakeBinary()
+        val cache = tempFolder.newFolder()
+        val ready = java.util.concurrent.CyclicBarrier(2)
+        val workers = List(2) {
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                probe.runTyped(
+                    binary, cache, validHy2Config(),
+                    startProcess = { _, file ->
+                        ready.await(3, TimeUnit.SECONDS)
+                        assertTrue(file.isFile)
+                        FakeChildProcess()
+                    },
+                    checkSocksReady = {},
+                    probeRound = { _, _ -> ProbeRoundResult(ActiveProbe.success(88L), null, null, 100L, 188L) },
+                )
+            }
+        }
+        workers.forEach { assertEquals(AdaptiveOutcome.VERIFIED, it.await().outcome) }
+        assertFalse(probe.hasPendingStops())
+        assertTrue(cache.walk().none { it.isFile })
+    }
+
+    @Test
     fun probeUsesSeparateDirectoryAndCredentialsAndDeletesFileImmediatelyAfterReady() = runBlocking {
         val cacheDir = File(tempFolder.root, "cache").apply { mkdirs() }
         val activeDir = hy2Directory(cacheDir, probe = false)

@@ -22,6 +22,71 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class PingSchedulerOptimizationTest {
+    @Test fun offlineScanPreservesLegacySuccessAndNativeTimeoutIsTyped() {
+        val profile = makeProfile("a", status = PingStatus.REACHABLE, latencyMs = 81)
+        val state = com.mirage.vpn.data.LibraryState(emptyList(), listOf(profile), profile.id)
+        val skipped = PingProbeResult(null, outcomeKind = PingOutcomeKind.NO_INTERNET)
+        assertEquals(state, com.mirage.vpn.data.SubscriptionManager.applyPingResults(
+            state, mapOf(profile.id to skipped), mapOf(profile.id to profile),
+        ))
+        val timeout = NativeProbeTypedResult(com.mirage.vpn.data.AdaptiveOutcome.TIMEOUT, errorMessage = "SOCKS")
+        assertEquals(PingOutcomeKind.TIMEOUT, timeout.toPingProbeResult().resolvedOutcomeKind())
+    }
+
+    @Test fun routeChangeOverridesNativeLatency() {
+        val result = PingProbeResult(23L, routeStability = PingRouteStability.ROUTE_CHANGED)
+        assertEquals(PingOutcomeKind.ROUTE_CHANGED, result.resolvedOutcomeKind())
+    }
+
+    @Test fun slowPreparationCannotHoldFirstReadyProfile() = runBlocking {
+        val dispatched = CompletableDeferred<Unit>()
+        val batches = mutableListOf<Int>()
+        withTimeout(2500) {
+            runProfilePingBatchV2(
+                profiles = listOf(makeProfile("a"), makeProfile("b")),
+                scanConfig = PingScanConfig(),
+                isDirectNative = { false },
+                prepare = {
+                    if (it.id == "b") dispatched.await()
+                    EnginePlan("{}", false)
+                },
+                probeNative = { error("unexpected") },
+                probeXrayPrimary = {
+                    batches.add(it.size)
+                    dispatched.complete(Unit)
+                    it.map { PingProbeResult(42) }
+                },
+                failure = { _, e -> throw e },
+                onProfileStarting = {},
+                onBatchResult = {},
+            )
+        }
+        assertEquals(listOf(1, 1), batches)
+    }
+
+    @Test fun retryAfterRouteSwitchIsSuppressed() = runBlocking {
+        var route = 1L
+        var retries = 0
+        val observer = object : PingRouteObserver {
+            override fun observe() = PingRouteSnapshot(route, PingNetworkType.WIFI, true, route)
+        }
+        runProfilePingBatchV2(
+            profiles = listOf(makeProfile("a")),
+            scanConfig = PingScanConfig(),
+            isDirectNative = { false },
+            prepare = { EnginePlan("{}", false) },
+            probeNative = { error("unexpected") },
+            probeXrayPrimary = { listOf(PingProbeResult(null, "timeout")) },
+            probeXrayRetry = { retries++; listOf(PingProbeResult(10)) },
+            failure = { _, e -> throw e },
+            onProfileStarting = {},
+            onBatchResult = {},
+            onPhaseChange = { if (it == PingBatchPhase.RETRYING) route++ },
+            routeObserver = observer,
+        )
+        assertEquals(0, retries)
+    }
+
 
     private fun makeProfile(
         id: String,
@@ -104,6 +169,13 @@ class PingSchedulerOptimizationTest {
                         "ok=$ok fail=$fail pCalls=${sim.primaryCalls.get()} sCalls=${sim.secondaryCalls.get()} " +
                         "maxConc=${sim.maxConcurrentCalls.get()} pDup=$primaryDuplicates",
                 )
+                val failed = behaviors.filterValues { it.primaryFails || it.primaryTimesOut }
+                val retries = failed.keys.take((size * fastConfig.maxRetryRatio).toInt().coerceAtLeast(1))
+                val expected = behaviors.filter { (id, behavior) ->
+                    id !in failed || (id in retries && !behavior.secondaryFails && !behavior.secondaryTimesOut)
+                }.keys
+                assertEquals(expected, results.filterValues { it.delayMs != null }.keys)
+                assertEquals(retries.size, sim.secondaryCalls.get())
                 assertEquals(size, ok + fail)
                 assertEquals(0, primaryDuplicates)
                 assertEquals(1, sim.maxConcurrentCalls.get())

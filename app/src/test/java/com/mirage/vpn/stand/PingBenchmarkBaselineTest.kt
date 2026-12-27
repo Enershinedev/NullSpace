@@ -3,7 +3,7 @@ package com.mirage.vpn.stand
 import com.mirage.vpn.core.LatencyTester
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.core.XrayPingTarget
-import com.mirage.vpn.core.runProfilePingBatch
+import com.mirage.vpn.core.PreparedXrayPing
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -13,7 +13,7 @@ import java.net.URL
 
 /**
  * Базовые замеры («ДО» оптимизации) на детерминированном стенде:
- * текущий алгоритм runProfilePingBatch (batch=5, timeout=4с, синхронный retry по SECONDARY_TEST_URL внутри батча).
+ * независимая модель прежней очереди (batch=5, timeout=4с, синхронный retry по SECONDARY_TEST_URL внутри батча).
  */
 class PingBenchmarkBaselineTest {
 
@@ -42,37 +42,30 @@ class PingBenchmarkBaselineTest {
         var duplicates = 0
         var published = 0
 
-        val results = runProfilePingBatch(
-            profiles = profiles,
-            nativeWorkerCount = 1,
-            isDirectNative = { false },
-            prepare = sim::prepare,
-            probeNative = { error("No native profiles in baseline Xray test") },
-            probeXray = { batch ->
-                val targets = batch.map { XrayPingTarget(it.config, "proxy") }
-                val byId = batch.associateBy { it.config }
-                LatencyTester.pingWithAlternateTarget(targets) { candidates, url ->
-                    val isSecondary = url != LatencyTester.TEST_URL
-                    val prepared = candidates.map { byId.getValue(it.config) }
-                    sim.probeBatch(prepared, timeoutSec = 4, isSecondary = isSecondary)
-                }
-            },
-            failure = { _, err -> com.mirage.vpn.core.profilePingFailure(err) },
-            onProfileStarting = {},
-            onBatchResult = { batch ->
-                published++
-                batch.keys.forEach { id ->
-                    if (!seenIds.add(id)) duplicates++
-                }
-            },
-            coalesceWindowMs = 0L,
-        )
+        val results = linkedMapOf<String, PingProbeResult>()
+        var firstFinished = -1L
+        for (group in profiles.chunked(5)) {
+            val batch = group.map { PreparedXrayPing(it, sim.prepare(it).config) }
+            val targets = batch.map { XrayPingTarget(it.config, "proxy") }
+            val byId = batch.associateBy { it.config }
+            val measured = LatencyTester.pingWithAlternateTarget(targets) { candidates, url ->
+                sim.probeBatch(candidates.map { byId.getValue(it.config) }, 4, url != LatencyTester.TEST_URL)
+            }
+            if (firstFinished < 0L) firstFinished = sim.simTimeMs.get()
+            published++
+            group.forEachIndexed { index, profile ->
+                if (!seenIds.add(profile.id)) duplicates++
+                results[profile.id] = measured[index]
+            }
+        }
+        assertEquals(behaviors.filterValues { !it.secondaryFails && !it.secondaryTimesOut }.keys,
+            results.filterValues { it.delayMs != null }.keys)
 
         return NetworkStandHarness.SimulationMetrics(
             serverCount = serverCount,
             lossRate = lossRate,
             totalElapsedSimMs = sim.simTimeMs.get(),
-            firstResultSimMs = sim.firstResultSimMs.get(),
+            firstResultSimMs = firstFinished,
             reachableCount = results.values.count { it.delayMs != null },
             unreachableCount = results.values.count { it.delayMs == null },
             configErrorCount = 0,

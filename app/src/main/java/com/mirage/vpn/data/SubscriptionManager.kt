@@ -2,6 +2,8 @@ package com.mirage.vpn.data
 
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.core.PingFailure
+import com.mirage.vpn.core.PingOutcomeKind
+import com.mirage.vpn.core.resolvedOutcomeKind
 import com.mirage.vpn.parser.FetchedSubscription
 import com.mirage.vpn.parser.ProfileConfigValidator
 import com.mirage.vpn.parser.ShareLinkParsers
@@ -273,7 +275,10 @@ object SubscriptionManager {
                 val res = results[p.id] ?: return@map p
                 val tested = testedProfiles[p.id] ?: return@map p
                 if (tested.id != p.id || !p.hasSameConnectionConfig(tested)) return@map p
-                if (res.routeStability == com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED) return@map p
+                when (res.resolvedOutcomeKind()) {
+                    PingOutcomeKind.ROUTE_CHANGED, PingOutcomeKind.NO_INTERNET, PingOutcomeKind.CANCELLED -> return@map p
+                    else -> Unit
+                }
                 if (res.delayMs != null && res.delayMs < 0L) return@map p
                 val measurement = res.measurement
                 if (measurement != null && measurement.measuredAtMs !in 1..nowMs) return@map p

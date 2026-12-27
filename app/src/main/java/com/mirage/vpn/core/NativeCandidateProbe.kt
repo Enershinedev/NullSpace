@@ -25,6 +25,8 @@ internal data class NativeProbeTypedResult(
     fun toPingProbeResult(): PingProbeResult = when {
         outcome == AdaptiveOutcome.VERIFIED && roundResult?.probe?.result?.isSuccess == true ->
             PingProbeResult(roundResult.probe.result.getOrNull())
+        outcome == AdaptiveOutcome.TIMEOUT ->
+            PingProbeResult(null, errorMessage ?: "Таймаут проверки Hysteria 2", timedOut = true)
         isConfigError ->
             PingProbeResult(null, errorMessage ?: "Ошибка конфигурации Hysteria 2", failure = PingFailure.CONFIG_ERROR)
         else ->
@@ -65,10 +67,6 @@ internal class NativeCandidateProbe(
 
     fun hasPendingStops(): Boolean = synchronized(stateLock) {
         pendingProbeStops.isNotEmpty()
-    }
-
-    private fun snapshotActiveConfigFiles(): Set<String> = synchronized(stateLock) {
-        activeConfigFiles.toSet()
     }
 
     fun retryPendingStops(terminate: (Process, Long) -> Unit = ::terminateProcess): Boolean {
@@ -149,14 +147,6 @@ internal class NativeCandidateProbe(
                 errorMessage = "Предыдущий процесс проверки Hy2 ещё активен",
             )
         }
-        runCatching {
-            sweepStaleHy2ProbeFiles(
-                cache = cacheDir,
-                ownerPrefix = ownerPrefix,
-                activePaths = snapshotActiveConfigFiles(),
-                isPidAlive = isPidAlive,
-            )
-        }
         if (totalTimeoutMs <= 0L) {
             return@withContext NativeProbeTypedResult(
                 outcome = AdaptiveOutcome.TIMEOUT,
@@ -194,17 +184,21 @@ internal class NativeCandidateProbe(
                             errorMessage = "Предыдущий процесс проверки Hy2 ещё активен",
                         )
                     }
-                    runCatching {
-                        sweepStaleHy2ProbeFiles(
-                            cache = cacheDir,
-                            ownerPrefix = ownerPrefix,
-                            activePaths = snapshotActiveConfigFiles(),
-                            isPidAlive = isPidAlive,
-                        )
+                    // Reserve and sweep under one lock so a worker cannot delete a
+                    // config created after it took a snapshot of the active owners.
+                    val file = synchronized(stateLock) {
+                        runCatching {
+                            sweepStaleHy2ProbeFiles(
+                                cache = cacheDir,
+                                ownerPrefix = ownerPrefix,
+                                activePaths = activeConfigFiles,
+                                isPidAlive = isPidAlive,
+                            )
+                        }
+                        createHy2ProbeConfigFile(cacheDir, ownerPrefix).also {
+                            activeConfigFiles.add(it.absolutePath)
+                        }
                     }
-
-                    val file = createHy2ProbeConfigFile(cacheDir, ownerPrefix)
-                    synchronized(stateLock) { activeConfigFiles.add(file.absolutePath) }
                     var proc: Process? = null
                     var reader: Thread? = null
                     var cleanupError = false
