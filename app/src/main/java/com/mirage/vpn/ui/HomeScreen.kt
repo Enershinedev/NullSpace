@@ -193,22 +193,16 @@ fun HomeScreen(
         MaterialTheme.colorScheme.background else ProfileStyle.background
     val entrance = remember(screen) { Animatable(.7f) }
     LaunchedEffect(screen) { entrance.animateTo(1f, tween(ProfileStyle.motion)) }
-    Column(
+    LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().background(background).graphicsLayer { alpha = entrance.value },
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = if (home && pingProgress.isVisible) 132.dp else 0.dp,
+            bottom = 16.dp,
+        ),
     ) {
-        if (home && pingProgress.isVisible) {
-            PingProgressCard(
-                progress = pingProgress,
-                onCancel = onCancelPing,
-                onRetryInconclusive = onPingInconclusive,
-                onDismiss = onDismissPingSummary,
-            )
-        }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
-        ) {
         item("header") {
             if (home) {
                 val compact = LocalConfiguration.current.screenHeightDp < 500
@@ -340,7 +334,6 @@ fun HomeScreen(
                 Button({ showImportDialog = true }, enabled = !isBusy) { Text("Добавить подписку или ключ") }
             }
         }
-    }
     }
 
     if (showImportDialog) {

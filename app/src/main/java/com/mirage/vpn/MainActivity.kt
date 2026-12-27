@@ -748,6 +748,20 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
                         }
+                        if (currentTab == NullSpaceTab.HOME && viewModel.pingProgress.isVisible) {
+                            com.mirage.vpn.ui.PingProgressCard(
+                                progress = viewModel.pingProgress,
+                                onCancel = viewModel::cancelUrlTest,
+                                onRetryInconclusive = {
+                                    viewModel.startPartialUrlTest(
+                                        com.mirage.vpn.core.PingScope.InconclusiveOnly,
+                                        com.mirage.vpn.core.PingScanMode.DEEP,
+                                    )
+                                },
+                                onDismiss = viewModel::dismissPingSummary,
+                                modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.TopCenter),
+                            )
+                        }
                     }
                 }
             }
