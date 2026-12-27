@@ -39,4 +39,26 @@ class HeldTunRecoveryTest {
         assertTrue(gate.claim("mobile", true))
         assertFalse(gate.claim("mobile", true))
     }
+
+    @Test fun backoffModeAllowsBoundedRetriesAndManualStopCancelsPermanently() {
+        val backoff = ReconnectBackoffPolicy(baseDelayMs = 1_000L, jitterFraction = 0.0, maxAttemptsInWindow = 5)
+        val gate = HeldTunRecovery(
+            failedValidatedNetwork = "wifi-1",
+            maxAttemptsPerNetwork = 2,
+            allowRetryOnNewNetwork = true,
+            backoff = backoff,
+        )
+        assertFalse(gate.canClaimAt("wifi-1", true, 0L))
+        assertTrue(gate.canClaimAt("cell-1", true, 0L))
+        // Внутри backoff-интервала повтор запрещён.
+        assertFalse(gate.canClaimAt("cell-1", true, 500L))
+        assertTrue(gate.canClaimAt("cell-1", true, 1_000L))
+        assertFalse(gate.canClaimAt("cell-1", true, 10_000L))
+
+        // Переход на новую сеть разрешает восстановление до ручного STOP.
+        assertTrue(gate.canClaimAt("wifi-2", true, 10_000L))
+        gate.cancelByManualStop()
+        assertTrue(gate.isCancelledByUser)
+        assertFalse(gate.canClaimAt("wifi-3", true, 99_000L))
+    }
 }

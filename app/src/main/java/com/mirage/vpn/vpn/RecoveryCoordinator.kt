@@ -199,6 +199,7 @@ internal class FailoverDecision(
 internal class RecoveryBudget(
     private val now: () -> Long,
     private val jitter: () -> Long = { Random.nextLong(501) },
+    private val maxHeldAttempts: Int = 1,
 ) {
     private var nextRepair = 0L
     private var nextFull = 0L
@@ -206,11 +207,11 @@ internal class RecoveryBudget(
     private var attempts = 0
     private var fullAttempts = 0
     private var repairedRoaming = false
-    private var retriedHeld = false
+    private var heldAttempts = 0
 
     fun claimHeld(): Boolean {
-        if (retriedHeld) return false
-        retriedHeld = true
+        if (heldAttempts >= maxHeldAttempts) return false
+        heldAttempts++
         return true
     }
 
@@ -240,6 +241,6 @@ internal class RecoveryBudget(
         attempts = 0
         fullAttempts = 0
         repairedRoaming = false
-        retriedHeld = false
+        heldAttempts = 0
     }
 }

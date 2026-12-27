@@ -290,11 +290,20 @@ class TunHandoverProtectionTest {
         assertTrue(scheduledTasks.last().second.get())
         assertTrue(observedCallbacks.getValue("tun0").second.get())
 
-        // 5. Missing interface name closes immediately rather than leaking.
+        // 5. Missing interface name defers close via fallback timer to prevent ENODEV races,
+        // then closes cleanly once fallback fires. TunReplacementKind.NONE still closes immediately.
         val fd4 = CountingFd("tun0")
         coordinator.retire(fd4, newInterfaceName = null, kind = TunReplacementKind.LINK_PROPERTIES)
+        assertTrue(coordinator.hasPending)
+        assertEquals(0, fd4.closeCount.get())
+        scheduledTasks.last().first.run()
         assertFalse(coordinator.hasPending)
         assertEquals(1, fd4.closeCount.get())
+
+        val fd5 = CountingFd("tun-none")
+        coordinator.retire(fd5, newInterfaceName = null, kind = TunReplacementKind.NONE)
+        assertFalse(coordinator.hasPending)
+        assertEquals(1, fd5.closeCount.get())
     }
 
     @Test
@@ -540,5 +549,52 @@ class TunHandoverProtectionTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun retirementDefersCloseViaFallbackWhenNewInterfaceNameIsUnknown() {
+        var scheduledTask: Runnable? = null
+        var scheduledDelayMs = -1L
+        var observerRegistered = false
+        val coordinator = TunRetirementCoordinator<CountingFd>(
+            fallbackTimeoutMs = 1_500L,
+            scheduleFallback = { delayMs, task ->
+                scheduledDelayMs = delayMs
+                scheduledTask = task
+                val cancel: () -> Unit = { scheduledTask = null }
+                cancel
+            },
+            registerHandoverObserver = { _, _ ->
+                observerRegistered = true
+                val unregister: () -> Unit = {}
+                unregister
+            },
+        )
+        val oldFd = CountingFd("old-tun")
+        coordinator.retire(oldFd, newInterfaceName = null, kind = TunReplacementKind.APP_RULES)
+        assertEquals(0, oldFd.closeCount.get())
+        assertTrue(coordinator.hasPending)
+        assertFalse(observerRegistered)
+        assertEquals(1_500L, scheduledDelayMs)
+
+        scheduledTask?.run()
+        assertEquals(1, oldFd.closeCount.get())
+        assertFalse(coordinator.hasPending)
+    }
+
+    @Test
+    fun retirementWithNullInterfaceStillClosesImmediatelyOnCloseAllNow() {
+        var cancelled = false
+        val coordinator = TunRetirementCoordinator<CountingFd>(
+            fallbackTimeoutMs = 1_500L,
+            scheduleFallback = { _, _ -> { cancelled = true } },
+        )
+        val oldFd = CountingFd("old-tun-stop")
+        coordinator.retire(oldFd, newInterfaceName = "   ", kind = TunReplacementKind.LINK_PROPERTIES)
+        assertEquals(0, oldFd.closeCount.get())
+        coordinator.closeAllNow()
+        assertTrue(cancelled)
+        assertEquals(1, oldFd.closeCount.get())
+        assertFalse(coordinator.hasPending)
     }
 }

@@ -335,7 +335,7 @@ internal class TunRetirementCoordinator<T : java.io.Closeable>(
         kind: TunReplacementKind,
     ) {
         val normalizedIface = newInterfaceName?.trim()?.ifBlank { null }
-        if (kind == TunReplacementKind.NONE || normalizedIface == null) {
+        if (kind == TunReplacementKind.NONE) {
             closeAllNow()
             runCatching { oldDescriptor.close() }
             return
@@ -355,9 +355,15 @@ internal class TunRetirementCoordinator<T : java.io.Closeable>(
             scheduleFallback(fallbackTimeoutMs, Runnable { completeIfCurrent(entry.token) })
         }.getOrNull()
 
-        val unregister = runCatching {
-            registerHandoverObserver(normalizedIface) { completeIfCurrent(entry.token) }
-        }.getOrNull()
+        // Если имя нового интерфейса определить не удалось, не закрываем старый FD мгновенно —
+        // полагаемся на ограниченный fallback-таймер и немедленное закрытие при closeAllNow()/STOP.
+        val unregister = if (normalizedIface != null) {
+            runCatching {
+                registerHandoverObserver(normalizedIface) { completeIfCurrent(entry.token) }
+            }.getOrNull()
+        } else {
+            null
+        }
 
         var shouldCleanupImmediately = false
         synchronized(lock) {

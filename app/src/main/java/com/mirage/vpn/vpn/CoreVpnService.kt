@@ -309,6 +309,7 @@ class CoreVpnService : VpnService() {
     private val outage = Outage()
     private val partialDetector = PartialConnectivityDetector()
     @Volatile private var lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
+    @Volatile private var activeHeldTunRecovery: HeldTunRecovery? = null
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     private val adaptiveSession = AdaptiveSession()
     private val recoveryOwner = RecoveryOwnerGate(adaptiveSession)
@@ -994,8 +995,10 @@ class CoreVpnService : VpnService() {
             outage.recovered()
             partialDetector.reset()
             lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
+            activeHeldTunRecovery?.cancelByManualStop()
+            activeHeldTunRecovery = null
             promoteToForeground("Подключение...")
-            budget = RecoveryBudget(SystemClock::elapsedRealtime)
+            budget = RecoveryBudget(SystemClock::elapsedRealtime, maxHeldAttempts = 3)
         } else {
             cancelReloads()
         }
@@ -1014,6 +1017,8 @@ class CoreVpnService : VpnService() {
         outage.recovered()
         partialDetector.reset()
         lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
+        activeHeldTunRecovery?.cancelByManualStop()
+        activeHeldTunRecovery = null
     }
 
     private fun requestStart(
@@ -1958,7 +1963,7 @@ class CoreVpnService : VpnService() {
         commands.commit(opId) { latestStartId ->
             transitionState(VpnConnectionState.STOPPED, initiator, opId)
             activeSessionId = null
-            budget = RecoveryBudget(SystemClock::elapsedRealtime)
+            budget = RecoveryBudget(SystemClock::elapsedRealtime, maxHeldAttempts = 3)
             publishState(VpnStatusSnapshot(
                 state = VpnConnectionState.STOPPED, errorMessage = failure, operationId = opId,
             ))
@@ -2339,7 +2344,12 @@ class CoreVpnService : VpnService() {
         message: String,
         profileId: String? = currentSnapshot.profileId,
         exhausted: Boolean = false,
-        recovery: HeldTunRecovery? = HeldTunRecovery(this.recovery.link.takeIf { it.ready }?.id),
+        recovery: HeldTunRecovery? = HeldTunRecovery(
+            failedValidatedNetwork = this.recovery.link.takeIf { it.ready }?.id,
+            maxAttemptsPerNetwork = 3,
+            allowRetryOnNewNetwork = true,
+            nowMs = SystemClock::elapsedRealtime,
+        ),
         adaptiveFailedKey: CandidateKey? = null,
         heldReason: HeldReason? = null,
     ) {
@@ -2445,11 +2455,13 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 } else if (stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
+                    activeHeldTunRecovery = recovery
                     // Only observe the physical link. There is no live bridge to hot-reload.
                     runCatching {
                         registerUnderlyingNetworkCallback { network, validated ->
-                            if (recovery.claim(network?.toString(), validated)) {
+                            if (!recovery.isCancelledByUser && recovery.claim(network?.toString(), validated)) {
                                 commands.commit(op) {
+                                    if (recovery.isCancelledByUser) return@commit
                                     if (!budget.claimHeld()) return@commit
                                     requestStart(profileId, expected = op, failoverTriedIds = outage.tried,
                                         isInternalReconnect = true, retryFromHeldTun = true, automatic = true)
