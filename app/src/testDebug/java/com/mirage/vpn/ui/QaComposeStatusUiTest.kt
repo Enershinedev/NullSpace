@@ -86,7 +86,10 @@ class QaComposeStatusUiTest {
 
     private fun node(label: String) = views.filter { it.view.isAttachedToWindow }
         .flatMap { tree(it.semanticsOwner.rootSemanticsNode) }
-        .first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label } }
+        .first { n ->
+            n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label } ||
+                n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == label }
+        }
 
     private fun click(label: String) {
         requireLabel(label)
@@ -156,11 +159,28 @@ class QaComposeStatusUiTest {
             requireLabel("Подключить")
             click("Настройки")
             click("Контроль соединения")
-            val label = "Адаптивный интервал"
-            val before = node(label).config[SemanticsProperties.ToggleableState]
-            assertTrue(node(label).config[SemanticsProperties.Role] == Role.Switch)
+            val beforeSettings = NullSpaceStorage.readSettings(app)
+            val label = "Реже при стабильной связи"
+            assertTrue(node(label).config[SemanticsProperties.Role] == Role.RadioButton)
+            assertTrue(node(label).config[SemanticsProperties.Selected] == false)
             click(label)
-            assertTrue(before != node(label).config[SemanticsProperties.ToggleableState])
+            assertTrue(node(label).config[SemanticsProperties.Selected] == true)
+            click("Закрыть")
+            click("Контроль соединения")
+            assertTrue(node(label).config[SemanticsProperties.Role] == Role.RadioButton)
+            assertTrue(node(label).config[SemanticsProperties.Selected] == true)
+            repeat(50) {
+                if (NullSpaceStorage.readSettings(app).adaptiveMonitoring) return@repeat
+                settle()
+                Thread.sleep(10)
+            }
+            val afterSettings = NullSpaceStorage.readSettings(app)
+            assertTrue(afterSettings.monitorEnabled)
+            assertTrue(afterSettings.adaptiveMonitoring)
+            org.junit.Assert.assertEquals(
+                beforeSettings.copy(monitorEnabled = true, adaptiveMonitoring = true),
+                afterSettings,
+            )
         } finally {
             ctrl.pause().stop().destroy()
         }

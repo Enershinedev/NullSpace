@@ -665,9 +665,7 @@ class MainActivity : ComponentActivity() {
                                 onDnsDebounce = viewModel::onDnsDebounceElapsed,
                                 onDnsDone = viewModel::onDnsDone,
                                 onDnsLeaveScreen = viewModel::onDnsLeaveScreen,
-                                failoverChecking = vpnState.state == VpnConnectionState.RUNNING &&
-                                    vpnState.socksPort > 0 && vpnState.failoverActive,
-                                adaptiveActive = vpnState.state == VpnConnectionState.RUNNING && vpnState.adaptiveActive,
+                                connectionRuntime = com.mirage.vpn.ui.ConnectionRuntimeState.fromSnapshot(vpnState),
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 invalidSplitTunnelMessage = viewModel.invalidSplitTunnelMessage,
                                 onReconnectNow = reconnectNow,

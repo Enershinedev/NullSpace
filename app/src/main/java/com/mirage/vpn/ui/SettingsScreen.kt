@@ -147,8 +147,7 @@ fun SettingsScreen(
     onDnsDebounce: () -> Unit = {},
     onDnsDone: () -> Unit = {},
     onDnsLeaveScreen: (Boolean) -> Unit = {},
-    failoverChecking: Boolean = false,
-    adaptiveActive: Boolean = false,
+    connectionRuntime: ConnectionRuntimeState = ConnectionRuntimeState(),
     needsReconnect: Boolean = false,
     invalidSplitTunnelMessage: String? = null,
     onReconnectNow: () -> Unit = {},
@@ -335,151 +334,199 @@ fun SettingsScreen(
                 }
             }
 
+            val connectionUi = ConnectionSettingsLogic.buildUiState(
+                settings = settings,
+                runtime = connectionRuntime,
+                needsReconnect = needsReconnect,
+            )
             SettingsSection(
                 "Контроль соединения",
-                when {
-                    !settings.monitorEnabled && adaptiveActive && settings.adaptiveRecovery -> "Проверки для восстановления VPN"
-                    !settings.monitorEnabled && failoverChecking -> "Проверки для автопереключения"
-                    !settings.monitorEnabled -> "Мониторинг выключен"
-                    settings.adaptiveMonitoring -> "Адаптивные проверки"
-                    else -> "Проверка каждые ${settings.checkIntervalSec} с"
-                },
+                connectionUi.sectionSummary,
                 R.drawable.ic_pulse,
             ) {
+                Text(
+                    text = "Проверять связь",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ConnectionCheckMode.entries.forEach { mode ->
+                        SplitRadioRow(
+                            title = mode.title,
+                            subtitle = mode.subtitle,
+                            selected = connectionUi.checkMode == mode,
+                            onClick = {
+                                val next = ConnectionSettingsLogic.applyCheckMode(settings, mode)
+                                if (next != settings) {
+                                    onUpdateSettings(next)
+                                }
+                            },
+                        )
+                    }
+                }
+                connectionUi.checkModeNote?.let { note ->
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NullSpacePalette.TextSecondary,
+                    )
+                }
                 SwitchRow(
-                    title = "Контроль доступности сервера",
-                    subtitle = if (!settings.monitorEnabled && adaptiveActive && settings.adaptiveRecovery) {
-                        "Адаптивное восстановление продолжает проверять VPN, когда доступен маршрут"
-                    } else if (!settings.monitorEnabled && failoverChecking) {
-                        "Автопереключение в текущем подключении продолжает проверять доступ через VPN даже без трафика"
-                    } else {
-                        "Проверять доступ в интернет через VPN даже без трафика. При активном автопереключении проверки продолжаются и после выключения."
+                    title = "Смена сервера",
+                    subtitle = connectionUi.failoverSubtitle,
+                    checked = settings.autoFailoverEnabled,
+                    onCheckedChange = {
+                        onUpdateSettings(ConnectionSettingsLogic.applyAutoFailover(settings, it))
                     },
-                    checked = settings.monitorEnabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(monitorEnabled = it)) },
-                )
-                SwitchRow(
-                    title = "Адаптивный интервал",
-                    subtitle = "Здоровое соединение проверяется реже при двустороннем трафике, выключенном экране или Doze",
-                    checked = settings.adaptiveMonitoring,
-                    onCheckedChange = { onUpdateSettings(settings.copy(adaptiveMonitoring = it)) },
-                )
-                SwitchRow(
-                    title = "Диагностика качества",
-                    subtitle = "Сохранять локальную историю и отмечать признаки ухудшения в журнале",
-                    checked = settings.qualityDiagnosticsEnabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(qualityDiagnosticsEnabled = it)) },
                 )
                 Text(
-                    if (settings.adaptiveMonitoring) "Базовый интервал" else "Интервал проверки",
+                    text = "Уведомления",
                     style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
-                    com.mirage.vpn.data.checkIntervals.forEach { seconds ->
-                        FilterChip(
-                            selected = settings.checkIntervalSec == seconds,
-                            onClick = { onUpdateSettings(settings.copy(checkIntervalSec = seconds)) },
-                            label = { Text("$seconds с") },
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ConnectionAlertMode.entries.forEach { mode ->
+                        SplitRadioRow(
+                            title = mode.title,
+                            subtitle = null,
+                            selected = connectionUi.alertMode == mode,
+                            enabled = connectionUi.alertsEnabled,
+                            onClick = {
+                                val next = ConnectionSettingsLogic.applyAlertMode(settings, mode)
+                                if (next != settings) {
+                                    onUpdateSettings(next)
+                                }
+                            },
                         )
                     }
                 }
-                SwitchRow(
-                    title = "Автопереключение серверов",
-                    subtitle = "Если сервер перестанет отвечать, повторить проверку и при подтверждённом сбое попробовать другой сервер. Изменение вступит в силу после переподключения.",
-                    checked = settings.autoFailoverEnabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(autoFailoverEnabled = it)) },
+                Text(
+                    text = connectionUi.alertsNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NullSpacePalette.TextSecondary,
                 )
-                if (AdaptiveFeatures.enabled) {
-                    val adaptiveStateNote = when {
-                        adaptiveActive && settings.adaptiveRecovery -> "Активно в текущем подключении."
-                        adaptiveActive && !settings.adaptiveRecovery -> "Активно до переподключения, поиск остановлен."
-                        !adaptiveActive && settings.adaptiveRecovery && needsReconnect -> "Вступит в силу после переподключения."
-                        else -> null
+                Advanced("Дополнительные параметры") {
+                    if (connectionUi.showCheckInterval) {
+                        Text(
+                            if (settings.adaptiveMonitoring) "Базовый интервал" else "Интервал проверки",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            com.mirage.vpn.data.checkIntervals.forEach { seconds ->
+                                FilterChip(
+                                    selected = settings.checkIntervalSec == seconds,
+                                    onClick = {
+                                        val next = ConnectionSettingsLogic.applyCheckInterval(settings, seconds)
+                                        if (next != settings) {
+                                            onUpdateSettings(next)
+                                        }
+                                    },
+                                    label = { Text("$seconds с") },
+                                )
+                            }
+                        }
+                        connectionUi.intervalNote?.let { note ->
+                            Text(
+                                text = note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NullSpacePalette.TextSecondary,
+                            )
+                        }
                     }
                     SwitchRow(
-                        title = "Адаптивное восстановление",
-                        subtitle = listOfNotNull(
-                            "Проверяет резервные подключения при сбое. Дополнительные проверки расходуют трафик и могут занять ещё одну сессию подписки",
-                            adaptiveStateNote,
-                        ).joinToString(" "),
-                        checked = settings.adaptiveRecovery,
-                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRecovery = it)) },
+                        title = "Диагностика качества",
+                        subtitle = "Сохранять локальную историю и отмечать признаки ухудшения в журнале",
+                        checked = settings.qualityDiagnosticsEnabled,
+                        onCheckedChange = { onUpdateSettings(settings.copy(qualityDiagnosticsEnabled = it)) },
                     )
-                    SwitchRow(
-                        title = "Запоминать удачные настройки",
-                        subtitle = "Локально ускорять повторный выбор после двух подтверждений основного пути",
-                        checked = settings.adaptiveRemember,
-                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRemember = it)) },
-                    )
-                    SwitchRow(
-                        title = "Учитывать код мобильной сети",
-                        subtitle = if (settings.adaptiveRemember) {
-                            "Различать сотовые сети по коду оператора при одной активной SIM"
-                        } else {
-                            "Требует включённого запоминания удачных настроек"
-                        },
-                        checked = settings.adaptiveRemember && settings.adaptiveCarrierHint,
-                        enabled = settings.adaptiveRemember,
-                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveCarrierHint = it)) },
-                    )
-                    SwitchRow(
-                        title = "Разрешить другие подписки",
-                        subtitle = if (settings.autoFailoverEnabled) {
-                            "Искать резервные подключения также в других группах подписок"
-                        } else {
-                            "Требует включённого автопереключения серверов"
-                        },
-                        checked = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
-                        enabled = settings.autoFailoverEnabled,
-                        onCheckedChange = { onUpdateSettings(settings.copy(adaptiveOtherGroups = it)) },
-                    )
-                    val showDebugControls = AdaptiveRuntimeFeatures.canShowDebugControls(BuildConfig.DEBUG, settings)
-                    if (showDebugControls) {
+                    if (connectionUi.showAdaptiveSection) {
                         SwitchRow(
-                            title = "Второй слот проверки (DEBUG)",
-                            subtitle = "Сохраняет согласие на параллельную проверку. Лимит слотов в этой сборке — ${AdaptiveFeatures.maxProbeSlots}.",
-                            checked = settings.hasDualSlotConsent(),
-                            onCheckedChange = { onUpdateSettings(settings.withDualSlotConsent(it)) },
+                            title = "Адаптивное восстановление",
+                            subtitle = listOfNotNull(
+                                "Проверяет резервные подключения при сбое. Дополнительные проверки расходуют трафик и могут занять ещё одну сессию подписки",
+                                connectionUi.adaptiveStateNote,
+                            ).joinToString(" "),
+                            checked = settings.adaptiveRecovery,
+                            onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRecovery = it)) },
                         )
                         SwitchRow(
-                            title = "Автопроверка нативной Hysteria 2 (DEBUG)",
-                            subtitle = "Сохраняет согласие для BASE. В этой сборке автопроверка ${if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) "доступна" else "недоступна"}.",
-                            checked = settings.hasAutoNativeHy2Consent(),
-                            onCheckedChange = { onUpdateSettings(settings.withAutoNativeHy2Consent(it)) },
+                            title = "Запоминать удачные настройки",
+                            subtitle = "Локально ускорять повторный выбор после двух подтверждений основного пути",
+                            checked = settings.adaptiveRemember,
+                            onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRemember = it)) },
                         )
                         SwitchRow(
-                            title = "Экспериментальные стратегии (DEBUG)",
-                            subtitle = "Для совместимых профилей доступны E1 (TLS_RECORD_1), E2 (TCP_WRITE_1) и E3 (TLS_FP_FIREFOX). Только на стенде — E5 (GECKO_XRAY) и E5b (HY2_NO_PARROT).",
-                            checked = settings.hasExperimentsConsent(),
-                            onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
+                            title = "Учитывать код мобильной сети",
+                            subtitle = if (settings.adaptiveRemember) {
+                                "Различать сотовые сети по коду оператора при одной активной SIM"
+                            } else {
+                                "Требует включённого запоминания удачных настроек"
+                            },
+                            checked = settings.adaptiveRemember && settings.adaptiveCarrierHint,
+                            enabled = settings.adaptiveRemember,
+                            onCheckedChange = { onUpdateSettings(settings.copy(adaptiveCarrierHint = it)) },
                         )
-                    } else if (AdaptiveFeatures.showExperimentsSetting) {
                         SwitchRow(
-                            title = "Экспериментальные стратегии",
-                            subtitle = "Только утверждённые варианты",
-                            checked = settings.hasExperimentsConsent(),
-                            onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
+                            title = "Разрешить другие подписки",
+                            subtitle = if (settings.autoFailoverEnabled) {
+                                "Искать резервные подключения также в других группах подписок"
+                            } else {
+                                "Требует включённой смены сервера"
+                            },
+                            checked = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
+                            enabled = settings.autoFailoverEnabled,
+                            onCheckedChange = { onUpdateSettings(settings.copy(adaptiveOtherGroups = it)) },
                         )
-                    }
-                    OutlinedButton(
-                        onClick = onResetAdaptiveHistory,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Сбросить историю")
+                        if (connectionUi.showDebugControls) {
+                            SwitchRow(
+                                title = "Второй слот проверки (DEBUG)",
+                                subtitle = "Сохраняет согласие на параллельную проверку. Лимит слотов в этой сборке — ${AdaptiveFeatures.maxProbeSlots}.",
+                                checked = settings.hasDualSlotConsent(),
+                                onCheckedChange = { onUpdateSettings(settings.withDualSlotConsent(it)) },
+                            )
+                            SwitchRow(
+                                title = "Автопроверка нативной Hysteria 2 (DEBUG)",
+                                subtitle = "Сохраняет согласие для BASE. В этой сборке автопроверка ${if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) "доступна" else "недоступна"}.",
+                                checked = settings.hasAutoNativeHy2Consent(),
+                                onCheckedChange = { onUpdateSettings(settings.withAutoNativeHy2Consent(it)) },
+                            )
+                            SwitchRow(
+                                title = "Экспериментальные стратегии (DEBUG)",
+                                subtitle = "Для совместимых профилей доступны E1 (TLS_RECORD_1), E2 (TCP_WRITE_1) и E3 (TLS_FP_FIREFOX). Только на стенде — E5 (GECKO_XRAY) и E5b (HY2_NO_PARROT).",
+                                checked = settings.hasExperimentsConsent(),
+                                onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
+                            )
+                        } else if (connectionUi.showReleaseExperimentsSetting) {
+                            SwitchRow(
+                                title = "Экспериментальные стратегии",
+                                subtitle = "Только утверждённые варианты",
+                                checked = settings.hasExperimentsConsent(),
+                                onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onResetAdaptiveHistory,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Сбросить историю")
+                        }
                     }
                 }
-                SwitchRow(
-                    title = "Уведомлять о потере соединения",
-                    subtitle = "Сообщать о подтверждённом сбое",
-                    checked = settings.notifyLoss,
-                    onCheckedChange = { onUpdateSettings(settings.copy(notifyLoss = it)) },
-                )
-                SwitchRow(
-                    title = "Уведомлять о восстановлении",
-                    subtitle = "После успешной проверки через VPN",
-                    checked = settings.notifyRecovery,
-                    onCheckedChange = { onUpdateSettings(settings.copy(notifyRecovery = it)) },
-                )
             }
 
             SettingsSection("Сеть и DNS", "DNS, локальная сеть, IPv6 и MTU", R.drawable.ic_servers) {
@@ -1245,7 +1292,7 @@ private fun SwitchRow(
 @Composable
 private fun SplitRadioRow(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     selected: Boolean,
     enabled: Boolean = true,
     onClick: () -> Unit,
@@ -1262,7 +1309,7 @@ private fun SplitRadioRow(
                 onClick = onClick,
             )
             .alpha(if (enabled) 1f else .55f)
-            .heightIn(min = 64.dp)
+            .heightIn(min = if (subtitle != null) 64.dp else 52.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1279,11 +1326,13 @@ private fun SplitRadioRow(
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = NullSpacePalette.TextSecondary,
-            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NullSpacePalette.TextSecondary,
+                )
+            }
         }
     }
 }
