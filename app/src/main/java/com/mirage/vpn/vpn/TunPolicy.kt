@@ -2,12 +2,20 @@ package com.mirage.vpn.vpn
 
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.SplitTunnelMode
+import com.mirage.vpn.data.TunnelConfigDigest
 import com.mirage.vpn.parser.NetworkValidators
 
 internal enum class EffectiveSplitTunnelMode {
     OFF,
     EXCLUDE,
     INCLUDE,
+}
+
+internal sealed interface TunPolicyResolution {
+    data object Pending : TunPolicyResolution
+    data class Resolved(val policy: TunPolicy) : TunPolicyResolution
+    data class InvalidInclude(val message: String) : TunPolicyResolution
+    data object Failed : TunPolicyResolution
 }
 
 internal interface TunBuilderTarget {
@@ -31,6 +39,17 @@ internal data class TunPolicy(
     val includeOnly: Boolean,
     val apps: Map<String, Int>,
 ) {
+    fun appliedTunnelConfigDigest(hy2ViaXray: Boolean): String =
+        TunnelConfigDigest.computeTc2(
+            effectiveMtu = mtu,
+            canonicalDns = dns,
+            ipv6Enabled = ipv6,
+            bypassLan = bypassLan,
+            includeOnly = includeOnly,
+            resolvedApps = apps,
+            hy2ViaXray = hy2ViaXray,
+        )
+
     fun routes(): List<Pair<String, Int>> = buildList {
         if (bypassLan) addAll(NetworkValidators.computeIpv4PublicRoutesExcludingLan())
         else add("0.0.0.0" to 0)
@@ -123,6 +142,15 @@ internal data class TunPolicy(
                 setOf(trimmed)
             }
             return if (checked) base + group else base - group
+        }
+
+        fun resolveImmediateOrNull(settings: AppSettings): TunPolicyResolution? {
+            val split = settings.effectiveSplitTunnelConfig()
+            if (split.apps.isNotEmpty()) return null
+            if (split.mode == SplitTunnelMode.INCLUDE) {
+                return TunPolicyResolution.InvalidInclude(EMPTY_INCLUDE_ERROR)
+            }
+            return TunPolicyResolution.Resolved(resolve(settings, ownUid = -1) { null })
         }
 
         fun resolve(context: android.content.Context, settings: AppSettings): TunPolicy =

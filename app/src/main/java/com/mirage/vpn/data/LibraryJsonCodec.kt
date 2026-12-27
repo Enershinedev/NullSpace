@@ -453,10 +453,13 @@ internal object LibraryJsonCodec {
             attemptCount = effectiveAttemptCount,
             nextRetryAtElapsedMs = effectiveNextRetry,
             trafficHeld = effectiveTrafficHeld,
-            appliedConfigDigest = json.optString("appliedConfigDigest", "").ifBlank { null },
-            appliedProfileDigest = json.optString("appliedProfileDigest", "").ifBlank { null },
+            appliedConfigDigest = optionalNonBlankString(json, "appliedConfigDigest"),
+            appliedProfileDigest = optionalNonBlankString(json, "appliedProfileDigest"),
         )
     }
+
+    private fun optionalNonBlankString(json: JSONObject, key: String): String? =
+        if (!json.has(key) || json.isNull(key)) null else (json.opt(key) as? String)?.trim()?.ifBlank { null }
 
     private fun validateVpnStateSessionFields(json: JSONObject, state: VpnConnectionState) {
         val active = state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING

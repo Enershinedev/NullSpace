@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -423,9 +424,36 @@ class MainActivity : ComponentActivity() {
                         VpnIpc.ACTION_LIBRARY_UPDATED,
                     )
                     VpnIpc.requestStateSync(this@MainActivity)
+                    val packageReceiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            val pkg = intent?.data?.schemeSpecificPart?.trim()?.ifBlank { null }
+                            viewModel.onPackageChanged(pkg)
+                        }
+                    }
+                    val packageFilter = IntentFilter().apply {
+                        addAction(Intent.ACTION_PACKAGE_ADDED)
+                        addAction(Intent.ACTION_PACKAGE_REMOVED)
+                        addAction(Intent.ACTION_PACKAGE_REPLACED)
+                        addAction(Intent.ACTION_PACKAGE_CHANGED)
+                        addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+                        addDataScheme("package")
+                    }
+                    runCatching {
+                        ContextCompat.registerReceiver(
+                            this@MainActivity,
+                            packageReceiver,
+                            packageFilter,
+                            ContextCompat.RECEIVER_NOT_EXPORTED,
+                        )
+                    }.onFailure { err ->
+                        NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка registerReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
+                    }
                     onDispose {
                         runCatching { unregisterReceiver(receiver) }.onFailure { err ->
                             NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
+                        }
+                        runCatching { unregisterReceiver(packageReceiver) }.onFailure { err ->
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
                         }
                     }
                 }
@@ -526,7 +554,7 @@ class MainActivity : ComponentActivity() {
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
                         if (currentTab in bottomTabs) {
-                            OrbitNavigation(currentTab, viewModel.needsVpnReconnect) { tab ->
+                            OrbitNavigation(currentTab, viewModel.hasPendingReconnectOrFix) { tab ->
                                 if (tab == NullSpaceTab.HOME) homeList.requestScrollToItem(0)
                                 viewModel.selectTab(tab)
                             }
@@ -546,6 +574,8 @@ class MainActivity : ComponentActivity() {
                                 dns = settings.dnsServer,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 needsBaseReturn = viewModel.needsBaseReturn,
+                                invalidSplitTunnelMessage = viewModel.invalidSplitTunnelMessage,
+                                onFixSplitTunnel = { viewModel.selectTab(NullSpaceTab.SETTINGS) },
                                 subscriptions = subscriptions,
                                 profiles = profiles,
                                 selectedProfileId = settings.selectedProfileId,
@@ -639,6 +669,7 @@ class MainActivity : ComponentActivity() {
                                     vpnState.socksPort > 0 && vpnState.failoverActive,
                                 adaptiveActive = vpnState.state == VpnConnectionState.RUNNING && vpnState.adaptiveActive,
                                 needsReconnect = viewModel.needsVpnReconnect,
+                                invalidSplitTunnelMessage = viewModel.invalidSplitTunnelMessage,
                                 onReconnectNow = reconnectNow,
                                 onUpdateSettings = viewModel::updateSettings,
                                 onResetAdaptiveHistory = viewModel::resetAdaptiveHistory,

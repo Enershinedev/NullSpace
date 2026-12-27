@@ -288,7 +288,7 @@ internal object ProbeDigest {
             policy.autoFailoverEnabled, policy.adaptiveOtherGroups, policy.adaptiveExperiments,
             policy.dualSlotConsent, policy.autoNativeHy2Consent, policy.adaptiveRemember, policy.adaptiveCarrierHint,
         ).joinToString("") { if (it) "1" else "0" }
-        val digest = hmacHex(nonce, "probe_settings_v3", grants,
+        val digest = hmacHex(nonce, "probe_settings_v4", grants,
             *AdaptiveEffectivePolicy.canonicalDigestParts(settings, strategyListVersion))
         return "$grants:$digest"
     }

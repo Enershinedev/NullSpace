@@ -466,6 +466,7 @@ internal data class AdaptiveEffectivePolicy(
             val experiments = recovery && settings.hasExperimentsConsent()
             val dualSlot = recovery && settings.hasDualSlotConsent()
             val autoNativeHy2 = recovery && settings.hasAutoNativeHy2Consent()
+            val split = settings.effectiveSplitTunnelConfig()
             return arrayOf(
                 recovery.toString(),
                 failover.toString(),
@@ -475,14 +476,12 @@ internal data class AdaptiveEffectivePolicy(
                 autoNativeHy2.toString(),
                 settings.adaptiveResetGeneration.toString(),
                 settings.hy2ViaXray.toString(),
-                settings.dnsServer.trim(),
-                settings.mtu.toString(),
+                settings.canonicalDnsList().joinToString(","),
+                settings.effectiveMtu().toString(),
                 settings.ipv6Enabled.toString(),
                 settings.bypassLan.toString(),
-                settings.splitTunnelEnabled.toString(),
-                settings.splitTunnelMode.name,
-                settings.excludedApps.sorted().joinToString(","),
-                settings.allowedApps.sorted().joinToString(","),
+                split.mode.name,
+                split.apps.joinToString(","),
                 strategyListVersion.toString(),
             )
         }

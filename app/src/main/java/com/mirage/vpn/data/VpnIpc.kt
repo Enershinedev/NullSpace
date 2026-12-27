@@ -947,8 +947,8 @@ object VpnIpc {
             attemptCount = effectiveAttempts,
             nextRetryAtElapsedMs = effectiveNextRetry,
             trafficHeld = effectiveTrafficHeld,
-            appliedConfigDigest = raw.appliedConfigDigest?.ifBlank { null },
-            appliedProfileDigest = raw.appliedProfileDigest?.ifBlank { null },
+            appliedConfigDigest = raw.appliedConfigDigest?.trim()?.ifBlank { null },
+            appliedProfileDigest = raw.appliedProfileDigest?.trim()?.ifBlank { null },
         )
         return ParsedVpnSnapshot(snapshot, requiresRefresh)
     }

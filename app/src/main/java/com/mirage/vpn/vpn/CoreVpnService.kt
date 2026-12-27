@@ -1160,6 +1160,8 @@ class CoreVpnService : VpnService() {
                                     attemptCount = adaptiveState.attemptCount,
                                     nextRetryAtElapsedMs = 0L,
                                     trafficHeld = false,
+                                    appliedConfigDigest = liveAppliedConfigDigest(),
+                                    appliedProfileDigest = liveAppliedProfileDigest(),
                                     health = ConnectionHealth.SWITCHING,
                                 ),
                             )
@@ -1296,6 +1298,8 @@ class CoreVpnService : VpnService() {
                             publishState(VpnStatusSnapshot(
                                 state = VpnConnectionState.STARTING, profileId = profile.id, operationId = opId,
                                 profileName = profile.name, failoverActive = settings.autoFailoverEnabled,
+                                appliedConfigDigest = liveAppliedConfigDigest(),
+                                appliedProfileDigest = liveAppliedProfileDigest(),
                                 health = when {
                                     isInternalReconnect -> ConnectionHealth.RECONNECTING
                                     failoverTriedIds.isNotEmpty() -> ConnectionHealth.SWITCHING
@@ -1532,16 +1536,8 @@ class CoreVpnService : VpnService() {
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = if (adaptiveAdmission != null) 0L else adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = false,
-                    appliedConfigDigest = if (tunInterface?.fileDescriptor?.valid() == true) {
-                        currentSnapshot.appliedConfigDigest
-                    } else {
-                        null
-                    },
-                    appliedProfileDigest = if (tunInterface?.fileDescriptor?.valid() == true) {
-                        currentSnapshot.appliedProfileDigest
-                    } else {
-                        null
-                    },
+                    appliedConfigDigest = liveAppliedConfigDigest(),
+                    appliedProfileDigest = liveAppliedProfileDigest(),
                     mtu = effectiveMtu,
                     operationId = opId,
                 ),
@@ -1758,7 +1754,7 @@ class CoreVpnService : VpnService() {
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = effectiveTrafficHeld,
-                    appliedConfigDigest = settings.appliedTunnelConfigDigest(),
+                    appliedConfigDigest = policy.appliedTunnelConfigDigest(settings.hy2ViaXray),
                     appliedProfileDigest = profile.connectionConfigDigest(settings.hy2ViaXray),
                     mtu = effectiveMtu,
                     socksPort = socksPort,
@@ -3977,6 +3973,12 @@ class CoreVpnService : VpnService() {
             authenticate = { Socks5Client.checkReady(auth) },
         )
     }
+
+    private fun liveAppliedConfigDigest(): String? =
+        if (tunInterface?.fileDescriptor?.valid() == true) currentSnapshot.appliedConfigDigest else null
+
+    private fun liveAppliedProfileDigest(): String? =
+        if (tunInterface?.fileDescriptor?.valid() == true) currentSnapshot.appliedProfileDigest else null
 
     private fun publishState(snapshot: VpnStatusSnapshot) {
         val normalized = statePublisher.normalizeForMemory(

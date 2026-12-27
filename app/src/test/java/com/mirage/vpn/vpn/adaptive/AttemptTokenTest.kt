@@ -131,6 +131,7 @@ class AttemptTokenTest {
     @Test
     fun settingsDigestReflectsPolicyChangesAndIsOrderIndependentForAppSets() {
         val base = AppSettings(
+            splitTunnelEnabled = false,
             excludedApps = linkedSetOf("com.a", "com.b"),
             allowedApps = linkedSetOf("com.x", "com.y"),
         )
@@ -139,14 +140,25 @@ class AttemptTokenTest {
             allowedApps = linkedSetOf("com.y", "com.x"),
         )
         assertEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(reordered))
+        // While OFF, changing dormant mode/lists or toggling to empty EXCLUDE does not change digest.
+        assertEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)))
+        assertEquals(
+            AttemptToken.settingsDigest(base),
+            AttemptToken.settingsDigest(base.copy(splitTunnelEnabled = true, splitTunnelMode = SplitTunnelMode.EXCLUDE, excludedApps = emptySet())),
+        )
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(adaptiveRecovery = true)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(adaptiveResetGeneration = 1L)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(hy2ViaXray = false)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(mtu = 1400)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(ipv6Enabled = true)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(bypassLan = false)))
-        assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(splitTunnelEnabled = true)))
-        assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)))
+        val enabledExclude = base.copy(splitTunnelEnabled = true, splitTunnelMode = SplitTunnelMode.EXCLUDE)
+        assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(enabledExclude))
+        assertEquals(
+            AttemptToken.settingsDigest(enabledExclude),
+            AttemptToken.settingsDigest(enabledExclude.copy(excludedApps = linkedSetOf("com.b", "com.a"), allowedApps = setOf("com.other"))),
+        )
+        assertNotEquals(AttemptToken.settingsDigest(enabledExclude), AttemptToken.settingsDigest(enabledExclude.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)))
         assertNotEquals(AttemptToken.settingsDigest(base, 1), AttemptToken.settingsDigest(base, 2))
     }
 }

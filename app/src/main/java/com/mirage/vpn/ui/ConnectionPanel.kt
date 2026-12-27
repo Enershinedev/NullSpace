@@ -75,6 +75,8 @@ internal fun ConnectionPanel(
     groupNames: Map<String, String>,
     ping: (VpnProfile) -> Unit,
     testing: Set<String>,
+    invalidSplitTunnelMessage: String? = null,
+    onFixSplitTunnel: () -> Unit = {},
 ) {
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
@@ -196,16 +198,28 @@ internal fun ConnectionPanel(
             },
                 style = MaterialTheme.typography.bodyMedium)
         }
-        if (needsBaseReturn) {
-            Text("Обычные параметры вступят в силу после переподключения",
-                Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
-        } else if (needsReconnect) {
-            Text("Для новых настроек переподключите VPN",
-                Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
-        }
-        if (isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)) {
-            TextButton(reconnect) {
-                Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
+        if (isConnected && invalidSplitTunnelMessage != null) {
+            Text(
+                invalidSplitTunnelMessage,
+                Modifier.padding(top = 8.dp),
+                color = NullSpacePalette.Connecting,
+                textAlign = TextAlign.Center,
+            )
+            TextButton(onFixSplitTunnel) {
+                Text("Исправить список")
+            }
+        } else {
+            if (needsBaseReturn) {
+                Text("Обычные параметры вступят в силу после переподключения",
+                    Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+            } else if (needsReconnect) {
+                Text("Для новых настроек переподключите VPN",
+                    Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+            }
+            if (isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)) {
+                TextButton(reconnect) {
+                    Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
+                }
             }
         }
         Spacer(Modifier.height(8.dp))

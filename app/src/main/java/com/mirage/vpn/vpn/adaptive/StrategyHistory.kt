@@ -476,24 +476,25 @@ internal class StrategyHistory(
             createIfMissing: Boolean,
             xrayVersion: String = CORE_XRAY_VERSION,
             hy2Version: String = CORE_HY2_VERSION,
-        ): String? = keyProvider.macHex(
-            purpose = PURPOSE_POLICY,
-            fields = listOf(
-                STRATEGY_SCHEMA_VERSION,
-                xrayVersion,
-                hy2Version,
-                settings.hy2ViaXray.toString(),
-                settings.dnsServer.trim(),
-                settings.ipv6Enabled.toString(),
-                settings.mtu.toString(),
-                settings.bypassLan.toString(),
-                settings.splitTunnelEnabled.toString(),
-                settings.splitTunnelMode.name,
-                settings.excludedApps.sorted().joinToString(","),
-                settings.allowedApps.sorted().joinToString(","),
-            ),
-            createIfMissing = createIfMissing,
-        )
+        ): String? {
+            val split = settings.effectiveSplitTunnelConfig()
+            return keyProvider.macHex(
+                purpose = PURPOSE_POLICY,
+                fields = listOf(
+                    STRATEGY_SCHEMA_VERSION,
+                    xrayVersion,
+                    hy2Version,
+                    settings.hy2ViaXray.toString(),
+                    settings.canonicalDnsList().joinToString(","),
+                    settings.ipv6Enabled.toString(),
+                    settings.effectiveMtu().toString(),
+                    settings.bypassLan.toString(),
+                    split.mode.name,
+                    split.apps.joinToString(","),
+                ),
+                createIfMissing = createIfMissing,
+            )
+        }
 
         fun networkKey(keyProvider: HistoryKeyProvider, hint: NetworkHint, createIfMissing: Boolean): String? =
             keyProvider.macHex(

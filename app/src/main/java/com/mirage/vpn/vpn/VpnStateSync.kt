@@ -11,10 +11,19 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.hasExperimentsConsent
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.StrategyId
+import com.mirage.vpn.data.TunnelConfigDigest
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnStatusSnapshot
+
+internal enum class TunnelConfigReconnectStatus {
+    UP_TO_DATE,
+    CHECKING,
+    RECONNECT_REQUIRED,
+    INVALID_INCLUDE,
+}
 
 data class ReconcileResult(
     val snapshot: VpnStatusSnapshot,
@@ -187,31 +196,101 @@ object VpnStateSync {
     internal fun needsFailoverReconnect(snapshot: VpnStatusSnapshot, enabled: Boolean) =
         snapshot.state == VpnConnectionState.RUNNING && snapshot.failoverActive != enabled
 
+    internal fun evaluateTunnelConfigReconnect(
+        snapshot: VpnStatusSnapshot,
+        confirmedSettings: AppSettings,
+        tunPolicyResolution: TunPolicyResolution? = null,
+        refreshInFlight: Boolean = false,
+        fallbackConfigChanged: Boolean = false,
+    ): TunnelConfigReconnectStatus {
+        if (snapshot.state != VpnConnectionState.RUNNING) {
+            return TunnelConfigReconnectStatus.UP_TO_DATE
+        }
+
+        val effectiveResolution = TunPolicy.resolveImmediateOrNull(confirmedSettings)
+            ?: tunPolicyResolution
+            ?: TunPolicyResolution.Pending
+
+        if (effectiveResolution is TunPolicyResolution.InvalidInclude) {
+            return TunnelConfigReconnectStatus.INVALID_INCLUDE
+        }
+
+        val applied = snapshot.appliedConfigDigest?.trim()?.ifBlank { null }
+        if (applied != null) {
+            return when {
+                applied.startsWith(TunnelConfigDigest.PREFIX_TC2) -> when (effectiveResolution) {
+                    is TunPolicyResolution.Resolved -> {
+                        val currentDigest = effectiveResolution.policy.appliedTunnelConfigDigest(
+                            confirmedSettings.hy2ViaXray,
+                        )
+                        when {
+                            applied != currentDigest -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                            refreshInFlight -> TunnelConfigReconnectStatus.CHECKING
+                            else -> TunnelConfigReconnectStatus.UP_TO_DATE
+                        }
+                    }
+
+                    is TunPolicyResolution.InvalidInclude -> TunnelConfigReconnectStatus.INVALID_INCLUDE
+                    TunPolicyResolution.Pending -> TunnelConfigReconnectStatus.CHECKING
+                    TunPolicyResolution.Failed -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                }
+
+                applied.startsWith(TunnelConfigDigest.PREFIX_TC1) -> {
+                    val pausedWithNonEmptyOrInclude = !confirmedSettings.splitTunnelEnabled && (
+                        confirmedSettings.splitTunnelMode != SplitTunnelMode.EXCLUDE ||
+                            confirmedSettings.excludedApps.any { it.trim().isNotEmpty() }
+                        )
+                    when {
+                        pausedWithNonEmptyOrInclude -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                        applied != confirmedSettings.legacyTc1TunnelConfigDigest() ->
+                            TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                        effectiveResolution is TunPolicyResolution.Pending || refreshInFlight ->
+                            TunnelConfigReconnectStatus.CHECKING
+                        effectiveResolution is TunPolicyResolution.Failed ->
+                            TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                        else -> TunnelConfigReconnectStatus.UP_TO_DATE
+                    }
+                }
+
+                else -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+            }
+        }
+
+        if (fallbackConfigChanged || snapshot.mtu != confirmedSettings.effectiveMtu()) {
+            return TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+        }
+        return when {
+            effectiveResolution is TunPolicyResolution.Pending || refreshInFlight ->
+                TunnelConfigReconnectStatus.CHECKING
+            effectiveResolution is TunPolicyResolution.Failed ->
+                TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+            else -> TunnelConfigReconnectStatus.UP_TO_DATE
+        }
+    }
+
     internal fun needsTunnelConfigReconnect(
         snapshot: VpnStatusSnapshot,
         confirmedSettings: AppSettings,
         fallbackConfigChanged: Boolean = false,
-    ): Boolean {
-        if (snapshot.state != VpnConnectionState.RUNNING) return false
-        val applied = snapshot.appliedConfigDigest
-        if (!applied.isNullOrBlank()) {
-            return applied != confirmedSettings.appliedTunnelConfigDigest()
-        }
-        val effectiveMtu = confirmedSettings.mtu.coerceIn(
-            if (confirmedSettings.ipv6Enabled) 1280 else 1200,
-            1500,
-        )
-        return fallbackConfigChanged || snapshot.mtu != effectiveMtu
-    }
+        tunPolicyResolution: TunPolicyResolution? = null,
+        refreshInFlight: Boolean = false,
+    ): Boolean = evaluateTunnelConfigReconnect(
+        snapshot = snapshot,
+        confirmedSettings = confirmedSettings,
+        tunPolicyResolution = tunPolicyResolution,
+        refreshInFlight = refreshInFlight,
+        fallbackConfigChanged = fallbackConfigChanged,
+    ) == TunnelConfigReconnectStatus.RECONNECT_REQUIRED
 
     internal fun needsProfileConfigReconnect(
         snapshot: VpnStatusSnapshot,
         confirmedSettings: AppSettings,
         profiles: List<com.mirage.vpn.data.VpnProfile>,
+        fallbackProfileChanged: Boolean = false,
     ): Boolean {
         if (snapshot.state != VpnConnectionState.RUNNING) return false
         val appliedProfile = snapshot.appliedProfileDigest
-        if (appliedProfile.isNullOrBlank()) return false
+        if (appliedProfile.isNullOrBlank()) return fallbackProfileChanged
         val activeId = snapshot.profileId
         if (activeId.isNullOrBlank()) return false
         val current = profiles.firstOrNull { it.id == activeId } ?: return true
@@ -224,11 +303,24 @@ object VpnStateSync {
         fallbackConfigChanged: Boolean = false,
         featureEnabled: Boolean = AdaptiveFeatures.enabled,
         profiles: List<com.mirage.vpn.data.VpnProfile>? = null,
-    ): Boolean =
-        needsTunnelConfigReconnect(snapshot, confirmedSettings, fallbackConfigChanged) ||
-            (profiles != null && needsProfileConfigReconnect(snapshot, confirmedSettings, profiles)) ||
+        tunPolicyResolution: TunPolicyResolution? = null,
+        refreshInFlight: Boolean = false,
+        fallbackProfileChanged: Boolean = false,
+    ): Boolean {
+        if (snapshot.state != VpnConnectionState.RUNNING) return false
+        val tunnelStatus = evaluateTunnelConfigReconnect(
+            snapshot = snapshot,
+            confirmedSettings = confirmedSettings,
+            tunPolicyResolution = tunPolicyResolution,
+            refreshInFlight = refreshInFlight,
+            fallbackConfigChanged = fallbackConfigChanged,
+        )
+        if (tunnelStatus == TunnelConfigReconnectStatus.INVALID_INCLUDE) return false
+        return tunnelStatus == TunnelConfigReconnectStatus.RECONNECT_REQUIRED ||
+            (profiles != null && needsProfileConfigReconnect(snapshot, confirmedSettings, profiles, fallbackProfileChanged)) ||
             needsFailoverReconnect(snapshot, confirmedSettings.autoFailoverEnabled) ||
             needsAdaptiveReconnect(snapshot, confirmedSettings, featureEnabled)
+    }
 
     /**
      * Separate reconnect check for adaptive recovery policy changes (spec 5.2, 9.2).

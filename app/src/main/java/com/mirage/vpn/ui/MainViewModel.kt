@@ -49,6 +49,9 @@ import com.mirage.vpn.vpn.AutomaticSelectOutcome
 import com.mirage.vpn.vpn.FailoverPingContext
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import com.mirage.vpn.core.currentPingNetworkType
+import com.mirage.vpn.vpn.TunPolicy
+import com.mirage.vpn.vpn.TunPolicyResolution
+import com.mirage.vpn.vpn.TunnelConfigReconnectStatus
 import com.mirage.vpn.vpn.VpnStateSync
 import com.mirage.vpn.work.SubscriptionAutoUpdateScheduler
 import com.mirage.vpn.work.SubscriptionAutoUpdater
@@ -156,16 +159,57 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private var activeAutoPingSession: PingBatchWriter.Session? = null
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
-    private var legacyConfigChanged by mutableStateOf(false)
-    private var restoreConfigChanged by mutableStateOf(false)
-    val needsVpnReconnect: Boolean
-        get() = (restoreConfigChanged && vpnState.appliedProfileDigest.isNullOrBlank()) ||
-            VpnStateSync.needsVpnReconnect(
+    private var libraryLoaded = false
+    private val legacySessionTracker = LegacySessionTracker()
+    private val splitTunnelPolicyMonitor = SplitTunnelPolicyMonitor(
+        scope = viewModelScope,
+        ioDispatcher = Dispatchers.IO,
+        resolvePolicy = { target -> TunPolicy.resolve(appCtx, target) },
+        onResolved = { confirmed, policy ->
+            legacySessionTracker.onResolvedPolicy(confirmed, policy)
+        },
+    )
+    internal val tunnelConfigReconnectStatus: TunnelConfigReconnectStatus
+        get() = VpnStateSync.evaluateTunnelConfigReconnect(
+            snapshot = vpnState,
+            confirmedSettings = settingsEdits.confirmed,
+            tunPolicyResolution = splitTunnelPolicyMonitor.resolution,
+            refreshInFlight = splitTunnelPolicyMonitor.refreshInFlight,
+            fallbackConfigChanged = legacySessionTracker.isTunnelConfigChanged(
                 snapshot = vpnState,
                 confirmedSettings = settingsEdits.confirmed,
-                fallbackConfigChanged = legacyConfigChanged,
+                resolution = splitTunnelPolicyMonitor.resolution,
+            ),
+        )
+    val invalidSplitTunnelMessage: String?
+        get() = if (vpnState.state == VpnConnectionState.RUNNING &&
+            tunnelConfigReconnectStatus == TunnelConfigReconnectStatus.INVALID_INCLUDE
+        ) {
+            (splitTunnelPolicyMonitor.resolution as? TunPolicyResolution.InvalidInclude)?.message
+                ?: TunPolicy.EMPTY_INCLUDE_ERROR
+        } else {
+            null
+        }
+    val needsVpnReconnect: Boolean
+        get() = VpnStateSync.needsVpnReconnect(
+            snapshot = vpnState,
+            confirmedSettings = settingsEdits.confirmed,
+            fallbackConfigChanged = legacySessionTracker.isTunnelConfigChanged(
+                snapshot = vpnState,
+                confirmedSettings = settingsEdits.confirmed,
+                resolution = splitTunnelPolicyMonitor.resolution,
+            ),
+            profiles = profiles,
+            tunPolicyResolution = splitTunnelPolicyMonitor.resolution,
+            refreshInFlight = splitTunnelPolicyMonitor.refreshInFlight,
+            fallbackProfileChanged = legacySessionTracker.isProfileConfigChanged(
+                snapshot = vpnState,
+                confirmedSettings = settingsEdits.confirmed,
                 profiles = profiles,
-            )
+            ),
+        )
+    val hasPendingReconnectOrFix: Boolean
+        get() = needsVpnReconnect || invalidSplitTunnelMessage != null
     val needsBaseReturn: Boolean
         get() = VpnStateSync.needsBaseReturnAction(vpnState, settingsEdits.confirmed)
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
@@ -329,9 +373,17 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    private fun confirmSettings(saved: AppSettings, forceDnsSync: Boolean = false) {
+    private fun onConfirmedSettingsUpdated(saved: AppSettings, forcePolicyRefresh: Boolean = false) {
+        libraryLoaded = true
+        splitTunnelPolicyMonitor.onConfirmedSettings(saved, forceRefresh = forcePolicyRefresh)
+        val resolvedPolicy = (splitTunnelPolicyMonitor.resolution as? TunPolicyResolution.Resolved)?.policy
+        legacySessionTracker.onLibraryLoaded(vpnState, saved, profiles, resolvedPolicy)
+    }
+
+    private fun confirmSettings(saved: AppSettings, forceDnsSync: Boolean = false, forcePolicyRefresh: Boolean = false) {
         settingsEdits.confirm(saved)
         dnsDraftController.syncFromConfirmed(settingsEdits.confirmed.dnsServer, force = forceDnsSync)
+        onConfirmedSettingsUpdated(saved, forcePolicyRefresh = forcePolicyRefresh)
     }
 
     private fun commitDnsPayload(payload: DnsCommitPayload?) {
@@ -408,6 +460,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     } else {
                         dnsDraftController.syncFromConfirmed(it.dnsServer, force = false)
                     }
+                    onConfirmedSettingsUpdated(it)
                     onSaved(previous, it)
                 }
             }
@@ -453,6 +506,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         val committed = saved.committedSettings
             ?: settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId)
         settingsEdits.confirm(committed)
+        onConfirmedSettingsUpdated(committed)
     }
 
     private suspend fun completeLibraryUpdatedEffect(operationId: String?) {
@@ -538,6 +592,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun onResumeSync() {
         observingTraffic = true
+        splitTunnelPolicyMonitor.onResume()
         refreshVpnState()
         onLibraryBroadcastReceived()
         viewModelScope.launch(errors) {
@@ -571,6 +626,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
     fun onPauseSync() {
         observingTraffic = false
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
+    }
+
+    fun onPackageChanged(packageName: String?) {
+        splitTunnelPolicyMonitor.onPackageChanged(packageName)
     }
 
     internal fun onStateChangedBroadcast(parsed: VpnIpc.ParsedVpnSnapshot?) {
@@ -706,14 +765,19 @@ class MainViewModel(application: Application, private val savedState: SavedState
         if (observingTraffic && hasTunnel &&
             (newSession || previous.state != VpnConnectionState.RUNNING || previous.socksPort == 0)
         ) requestLiveState()
-        if (snapshot.state == VpnConnectionState.STOPPED) {
-            legacyConfigChanged = false
-            restoreConfigChanged = false
-        } else if (snapshot.state == VpnConnectionState.RUNNING && newSession) {
-            legacyConfigChanged = false
-            restoreConfigChanged = false
-        } else if (!snapshot.appliedConfigDigest.isNullOrBlank()) {
-            legacyConfigChanged = false
+        val resolvedPolicy = (splitTunnelPolicyMonitor.resolution as? TunPolicyResolution.Resolved)?.policy
+        legacySessionTracker.onVpnState(
+            snapshot = snapshot,
+            confirmedSettings = settingsEdits.confirmed,
+            profiles = profiles,
+            libraryLoaded = libraryLoaded,
+            resolvedPolicy = resolvedPolicy,
+        )
+        if (snapshot.state == VpnConnectionState.RUNNING &&
+            (previous.state != VpnConnectionState.RUNNING || newSession) &&
+            libraryLoaded
+        ) {
+            splitTunnelPolicyMonitor.onConfirmedSettings(settingsEdits.confirmed, forceRefresh = true)
         }
     }
 
@@ -771,6 +835,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     }
                 }.onSuccess { outcome ->
                     settingsEdits.confirm(outcome.settings)
+                    onConfirmedSettingsUpdated(outcome.settings)
                     appCtx.sendBroadcast(
                         android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),
                     )
@@ -814,24 +879,6 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 updated.adaptiveExperimentsConsent != prev.adaptiveExperimentsConsent ||
                 updated.adaptiveResetGeneration != prev.adaptiveResetGeneration
 
-        val tunnelConfigChanged =
-            updated.mtu != prev.mtu ||
-                updated.dnsServer != prev.dnsServer ||
-                updated.ipv6Enabled != prev.ipv6Enabled ||
-                updated.bypassLan != prev.bypassLan ||
-                updated.splitTunnelEnabled != prev.splitTunnelEnabled ||
-                updated.excludedApps != prev.excludedApps ||
-                updated.splitTunnelMode != prev.splitTunnelMode ||
-                updated.allowedApps != prev.allowedApps ||
-                updated.hy2ViaXray != prev.hy2ViaXray
-
-        if (tunnelConfigChanged &&
-            vpnState.appliedConfigDigest.isNullOrBlank() &&
-            (vpnState.state == VpnConnectionState.RUNNING || vpnState.state == VpnConnectionState.STARTING)
-        ) {
-            legacyConfigChanged = true
-        }
-
         if (monitorChanged) {
             appCtx.sendBroadcast(android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName))
         }
@@ -848,7 +895,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         }
                     }
                 }
-            }.onSuccess(settingsEdits::confirm).onFailure {
+            }.onSuccess { saved ->
+                settingsEdits.confirm(saved)
+                onConfirmedSettingsUpdated(saved)
+            }.onFailure {
                 NullSpaceLogger.w(appCtx, "UI", "Не удалось обновить расписание подписок", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
                 showMessage("Не удалось обновить расписание подписок")
             }
@@ -1467,13 +1517,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     )
                     subscriptions = restored.subscriptions
                     profiles = restored.profiles
-                    confirmSettings(committedSettings, forceDnsSync = true)
+                    confirmSettings(committedSettings, forceDnsSync = true, forcePolicyRefresh = true)
                     settingsEdits.acknowledgeFailure()
                     cancelAutoSelection()
                     val reconnectReason = ReconnectTargetPolicy.evaluateRestoreWhileActive(vpnState, restored.profiles)
-                    if (reconnectReason != RestoreReconnectReason.NONE) {
-                        restoreConfigChanged = true
-                    }
                     VpnIpc.notifyLibraryUpdated(appCtx)
                     appCtx.sendBroadcast(
                         android.content.Intent(VpnIpc.ACTION_MONITOR_CHANGED).setPackage(appCtx.packageName),

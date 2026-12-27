@@ -145,6 +145,7 @@ fun SettingsScreen(
     failoverChecking: Boolean = false,
     adaptiveActive: Boolean = false,
     needsReconnect: Boolean = false,
+    invalidSplitTunnelMessage: String? = null,
     onReconnectNow: () -> Unit = {},
     onUpdateSettings: (AppSettings) -> Unit,
     onResetAdaptiveHistory: () -> Unit = {},
@@ -207,7 +208,33 @@ fun SettingsScreen(
             ProfileText("Настройки", 22, bold = true, modifier = Modifier.weight(1f).semantics { heading() })
             IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи", tint = ProfileStyle.dim) }
         }
-        if (needsReconnect) {
+        if (invalidSplitTunnelMessage != null) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = NullSpacePalette.CardSurface),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = invalidSplitTunnelMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NullSpacePalette.Connecting,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                    )
+                    Button(onClick = { showAppPicker = true }) {
+                        Text("Исправить список", maxLines = 1)
+                    }
+                }
+            }
+        } else if (needsReconnect) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,

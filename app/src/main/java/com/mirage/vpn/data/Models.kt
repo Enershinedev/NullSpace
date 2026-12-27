@@ -158,6 +158,89 @@ enum class SplitTunnelMode {
     INCLUDE,
 }
 
+internal data class EffectiveSplitTunnelConfig(
+    val mode: SplitTunnelMode,
+    val apps: List<String>,
+)
+
+internal object TunnelConfigDigest {
+    const val PREFIX_TC1 = "tc1:"
+    const val PREFIX_TC2 = "tc2:"
+    const val PREFIX_INTENT = "tci:"
+
+    fun canonicalApps(apps: Set<String>): List<String> =
+        apps.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().toList()
+
+    fun computeTc2(
+        effectiveMtu: Int,
+        canonicalDns: List<String>,
+        ipv6Enabled: Boolean,
+        bypassLan: Boolean,
+        includeOnly: Boolean,
+        resolvedApps: Map<String, Int>,
+        hy2ViaXray: Boolean,
+    ): String {
+        val modeName = if (includeOnly) SplitTunnelMode.INCLUDE.name else SplitTunnelMode.EXCLUDE.name
+        val encodedApps = resolvedApps.entries.asSequence()
+            .map { it.key.trim() to it.value }
+            .filter { it.first.isNotEmpty() }
+            .sortedBy { it.first }
+            .joinToString(",") { "${it.first}=${it.second}" }
+        val payload = buildString {
+            append("tc2|mtu=").append(effectiveMtu)
+            append("|dns=").append(canonicalDns.joinToString(","))
+            append("|ipv6=").append(ipv6Enabled)
+            append("|lan=").append(bypassLan)
+            append("|mode=").append(modeName)
+            append("|apps=").append(encodedApps)
+            append("|hy2x=").append(hy2ViaXray)
+        }
+        return PREFIX_TC2 + sha256Prefix16(payload)
+    }
+
+    /**
+     * Exact legacy tc1 formula from pre-pause clients (no `|split=` field).
+     */
+    fun computeLegacyTc1(settings: AppSettings): String {
+        val excluded = canonicalApps(settings.excludedApps).joinToString(",")
+        val allowed = canonicalApps(settings.allowedApps).joinToString(",")
+        val payload = buildString {
+            append("tc1|mtu=").append(settings.effectiveMtu())
+            append("|dns=").append(settings.canonicalDnsList().joinToString(","))
+            append("|ipv6=").append(settings.ipv6Enabled)
+            append("|lan=").append(settings.bypassLan)
+            append("|mode=").append(settings.splitTunnelMode.name)
+            append("|ex=").append(excluded)
+            append("|al=").append(allowed)
+            append("|hy2x=").append(settings.hy2ViaXray)
+        }
+        return PREFIX_TC1 + sha256Prefix16(payload)
+    }
+
+    /**
+     * Canonical settings-intent digest without resolved UIDs.
+     * Distinct prefix from tc2 so intent is never compared directly against resolved Builder policy.
+     */
+    fun computeIntent(settings: AppSettings): String {
+        val split = settings.effectiveSplitTunnelConfig()
+        val payload = buildString {
+            append("tci|mtu=").append(settings.effectiveMtu())
+            append("|dns=").append(settings.canonicalDnsList().joinToString(","))
+            append("|ipv6=").append(settings.ipv6Enabled)
+            append("|lan=").append(settings.bypassLan)
+            append("|mode=").append(split.mode.name)
+            append("|apps=").append(split.apps.joinToString(","))
+            append("|hy2x=").append(settings.hy2ViaXray)
+        }
+        return PREFIX_INTENT + sha256Prefix16(payload)
+    }
+
+    private fun sha256Prefix16(payload: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        return bytes.take(16).joinToString("") { "%02x".format(it) }
+    }
+}
+
 data class TrafficStatsSnapshot(
     val txBytes: Long = 0L,
     val rxBytes: Long = 0L,
@@ -216,30 +299,55 @@ data class AppSettings(
     val accent: Int = 0,
     val amoled: Boolean = false,
 ) {
+    internal fun effectiveMtu(): Int = mtu.coerceIn(if (ipv6Enabled) 1280 else 1200, 1500)
+
+    internal fun canonicalDnsList(): List<String> =
+        NetworkValidators.sanitizeDnsList(dnsServer, appendSecondaryFallback = true)
+
     /**
-     * Compact, privacy-safe digest of the tunnel/engine settings that require VPN reconnect.
-     * Excludes unrelated UI/monitor/auto-update settings and never exposes app lists or raw DNS.
+     * Canonical effective split-tunnel intent:
+     * - OFF is canonicalized as EXCLUDE with an empty list.
+     * - Enabled mode takes only its own deduplicated, sorted active list.
      */
-    internal fun appliedTunnelConfigDigest(): String {
-        val effectiveMtu = mtu.coerceIn(if (ipv6Enabled) 1280 else 1200, 1500)
-        val canonicalDns = NetworkValidators.sanitizeDnsList(dnsServer, appendSecondaryFallback = true)
-            .joinToString(",")
-        val excluded = excludedApps.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().joinToString(",")
-        val allowed = allowedApps.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().joinToString(",")
-        val payload = buildString {
-            append("tc1|mtu=").append(effectiveMtu)
-            append("|dns=").append(canonicalDns)
-            append("|ipv6=").append(ipv6Enabled)
-            append("|lan=").append(bypassLan)
-            append("|split=").append(splitTunnelEnabled)
-            append("|mode=").append(splitTunnelMode.name)
-            append("|ex=").append(excluded)
-            append("|al=").append(allowed)
-            append("|hy2x=").append(hy2ViaXray)
-        }
-        val bytes = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
-        return "tc1:" + bytes.take(16).joinToString("") { "%02x".format(it) }
+    internal fun effectiveSplitTunnelConfig(): EffectiveSplitTunnelConfig = when {
+        !splitTunnelEnabled -> EffectiveSplitTunnelConfig(SplitTunnelMode.EXCLUDE, emptyList())
+        splitTunnelMode == SplitTunnelMode.INCLUDE ->
+            EffectiveSplitTunnelConfig(SplitTunnelMode.INCLUDE, TunnelConfigDigest.canonicalApps(allowedApps))
+        else ->
+            EffectiveSplitTunnelConfig(SplitTunnelMode.EXCLUDE, TunnelConfigDigest.canonicalApps(excludedApps))
     }
+
+    /**
+     * Compact, privacy-safe tc2 digest of the tunnel/engine settings using resolved package UIDs
+     * for the active split-tunnel list only. Excludes dormant lists and never exposes raw values.
+     */
+    internal fun appliedTunnelConfigDigest(resolvedApps: Map<String, Int>): String {
+        val split = effectiveSplitTunnelConfig()
+        val includeOnly = split.mode == SplitTunnelMode.INCLUDE
+        val activeResolved = if (split.apps.isEmpty()) {
+            emptyMap()
+        } else {
+            linkedMapOf<String, Int>().apply {
+                for (pkg in split.apps) {
+                    val uid = resolvedApps[pkg] ?: continue
+                    put(pkg, uid)
+                }
+            }
+        }
+        return TunnelConfigDigest.computeTc2(
+            effectiveMtu = effectiveMtu(),
+            canonicalDns = canonicalDnsList(),
+            ipv6Enabled = ipv6Enabled,
+            bypassLan = bypassLan,
+            includeOnly = includeOnly,
+            resolvedApps = activeResolved,
+            hy2ViaXray = hy2ViaXray,
+        )
+    }
+
+    internal fun legacyTc1TunnelConfigDigest(): String = TunnelConfigDigest.computeLegacyTc1(this)
+
+    internal fun tunnelConfigIntentDigest(): String = TunnelConfigDigest.computeIntent(this)
 }
 
 data class SocksCredentials(

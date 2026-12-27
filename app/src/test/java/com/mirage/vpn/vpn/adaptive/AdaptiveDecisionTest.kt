@@ -426,6 +426,15 @@ class AdaptiveDecisionTest {
             ) as AdaptivePreAdoptResult.Rejected).rejection,
         )
 
+        // 10b. Dormant split-tunnel list edit (allowedApps while active mode is EXCLUDE) does NOT reject pre-adopt.
+        val dormantChangedSettings = f.settings.copy(allowedApps = setOf("com.dormant.browser"))
+        val libDormantChanged = f.preAdoptInput.library.copy(settings = dormantChangedSettings)
+        assertTrue(
+            f.decision.validateBeforeNetworkLock(
+                f.preAdoptInput.copy(library = libDormantChanged),
+            ) is AdaptivePreAdoptResult.Valid,
+        )
+
         // 11. Trial result older than 8 s -> stale.
         assertEquals(
             AdaptiveSwitchRejection.TRIAL_STALE,

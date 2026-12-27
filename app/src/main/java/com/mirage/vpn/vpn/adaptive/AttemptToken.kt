@@ -80,7 +80,7 @@ internal data class AttemptToken(
             settings: AppSettings,
             strategyListVersion: Int = STRATEGY_LIST_VERSION,
         ): String = AdaptiveHmac.macHex(
-            "settings_digest_v2",
+            "settings_digest_v3",
             *AdaptiveEffectivePolicy.canonicalDigestParts(settings, strategyListVersion),
         )
     }

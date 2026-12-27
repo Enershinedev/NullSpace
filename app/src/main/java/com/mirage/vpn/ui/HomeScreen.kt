@@ -60,6 +60,8 @@ fun HomeScreen(
     trafficStats: TrafficStatsSnapshot,
     needsReconnect: Boolean,
     needsBaseReturn: Boolean = false,
+    invalidSplitTunnelMessage: String? = null,
+    onFixSplitTunnel: () -> Unit = {},
     subscriptions: List<SubscriptionGroup>,
     profiles: List<VpnProfile>,
     selectedProfileId: String?,
@@ -216,6 +218,8 @@ fun HomeScreen(
                 trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
                 onPick, names, onPingSingleProfile, testingProfileIds,
+                invalidSplitTunnelMessage = invalidSplitTunnelMessage,
+                onFixSplitTunnel = onFixSplitTunnel,
             )
         }
         if (isBusy || isPinging) {

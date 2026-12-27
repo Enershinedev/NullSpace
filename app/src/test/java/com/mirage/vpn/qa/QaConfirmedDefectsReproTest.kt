@@ -340,7 +340,7 @@ class QaConfirmedDefectsReproTest {
             failoverActive = true,
             adaptiveActive = true,
             adaptivePhase = AdaptivePhase.WATCH,
-            appliedConfigDigest = initialSettings.appliedTunnelConfigDigest(),
+            appliedConfigDigest = initialSettings.appliedTunnelConfigDigest(emptyMap()),
             appliedProfileDigest = p1.connectionConfigDigest(initialSettings.hy2ViaXray),
             updatedAtMs = 5_000L,
         )
