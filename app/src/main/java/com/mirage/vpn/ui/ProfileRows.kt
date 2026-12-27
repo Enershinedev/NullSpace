@@ -61,9 +61,10 @@ internal fun ProfileSlice(
     last: Boolean,
     separate: Boolean,
     modifier: Modifier = Modifier,
+    joined: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val top = if (first) ProfileStyle.radius else 0.dp
+    val top = if (first && !joined) ProfileStyle.radius else 0.dp
     val bottom = if (last) ProfileStyle.radius else 0.dp
     Column(modifier.fillMaxWidth()
         .background(ProfileStyle.surface, RoundedCornerShape(top, top, bottom, bottom))
@@ -150,25 +151,30 @@ private fun Latency(profile: VpnProfile, role: ProfileRole, testing: Boolean, on
         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
         .clickable(role = Role.Button, onClickLabel = "URL-тест профиля", onClick = onPing)
         .semantics { contentDescription = "Проверить пинг, ${profile.name}" }
-    Row(action, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-        ProfileText(when {
-            testing -> "Тест…"
-            ping != null -> "$ping мс"
-            else -> "Пинг"
-        }, 14, tint)
-        if (ping != null) {
-            Spacer(Modifier.width(10.dp))
-            Canvas(Modifier.size(15.dp)) {
-                val u = size.width / 15
-                val level = when {
-                    ping < 50 -> 4
-                    ping < 80 -> 3
-                    else -> 2
-                }
-                val color = if (role.highlighted) tint else ProfileStyle.subtle
-                repeat(4) { i ->
-                    drawRoundRect(if (i < level) color else color.copy(.21f),
-                        Offset(i * 4 * u, (10 - i * 3) * u), Size(2.5f * u, (4 + i * 3) * u), CornerRadius(u))
+    Box(action, contentAlignment = Alignment.Center) {
+        val panel = if (onPing == null) Modifier else Modifier
+            .background(tint.copy(alpha = .10f), RoundedCornerShape(11.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+        Row(panel, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+            ProfileText(when {
+                testing -> "Тест…"
+                ping != null -> "$ping мс"
+                else -> "Пинг"
+            }, 14, tint)
+            if (ping != null) {
+                Spacer(Modifier.width(6.dp))
+                Canvas(Modifier.size(15.dp)) {
+                    val u = size.width / 15
+                    val level = when {
+                        ping < 50 -> 4
+                        ping < 80 -> 3
+                        else -> 2
+                    }
+                    val color = if (role.highlighted) tint else ProfileStyle.subtle
+                    repeat(4) { i ->
+                        drawRoundRect(if (i < level) color else color.copy(.21f),
+                            Offset(i * 4 * u, (10 - i * 3) * u), Size(2.5f * u, (4 + i * 3) * u), CornerRadius(u))
+                    }
                 }
             }
         }
@@ -206,7 +212,7 @@ internal fun ProfileEntry(
     BoxWithConstraints(row.padding(start = 14.dp, end = if (actions == null) 14.dp else 2.dp)
         .padding(vertical = 11.dp), contentAlignment = Alignment.CenterStart) {
         val scale = LocalDensity.current.fontScale
-        val stacked = maxWidth < (202 * scale).dp + (if (actions != null) 96.dp else 0.dp)
+        val stacked = maxWidth < (214 * scale).dp + (if (actions != null) 96.dp else 0.dp)
         val failure = if (testing) null else profile?.pingStatus?.failureLabel()
         @Composable fun Info() = ProfileDetails(profile, profile?.name ?: fallbackName, role, group, failure)
         @Composable fun Trailing() {

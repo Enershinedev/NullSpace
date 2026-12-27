@@ -150,7 +150,10 @@ fun HomeScreen(
         itemsIndexed(rows, key = { _, profile -> prefix + profile.id }, contentType = { _, _ -> "profile" }) { i, profile ->
             val state = role(profile)
             val gap = state.highlighted || (i > 0 && role(rows[i - 1]).highlighted)
-            ProfileSlice(i == 0, i == rows.lastIndex, gap, Modifier.animateItem()) {
+            // Keep each subscription's rows attached to the header as its details expand.
+            val joined = library && !pinnedRow
+            val motion = if (joined) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
+            ProfileSlice(i == 0, i == rows.lastIndex, gap, motion, joined = joined) {
                 val select = {
                     focus.clearFocus()
                     onSelectProfile(profile)
@@ -211,23 +214,24 @@ fun HomeScreen(
                     }
                 }
                 if (largeText) ScreenTitle(screen)
-            } else ProfileHeader(screen, onBack) {
+            } else ProfileHeader(screen, onBack, if (library && profiles.isNotEmpty())
+                subscriptionSummary(profiles.size, groups.count { !it.isManual }) else null) {
                 if (picking) {
                     IconButton(onLibrary, Modifier.offset(x = 8.5.dp)) {
-                        Icon(painterResource(R.drawable.ic_layers), "Открыть библиотеку", Modifier.size(23.dp),
+                        Icon(painterResource(R.drawable.ic_layers), "Открыть подписки", Modifier.size(23.dp),
                             tint = ProfileStyle.accent)
                     }
                 } else {
-                    IconButton(onLogs) { Icon(painterResource(R.drawable.ic_tab_logs), "Логи", tint = ProfileStyle.dim) }
-                    IconButton({ showImportDialog = true }, enabled = !isBusy) {
+                    FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
                         Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль",
                             tint = if (isBusy) ProfileStyle.subtle else ProfileStyle.accent)
                     }
-                    Actions("Действия библиотеки") {
+                    Actions("Действия с подписками") {
                         Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
                         Action("URL-тест всех профилей", !isPinging && profiles.isNotEmpty(), onPingAll)
                         Action("Вставить из буфера", !isBusy, onImportClipboard)
                         Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                        Action("Логи", run = onLogs)
                     }
                 }
             }
@@ -237,27 +241,13 @@ fun HomeScreen(
                 vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
                 trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
-                onPick, names, onPingSingleProfile, testingProfileIds, onLibrary, profiles.size,
+                onPick, names, onPingSingleProfile, testingProfileIds,
             )
         }
         if (isBusy || isPinging) {
             item("progress") {
                 if (isPinging) TextButton(onCancelPing) { Text("Остановить проверку") }
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
-            }
-        }
-        if (picking && profiles.isEmpty()) item("library") {
-            Surface(onClick = onLibrary, color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Icon(painterResource(R.drawable.ic_layers), null, tint = MaterialTheme.colorScheme.primary)
-                    Column(Modifier.weight(1f)) {
-                        Text("Библиотека", style = MaterialTheme.typography.titleMedium)
-                        Text("Профили, группы и подписки", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Icon(painterResource(R.drawable.ic_chevron_right), null)
-                }
             }
         }
         if (!home && (profiles.size > 1 || (library && profiles.isNotEmpty()) || filtering)) {
@@ -283,13 +273,13 @@ fun HomeScreen(
                         else collapsedMatches.value + group.id
                 } else onToggleSubscriptionCollapsed(group)
             }
-            val space = if (firstGroup) 0.dp else 8.dp
+            val space = if (firstGroup) 0.dp else if (picking) 8.dp else 16.dp
             firstGroup = false
             item("group_${group.id}") {
                 if (picking) {
                     ProfileGroupTitle(group.name, matches.size, collapsed, toggle, Modifier.animateItem().padding(top = space))
-                } else SubscriptionGroupHeader(
-                    modifier = Modifier.animateItem().padding(top = space),
+                } else SubscriptionCard(
+                    modifier = Modifier.animateItem(placementSpec = null).padding(top = space),
                     count = matches.size,
                     group = group,
                     collapsed = collapsed,
@@ -297,35 +287,38 @@ fun HomeScreen(
                     isBusy = isBusy,
                     isPinging = isPinging,
                     onToggleCollapse = toggle,
-                    onToggleFavorite = { onToggleSubscriptionFavorite(group) },
                     onRefresh = { onRefreshSubscription(group) },
                     onPingGroup = { onPingSubscription(group) },
                     onCancelPing = onCancelPing,
                     onChangeSort = { onChangeSubscriptionSort(group, it) },
-                    onRename = {
-                        renameTarget = RenameTarget.Group(group)
-                        renameInput = group.name
-                    },
-                    onShareQr = if (!group.isManual && group.url.isNotBlank()) {
-                        { qrShareTarget = QrShareTarget(group.name, group.url) }
-                    } else null,
-                    onDelete = { deleteGroupTarget = group },
-                )
+                ) {
+                    Favorite(group.isFavorite, group.name) { onToggleSubscriptionFavorite(group) }
+                    Actions(if (group.isManual) "Меню группы ${group.name}" else "Меню подписки ${group.name}") {
+                        if (!group.isManual && group.url.isNotBlank()) Action("Показать QR-код") {
+                            qrShareTarget = QrShareTarget(group.name, group.url)
+                        }
+                        Action("Переименовать") {
+                            renameTarget = RenameTarget.Group(group)
+                            renameInput = group.name
+                        }
+                        Action(if (group.isManual) "Удалить группу" else "Удалить подписку") { deleteGroupTarget = group }
+                    }
+                }
             }
             if (!collapsed) {
                 if (matches.isEmpty()) item {
-                    Text(if (group.isManual) "Добавьте ключ через «+»" else "Обновите подписку через меню группы")
+                    Text(if (group.isManual) "Добавьте ключ через «+»" else "Нажмите «Обновить», чтобы загрузить профили")
                 }
                 profileRows(matches)
             }
         }
-        if (library && profiles.isEmpty()) item("empty") {
-            Text("В библиотеке пока нет профилей", Modifier.padding(top = 16.dp),
-                style = MaterialTheme.typography.titleMedium)
-            Button({ showImportDialog = true }, enabled = !isBusy) { Text("Добавить подписку или ключ") }
-        }
-        if (picking && profiles.isEmpty()) item("empty") {
-            Text("Добавьте подписку или ключ в библиотеке.")
+        if (!home && profiles.isEmpty() && !filtering) item("empty") {
+            Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(painterResource(R.drawable.ic_layers), null, Modifier.size(36.dp), tint = ProfileStyle.accent)
+                ProfileText("Пока нет профилей", 18, bold = true)
+                Button({ showImportDialog = true }, enabled = !isBusy) { Text("Добавить подписку или ключ") }
+            }
         }
     }
 
@@ -522,95 +515,6 @@ private fun Favorite(active: Boolean, label: String, toggle: () -> Unit) {
             "Избранное, $label", Modifier.size(20.dp),
             tint = if (active) MaterialTheme.colorScheme.tertiary else ProfileStyle.subtle,
         )
-    }
-}
-
-@Composable
-private fun SubscriptionGroupHeader(
-    modifier: Modifier,
-    count: Int,
-    collapsed: Boolean,
-    group: SubscriptionGroup,
-    allProfiles: List<VpnProfile>,
-    isBusy: Boolean,
-    isPinging: Boolean,
-    onToggleCollapse: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onRefresh: () -> Unit,
-    onPingGroup: () -> Unit,
-    onCancelPing: () -> Unit,
-    onChangeSort: (ServerSortMode) -> Unit,
-    onRename: () -> Unit,
-    onShareQr: (() -> Unit)? = null,
-    onDelete: () -> Unit,
-) {
-    var sort by rememberSaveable { mutableStateOf(false) }
-    val summary = remember(group, allProfiles) {
-        buildList {
-            val tested = allProfiles.count { it.pingStatus != PingStatus.UNTESTED }
-            val passed = allProfiles.count { it.pingStatus == PingStatus.REACHABLE }
-            add(if (tested > 0) "Доступно $passed из $tested проверенных" else "Профилей: ${allProfiles.size}")
-            if (!group.isManual && group.totalBytes > 0) {
-                add(TrafficStatsFormatter.formatBytes(group.uploadBytes + group.downloadBytes) +
-                    " из " + TrafficStatsFormatter.formatBytes(group.totalBytes))
-            }
-            if (!group.isManual && group.expireEpochSec > 0) {
-                val date = java.util.Date(group.expireEpochSec * 1000)
-                add("до " + java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale.getDefault()).format(date))
-            }
-        }.joinToString(" · ")
-    }
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val stack = maxWidth < 192.dp + 140.dp * LocalDensity.current.fontScale
-        Column {
-            if (stack) ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End) {
-                if (!stack) ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse, Modifier.weight(1f))
-                IconButton(if (isPinging) onCancelPing else onPingGroup, enabled = isPinging || allProfiles.isNotEmpty()) {
-                    Icon(painterResource(if (isPinging) R.drawable.ic_close else R.drawable.ic_pulse),
-                        if (isPinging) "Остановить проверку" else "Пинг всех, ${group.name}", Modifier.size(20.dp),
-                        tint = if (isPinging) ProfileStyle.accent else ProfileStyle.dim.copy(alpha = LocalContentColor.current.alpha))
-                }
-                if (!group.isManual) IconButton(onRefresh, enabled = !isBusy) {
-                    Icon(painterResource(R.drawable.ic_refresh), "Обновить подписку ${group.name}", Modifier.size(20.dp),
-                        tint = ProfileStyle.dim.copy(alpha = LocalContentColor.current.alpha))
-                }
-                Favorite(group.isFavorite, group.name, onToggleFavorite)
-                Box {
-                    Actions(if (group.isManual) "Меню группы ${group.name}" else "Меню подписки ${group.name}") {
-                        Action(if (isPinging) "Остановить тест" else "URL-тест группы",
-                            isPinging || allProfiles.isNotEmpty(), if (isPinging) onCancelPing else onPingGroup)
-                        Action("Сортировка · ${group.sortMode.displayName}") { sort = true }
-                        if (!group.isManual) Action("Обновить подписку", !isBusy, onRefresh)
-                        if (onShareQr != null) Action("Показать QR-код", run = onShareQr)
-                        Action("Переименовать", run = onRename)
-                        Action("Удалить группу", run = onDelete)
-                    }
-                    if (sort) LibraryMenu("Сортировка · ${group.name}", { sort = false }) {
-                        ServerSortMode.entries.forEach { mode ->
-                            DropdownMenuItem(
-                                text = { Text(mode.displayName, color = if (mode == group.sortMode)
-                                    MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) },
-                                onClick = {
-                                    sort = false
-                                    onChangeSort(mode)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-            if (!group.isManual && group.totalBytes > 0) {
-                val used = group.uploadBytes.toDouble() + group.downloadBytes
-                LinearProgressIndicator(
-                    progress = { (used / group.totalBytes).toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 5.dp).padding(bottom = 8.dp).height(2.dp),
-                    color = ProfileStyle.accent, trackColor = ProfileStyle.line, drawStopIndicator = {},
-                )
-            }
-            ProfileText(summary, 12, ProfileStyle.dim, modifier = Modifier.padding(horizontal = 5.dp).padding(bottom = 10.dp))
-        }
     }
 }
 

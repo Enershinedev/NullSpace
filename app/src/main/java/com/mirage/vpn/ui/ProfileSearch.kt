@@ -77,7 +77,7 @@ internal fun ProfileSearchField(search: ProfileSearch, profiles: List<VpnProfile
         verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(R.drawable.ic_search), null, Modifier.size(21.dp), tint = dim)
         Spacer(Modifier.width(10.dp))
-        val hint = "Профиль, адрес или группа"
+        val hint = "Профиль, адрес или подписка"
         BasicTextField(
             search.query, { search.query = it },
             Modifier.weight(1f).heightIn(min = 48.dp).semantics { contentDescription = hint },

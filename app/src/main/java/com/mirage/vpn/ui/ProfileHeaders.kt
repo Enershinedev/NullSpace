@@ -18,26 +18,31 @@ import androidx.compose.ui.unit.dp
 import com.mirage.vpn.R
 
 @Composable
-internal fun ProfileHeader(screen: NullSpaceTab, onBack: () -> Unit, actions: @Composable () -> Unit) {
+internal fun ProfileHeader(screen: NullSpaceTab, onBack: () -> Unit, subtitle: String?, actions: @Composable () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale
-        val stacked = maxWidth < (if (screen == NullSpaceTab.PICKER) 86.dp + 180.dp * scale
-            else 182.dp + 140.dp * scale)
+        val picker = screen == NullSpaceTab.PICKER
+        val stacked = maxWidth < (if (picker) 86.dp + 180.dp * scale else 96.dp + 172.dp * scale)
+        @Composable fun Title(modifier: Modifier) {
+            Column(modifier) {
+                ProfileText(screen.title, 22, bold = true, modifier = Modifier.semantics { heading() })
+                if (subtitle != null) ProfileText(subtitle, 13, ProfileStyle.dim)
+            }
+        }
         Column {
             Row(Modifier.fillMaxWidth().heightIn(min = if (stacked) 48.dp else 68.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(38.dp)) {
+                if (picker) Box(Modifier.width(38.dp)) {
                     IconButton(onBack, Modifier.requiredWidth(48.dp).offset(x = (-6).dp)) {
                         Icon(painterResource(R.drawable.ic_chevron_right), "Назад", Modifier.size(26.dp).rotate(180f),
                             tint = ProfileStyle.text)
                     }
                 }
                 if (stacked) Spacer(Modifier.weight(1f))
-                else ProfileText(screen.title, 22, bold = true, modifier = Modifier.weight(1f).semantics { heading() })
+                else Title(Modifier.weight(1f))
                 actions()
             }
-            if (stacked) ProfileText(screen.title, 22, bold = true,
-                modifier = Modifier.padding(bottom = 12.dp).semantics { heading() })
+            if (stacked) Title(Modifier.padding(bottom = 12.dp))
         }
     }
 }

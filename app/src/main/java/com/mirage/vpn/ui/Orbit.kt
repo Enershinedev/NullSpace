@@ -17,11 +17,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.Role
@@ -44,24 +50,47 @@ internal fun OrbitNavigation(tab: NullSpaceTab, needsReconnect: Boolean, select:
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
         .padding(horizontal = 16.dp)) {
         HorizontalDivider(color = ProfileStyle.line)
+        val iconsOnly = LocalConfiguration.current.screenWidthDp - 32 < 240 * LocalDensity.current.fontScale
         Row(Modifier.selectableGroup()) {
             bottomTabs.forEach { page ->
                 val selected = tab == page
                 val color by animateColorAsState(if (selected) ProfileStyle.accent else ProfileStyle.dim,
                     tween(ProfileStyle.motion), label = "tab")
                 Column(Modifier.weight(1f).selectable(selected, role = Role.Tab) { select(page) }
-                    .heightIn(min = if (compact) 58.dp else 76.dp).padding(bottom = 9.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    .heightIn(min = if (compact || iconsOnly) 58.dp else 76.dp).padding(bottom = 9.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Spacer(Modifier.width(40.dp).height(2.dp)
                         .background(if (selected) color else Color.Transparent, CircleShape))
                     Spacer(Modifier.height(if (compact) 4.dp else 13.dp))
                     BadgedBox(badge = {
                         if (page == NullSpaceTab.SETTINGS && needsReconnect) Badge(containerColor = NullSpacePalette.Connecting)
-                    }) { Icon(painterResource(page.iconRes), null, Modifier.size(22.dp), tint = color) }
-                    Spacer(Modifier.height(4.dp))
-                    ProfileText(page.title, 13, color, selected)
+                    }) { Icon(painterResource(page.iconRes), if (iconsOnly) page.title else null, Modifier.size(22.dp), tint = color) }
+                    if (!iconsOnly) {
+                        Spacer(Modifier.height(4.dp))
+                        ProfileText(page.title, 13, color, selected)
+                    }
                 }
             }
         }
+    }
+}
+
+// The whole settings row owns the switch semantics and the touch target.
+@Composable
+internal fun OrbitSwitch(checked: Boolean) {
+    val progress by animateFloatAsState(if (checked) 1f else 0f, tween(ProfileStyle.motion), label = "orbit switch")
+    val accent = ProfileStyle.accent
+    Canvas(Modifier.size(48.dp, 28.dp)) {
+        val position = if (layoutDirection == LayoutDirection.Ltr) progress else 1f - progress
+        val radius = size.height / 2
+        val thumb = Offset(radius + (size.width - 2 * radius) * position, radius)
+        val color = lerp(ProfileStyle.dim, accent, progress)
+        drawRoundRect(lerp(ProfileStyle.line, accent.copy(.22f), progress), cornerRadius = CornerRadius(radius))
+        drawRoundRect(color.copy(.46f + .42f * progress), cornerRadius = CornerRadius(radius),
+            style = Stroke(1.dp.toPx()))
+        drawCircle(color, 9.dp.toPx(), thumb)
+        drawCircle(ProfileStyle.surface, 5.dp.toPx() * (1 - progress), thumb)
+        val satellite = Offset(size.width - thumb.x, radius)
+        drawCircle(accent.copy(progress), 2.dp.toPx(), satellite)
     }
 }
 

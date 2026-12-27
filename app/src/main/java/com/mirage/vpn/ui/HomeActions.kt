@@ -22,7 +22,7 @@ import com.mirage.vpn.R
 import com.mirage.vpn.data.TrafficStatsFormatter
 import com.mirage.vpn.data.TrafficStatsSnapshot
 
-internal fun librarySummary(profiles: Int, groups: Int): String {
+internal fun subscriptionSummary(profiles: Int, subscriptions: Int): String {
     fun count(n: Int, one: String, few: String, many: String) = when {
         n % 100 in 11..14 -> "$n $many"
         n % 10 == 1 -> "$n $one"
@@ -30,7 +30,7 @@ internal fun librarySummary(profiles: Int, groups: Int): String {
         else -> "$n $many"
     }
     return count(profiles, "профиль", "профиля", "профилей") + " · " +
-        count(groups, "группа", "группы", "групп")
+        count(subscriptions, "подписка", "подписки", "подписок")
 }
 
 @Composable

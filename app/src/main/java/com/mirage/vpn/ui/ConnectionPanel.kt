@@ -75,8 +75,6 @@ internal fun ConnectionPanel(
     groupNames: Map<String, String>,
     ping: (VpnProfile) -> Unit,
     testing: Set<String>,
-    onLibrary: () -> Unit,
-    profileCount: Int,
 ) {
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
@@ -208,9 +206,6 @@ internal fun ConnectionPanel(
         }
         Spacer(Modifier.height(8.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(ProfileStyle.radius)).background(ProfileStyle.surface)) {
-            HomeAction(R.drawable.ic_layers, "Библиотека", onLibrary,
-                librarySummary(profileCount, groupNames.size))
-            HorizontalDivider(Modifier.padding(start = 54.dp, end = 18.dp), color = ProfileStyle.line)
             HomeAction(R.drawable.ic_pulse, "Детали подключения", { details = !details }, expanded = details)
             if (details) Column(Modifier.padding(horizontal = 18.dp).padding(bottom = 8.dp)) {
                 if (isConnected) {

@@ -26,11 +26,11 @@ class OrbitPresentationTest {
         assertEquals("100:00:00", orbitDuration(360_000_000))
     }
 
-    @Test fun libraryCountsUseRussianPluralForms() {
-        assertEquals("0 профилей · 0 групп", librarySummary(0, 0))
-        assertEquals("1 профиль · 1 группа", librarySummary(1, 1))
-        assertEquals("24 профиля · 3 группы", librarySummary(24, 3))
-        assertEquals("111 профилей · 14 групп", librarySummary(111, 14))
-        assertEquals("121 профиль · 22 группы", librarySummary(121, 22))
+    @Test fun subscriptionCountsUseRussianPluralForms() {
+        assertEquals("0 профилей · 0 подписок", subscriptionSummary(0, 0))
+        assertEquals("1 профиль · 1 подписка", subscriptionSummary(1, 1))
+        assertEquals("24 профиля · 3 подписки", subscriptionSummary(24, 3))
+        assertEquals("111 профилей · 14 подписок", subscriptionSummary(111, 14))
+        assertEquals("121 профиль · 22 подписки", subscriptionSummary(121, 22))
     }
 }

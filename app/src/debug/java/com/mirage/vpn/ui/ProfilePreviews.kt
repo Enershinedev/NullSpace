@@ -11,7 +11,8 @@ import com.mirage.vpn.data.*
 
 private val demoGroups = listOf(
     SubscriptionGroup("north", "Север", url = "https://north.invalid", totalBytes = 50L shl 30,
-        downloadBytes = 18L shl 30, isFavorite = true),
+        downloadBytes = 18L shl 30, uploadBytes = 2L shl 30, isFavorite = true,
+        expireEpochSec = 1924992000L, lastUpdatedMs = 1850040000000L, updateIntervalHours = 6),
     SubscriptionGroup("west", "Запад", url = "https://west.invalid"),
 )
 
@@ -67,7 +68,7 @@ internal fun ProfilePreview(
     BackHandler(screen != NullSpaceTab.HOME, back)
     NullSpaceTheme(accent, amoled) {
         Scaffold(bottomBar = {
-            if (screen == NullSpaceTab.HOME) OrbitNavigation(screen, false) {}
+            if (screen in bottomTabs) OrbitNavigation(screen, false) { if (it != NullSpaceTab.SETTINGS) screen = it }
         }) { padding ->
             Box(Modifier.padding(padding)) {
                 HomeScreen(
@@ -113,13 +114,13 @@ internal fun ProfilePreview(
 @Preview(name = "Выбор · AMOLED", widthDp = 360, heightDp = 840, fontScale = 2f)
 @Composable private fun AmoledPickerPreview() = ProfilePreview(NullSpaceTab.PICKER, mixed = true, amoled = true, accent = 2)
 
-@Preview(name = "Библиотека", widthDp = 400, heightDp = 840)
+@Preview(name = "Подписки", widthDp = 400, heightDp = 840)
 @Composable private fun LibraryPreview() = ProfilePreview(NullSpaceTab.LIBRARY)
 
-@Preview(name = "Библиотека · крупный шрифт", widthDp = 360, heightDp = 840, fontScale = 2f)
+@Preview(name = "Подписки · крупный шрифт", widthDp = 360, heightDp = 840, fontScale = 2f)
 @Composable private fun LargeLibraryPreview() = ProfilePreview(NullSpaceTab.LIBRARY, mixed = true)
 
-@Preview(name = "Пустая библиотека", widthDp = 360, heightDp = 720)
+@Preview(name = "Без подписок", widthDp = 360, heightDp = 720)
 @Composable private fun EmptyPreview() = ProfilePreview(NullSpaceTab.LIBRARY, count = 0)
 
 @Preview(name = "Один профиль", widthDp = 360, heightDp = 720)

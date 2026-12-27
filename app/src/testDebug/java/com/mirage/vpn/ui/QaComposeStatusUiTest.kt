@@ -8,7 +8,9 @@ import android.content.res.Configuration
 import android.os.Looper
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import com.mirage.vpn.MainActivity
@@ -80,6 +82,76 @@ class QaComposeStatusUiTest {
     private fun requireAbsent(unexpected: String) {
         val current = allLabels()
         assertTrue("Unexpected '$unexpected' present in UI labels: $current", unexpected !in current)
+    }
+
+    private fun node(label: String) = views.filter { it.view.isAttachedToWindow }
+        .flatMap { tree(it.semanticsOwner.rootSemanticsNode) }
+        .first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label } }
+
+    private fun click(label: String) {
+        requireLabel(label)
+        assertTrue(node(label).config[SemanticsActions.OnClick].action?.invoke() == true)
+        settle()
+        // Flush pending lazy-list layout before inspecting the semantics bounds.
+        views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
+    }
+
+    // Disk reads use Dispatchers.IO, which does not advance with the simulated frame clock.
+    private fun awaitProfile(name: String) {
+        repeat(100) {
+            settle()
+            if (name in allLabels()) return
+            Thread.sleep(10)
+        }
+        requireLabel(name)
+    }
+
+    // Use a separate graphics sandbox so each Activity gets a fresh Compose frame clock.
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test
+    fun subscriptionsExpandSortAndSettingsSwitch() {
+        val app = RuntimeEnvironment.getApplication()
+        val group = SubscriptionGroup("north", "Север", url = "https://north.invalid/private",
+            totalBytes = 50L shl 30, downloadBytes = 18L shl 30, uploadBytes = 2L shl 30,
+            expireEpochSec = 1924992000, lastUpdatedMs = 1798358400000L, updateIntervalHours = 6)
+        val profiles = listOf("Хельсинки", "Стокгольм", "Осло").mapIndexed { i, city ->
+            com.mirage.vpn.data.VpnProfile("p$i", city, com.mirage.vpn.data.ProfileProtocol.VLESS,
+                "example.invalid", 443, "", "{}", listOf(28L, 42L, 53L)[i], subscriptionId = group.id)
+        }
+        NullSpaceStorage.saveSettings(app, AppSettings(selectedProfileId = "p0"))
+        NullSpaceStorage.saveSubscriptions(app, listOf(group))
+        NullSpaceStorage.saveProfiles(app, profiles)
+        val ctrl = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            awaitProfile("Хельсинки")
+            requireAbsent("Библиотека")
+            click("Подписки")
+            requireLabel("20 ГБ из 50 ГБ")
+            requireLabel("Пинг")
+            requireLabel("Обновить")
+            val collapsedTop = node("Сортировка").boundsInRoot.top
+            click("Подробнее")
+            requireLabel("30 ГБ")
+            requireLabel("6 ч")
+            assertTrue(node("Сортировка").boundsInRoot.top > collapsedTop)
+            assertTrue(allLabels().none { group.url in it })
+            assertTrue(node("Хельсинки").boundsInRoot.top >= node("Сортировка").boundsInRoot.bottom)
+            click("Скрыть")
+            requireAbsent("Остаток")
+            org.junit.Assert.assertEquals(collapsedTop, node("Сортировка").boundsInRoot.top, 1f)
+            click("Сортировка")
+            requireLabel("По пингу")
+            click("По названию")
+            click("Настройки")
+            click("Контроль соединения")
+            val label = "Адаптивный интервал"
+            val before = node(label).config[SemanticsProperties.ToggleableState]
+            assertTrue(node(label).config[SemanticsProperties.Role] == Role.Switch)
+            click(label)
+            assertTrue(before != node(label).config[SemanticsProperties.ToggleableState])
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
     }
 
     @Test

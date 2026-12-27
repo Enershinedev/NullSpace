@@ -14,7 +14,7 @@ class ProfileNavigationTest {
     private val profiles = listOf(a, b)
 
     @Test fun onlyRootDestinationsAreTabs() {
-        assertEquals(listOf(HOME, SETTINGS), bottomTabs)
+        assertEquals(listOf(HOME, LIBRARY, SETTINGS), bottomTabs)
         assertEquals(HOME, PICKER.backTarget(HOME, false))
         assertEquals(HOME, SETTINGS.backTarget(HOME, false))
         assertEquals(HOME, LIBRARY.backTarget(HOME, false))

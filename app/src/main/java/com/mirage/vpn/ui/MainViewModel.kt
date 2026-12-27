@@ -106,14 +106,14 @@ internal fun ActiveProbe.tunnelTestFailureLabel(): String = when {
 enum class NullSpaceTab(val title: String, @DrawableRes val iconRes: Int) {
     HOME("Главная", R.drawable.ic_home),
     PICKER("Выбор профиля", R.drawable.ic_swap),
-    LIBRARY("Библиотека", R.drawable.ic_layers),
+    LIBRARY("Подписки", R.drawable.ic_layers),
     // Old versions serialized the return destination from Logs as this enum.
-    SERVERS("Библиотека", R.drawable.ic_layers),
+    SERVERS("Подписки", R.drawable.ic_layers),
     SETTINGS("Настройки", R.drawable.ic_tab_settings),
     LOGS("Логи", R.drawable.ic_tab_logs),
 }
 
-internal val bottomTabs = listOf(NullSpaceTab.HOME, NullSpaceTab.SETTINGS)
+internal val bottomTabs = listOf(NullSpaceTab.HOME, NullSpaceTab.LIBRARY, NullSpaceTab.SETTINGS)
 
 internal fun restoredTab(name: String?): NullSpaceTab = when (val tab = NullSpaceTab.entries.find { it.name == name }) {
     NullSpaceTab.SERVERS -> NullSpaceTab.LIBRARY
@@ -205,7 +205,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         },
         onCommitPending = {
             NullSpaceLogger.w(appCtx, "UI", "Применение изменений библиотеки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(it)))
-            showMessage("Изменения библиотеки записаны, но применение не завершено. Повторите действие или перезапустите приложение.")
+            showMessage("Изменения записаны, но применение не завершено. Повторите действие или перезапустите приложение.")
         },
         writeForDelete = { session, transform -> editLibrary(pendingStopSession = session, transform = transform) },
         stopSessionWithAck = { session ->
@@ -619,7 +619,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     throw e
                 } catch (e: LibraryCommitPendingException) {
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось завершить чтение незавершённой библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
-                    showMessage("Применение изменений библиотеки не завершено. Повторите попытку.")
+                    showMessage("Изменения ещё не применены. Повторите попытку.")
                     return@withLock
                 }
                 val (subs, profs, freshSettings) = loaded
@@ -1454,7 +1454,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         return@withLock
                     } catch (e: Exception) {
                         NullSpaceLogger.w(appCtx, "Backup", "Не удалось завершить запись библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
-                        showMessage("Не удалось завершить запись библиотеки")
+                        showMessage("Не удалось сохранить подписки и профили")
                         return@withLock
                     }
                     val restored = edit.after
