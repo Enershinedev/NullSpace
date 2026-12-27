@@ -135,12 +135,16 @@ internal fun ConnectionPanel(
         OrbitPower(label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
             sessionDurationText?.takeIf { timerInside }, height,
             if (empty) "Добавить сервер" else actionLabel,
-            vpnState.state != VpnConnectionState.STOPPING, if (empty) add else toggle)
+            vpnState.state != VpnConnectionState.STOPPING, includeOuterRing = empty,
+            onClick = if (empty) add else toggle)
         Spacer(Modifier.height(10.dp))
         Column(Modifier.heightIn(min = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
             when {
-                stopped -> ProfileText(if (empty) "Добавьте подписку или ключ" else "Нажмите на круг, чтобы подключиться",
+                empty -> TextButton(onClick = add) {
+                    ProfileText("Добавить подписку или ключ", 14, ProfileStyle.accent)
+                }
+                stopped -> ProfileText("Нажмите на круг, чтобы подключиться",
                     14, ProfileStyle.dim)
                 vpnState.state == VpnConnectionState.STARTING -> ProfileText("Нажмите, чтобы отменить", 14, ProfileStyle.dim)
                 isConnected -> {

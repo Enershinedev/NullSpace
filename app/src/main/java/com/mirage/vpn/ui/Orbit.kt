@@ -117,6 +117,7 @@ internal fun OrbitPower(
     height: Dp,
     action: String,
     enabled: Boolean,
+    includeOuterRing: Boolean,
     onClick: () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -160,7 +161,8 @@ internal fun OrbitPower(
             drawOrbit(OrbitFrame(clock.angle, clock.sweep, activity, sweep, press.value, glow * breath,
                 confirmation.value), tint, base)
         }
-        Box(Modifier.size(178.dp * ratio).clip(CircleShape)
+        val touchDiameter = if (includeOuterRing) 246.dp else 178.dp
+        Box(Modifier.size(touchDiameter * ratio).clip(CircleShape)
             .clickable(interactionSource = interactions, indication = null, enabled = enabled,
                 role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
             Icon(painterResource(R.drawable.ic_power), action, Modifier.size(72.dp * ratio).graphicsLayer {
