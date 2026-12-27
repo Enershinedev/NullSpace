@@ -464,6 +464,13 @@ object NullSpaceStorage {
         return LibraryJsonCodec.parseVpnState(json, strict = strict)
     }
 
+    // Before the first VPN start there is no snapshot. Existing files must still pass strict validation.
+    internal fun readSubscriptionVpnStateFile(file: File): VpnStatusSnapshot? =
+        if (Files.notExists(file.toPath())) null else readVpnStateFile(file, strict = true)
+
+    internal fun readSubscriptionVpnState(context: Context): VpnStatusSnapshot? =
+        withFileLock(context, "vpn_state") { readSubscriptionVpnStateFile(vpnStateFile(context)) }
+
     fun readVpnState(context: Context, strict: Boolean = false): VpnStatusSnapshot = withFileLock(context, "vpn_state") {
         val file = vpnStateFile(context)
         runCatching {

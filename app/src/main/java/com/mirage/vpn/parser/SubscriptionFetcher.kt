@@ -261,10 +261,10 @@ object SubscriptionFetcher {
         if (url.trim().startsWith("http://", ignoreCase = true)) {
             NullSpaceLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
         }
-        val snapshot = NullSpaceStorage.readVpnState(context, strict = true)
+        val snapshot = NullSpaceStorage.readSubscriptionVpnState(context)
         return fetch(
             snapshot, VpnStateSync.findVpnProcessPid(context), NullSpaceStorage.readActiveSocksAuth(context),
-            startPending = VpnIpc.lastStartId(context)?.let { it != snapshot.commandId } == true,
+            startPending = VpnIpc.lastStartId(context)?.let { it != snapshot?.commandId } == true,
             direct = { SubscriptionFetcher.fetchDirect(url, userAgent, cancelHandle, onConnectionOpen, checkCancelled) },
             viaTunnel = { SubscriptionFetcher.fetchViaSocks(url, it, userAgent, cancelHandle, checkCancelled) },
         )

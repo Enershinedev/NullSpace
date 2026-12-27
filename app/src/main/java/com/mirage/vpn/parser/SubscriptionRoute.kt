@@ -9,13 +9,18 @@ internal class SubscriptionRoute {
     private var requiresTunnel = false
 
     fun <T> fetch(
-        snapshot: VpnStatusSnapshot,
+        snapshot: VpnStatusSnapshot?,
         livePid: Int?,
         auth: SocksCredentials?,
         startPending: Boolean,
         direct: () -> T,
         viaTunnel: (SocksCredentials) -> T,
     ): T {
+        if (snapshot == null) {
+            if (livePid != null || auth != null || startPending) requiresTunnel = true
+            check(!requiresTunnel) { "Обновление подписки отложено до восстановления VPN" }
+            return direct()
+        }
         if (snapshot.state != VpnConnectionState.STOPPED || snapshot.trafficHeld || startPending || auth != null) {
             requiresTunnel = true
         }

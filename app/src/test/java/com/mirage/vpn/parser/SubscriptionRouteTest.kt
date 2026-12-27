@@ -10,6 +10,34 @@ class SubscriptionRouteTest {
     private val auth = SocksCredentials(12345, "user", "test")
     private val active = VpnStatusSnapshot(state = RUNNING, servicePid = 7, socksPort = auth.port)
 
+    @get:org.junit.Rule val temp = org.junit.rules.TemporaryFolder()
+
+    @Test fun firstImportWithoutSnapshotCanFetchButInvalidStateStillFails() {
+        val file = java.io.File(temp.root, "vpn_state.json")
+        fun load() = com.mirage.vpn.data.NullSpaceStorage.readSubscriptionVpnStateFile(file)
+        assertEquals("direct", SubscriptionRoute().fetch(load(), null, null, false, { "direct" }, { "proxy" }))
+        assertFalse(file.exists())
+        file.writeText("{}")
+        assertThrows(Exception::class.java) { load() }
+        file.delete()
+        assertTrue(file.mkdir())
+        assertThrows(java.io.IOException::class.java) { load() }
+    }
+
+    @Test fun absentSnapshotCannotBypassVpnOrDowngradeOnRetry() {
+        for ((pid, creds, pending) in listOf(
+            Triple(7, null, false), Triple(null, auth, false), Triple(null, null, true),
+        )) {
+            val route = SubscriptionRoute()
+            assertThrows(IllegalStateException::class.java) {
+                route.fetch(null, pid, creds, pending, { fail("direct") }, { fail("proxy") })
+            }
+            assertThrows(IllegalStateException::class.java) {
+                route.fetch(null, null, null, false, { fail("direct retry") }, { fail("proxy") })
+            }
+        }
+    }
+
     @Test fun directOnlyWhenStoppedAndNoStartPending() {
         val route = SubscriptionRoute()
         assertEquals("direct", route.fetch(VpnStatusSnapshot(), null, null, false, { "direct" }, { "proxy" }))
