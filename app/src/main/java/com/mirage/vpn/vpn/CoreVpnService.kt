@@ -2036,23 +2036,52 @@ class CoreVpnService : VpnService() {
 
     private fun establishTunInterface(policy: TunPolicy): ParcelFileDescriptor {
         val builder = Builder()
-            .setSession("NullSpace VPN")
-            .setMtu(policy.mtu)
-            .setMetered(false)
-            .setUnderlyingNetworks(null)
-            .addAddress("198.18.0.1", 24)
-        if (policy.ipv6) builder.addAddress("fc00::1", 128)
-        for ((addr, prefix) in policy.routes()) builder.addRoute(addr, prefix)
-        policy.dns.forEach { builder.addDnsServer(it) }
+        policy.applyTo(
+            target = object : TunBuilderTarget {
+                override fun setSession(session: String) {
+                    builder.setSession(session)
+                }
 
-        if (!policy.includeOnly) builder.addDisallowedApplication(packageName)
-        for ((pkg, uid) in policy.apps) {
-            check(packageManager.getPackageUid(pkg, 0) == uid && uid != Process.myUid()) {
-                "Изменился UID приложения $pkg, повторите подключение"
-            }
-            if (policy.includeOnly) builder.addAllowedApplication(pkg)
-            else builder.addDisallowedApplication(pkg)
-        }
+                override fun setMtu(mtu: Int) {
+                    builder.setMtu(mtu)
+                }
+
+                override fun setMetered(isMetered: Boolean) {
+                    builder.setMetered(isMetered)
+                }
+
+                override fun setUnderlyingNetworks(networks: Array<Network>?) {
+                    builder.setUnderlyingNetworks(networks)
+                }
+
+                override fun addAddress(address: String, prefixLength: Int) {
+                    builder.addAddress(address, prefixLength)
+                }
+
+                override fun addRoute(address: String, prefixLength: Int) {
+                    builder.addRoute(address, prefixLength)
+                }
+
+                override fun addDnsServer(address: String) {
+                    builder.addDnsServer(address)
+                }
+
+                override fun addAllowedApplication(packageName: String) {
+                    builder.addAllowedApplication(packageName)
+                }
+
+                override fun addDisallowedApplication(packageName: String) {
+                    builder.addDisallowedApplication(packageName)
+                }
+
+                override fun allowFamily(family: Int) {
+                    builder.allowFamily(family)
+                }
+            },
+            selfPackageName = packageName,
+            ownUid = Process.myUid(),
+            resolveUid = { pkg -> packageManager.getPackageUid(pkg, 0) },
+        )
         val established = checkNotNull(builder.establish()) { "Android не разрешил создать VPN-интерфейс" }
         tunEstablishCount++
         return established

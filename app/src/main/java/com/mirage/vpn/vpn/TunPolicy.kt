@@ -4,6 +4,19 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 
+internal interface TunBuilderTarget {
+    fun setSession(session: String)
+    fun setMtu(mtu: Int)
+    fun setMetered(isMetered: Boolean)
+    fun setUnderlyingNetworks(networks: Array<android.net.Network>?)
+    fun addAddress(address: String, prefixLength: Int)
+    fun addRoute(address: String, prefixLength: Int)
+    fun addDnsServer(address: String)
+    fun addAllowedApplication(packageName: String)
+    fun addDisallowedApplication(packageName: String)
+    fun allowFamily(family: Int)
+}
+
 internal data class TunPolicy(
     val mtu: Int,
     val ipv6: Boolean,
@@ -18,6 +31,31 @@ internal data class TunPolicy(
         if (ipv6) {
             if (bypassLan) addAll(NetworkValidators.publicRoutes(16, NetworkValidators.IPV6_LAN_PREFIXES))
             else add("::" to 0)
+        }
+    }
+
+    fun applyTo(
+        target: TunBuilderTarget,
+        selfPackageName: String,
+        ownUid: Int,
+        resolveUid: (String) -> Int,
+    ) {
+        target.setSession("NullSpace VPN")
+        target.setMtu(mtu)
+        target.setMetered(false)
+        target.setUnderlyingNetworks(null)
+        target.addAddress("198.18.0.1", 24)
+        if (ipv6) target.addAddress("fc00::1", 128)
+        for ((addr, prefix) in routes()) target.addRoute(addr, prefix)
+        dns.forEach { target.addDnsServer(it) }
+
+        if (!includeOnly) target.addDisallowedApplication(selfPackageName)
+        for ((pkg, uid) in apps) {
+            check(resolveUid(pkg) == uid && uid != ownUid) {
+                "Изменился UID приложения $pkg, повторите подключение"
+            }
+            if (includeOnly) target.addAllowedApplication(pkg)
+            else target.addDisallowedApplication(pkg)
         }
     }
 

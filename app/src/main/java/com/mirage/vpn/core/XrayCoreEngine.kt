@@ -136,11 +136,39 @@ internal suspend fun pingWithSingleFallback(
     }
 }
 
-class XrayCoreEngine(context: Context) : ProxyCoreEngine {
+internal interface XrayNativeBridge {
+    fun init(controller: DialerController)
+    fun setDns(controller: DialerController, dnsAddr: String)
+    fun invoke(requestJson: String): String
+}
+
+private class LibXrayNativeBridge(private val appContext: Context) : XrayNativeBridge {
+    override fun init(controller: DialerController) {
+        Seq.setContext(appContext)
+        LibXray.touch()
+        LibXray.registerDialerController(controller)
+        LibXray.registerListenerController(controller)
+    }
+
+    override fun setDns(controller: DialerController, dnsAddr: String) {
+        LibXray.setDNS(controller, dnsAddr)
+    }
+
+    override fun invoke(requestJson: String): String = LibXray.invoke(requestJson)
+}
+
+class XrayCoreEngine internal constructor(
+    private val appContext: Context?,
+    private val nativeBridge: XrayNativeBridge,
+) : ProxyCoreEngine {
+
+    constructor(context: Context) : this(
+        appContext = context.applicationContext,
+        nativeBridge = LibXrayNativeBridge(context.applicationContext),
+    )
 
     override val name: String = "Xray-core"
 
-    private val appContext = context.applicationContext
     private val mutex = Mutex()
     private val initLock = Any()
 
@@ -155,7 +183,9 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
 
     private val nativeController by lazy {
         DialerController { fd ->
-            activeProtectFd?.invoke(fd.toInt()) ?: true
+            val protect = activeProtectFd ?: return@DialerController true
+            if (fd < 0L || fd > Int.MAX_VALUE.toLong()) return@DialerController false
+            runCatching { protect(fd.toInt()) }.getOrDefault(false)
         }
     }
 
@@ -163,10 +193,7 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
         if (seqInitialized) return
         synchronized(initLock) {
             if (seqInitialized) return
-            Seq.setContext(appContext)
-            LibXray.touch()
-            LibXray.registerDialerController(nativeController)
-            LibXray.registerListenerController(nativeController)
+            nativeBridge.init(nativeController)
             seqInitialized = true
         }
     }
@@ -193,7 +220,7 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
         synchronized(initLock) {
             if (configuredDnsIp == dnsIp) return
             runCatching {
-                LibXray.setDNS(nativeController, "$dnsIp:53")
+                nativeBridge.setDns(nativeController, "$dnsIp:53")
                 configuredDnsIp = dnsIp
             }.onFailure { err ->
                 configuredDnsIp = null
@@ -205,7 +232,7 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
     private fun invokeMethod(method: String, payload: JSONObject? = null): Result<JSONObject> {
         ensureInitialized()
         val requestJson = XrayInvokeCodec.buildRequest(method = method, payload = payload)
-        val rawResponse = LibXray.invoke(requestJson)
+        val rawResponse = nativeBridge.invoke(requestJson)
         return XrayInvokeCodec.parseResponse(rawResponse)
     }
 
@@ -262,8 +289,10 @@ class XrayCoreEngine(context: Context) : ProxyCoreEngine {
                 .mapCatching { XrayInvokeCodec.parsePingResults(it, items.size) }
 
         pingWithSingleFallback(targets, ::ping) {
-            NullSpaceLogger.w(appContext, "Xray", "Пакетный URL-тест не выполнен, повтор по одному профилю",
-                mapOf("count" to targets.size))
+            appContext?.let { ctx ->
+                NullSpaceLogger.w(ctx, "Xray", "Пакетный URL-тест не выполнен, повтор по одному профилю",
+                    mapOf("count" to targets.size))
+            }
         }
     }
 
