@@ -145,6 +145,7 @@ class AttemptTokenTest {
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(mtu = 1400)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(ipv6Enabled = true)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(bypassLan = false)))
+        assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(splitTunnelEnabled = true)))
         assertNotEquals(AttemptToken.settingsDigest(base), AttemptToken.settingsDigest(base.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)))
         assertNotEquals(AttemptToken.settingsDigest(base, 1), AttemptToken.settingsDigest(base, 2))
     }

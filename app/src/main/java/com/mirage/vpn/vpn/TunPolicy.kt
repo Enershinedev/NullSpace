@@ -4,6 +4,12 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 
+internal enum class EffectiveSplitTunnelMode {
+    OFF,
+    EXCLUDE,
+    INCLUDE,
+}
+
 internal interface TunBuilderTarget {
     fun setSession(session: String)
     fun setMtu(mtu: Int)
@@ -40,6 +46,7 @@ internal data class TunPolicy(
         ownUid: Int,
         resolveUid: (String) -> Int,
     ) {
+        check(!includeOnly || apps.isNotEmpty()) { EMPTY_INCLUDE_ERROR }
         target.setSession("NullSpace VPN")
         target.setMtu(mtu)
         target.setMetered(false)
@@ -51,8 +58,8 @@ internal data class TunPolicy(
 
         if (!includeOnly) target.addDisallowedApplication(selfPackageName)
         for ((pkg, uid) in apps) {
-            check(resolveUid(pkg) == uid && uid != ownUid) {
-                "Изменился UID приложения $pkg, повторите подключение"
+            check(pkg != selfPackageName && uid != ownUid && resolveUid(pkg) == uid) {
+                "Изменился UID выбранного приложения, повторите подключение"
             }
             if (includeOnly) target.addAllowedApplication(pkg)
             else target.addDisallowedApplication(pkg)
@@ -60,6 +67,64 @@ internal data class TunPolicy(
     }
 
     companion object {
+        internal const val EMPTY_INCLUDE_ERROR =
+            "Для режима «Только выбранные» выберите хотя бы одно установленное приложение кроме NullSpace"
+
+        private const val GENERIC_POLICY_ERROR = "Не удалось проверить список приложений"
+
+        fun effectiveMode(settings: AppSettings): EffectiveSplitTunnelMode = when {
+            !settings.splitTunnelEnabled -> EffectiveSplitTunnelMode.OFF
+            settings.splitTunnelMode == SplitTunnelMode.INCLUDE -> EffectiveSplitTunnelMode.INCLUDE
+            else -> EffectiveSplitTunnelMode.EXCLUDE
+        }
+
+        fun userErrorMessage(error: Throwable?): String = when {
+            error is IllegalArgumentException && !error.message.isNullOrBlank() -> error.message!!
+            else -> GENERIC_POLICY_ERROR
+        }
+
+        fun normalizeSharedUidSelection(
+            selected: Set<String>,
+            knownUids: Map<String, Int>,
+            ownUid: Int,
+        ): Set<String> {
+            val cleaned = selected.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && knownUids[it] != ownUid }
+                .toCollection(LinkedHashSet())
+            val activeGroupUids = cleaned.mapNotNull { knownUids[it] }
+                .filterTo(HashSet()) { it != ownUid }
+            if (activeGroupUids.isEmpty()) return cleaned
+            for ((pkg, pkgUid) in knownUids) {
+                if (pkgUid != ownUid && pkgUid in activeGroupUids) {
+                    cleaned += pkg
+                }
+            }
+            return cleaned
+        }
+
+        fun toggleSharedUidSelection(
+            selected: Set<String>,
+            packageName: String,
+            checked: Boolean,
+            knownUids: Map<String, Int>,
+            ownUid: Int,
+        ): Set<String> {
+            val base = normalizeSharedUidSelection(selected, knownUids, ownUid)
+            val trimmed = packageName.trim()
+            if (trimmed.isEmpty() || knownUids[trimmed] == ownUid) return base
+            val targetUid = knownUids[trimmed]
+            val group = if (targetUid != null) {
+                knownUids.entries.asSequence()
+                    .filter { it.value == targetUid && it.value != ownUid }
+                    .map { it.key }
+                    .toSet()
+            } else {
+                setOf(trimmed)
+            }
+            return if (checked) base + group else base - group
+        }
+
         fun resolve(context: android.content.Context, settings: AppSettings): TunPolicy =
             resolve(settings, android.os.Process.myUid()) { pkg ->
                 try {
@@ -70,19 +135,31 @@ internal data class TunPolicy(
             }
 
         fun resolve(settings: AppSettings, ownUid: Int, uid: (String) -> Int?): TunPolicy {
-            val include = settings.splitTunnelMode == SplitTunnelMode.INCLUDE
-            val packages = if (include) settings.allowedApps else settings.excludedApps
-            val apps = packages.mapNotNull { name ->
-                uid(name)?.takeUnless { it == ownUid }?.let { name to it }
-            }.toMap()
-            require(!include || apps.isNotEmpty()) {
-                "Для режима «Только выбранные» выберите хотя бы одно установленное приложение кроме NullSpace"
+            val mode = effectiveMode(settings)
+            val include = mode == EffectiveSplitTunnelMode.INCLUDE
+            val apps = when (mode) {
+                EffectiveSplitTunnelMode.OFF -> emptyMap()
+                EffectiveSplitTunnelMode.EXCLUDE,
+                EffectiveSplitTunnelMode.INCLUDE -> {
+                    val packages = if (include) settings.allowedApps else settings.excludedApps
+                    linkedMapOf<String, Int>().apply {
+                        for (name in packages.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()) {
+                            val resolvedUid = uid(name) ?: continue
+                            if (resolvedUid != ownUid) {
+                                put(name, resolvedUid)
+                            }
+                        }
+                    }
+                }
             }
+            require(!include || apps.isNotEmpty()) { EMPTY_INCLUDE_ERROR }
             return TunPolicy(
                 settings.mtu.coerceIn(if (settings.ipv6Enabled) 1280 else 1200, 1500),
-                settings.ipv6Enabled, settings.bypassLan,
+                settings.ipv6Enabled,
+                settings.bypassLan,
                 NetworkValidators.sanitizeDnsList(settings.dnsServer, appendSecondaryFallback = true),
-                include, apps,
+                include,
+                apps,
             )
         }
     }

@@ -230,7 +230,7 @@ internal class VpnStartCoordinator(
             val validation = validateTunPolicy()
             if (!isCurrent(intent)) return
             if (validation.isFailure) {
-                onMessage(validation.exceptionOrNull()?.message ?: "Проверьте список приложений")
+                onMessage(com.mirage.vpn.vpn.TunPolicy.userErrorMessage(validation.exceptionOrNull()))
                 return
             }
 

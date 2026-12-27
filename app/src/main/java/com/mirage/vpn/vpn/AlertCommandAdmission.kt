@@ -4,7 +4,6 @@ import com.mirage.vpn.data.AdaptiveLibrarySnapshot
 import com.mirage.vpn.data.AdaptiveLibraryStamp
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.PingNetworkType
-import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.VpnCommandRecord
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.ui.ReconnectPlan
@@ -170,22 +169,20 @@ internal class AlertCommandAdmission(
             val currentStamp = stampResult.getOrNull()
             var didReverifyIo = false
             val finalTarget = if (AdaptiveLibraryStamp.matches(initialTarget.libraryStamp, currentStamp)) {
-                if (initialTarget.settings.splitTunnelMode != SplitTunnelMode.INCLUDE) {
-                    initialTarget
+                val policyOutcome = if (TunPolicy.effectiveMode(initialTarget.settings) == EffectiveSplitTunnelMode.OFF) {
+                    ServiceStartVerificationOutcome.Valid(initialTarget)
                 } else {
-                    val policyCheck = runCatching { resolveTunPolicy(initialTarget.settings) }
-                    if (policyCheck.isFailure) {
-                        val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
-                        onTargetRejected(
-                            action,
-                            ServiceStartVerificationOutcome.InvalidTunPolicy(
-                                message = err.message?.ifBlank { null } ?: "Проверьте список приложений",
-                                error = err,
-                            ),
-                        )
+                    didReverifyIo = true
+                    withContext(ioDispatcher) {
+                        ServiceStartTargetCheck.reverifyTunPolicy(initialTarget, resolveTunPolicy)
+                    }
+                }
+                when (policyOutcome) {
+                    is ServiceStartVerificationOutcome.Valid -> policyOutcome.target ?: return@withTunnelLock
+                    else -> {
+                        onTargetRejected(action, policyOutcome)
                         return@withTunnelLock
                     }
-                    initialTarget.copy(tunPolicy = policyCheck.getOrThrow())
                 }
             } else {
                 didReverifyIo = true

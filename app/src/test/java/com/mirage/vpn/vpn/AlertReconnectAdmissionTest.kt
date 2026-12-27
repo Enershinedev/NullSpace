@@ -64,7 +64,7 @@ class AlertReconnectAdmissionTest {
         ipv6 = settings.ipv6Enabled,
         bypassLan = settings.bypassLan,
         dns = listOf("1.1.1.1"),
-        includeOnly = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
+        includeOnly = TunPolicy.effectiveMode(settings) == EffectiveSplitTunnelMode.INCLUDE,
         apps = emptyMap(),
     )
 
@@ -98,11 +98,12 @@ class AlertReconnectAdmissionTest {
                 ipv6 = s.ipv6Enabled,
                 bypassLan = s.bypassLan,
                 dns = listOf("1.1.1.1"),
-                includeOnly = s.splitTunnelMode == SplitTunnelMode.INCLUDE,
+                includeOnly = TunPolicy.effectiveMode(s) == EffectiveSplitTunnelMode.INCLUDE,
                 apps = emptyMap(),
             )
         }
         @Volatile var connectHook: (suspend (Long, VerifiedStartTarget) -> Unit)? = null
+        val startedPolicies = mutableListOf<TunPolicy>()
 
         val acceptedCount = AtomicInteger(0)
         val startedTargets = mutableListOf<Triple<Long, String, Set<String>>>()
@@ -225,6 +226,7 @@ class AlertReconnectAdmissionTest {
                 runAlertStart = { opId, _, target, failoverTriedIds ->
                     synchronized(startedTargets) {
                         startedTargets += Triple(opId, target.profile.id, failoverTriedIds)
+                        startedPolicies += target.tunPolicy
                     }
                     connectHook?.invoke(opId, target)
                     if (!commands.isCurrent(opId)) return@AlertCommandAdmission
@@ -873,5 +875,149 @@ class AlertReconnectAdmissionTest {
         assertTrue(StartOrigin.USER_AUTO_SELECT.resetsExternalSession)
         assertFalse(StartOrigin.INTERNAL_RECOVERY.resetsExternalSession)
         assertFalse(StartOrigin.ADAPTIVE_SWITCH.resetsExternalSession)
+    }
+
+    @Test
+    fun alertFastPathReverifiesExcludeAndIncludeWithSameStamp_andPreservesRunningAOnRejection() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pA = validProfile("A", "node-a.example.org")
+            val pB = validProfile("B", "node-b.example.org")
+
+            // 1. Running A (non-HELD, socksPort > 0, PATH_UNAVAILABLE): SWITCH to B with active INCLUDE
+            // whose last allowed app disappears while waiting for stateMutex (stamp unchanged) -> A stays intact.
+            val includeSettings = AppSettings(
+                selectedProfileId = "A",
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf("com.browser.app"),
+            )
+            val includeHarness = Harness(scope, listOf(pA, pB), includeSettings, initialStamp = "same-stamp")
+            val readyA = CompletableDeferred<Unit>()
+            assertTrue(
+                includeHarness.commands.submit(commandId = 100L) { op ->
+                    includeHarness.activeSessionId = "sid-running-a"
+                    includeHarness.currentSnapshot = VpnStatusSnapshot(
+                        state = VpnConnectionState.RUNNING,
+                        profileId = pA.id,
+                        profileName = pA.name,
+                        health = ConnectionHealth.PATH_UNAVAILABLE,
+                        socksPort = 10808,
+                        trafficHeld = false,
+                        operationId = op,
+                        commandId = 100L,
+                        servicePid = testPid,
+                    )
+                    readyA.complete(Unit)
+                    awaitCancellation()
+                },
+            )
+            readyA.await()
+
+            var includeUids = mapOf("com.browser.app" to 601)
+            val initialResolveDone = CompletableDeferred<Unit>()
+            includeHarness.tunPolicyResolver = { s ->
+                TunPolicy.resolve(s, ownUid = 42) { includeUids[it] }.also {
+                    initialResolveDone.complete(Unit)
+                }
+            }
+            val includeAdmission = includeHarness.createAdmission()
+            includeHarness.stateMutex.withLock {
+                assertTrue(includeAdmission.onAlertSwitch("sid-running-a"))
+                withTimeout(5_000L) { initialResolveDone.await() }
+                // Package removed while waiting for stateMutex; libraryStamp did NOT change.
+                includeUids = emptyMap()
+            }
+            var waitCount = 0
+            while (includeHarness.rejectedTargets.isEmpty() && waitCount++ < 200) {
+                kotlinx.coroutines.delay(5L)
+            }
+            assertEquals(1, includeHarness.rejectedTargets.size)
+            assertTrue(includeHarness.rejectedTargets.single().second is ServiceStartVerificationOutcome.InvalidTunPolicy)
+            assertEquals(0, includeHarness.acceptedCount.get())
+            assertEquals("sid-running-a", includeHarness.activeSessionId)
+            assertEquals(10808, includeHarness.currentSnapshot.socksPort)
+            assertEquals("A", includeHarness.currentSnapshot.profileId)
+
+            // 2. Active EXCLUDE with unchanged stamp: package installed while waiting for stateMutex ->
+            // alert RECONNECT re-resolves EXCLUDE and passes refreshed TunPolicy with the new UID.
+            val excludeSettings = AppSettings(
+                selectedProfileId = "B",
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = setOf("com.bank.app"),
+                adaptiveRecovery = true,
+            )
+            val excludeHarness = Harness(scope, listOf(pA, pB), excludeSettings, initialStamp = "same-stamp")
+            excludeHarness.enterHeldOnProfile(pA)
+            var excludeUids = emptyMap<String, Int>()
+            val excludeInitialDone = CompletableDeferred<Unit>()
+            excludeHarness.tunPolicyResolver = { s ->
+                TunPolicy.resolve(s, ownUid = 42) { excludeUids[it] }.also {
+                    excludeInitialDone.complete(Unit)
+                }
+            }
+            val connectedExclude = CompletableDeferred<VpnStatusSnapshot>()
+            val excludeAdmission = excludeHarness.createAdmission(connectedExclude)
+            excludeHarness.stateMutex.withLock {
+                assertTrue(excludeAdmission.onAlertReconnect("sid-a"))
+                withTimeout(5_000L) { excludeInitialDone.await() }
+                // Excluded package installed while waiting for stateMutex; stamp unchanged.
+                excludeUids = mapOf("com.bank.app" to 702)
+            }
+            withTimeout(5_000L) { connectedExclude.await() }
+            assertEquals(1, excludeHarness.acceptedCount.get())
+            assertEquals(mapOf("com.bank.app" to 702), excludeHarness.startedPolicies.single().apps)
+
+            // 3. Active EXCLUDE with PM read failure on post-lock reverify -> rejects without tearing down A.
+            val failExcludeHarness = Harness(scope, listOf(pA, pB), excludeSettings, initialStamp = "same-stamp")
+            failExcludeHarness.enterHeldOnProfile(pA)
+            val failInitialDone = CompletableDeferred<Unit>()
+            var throwOnResolve = false
+            failExcludeHarness.tunPolicyResolver = { s ->
+                if (throwOnResolve) throw SecurityException("pm failure")
+                TunPolicy.resolve(s, ownUid = 42) { null }.also { failInitialDone.complete(Unit) }
+            }
+            val failAdmission = failExcludeHarness.createAdmission()
+            failExcludeHarness.stateMutex.withLock {
+                assertTrue(failAdmission.onAlertReconnect("sid-a"))
+                withTimeout(5_000L) { failInitialDone.await() }
+                throwOnResolve = true
+            }
+            waitCount = 0
+            while (failExcludeHarness.rejectedTargets.isEmpty() && waitCount++ < 200) {
+                kotlinx.coroutines.delay(5L)
+            }
+            assertEquals(1, failExcludeHarness.rejectedTargets.size)
+            assertTrue(failExcludeHarness.rejectedTargets.single().second is ServiceStartVerificationOutcome.InvalidTunPolicy)
+            assertEquals(0, failExcludeHarness.acceptedCount.get())
+            assertTrue(failExcludeHarness.adaptiveSession.state.held)
+            assertFalse(failExcludeHarness.heldJobCancelled.isCompleted)
+
+            // 4. OFF with dormant empty INCLUDE and unchanged stamp -> does NOT call resolver post-lock and connects.
+            val offSettings = AppSettings(
+                selectedProfileId = "B",
+                splitTunnelEnabled = false,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = emptySet(),
+                adaptiveRecovery = true,
+            )
+            val offHarness = Harness(scope, listOf(pA, pB), offSettings, initialStamp = "same-stamp")
+            offHarness.enterHeldOnProfile(pA)
+            val offResolveCalls = AtomicInteger(0)
+            offHarness.tunPolicyResolver = { s ->
+                offResolveCalls.incrementAndGet()
+                TunPolicy.resolve(s, ownUid = 42) { error("OFF must not query UIDs") }
+            }
+            val connectedOff = CompletableDeferred<VpnStatusSnapshot>()
+            val offAdmission = offHarness.createAdmission(connectedOff)
+            assertTrue(offAdmission.onAlertReconnect("sid-a"))
+            withTimeout(5_000L) { connectedOff.await() }
+            assertEquals("OFF fast-path must resolve only once (initial) and skip post-lock reverify", 1, offResolveCalls.get())
+            assertFalse(offHarness.startedPolicies.single().includeOnly)
+            assertTrue(offHarness.startedPolicies.single().apps.isEmpty())
+        } finally {
+            scope.cancel()
+        }
     }
 }

@@ -487,6 +487,7 @@ internal class StrategyHistory(
                 settings.ipv6Enabled.toString(),
                 settings.mtu.toString(),
                 settings.bypassLan.toString(),
+                settings.splitTunnelEnabled.toString(),
                 settings.splitTunnelMode.name,
                 settings.excludedApps.sorted().joinToString(","),
                 settings.allowedApps.sorted().joinToString(","),

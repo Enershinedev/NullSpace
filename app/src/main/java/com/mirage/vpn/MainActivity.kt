@@ -92,10 +92,10 @@ class MainActivity : ComponentActivity() {
             awaitSaved = viewModel::awaitSaved,
             validateTunPolicy = {
                 val settings = viewModel.settings
-                if (settings.splitTunnelMode == com.mirage.vpn.data.SplitTunnelMode.INCLUDE) {
-                    withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings); Unit } }
-                } else {
+                if (TunPolicy.effectiveMode(settings) == com.mirage.vpn.vpn.EffectiveSplitTunnelMode.OFF) {
                     Result.success(Unit)
+                } else {
+                    withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings); Unit } }
                 }
             },
             hasNotificationPermission = {

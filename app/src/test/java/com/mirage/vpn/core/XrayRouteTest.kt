@@ -266,6 +266,7 @@ class XrayRouteTest {
         // Own UID (42) is excluded from TUN in both EXCLUDE and INCLUDE modes, preventing Hy2 egress loop.
         for (mode in listOf(SplitTunnelMode.EXCLUDE, SplitTunnelMode.INCLUDE)) {
             val settings = AppSettings(
+                splitTunnelEnabled = true,
                 splitTunnelMode = mode,
                 excludedApps = setOf("com.mirage.vpn", "valid"),
                 allowedApps = setOf("com.mirage.vpn", "valid"),

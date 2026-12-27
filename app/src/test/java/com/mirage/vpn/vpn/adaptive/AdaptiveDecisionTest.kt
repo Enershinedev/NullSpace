@@ -156,6 +156,7 @@ class AdaptiveDecisionTest {
             selectedProfileId = "A",
             adaptiveRecovery = true,
             autoFailoverEnabled = true,
+            splitTunnelEnabled = true,
             splitTunnelMode = SplitTunnelMode.EXCLUDE,
             excludedApps = setOf("com.example.app"),
         ),

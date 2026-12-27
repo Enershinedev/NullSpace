@@ -5,6 +5,7 @@ import com.mirage.vpn.data.PingMeasurement
 import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
+import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnCommandRecord
 import com.mirage.vpn.data.VpnConnectionState
@@ -1112,6 +1113,155 @@ class ServiceCommandAdmissionTest {
             assertEquals(listOf("A", "C"), h.startedRequests.map { it.profileId })
             assertEquals(1, h.activeTeardownCount)
             assertEquals("C", h.snapshot.profileId)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun fastPathReverifyRefreshesExcludeRejectsInvalidIncludeOrReadFailureAndSkipsDormantOff() {
+        val h = LockedHarness()
+        try {
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            val validB = sampleVlessProfile("B", host = "b1.example.net")
+
+            // 1. Active INCLUDE: package removed while waiting on stateMutex (stamp unchanged) ->
+            // B rejected before promote, A stays RUNNING and vpn.command reconciles back to A.
+            val includeSettings = AppSettings(
+                selectedProfileId = "B",
+                hy2ViaXray = false,
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf("com.browser.app"),
+            )
+            var uids = mapOf("com.browser.app" to 501)
+            val stamp = "stamp-const"
+
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validB),
+                    settings = includeSettings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = stamp,
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { s -> TunPolicy.resolve(s, ownUid = 42) { uids[it] } },
+                )
+            }
+            h.reverifyHandler = { _, _, _, initial ->
+                ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) { s ->
+                    TunPolicy.resolve(s, ownUid = 42) { uids[it] }
+                }
+            }
+
+            val holdInclude = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll()
+
+            // Remove the only allowed app without changing libraryStamp.
+            uids = emptyMap()
+            holdInclude.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when INCLUDE becomes empty during reverify", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(VpnConnectionState.RUNNING, h.snapshot.state)
+            assertEquals(100L, h.diskCommand?.id)
+
+            // 2. Active EXCLUDE: package installed while waiting on stateMutex (stamp unchanged) ->
+            // fast-path reverify MUST refresh TunPolicy.apps so excluded UID is not routed into VPN.
+            val excludeSettings = AppSettings(
+                selectedProfileId = "B",
+                hy2ViaXray = false,
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = setOf("com.bank.app"),
+            )
+            var excludeUids = emptyMap<String, Int>()
+            var failExcludeRead = false
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validB),
+                    settings = excludeSettings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = stamp,
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { s -> TunPolicy.resolve(s, ownUid = 42) { excludeUids[it] } },
+                )
+            }
+            h.reverifyHandler = { _, _, _, initial ->
+                ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) { s ->
+                    if (failExcludeRead) throw SecurityException("pm unavailable")
+                    TunPolicy.resolve(s, ownUid = 42) { excludeUids[it] }
+                }
+            }
+
+            // 2a. PM read failure on EXCLUDE reverify preserves A and reconciles command file.
+            val holdExcludeErr = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            h.admission.onStartIntent("B", null, startId = 3, commandId = 300L, receivedNs = 300L)
+            h.drainAll()
+
+            failExcludeRead = true
+            holdExcludeErr.complete(Unit)
+            h.drainAll()
+
+            assertTrue("A must stay current when EXCLUDE reverify fails to read PM", h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(0, h.activeTeardownCount)
+            assertEquals(100L, h.diskCommand?.id)
+
+            // 2b. Package installed between checks -> B starts with refreshed excluded UID.
+            failExcludeRead = false
+            val holdExcludeInstall = h.holdStateMutex()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 400L)
+            h.admission.onStartIntent("B", null, startId = 4, commandId = 400L, receivedNs = 400L)
+            h.drainAll()
+
+            excludeUids = mapOf("com.bank.app" to 777)
+            holdExcludeInstall.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A", "B"), h.startedRequests.map { it.profileId })
+            assertEquals(mapOf("com.bank.app" to 777), h.startedRequests.last().verifiedTarget?.tunPolicy?.apps)
+
+            // 3. OFF with dormant empty INCLUDE -> never validates dormant INCLUDE and starts B cleanly.
+            val offSettings = AppSettings(
+                selectedProfileId = "B",
+                hy2ViaXray = false,
+                splitTunnelEnabled = false,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = emptySet(),
+            )
+            var offReverifyLookups = 0
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validB),
+                    settings = offSettings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = stamp,
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { s -> TunPolicy.resolve(s, ownUid = 42) { error("OFF must not query UID") } },
+                )
+            }
+            h.reverifyHandler = { _, _, _, initial ->
+                ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) {
+                    offReverifyLookups++
+                    error("OFF must not reverify dormant INCLUDE")
+                }
+            }
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 500L)
+            h.admission.onStartIntent("B", null, startId = 5, commandId = 500L, receivedNs = 500L)
+            h.drainAll()
+
+            assertEquals(0, offReverifyLookups)
+            assertEquals(listOf("A", "B", "B"), h.startedRequests.map { it.profileId })
+            assertFalse(h.startedRequests.last().verifiedTarget!!.tunPolicy.includeOnly)
+            assertTrue(h.startedRequests.last().verifiedTarget!!.tunPolicy.apps.isEmpty())
         } finally {
             h.close()
         }

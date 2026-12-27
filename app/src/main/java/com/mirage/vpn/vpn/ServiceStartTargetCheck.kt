@@ -166,7 +166,7 @@ internal object ServiceStartTargetCheck {
         if (policyCheck.isFailure) {
             val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
             return ServiceStartVerificationOutcome.InvalidTunPolicy(
-                message = err.message?.ifBlank { null } ?: "Проверьте список приложений",
+                message = TunPolicy.userErrorMessage(err),
                 error = err,
             )
         }
@@ -180,6 +180,30 @@ internal object ServiceStartTargetCheck {
                 profiles = profiles,
             ),
         )
+    }
+
+    /**
+     * Повторное разрешение [TunPolicy] после ожидания блокировки `stateMutex`, когда версия
+     * библиотеки не изменилась (установка/удаление пакетов не меняет stamp).
+     * Для OFF спящий список не валидируется; для активных EXCLUDE и INCLUDE политика
+     * пересчитывается заново.
+     */
+    fun reverifyTunPolicy(
+        initial: VerifiedStartTarget,
+        resolveTunPolicy: (AppSettings) -> TunPolicy,
+    ): ServiceStartVerificationOutcome {
+        if (TunPolicy.effectiveMode(initial.settings) == EffectiveSplitTunnelMode.OFF) {
+            return ServiceStartVerificationOutcome.Valid(initial)
+        }
+        val policyCheck = runCatching { resolveTunPolicy(initial.settings) }
+        if (policyCheck.isFailure) {
+            val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
+            return ServiceStartVerificationOutcome.InvalidTunPolicy(
+                message = TunPolicy.userErrorMessage(err),
+                error = err,
+            )
+        }
+        return ServiceStartVerificationOutcome.Valid(initial.copy(tunPolicy = policyCheck.getOrThrow()))
     }
 
     fun decideMissingTargetAction(

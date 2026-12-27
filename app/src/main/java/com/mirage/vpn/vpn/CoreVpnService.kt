@@ -63,7 +63,6 @@ import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
 import com.mirage.vpn.data.EngineKind
-import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.vpn.adaptive.AdaptiveAdmission
 import com.mirage.vpn.vpn.adaptive.AdaptiveAdoptResult
@@ -875,18 +874,9 @@ class CoreVpnService : VpnService() {
             initial != null &&
             AdaptiveLibraryStamp.matches(initial.libraryStamp, currentStamp)
         ) {
-            if (initial.settings.splitTunnelMode != SplitTunnelMode.INCLUDE) {
-                return ServiceStartVerificationOutcome.Valid(initial)
+            return ServiceStartTargetCheck.reverifyTunPolicy(initial) { settings ->
+                TunPolicy.resolve(applicationContext, settings)
             }
-            val policyCheck = runCatching { TunPolicy.resolve(applicationContext, initial.settings) }
-            if (policyCheck.isFailure) {
-                val err = policyCheck.exceptionOrNull() ?: IllegalStateException("Проверьте список приложений")
-                return ServiceStartVerificationOutcome.InvalidTunPolicy(
-                    message = err.message?.ifBlank { null } ?: "Проверьте список приложений",
-                    error = err,
-                )
-            }
-            return ServiceStartVerificationOutcome.Valid(initial.copy(tunPolicy = policyCheck.getOrThrow()))
         }
         return verifyStartTarget(profileId, expectedConfigDigest, automaticExpectation)
     }
@@ -1240,8 +1230,7 @@ class CoreVpnService : VpnService() {
                                 }
 
                                 is StartTargetCheckResult.MissingTarget -> {
-                                    val hasActiveTunnel = currentState == VpnConnectionState.RUNNING && hasResources()
-                                    if (ServiceStartTargetCheck.decideMissingTargetAction(hasActiveTunnel) ==
+                                    if (ServiceStartTargetCheck.decideMissingTargetAction(hasRunningSession()) ==
                                         MissingTargetAction.KEEP_RUNNING_TUNNEL
                                     ) {
                                         NullSpaceLogger.w(
@@ -1643,7 +1632,7 @@ class CoreVpnService : VpnService() {
                 "fd" to pfd.fd,
                 "mtu" to effectiveMtu,
                 "ipv6" to settings.ipv6Enabled,
-                "splitMode" to settings.splitTunnelMode.name,
+                "splitMode" to TunPolicy.effectiveMode(settings).name,
             ),
         )
 
@@ -1941,6 +1930,14 @@ class CoreVpnService : VpnService() {
     }
 
     private fun hasResources() = hevSession != null || activeEngine != null || tunInterface != null || xrayConfigured
+
+    private fun hasRunningSession(): Boolean =
+        currentState == VpnConnectionState.RUNNING &&
+            currentSnapshot.socksPort > 0 &&
+            !currentSnapshot.trafficHeld &&
+            activeEngine != null &&
+            hevSession != null &&
+            tunInterface?.fileDescriptor?.valid() == true
 
     private suspend fun startEngine(engine: ProxyCoreEngine, cfg: String, port: Int, id: Long) {
         check(activeEngine == null) { "Не подтверждена остановка предыдущего ядра" }

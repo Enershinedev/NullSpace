@@ -479,6 +479,7 @@ internal data class AdaptiveEffectivePolicy(
                 settings.mtu.toString(),
                 settings.ipv6Enabled.toString(),
                 settings.bypassLan.toString(),
+                settings.splitTunnelEnabled.toString(),
                 settings.splitTunnelMode.name,
                 settings.excludedApps.sorted().joinToString(","),
                 settings.allowedApps.sorted().joinToString(","),

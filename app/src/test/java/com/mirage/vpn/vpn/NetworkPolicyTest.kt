@@ -67,7 +67,7 @@ class NetworkPolicyTest {
         RecordingTunBuilder().also { p.applyTo(it, "com.mirage.vpn", 42, resolveUid) }
 
     @Test fun noWideningOfEmptyOrInvalidInclude() {
-        val settings = AppSettings(splitTunnelMode = SplitTunnelMode.INCLUDE)
+        val settings = AppSettings(splitTunnelEnabled = true, splitTunnelMode = SplitTunnelMode.INCLUDE)
         for (apps in listOf(emptySet(), setOf("missing"), setOf("self", "shared"))) {
             assertThrows(IllegalArgumentException::class.java) { policy(settings.copy(allowedApps = apps)) }
         }
@@ -77,10 +77,238 @@ class NetworkPolicyTest {
     }
 
     @Test fun excludePolicyFiltersPackageAliasesOfTheVpnUid() {
-        val excluded = policy(AppSettings(splitTunnelMode = SplitTunnelMode.EXCLUDE,
-            excludedApps = setOf("self", "shared", "valid")))
+        val excluded = policy(
+            AppSettings(
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = setOf("self", "shared", "valid"),
+            ),
+        )
         assertFalse(excluded.includeOnly)
         assertEquals(mapOf("valid" to 123), excluded.apps)
+    }
+
+    @Test fun splitTunnelDecisionTableAndSharedUidContracts() {
+        val tableUids = mapOf(
+            "com.mirage.vpn" to 42,
+            "self" to 42,
+            "shared.self" to 42,
+            "app.valid" to 123,
+            "shared.a" to 200,
+            "shared.b" to 200,
+        )
+
+        // 1. OFF: never reads UIDs from either list, never validates dormant empty/invalid INCLUDE,
+        // and invokes ONLY addDisallowedApplication(selfPackageName).
+        for (dormantMode in listOf(SplitTunnelMode.EXCLUDE, SplitTunnelMode.INCLUDE)) {
+            for (dormantAllowed in listOf(emptySet(), setOf("removed.app"), setOf("self"), setOf("app.valid"))) {
+                var lookups = 0
+                val offSettings = AppSettings(
+                    splitTunnelEnabled = false,
+                    splitTunnelMode = dormantMode,
+                    excludedApps = setOf("app.valid", "shared.a", "removed.app"),
+                    allowedApps = dormantAllowed,
+                )
+                assertEquals(EffectiveSplitTunnelMode.OFF, TunPolicy.effectiveMode(offSettings))
+                val resolved = TunPolicy.resolve(offSettings, ownUid = 42) {
+                    lookups++
+                    tableUids[it]
+                }
+                assertEquals("OFF must not query UIDs from saved lists", 0, lookups)
+                assertFalse(resolved.includeOnly)
+                assertTrue(resolved.apps.isEmpty())
+
+                var applyLookups = 0
+                val recorded = RecordingTunBuilder().also {
+                    resolved.applyTo(it, "com.mirage.vpn", 42) { pkg ->
+                        applyLookups++
+                        tableUids.getValue(pkg)
+                    }
+                }
+                assertEquals(0, applyLookups)
+                assertEquals(listOf("com.mirage.vpn"), recorded.disallowedApps)
+                assertTrue(recorded.allowedApps.isEmpty())
+                assertTrue(recorded.allowedFamilies.isEmpty())
+            }
+        }
+
+        // 2. EXCLUDE: empty or only-unavailable is allowed; mixed keeps available non-self + shared UID group;
+        // never reads allowedApps and never calls addAllowedApplication.
+        for (excludeApps in listOf(emptySet(), setOf("removed.only"), setOf("self", "shared.self"))) {
+            val s = AppSettings(
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = excludeApps,
+                allowedApps = setOf("must.not.read"),
+            )
+            assertEquals(EffectiveSplitTunnelMode.EXCLUDE, TunPolicy.effectiveMode(s))
+            val queried = mutableListOf<String>()
+            val resolved = TunPolicy.resolve(s, ownUid = 42) { pkg ->
+                queried += pkg
+                tableUids[pkg]
+            }
+            assertFalse("EXCLUDE must not query allowedApps", "must.not.read" in queried)
+            assertFalse(resolved.includeOnly)
+            assertTrue(resolved.apps.isEmpty())
+            val recorded = RecordingTunBuilder().also {
+                resolved.applyTo(it, "com.mirage.vpn", 42) { pkg -> tableUids.getValue(pkg) }
+            }
+            assertEquals(listOf("com.mirage.vpn"), recorded.disallowedApps)
+            assertTrue(recorded.allowedApps.isEmpty())
+        }
+
+        val mixedExclude = AppSettings(
+            splitTunnelEnabled = true,
+            splitTunnelMode = SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("removed.app", "self", "shared.self", "app.valid", "shared.a", "shared.b"),
+            allowedApps = setOf("must.not.read"),
+        )
+        val excludeQueried = mutableListOf<String>()
+        val excludeResolved = TunPolicy.resolve(mixedExclude, ownUid = 42) { pkg ->
+            excludeQueried += pkg
+            tableUids[pkg]
+        }
+        assertFalse("must.not.read" in excludeQueried)
+        assertEquals(mapOf("app.valid" to 123, "shared.a" to 200, "shared.b" to 200), excludeResolved.apps)
+        val excludeRecorded = RecordingTunBuilder().also {
+            excludeResolved.applyTo(it, "com.mirage.vpn", 42) { pkg -> tableUids.getValue(pkg) }
+        }
+        assertEquals(listOf("com.mirage.vpn", "app.valid", "shared.a", "shared.b"), excludeRecorded.disallowedApps)
+        assertTrue(excludeRecorded.allowedApps.isEmpty())
+
+        // 3. INCLUDE: empty, only-unavailable, or only-self aliases fail before establish;
+        // mixed calls ONLY addAllowedApplication for available non-self + shared UID group; never reads excludedApps.
+        val mixedInclude = AppSettings(
+            splitTunnelEnabled = true,
+            splitTunnelMode = SplitTunnelMode.INCLUDE,
+            excludedApps = setOf("must.not.read"),
+            allowedApps = setOf("removed.app", "self", "shared.self", "app.valid", "shared.a", "shared.b"),
+        )
+        assertEquals(EffectiveSplitTunnelMode.INCLUDE, TunPolicy.effectiveMode(mixedInclude))
+        val includeQueried = mutableListOf<String>()
+        val includeResolved = TunPolicy.resolve(mixedInclude, ownUid = 42) { pkg ->
+            includeQueried += pkg
+            tableUids[pkg]
+        }
+        assertFalse("must.not.read" in includeQueried)
+        assertTrue(includeResolved.includeOnly)
+        assertEquals(mapOf("app.valid" to 123, "shared.a" to 200, "shared.b" to 200), includeResolved.apps)
+        val includeRecorded = RecordingTunBuilder().also {
+            includeResolved.applyTo(it, "com.mirage.vpn", 42) { pkg -> tableUids.getValue(pkg) }
+        }
+        assertEquals(listOf("app.valid", "shared.a", "shared.b"), includeRecorded.allowedApps)
+        assertTrue(includeRecorded.disallowedApps.isEmpty())
+
+        // Defense-in-depth: manually constructed empty includeOnly policy still refuses applyTo before establish.
+        val forgedEmptyInclude = TunPolicy(
+            mtu = 1280,
+            ipv6 = false,
+            bypassLan = true,
+            dns = listOf("1.1.1.1"),
+            includeOnly = true,
+            apps = emptyMap(),
+        )
+        val forgedBuilder = RecordingTunBuilder()
+        assertThrows(IllegalStateException::class.java) {
+            forgedEmptyInclude.applyTo(forgedBuilder, "com.mirage.vpn", 42) { 123 }
+        }
+        assertNull("Builder must not be configured for forged empty INCLUDE", forgedBuilder.recordedSession)
+
+        // 4. Shared UID group selection forbids opposite checkmarks for known members and excludes ownUid aliases.
+        val normalized = TunPolicy.normalizeSharedUidSelection(
+            selected = setOf("shared.a", "self", "shared.self", "removed.app"),
+            knownUids = tableUids,
+            ownUid = 42,
+        )
+        assertEquals(setOf("shared.a", "shared.b", "removed.app"), normalized)
+
+        val toggledOff = TunPolicy.toggleSharedUidSelection(
+            selected = normalized,
+            packageName = "shared.b",
+            checked = false,
+            knownUids = tableUids,
+            ownUid = 42,
+        )
+        assertEquals(setOf("removed.app"), toggledOff)
+
+        val toggledOn = TunPolicy.toggleSharedUidSelection(
+            selected = toggledOff,
+            packageName = "shared.a",
+            checked = true,
+            knownUids = tableUids,
+            ownUid = 42,
+        )
+        assertEquals(setOf("removed.app", "shared.a", "shared.b"), toggledOn)
+
+        val selfToggleIgnored = TunPolicy.toggleSharedUidSelection(
+            selected = emptySet(),
+            packageName = "shared.self",
+            checked = true,
+            knownUids = tableUids,
+            ownUid = 42,
+        )
+        assertTrue(selfToggleIgnored.isEmpty())
+    }
+
+    @Test fun reverifyTunPolicyRefreshesExcludeAndIncludeWhenPackagesChangeWithoutStampBump() {
+        val sampleProfile = VpnProfile(
+            id = "p1",
+            name = "Node 1",
+            protocol = ProfileProtocol.VLESS,
+            address = "203.0.113.10",
+            port = 443,
+            rawUri = "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443#N1",
+            configJson = sampleRawXray,
+        )
+
+        // Package appears between initial check and post-lock reverify in EXCLUDE mode.
+        val excludeSettings = AppSettings(
+            splitTunnelEnabled = true,
+            splitTunnelMode = SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("com.bank.app"),
+        )
+        var installed = mapOf<String, Int>()
+        val initialPolicy = TunPolicy.resolve(excludeSettings, 42) { installed[it] }
+        assertTrue(initialPolicy.apps.isEmpty())
+        val initialTarget = VerifiedStartTarget(sampleProfile, excludeSettings, initialPolicy, libraryStamp = "stamp-1")
+
+        installed = mapOf("com.bank.app" to 300)
+        val reverifiedExclude = ServiceStartTargetCheck.reverifyTunPolicy(initialTarget) { s ->
+            TunPolicy.resolve(s, 42) { installed[it] }
+        }
+        assertTrue(reverifiedExclude is ServiceStartVerificationOutcome.Valid)
+        assertEquals(
+            mapOf("com.bank.app" to 300),
+            (reverifiedExclude as ServiceStartVerificationOutcome.Valid).target?.tunPolicy?.apps,
+        )
+
+        // PM read failure on reverify fails closed without leaking package names.
+        val readErr = ServiceStartTargetCheck.reverifyTunPolicy(initialTarget) {
+            throw SecurityException("denied for com.bank.app")
+        }
+        assertTrue(readErr is ServiceStartVerificationOutcome.InvalidTunPolicy)
+        val errMsg = (readErr as ServiceStartVerificationOutcome.InvalidTunPolicy).message
+        assertFalse("Error message must not leak package names", errMsg.contains("com.bank.app"))
+
+        // OFF with dormant empty INCLUDE skips reverify without calling resolver.
+        val offDormantInclude = AppSettings(
+            splitTunnelEnabled = false,
+            splitTunnelMode = SplitTunnelMode.INCLUDE,
+            allowedApps = emptySet(),
+        )
+        val offTarget = VerifiedStartTarget(
+            sampleProfile,
+            offDormantInclude,
+            TunPolicy.resolve(offDormantInclude, 42) { error("must not read UID in OFF") },
+            libraryStamp = "stamp-1",
+        )
+        var offResolverCalls = 0
+        val reverifiedOff = ServiceStartTargetCheck.reverifyTunPolicy(offTarget) {
+            offResolverCalls++
+            error("must not validate dormant INCLUDE in OFF")
+        }
+        assertTrue(reverifiedOff is ServiceStartVerificationOutcome.Valid)
+        assertEquals(0, offResolverCalls)
     }
 
     @Test fun ipv6OffNeverAddsIpv6RoutesOrDns() {
@@ -93,6 +321,7 @@ class NetworkPolicyTest {
                             ipv6Enabled = ipv6,
                             bypassLan = lan,
                             dnsServer = "2001:db8::1",
+                            splitTunnelEnabled = true,
                             splitTunnelMode = mode,
                             excludedApps = setOf("self", "valid"),
                             allowedApps = setOf("self", "valid"),
@@ -165,14 +394,105 @@ class NetworkPolicyTest {
         }
     }
 
-    @Test fun builderApplyRejectsUidDriftAndSelfUid() {
-        val p = policy(AppSettings(splitTunnelMode = SplitTunnelMode.INCLUDE, allowedApps = setOf("valid")))
-        assertThrows(IllegalStateException::class.java) {
+    @Test fun builderApplyRejectsUidDriftSelfUidAndNameNotFoundWithoutPackageLeak() {
+        val p = policy(
+            AppSettings(
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf("valid"),
+            ),
+        )
+        val driftErr = assertThrows(IllegalStateException::class.java) {
             applyPolicy(p) { 999 }
         }
+        assertFalse("Drift error must not contain package name", driftErr.message.orEmpty().contains("valid"))
         assertThrows(IllegalStateException::class.java) {
             applyPolicy(p) { 42 }
         }
+        assertThrows(android.content.pm.PackageManager.NameNotFoundException::class.java) {
+            applyPolicy(p) { throw android.content.pm.PackageManager.NameNotFoundException("valid") }
+        }
+    }
+
+    @Test fun tunOwnerPreservesOldFdOnUidDriftBuilderNameNotFoundAndEstablishNull() {
+        val owner = TunOwner<Closeable>()
+        var closed = 0
+        val oldPolicy = policy(
+            AppSettings(
+                splitTunnelEnabled = false,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = emptySet(),
+            ),
+        )
+        val oldFd = owner.acquire(oldPolicy, { true }) { Closeable { closed++ } }
+
+        // Equal effective policy (OFF vs active empty EXCLUDE) reuses valid fd without re-establishing.
+        val emptyExclude = policy(
+            AppSettings(
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = emptySet(),
+            ),
+        )
+        assertSame(oldFd, owner.acquire(emptyExclude, { true }) { error("must reuse compatible TUN") })
+
+        val includePolicy = policy(
+            AppSettings(
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf("valid"),
+            ),
+        )
+
+        // 1. UID changed at Builder time -> establish never called, old fd stays open and active.
+        var establishCalls = 0
+        assertThrows(IllegalStateException::class.java) {
+            owner.acquire(includePolicy, { true }) { req ->
+                val b = RecordingTunBuilder()
+                req.applyTo(b, "com.mirage.vpn", 42) { 999 }
+                establishCalls++
+                Closeable { closed++ }
+            }
+        }
+        assertEquals(0, establishCalls)
+        assertEquals(0, closed)
+        assertSame(oldFd, owner.current)
+        assertTrue(owner.matchesCurrent(oldPolicy) { true })
+
+        // 2. NameNotFoundException thrown inside Builder.addAllowedApplication -> abort, old fd untouched.
+        assertThrows(android.content.pm.PackageManager.NameNotFoundException::class.java) {
+            owner.acquire(includePolicy, { true }) { req ->
+                val failingBuilder = object : TunBuilderTarget by RecordingTunBuilder() {
+                    override fun addAllowedApplication(packageName: String) {
+                        throw android.content.pm.PackageManager.NameNotFoundException(packageName)
+                    }
+                }
+                req.applyTo(failingBuilder, "com.mirage.vpn", 42) { 123 }
+                establishCalls++
+                Closeable { closed++ }
+            }
+        }
+        assertEquals(0, establishCalls)
+        assertEquals(0, closed)
+        assertSame(oldFd, owner.current)
+
+        // 3. Builder.establish() returns null -> fails cleanly, old fd stays open and policy stays oldPolicy.
+        assertThrows(IllegalStateException::class.java) {
+            owner.acquire(includePolicy, { true }) { req ->
+                val b = RecordingTunBuilder()
+                req.applyTo(b, "com.mirage.vpn", 42) { 123 }
+                establishCalls++
+                val established: Closeable? = null
+                checkNotNull(established) { "Android не разрешил создать VPN-интерфейс" }
+            }
+        }
+        assertEquals(1, establishCalls)
+        assertEquals(0, closed)
+        assertSame(oldFd, owner.current)
+        assertTrue(owner.matchesCurrent(oldPolicy) { true })
+
+        owner.close()
+        assertEquals(1, closed)
     }
 
     @Test fun routesAndExcludedPrefixesExactlyPartitionEachFamily() {
@@ -298,6 +618,7 @@ class NetworkPolicyTest {
         val owner = TunOwner<Closeable>()
         val baseSettings = AppSettings(
             dnsServer = "1.1.1.1",
+            splitTunnelEnabled = true,
             splitTunnelMode = SplitTunnelMode.EXCLUDE,
             excludedApps = setOf("valid"),
         )

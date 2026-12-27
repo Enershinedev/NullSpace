@@ -54,6 +54,7 @@ class DnsRouteTest {
                         dnsServer = NetworkValidators.DEFAULT_DNS_STRING,
                         bypassLan = bypassLan,
                         ipv6Enabled = ipv6,
+                        splitTunnelEnabled = true,
                         splitTunnelMode = mode,
                         allowedApps = setOf("valid"),
                     )
