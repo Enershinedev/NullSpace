@@ -47,7 +47,6 @@ internal fun ProfilePreview(
     accent: Int = 0,
 ) {
     var screen by rememberSaveable { mutableStateOf(initial) }
-    var fromPicker by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf("hel") }
     val profiles = remember(count, mixed) {
         val sample = if (mixed) mixedProfiles else demoProfiles
@@ -64,7 +63,7 @@ internal fun ProfilePreview(
         state = VpnConnectionState.RUNNING, profileId = "sto", profileName = "Стокгольм",
         connectedSinceMs = now - 754000, updatedAtMs = now, socksPort = 1080,
     ) else VpnStatusSnapshot()
-    val back = { screen = screen.backTarget(NullSpaceTab.HOME, fromPicker) }
+    val back = { screen = screen.backTarget(NullSpaceTab.HOME) }
     BackHandler(screen != NullSpaceTab.HOME, back)
     NullSpaceTheme(accent, amoled) {
         Scaffold(bottomBar = {
@@ -73,10 +72,6 @@ internal fun ProfilePreview(
             Box(Modifier.padding(padding)) {
                 HomeScreen(
                     screen = screen, onLogs = {}, onBack = back, onPick = { screen = NullSpaceTab.PICKER },
-                    onLibrary = {
-                        fromPicker = screen == NullSpaceTab.PICKER
-                        screen = NullSpaceTab.LIBRARY
-                    },
                     vpnState = snapshot, dns = "", trafficStats = TrafficStatsSnapshot(
                         rxBytesPerSec = 1280000, txBytesPerSec = 42000),
                     needsReconnect = false, subscriptions = groups, profiles = profiles,
@@ -114,14 +109,11 @@ internal fun ProfilePreview(
 @Preview(name = "Выбор · AMOLED", widthDp = 360, heightDp = 840, fontScale = 2f)
 @Composable private fun AmoledPickerPreview() = ProfilePreview(NullSpaceTab.PICKER, mixed = true, amoled = true, accent = 2)
 
-@Preview(name = "Подписки", widthDp = 400, heightDp = 840)
-@Composable private fun LibraryPreview() = ProfilePreview(NullSpaceTab.LIBRARY)
-
 @Preview(name = "Подписки · крупный шрифт", widthDp = 360, heightDp = 840, fontScale = 2f)
-@Composable private fun LargeLibraryPreview() = ProfilePreview(NullSpaceTab.LIBRARY, mixed = true)
+@Composable private fun LargeLibraryPreview() = ProfilePreview(NullSpaceTab.HOME, mixed = true)
 
 @Preview(name = "Без подписок", widthDp = 360, heightDp = 720)
-@Composable private fun EmptyPreview() = ProfilePreview(NullSpaceTab.LIBRARY, count = 0)
+@Composable private fun EmptyPreview() = ProfilePreview(NullSpaceTab.HOME, count = 0)
 
 @Preview(name = "Один профиль", widthDp = 360, heightDp = 720)
 @Composable private fun SinglePreview() = ProfilePreview(NullSpaceTab.HOME, count = 1)

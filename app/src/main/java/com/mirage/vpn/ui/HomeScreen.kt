@@ -54,7 +54,7 @@ fun HomeScreen(
     onLogs: () -> Unit,
     onBack: () -> Unit,
     onPick: () -> Unit,
-    onLibrary: () -> Unit,
+    homeList: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     vpnState: VpnStatusSnapshot,
     dns: String,
     trafficStats: TrafficStatsSnapshot,
@@ -95,9 +95,9 @@ fun HomeScreen(
     onActiveTunnelTest: () -> Unit,
     onCopied: () -> Unit,
 ) {
-    val home = screen == NullSpaceTab.HOME
     val picking = screen == NullSpaceTab.PICKER
-    val library = !home && !picking
+    val home = !picking
+    var showSearch by rememberSaveable { mutableStateOf(false) }
     // Keep drafts and QR data in memory across rotation, never in the saved state Bundle.
     var showImportDialog by retain { mutableStateOf(false) }
     var importInput by retain { mutableStateOf("") }
@@ -108,9 +108,9 @@ fun HomeScreen(
     var qrShareTarget by retain { mutableStateOf<QrShareTarget?>(null) }
 
     val pickerSearch = rememberProfileSearch()
-    val librarySearch = rememberProfileSearch()
-    val search = if (picking) pickerSearch else librarySearch
-    val filtering = !home && search.filtering
+    val homeSearch = rememberProfileSearch()
+    val search = if (picking) pickerSearch else homeSearch
+    val filtering = search.filtering
     val selected = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
     val running = vpnState.state == VpnConnectionState.RUNNING
     var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -131,8 +131,8 @@ fun HomeScreen(
         search.favorites, search.reachable) {
         profiles.matchingProfiles(names, search.query, search.protocol, search.favorites, search.reachable)
     }
-    val sorted = remember(visible, groups, home) {
-        if (home) emptyMap() else groups.associate { group ->
+    val sorted = remember(visible, groups) {
+        groups.associate { group ->
             group.id to ProfileSorter.sort(visible[group.id].orEmpty(), group.sortMode)
         }
     }
@@ -141,7 +141,7 @@ fun HomeScreen(
     }
     val focus = LocalFocusManager.current
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
-    val filteredCollapsed = rememberCollapsedGroups(librarySearch)
+    val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
     fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, selected?.id, sessionNowMs)
 
@@ -151,7 +151,7 @@ fun HomeScreen(
             val state = role(profile)
             val gap = state.highlighted || (i > 0 && role(rows[i - 1]).highlighted)
             // Keep each subscription's rows attached to the header as its details expand.
-            val joined = library && !pinnedRow
+            val joined = home && !pinnedRow
             val motion = if (joined) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
             ProfileSlice(i == 0, i == rows.lastIndex, gap, motion, joined = joined) {
                 val select = {
@@ -186,14 +186,8 @@ fun HomeScreen(
     }
 
     val largeText = LocalDensity.current.fontScale >= 1.3f
-    val homeList = rememberLazyListState()
     val pickerList = rememberLazyListState()
-    val libraryList = rememberLazyListState()
-    val listState = when {
-        home -> homeList
-        picking -> pickerList
-        else -> libraryList
-    }
+    val listState = if (picking) pickerList else homeList
     val background = if (MaterialTheme.colorScheme.background == Color.Black)
         MaterialTheme.colorScheme.background else ProfileStyle.background
     val entrance = remember(screen) { Animatable(.7f) }
@@ -214,27 +208,7 @@ fun HomeScreen(
                     }
                 }
                 if (largeText) ScreenTitle(screen)
-            } else ProfileHeader(screen, onBack, if (library && profiles.isNotEmpty())
-                subscriptionSummary(profiles.size, groups.count { !it.isManual }) else null) {
-                if (picking) {
-                    IconButton(onLibrary, Modifier.offset(x = 8.5.dp)) {
-                        Icon(painterResource(R.drawable.ic_layers), "Открыть подписки", Modifier.size(23.dp),
-                            tint = ProfileStyle.accent)
-                    }
-                } else {
-                    FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
-                        Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль",
-                            tint = if (isBusy) ProfileStyle.subtle else ProfileStyle.accent)
-                    }
-                    Actions("Действия с подписками") {
-                        Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
-                        Action("URL-тест всех профилей", !isPinging && profiles.isNotEmpty(), onPingAll)
-                        Action("Вставить из буфера", !isBusy, onImportClipboard)
-                        Action("Сканировать QR-код", !isBusy, onScanQrCamera)
-                        Action("Логи", run = onLogs)
-                    }
-                }
-            }
+            } else ProfileHeader(onBack)
         }
         if (home) item("connection") {
             ConnectionPanel(
@@ -250,11 +224,36 @@ fun HomeScreen(
                 else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
             }
         }
-        if (!home && (profiles.size > 1 || (library && profiles.isNotEmpty()) || filtering)) {
+        if (home && (groups.isNotEmpty() || filtering)) item("subscriptions") {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(start = 5.dp)) {
+                    ProfileText("Подписки", 18, bold = true, modifier = Modifier.semantics { heading() })
+                    ProfileText(subscriptionSummary(profiles.size, groups.count { !it.isManual }), 12, ProfileStyle.dim)
+                }
+                IconButton({
+                    focus.clearFocus()
+                    if (showSearch) search.clear()
+                    showSearch = !showSearch
+                }) {
+                    Icon(painterResource(if (showSearch) R.drawable.ic_close else R.drawable.ic_search),
+                        if (showSearch) "Закрыть поиск" else "Найти профиль", tint = ProfileStyle.dim)
+                }
+                FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
+                    Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
+                }
+                Actions("Действия с подписками") {
+                    Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
+                    Action("URL-тест всех профилей", !isPinging && profiles.isNotEmpty(), onPingAll)
+                    Action("Вставить из буфера", !isBusy, onImportClipboard)
+                    Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                }
+            }
+        }
+        if (filtering || (picking && profiles.size > 1) || (home && showSearch && groups.isNotEmpty())) {
             item("search") { ProfileSearchField(search, profiles, visible.isEmpty()) }
         }
         if (picking && profiles.isNotEmpty()) item("hint") { SelectionHint(running) }
-        if (library && !filtering && pinned.isNotEmpty()) {
+        if (home && !filtering && pinned.isNotEmpty()) {
             item("pinned") {
                 ProfileGroupTitle("Избранные профили", pinned.size, favoritesCollapsed, onToggleFavoritesCollapsed,
                     Modifier.animateItem().padding(top = 8.dp))
@@ -262,7 +261,7 @@ fun HomeScreen(
             if (!favoritesCollapsed) profileRows(pinned, true)
         }
         var firstGroup = picking
-        if (!home) groups.forEach { group ->
+        groups.forEach { group ->
             val matches = sorted[group.id].orEmpty()
             if ((filtering || picking) && matches.isEmpty()) return@forEach
             val temporary = picking || filtering
@@ -312,7 +311,7 @@ fun HomeScreen(
                 profileRows(matches)
             }
         }
-        if (!home && profiles.isEmpty() && !filtering) item("empty") {
+        if (picking && profiles.isEmpty() && !filtering) item("empty") {
             Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(painterResource(R.drawable.ic_layers), null, Modifier.size(36.dp), tint = ProfileStyle.accent)

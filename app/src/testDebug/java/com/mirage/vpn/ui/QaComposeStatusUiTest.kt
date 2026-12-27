@@ -114,9 +114,10 @@ class QaComposeStatusUiTest {
         val group = SubscriptionGroup("north", "Север", url = "https://north.invalid/private",
             totalBytes = 50L shl 30, downloadBytes = 18L shl 30, uploadBytes = 2L shl 30,
             expireEpochSec = 1924992000, lastUpdatedMs = 1798358400000L, updateIntervalHours = 6)
-        val profiles = listOf("Хельсинки", "Стокгольм", "Осло").mapIndexed { i, city ->
+        val cities = listOf("Хельсинки", "Стокгольм", "Осло") + (4..10).map { "Профиль $it" }
+        val profiles = cities.mapIndexed { i, city ->
             com.mirage.vpn.data.VpnProfile("p$i", city, com.mirage.vpn.data.ProfileProtocol.VLESS,
-                "example.invalid", 443, "", "{}", listOf(28L, 42L, 53L)[i], subscriptionId = group.id)
+                "example.invalid", 443, "", "{}", 28L + i * 7L, subscriptionId = group.id)
         }
         NullSpaceStorage.saveSettings(app, AppSettings(selectedProfileId = "p0"))
         NullSpaceStorage.saveSubscriptions(app, listOf(group))
@@ -125,7 +126,15 @@ class QaComposeStatusUiTest {
         try {
             awaitProfile("Хельсинки")
             requireAbsent("Библиотека")
-            click("Подписки")
+            requireLabel("Подписки")
+            requireLabel("Подключить")
+            assertTrue(node("Подписки").config.getOrNull(SemanticsProperties.Role) != Role.Tab)
+            val scroll = views.filter { it.view.isAttachedToWindow }
+                .flatMap { tree(it.semanticsOwner.rootSemanticsNode) }
+                .firstNotNullOf { it.config.getOrNull(SemanticsActions.ScrollToIndex)?.action }
+            assertTrue(scroll(2))
+            settle()
+            views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
             requireLabel("20 ГБ из 50 ГБ")
             requireLabel("Пинг")
             requireLabel("Обновить")
@@ -139,9 +148,12 @@ class QaComposeStatusUiTest {
             click("Скрыть")
             requireAbsent("Остаток")
             org.junit.Assert.assertEquals(collapsedTop, node("Сортировка").boundsInRoot.top, 1f)
+            assertTrue(node("Хельсинки").boundsInRoot.top >= node("Сортировка").boundsInRoot.bottom)
             click("Сортировка")
             requireLabel("По пингу")
             click("По названию")
+            click("Главная")
+            requireLabel("Подключить")
             click("Настройки")
             click("Контроль соединения")
             val label = "Адаптивный интервал"

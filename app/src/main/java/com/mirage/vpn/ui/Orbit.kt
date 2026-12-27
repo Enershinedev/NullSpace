@@ -50,7 +50,7 @@ internal fun OrbitNavigation(tab: NullSpaceTab, needsReconnect: Boolean, select:
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
         .padding(horizontal = 16.dp)) {
         HorizontalDivider(color = ProfileStyle.line)
-        val iconsOnly = LocalConfiguration.current.screenWidthDp - 32 < 240 * LocalDensity.current.fontScale
+        val iconsOnly = LocalConfiguration.current.screenWidthDp - 32 < 160 * LocalDensity.current.fontScale
         Row(Modifier.selectableGroup()) {
             bottomTabs.forEach { page ->
                 val selected = tab == page

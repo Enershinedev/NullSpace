@@ -517,15 +517,19 @@ class MainActivity : ComponentActivity() {
                     viewModel.selectTab(NullSpaceTab.LOGS)
                 }
                 val goBack = {
-                    viewModel.selectTab(currentTab.backTarget(previous, viewModel.libraryFromPicker))
+                    viewModel.selectTab(currentTab.backTarget(previous))
                 }
+                val homeList = androidx.compose.foundation.lazy.rememberLazyListState()
                 BackHandler(currentTab != NullSpaceTab.HOME, onBack = goBack)
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
                         if (currentTab in bottomTabs) {
-                            OrbitNavigation(currentTab, viewModel.needsVpnReconnect, viewModel::selectTab)
+                            OrbitNavigation(currentTab, viewModel.needsVpnReconnect) { tab ->
+                                if (tab == NullSpaceTab.HOME) homeList.requestScrollToItem(0)
+                                viewModel.selectTab(tab)
+                            }
                         }
                     },
                 ) { innerPadding ->
@@ -536,7 +540,7 @@ class MainActivity : ComponentActivity() {
                                 onLogs = openLogs,
                                 onBack = goBack,
                                 onPick = { viewModel.selectTab(NullSpaceTab.PICKER) },
-                                onLibrary = { viewModel.selectTab(NullSpaceTab.LIBRARY) },
+                                homeList = homeList,
                                 vpnState = vpnState,
                                 trafficStats = viewModel.trafficStats,
                                 dns = settings.dnsServer,

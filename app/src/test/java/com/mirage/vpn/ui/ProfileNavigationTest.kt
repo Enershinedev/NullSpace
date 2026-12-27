@@ -14,21 +14,21 @@ class ProfileNavigationTest {
     private val profiles = listOf(a, b)
 
     @Test fun onlyRootDestinationsAreTabs() {
-        assertEquals(listOf(HOME, LIBRARY, SETTINGS), bottomTabs)
-        assertEquals(HOME, PICKER.backTarget(HOME, false))
-        assertEquals(HOME, SETTINGS.backTarget(HOME, false))
-        assertEquals(HOME, LIBRARY.backTarget(HOME, false))
-        assertEquals(PICKER, LIBRARY.backTarget(HOME, true))
-        assertEquals(LIBRARY, LOGS.backTarget(LIBRARY, true))
-        assertEquals(SETTINGS, LOGS.backTarget(SETTINGS, false))
+        assertEquals(listOf(HOME, SETTINGS), bottomTabs)
+        assertEquals(HOME, PICKER.backTarget(HOME))
+        assertEquals(HOME, SETTINGS.backTarget(HOME))
+        assertEquals(HOME, LIBRARY.backTarget(HOME))
+        assertEquals(HOME, restoredTab("LIBRARY"))
+        assertEquals(HOME, LOGS.backTarget(LIBRARY))
+        assertEquals(SETTINGS, LOGS.backTarget(SETTINGS))
     }
 
     @Test fun restoredRoutesIncludeLegacyLogsOrigin() {
-        assertEquals(LIBRARY, restoredTab("SERVERS"))
-        assertEquals(LIBRARY, LOGS.backTarget(NullSpaceTab.valueOf("SERVERS"), false))
+        assertEquals(HOME, restoredTab("SERVERS"))
+        assertEquals(HOME, LOGS.backTarget(NullSpaceTab.valueOf("SERVERS")))
         assertEquals(HOME, restoredTab(null))
         assertEquals(HOME, restoredTab("unknown"))
-        for (route in listOf(HOME, PICKER, LIBRARY, LOGS, SETTINGS)) {
+        for (route in listOf(HOME, PICKER, LOGS, SETTINGS)) {
             assertEquals(route, restoredTab(route.name))
         }
     }

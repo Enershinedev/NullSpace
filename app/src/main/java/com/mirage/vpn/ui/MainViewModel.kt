@@ -113,17 +113,16 @@ enum class NullSpaceTab(val title: String, @DrawableRes val iconRes: Int) {
     LOGS("Логи", R.drawable.ic_tab_logs),
 }
 
-internal val bottomTabs = listOf(NullSpaceTab.HOME, NullSpaceTab.LIBRARY, NullSpaceTab.SETTINGS)
+internal val bottomTabs = listOf(NullSpaceTab.HOME, NullSpaceTab.SETTINGS)
 
 internal fun restoredTab(name: String?): NullSpaceTab = when (val tab = NullSpaceTab.entries.find { it.name == name }) {
-    NullSpaceTab.SERVERS -> NullSpaceTab.LIBRARY
+    NullSpaceTab.SERVERS, NullSpaceTab.LIBRARY -> NullSpaceTab.HOME
     null -> NullSpaceTab.HOME
     else -> tab
 }
 
-internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab, libraryFromPicker: Boolean) = when (this) {
+internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab) = when (this) {
     NullSpaceTab.LOGS -> restoredTab(logsFrom.name)
-    NullSpaceTab.LIBRARY -> if (libraryFromPicker) NullSpaceTab.PICKER else NullSpaceTab.HOME
     else -> NullSpaceTab.HOME
 }
 
@@ -134,7 +133,6 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     var currentTab by mutableStateOf(restoredTab(savedState["screen"]))
         private set
-    val libraryFromPicker: Boolean get() = savedState["libraryFromPicker"] ?: false
     private val settingsEdits = SettingsEdits()
     val settings: AppSettings get() = settingsEdits.value
     internal val settingsSaveFailed: Boolean get() = settingsEdits.saveFailed
@@ -504,9 +502,6 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun selectTab(destination: NullSpaceTab) {
         val tab = restoredTab(destination.name)
-        if (tab == NullSpaceTab.LIBRARY && currentTab != NullSpaceTab.LOGS && currentTab != tab) {
-            savedState["libraryFromPicker"] = currentTab == NullSpaceTab.PICKER
-        }
         if (currentTab == NullSpaceTab.SETTINGS && tab != NullSpaceTab.SETTINGS) {
             onDnsLeaveScreen(isConfigurationChange = false)
         }
@@ -1556,7 +1551,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun handleDeepLink(rawUri: String?) {
         val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
-        selectTab(NullSpaceTab.LIBRARY)
+        selectTab(NullSpaceTab.HOME)
         val safeScheme = rawUri?.takeIf { "://" in it }?.substringBefore("://")?.take(16)?.lowercase() ?: "none"
         NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to safeScheme))
         importBatch(payload)

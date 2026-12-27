@@ -11,39 +11,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.R
 
 @Composable
-internal fun ProfileHeader(screen: NullSpaceTab, onBack: () -> Unit, subtitle: String?, actions: @Composable () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val scale = LocalDensity.current.fontScale
-        val picker = screen == NullSpaceTab.PICKER
-        val stacked = maxWidth < (if (picker) 86.dp + 180.dp * scale else 96.dp + 172.dp * scale)
-        @Composable fun Title(modifier: Modifier) {
-            Column(modifier) {
-                ProfileText(screen.title, 22, bold = true, modifier = Modifier.semantics { heading() })
-                if (subtitle != null) ProfileText(subtitle, 13, ProfileStyle.dim)
-            }
+internal fun ProfileHeader(onBack: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 68.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onBack) {
+            Icon(painterResource(R.drawable.ic_chevron_right), "Назад", Modifier.size(26.dp).rotate(180f),
+                tint = ProfileStyle.text)
         }
-        Column {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (stacked) 48.dp else 68.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                if (picker) Box(Modifier.width(38.dp)) {
-                    IconButton(onBack, Modifier.requiredWidth(48.dp).offset(x = (-6).dp)) {
-                        Icon(painterResource(R.drawable.ic_chevron_right), "Назад", Modifier.size(26.dp).rotate(180f),
-                            tint = ProfileStyle.text)
-                    }
-                }
-                if (stacked) Spacer(Modifier.weight(1f))
-                else Title(Modifier.weight(1f))
-                actions()
-            }
-            if (stacked) Title(Modifier.padding(bottom = 12.dp))
-        }
+        ProfileText(NullSpaceTab.PICKER.title, 22, bold = true, modifier = Modifier.semantics { heading() })
     }
 }
 

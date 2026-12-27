@@ -127,7 +127,9 @@ internal fun ConnectionPanel(
             }
         }
         Spacer(Modifier.height(10.dp))
-        val height = (LocalConfiguration.current.screenHeightDp - 212).coerceIn(144, 276).dp
+        val screenHeight = LocalConfiguration.current.screenHeightDp
+        val height = if (empty || isConnected) (screenHeight - 212).coerceIn(144, 276).dp
+            else (screenHeight / 4).coerceIn(144, 240).dp
         val timerInside = height == 276.dp && label.tone == Tone.CONNECTED && LocalDensity.current.fontScale <= 1.4f &&
             (sessionDurationText?.length ?: 0) <= 8
         OrbitPower(label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
@@ -153,7 +155,9 @@ internal fun ConnectionPanel(
         }
         Spacer(Modifier.height(9.dp))
         val current = if (stopped) selected else active
-        if (!empty) {
+        if (stopped && selected != null) {
+            HomeAction(R.drawable.ic_swap, selected.name, pickProfile)
+        } else if (!empty) {
             val alsoSelected = !stopped && selected != null && selected.id == vpnState.profileId
             ProfileChoice(
                 current = current,
