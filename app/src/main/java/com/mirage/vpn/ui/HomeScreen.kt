@@ -60,6 +60,7 @@ fun HomeScreen(
     trafficStats: TrafficStatsSnapshot,
     needsReconnect: Boolean,
     needsBaseReturn: Boolean = false,
+    tunReplacement: com.mirage.vpn.vpn.TunReplacementKind = com.mirage.vpn.vpn.TunReplacementKind.NONE,
     invalidSplitTunnelMessage: String? = null,
     onFixSplitTunnel: () -> Unit = {},
     subscriptions: List<SubscriptionGroup>,
@@ -207,7 +208,7 @@ fun HomeScreen(
         if (home) item("connection") {
             ConnectionPanel(
                 vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
-                trafficStats, dns, needsReconnect, needsBaseReturn, tunnelLatencyText,
+                trafficStats, dns, needsReconnect, needsBaseReturn, tunReplacement, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
                 onPick, names, onPingSingleProfile, testingProfileIds,
                 invalidSplitTunnelMessage = invalidSplitTunnelMessage,

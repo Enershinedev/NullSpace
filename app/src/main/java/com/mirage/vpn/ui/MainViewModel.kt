@@ -166,6 +166,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
     internal val reconnectSections get() = appliedSections.changed(
         vpnState, splitTunnelPolicyMonitor.resolution, settingsEdits.confirmed.hy2ViaXray,
     )
+    internal val pendingTunReplacement get() = appliedSections.tunReplacementKind(
+        vpnState, splitTunnelPolicyMonitor.resolution,
+    )
     private val legacySessionTracker = LegacySessionTracker()
     private val splitTunnelPolicyMonitor = SplitTunnelPolicyMonitor(
         scope = viewModelScope,

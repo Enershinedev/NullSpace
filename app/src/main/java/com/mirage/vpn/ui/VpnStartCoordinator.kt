@@ -49,6 +49,14 @@ internal class VpnStartCoordinator(
         automatic: AutomaticConnection.Request?,
         canCommit: () -> Boolean,
     ) -> VpnStartDispatchResult)? = null,
+    private val dispatchStartWithOptions: (suspend (
+        profileId: String,
+        stamp: VpnStartStamp,
+        automatic: AutomaticConnection.Request?,
+        allowTunReplacement: Boolean,
+        canCommit: () -> Boolean,
+    ) -> VpnStartDispatchResult)? = null,
+    private val validateTunPolicyWithOptions: (suspend (allowTunReplacement: Boolean) -> Result<Unit>)? = null,
     private val isAutomaticCurrentForCommit: ((AutomaticConnection.Request) -> Boolean)? = null,
     private val currentResetGeneration: () -> Long? = { null },
 ) {
@@ -62,6 +70,7 @@ internal class VpnStartCoordinator(
         val profileId: String,
         val automatic: AutomaticConnection.Request?,
         val selectBeforeStart: Boolean,
+        val allowTunReplacement: Boolean,
         val initialConfigDigest: String?,
         val stopStamp: VpnStartStamp,
         val startedWithVpn: Boolean,
@@ -98,6 +107,7 @@ internal class VpnStartCoordinator(
         profileId: String,
         automatic: AutomaticConnection.Request? = null,
         selectBeforeStart: Boolean = false,
+        allowTunReplacement: Boolean = true,
     ): Long {
         if (closed) return 0L
         if (automatic == null) cancelAutoSelection()
@@ -109,6 +119,7 @@ internal class VpnStartCoordinator(
             profileId = profileId,
             automatic = automatic,
             selectBeforeStart = selectBeforeStart,
+            allowTunReplacement = allowTunReplacement,
             initialConfigDigest = automatic?.expectedConfigDigest ?: resolveProfileConfigDigest(profileId),
             stopStamp = captureStopStamp(),
             startedWithVpn = state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING,
@@ -243,7 +254,8 @@ internal class VpnStartCoordinator(
                 if (!persisted || !isCurrent(intent)) return
             }
 
-            val validation = validateTunPolicy()
+            val validation = validateTunPolicyWithOptions?.invoke(intent.allowTunReplacement)
+                ?: validateTunPolicy()
             if (!isCurrent(intent)) return
             if (validation.isFailure) {
                 onMessage(com.mirage.vpn.vpn.TunPolicy.userErrorMessage(validation.exceptionOrNull()))
@@ -345,8 +357,18 @@ internal class VpnStartCoordinator(
         val immutableAutomatic = intent.automatic
         preparationJob = scope.launch {
             val result = withContext(ioDispatcher) {
+                val optionsDispatcher = dispatchStartWithOptions
                 val automaticDispatcher = dispatchStartWithAutomatic
-                if (automaticDispatcher != null) {
+                if (optionsDispatcher != null) {
+                    optionsDispatcher(
+                        intent.profileId,
+                        intent.stopStamp,
+                        immutableAutomatic,
+                        intent.allowTunReplacement,
+                    ) {
+                        isCurrentForCommit(intent)
+                    }
+                } else if (automaticDispatcher != null) {
                     automaticDispatcher(
                         intent.profileId,
                         intent.stopStamp,

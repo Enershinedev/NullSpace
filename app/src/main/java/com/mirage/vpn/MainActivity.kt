@@ -99,6 +99,16 @@ class MainActivity : ComponentActivity() {
                     withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings); Unit } }
                 }
             },
+            validateTunPolicyWithOptions = { allowTunReplacement ->
+                val settings = viewModel.settings
+                if ((!allowTunReplacement && viewModel.vpnState.state == VpnConnectionState.RUNNING) ||
+                    TunPolicy.effectiveMode(settings) == com.mirage.vpn.vpn.EffectiveSplitTunnelMode.OFF
+                ) {
+                    Result.success(Unit)
+                } else {
+                    withContext(Dispatchers.IO) { runCatching { TunPolicy.resolve(applicationContext, settings); Unit } }
+                }
+            },
             hasNotificationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     ContextCompat.checkSelfPermission(
@@ -150,6 +160,28 @@ class MainActivity : ComponentActivity() {
                     expectedConfigDigest = automatic?.expectedConfigDigest,
                     automaticExpectation = immutableExpectation,
                     isAutomaticStart = automatic != null,
+                )
+            },
+            dispatchStartWithOptions = { profileId, stamp, automatic, allowTunReplacement, canCommit ->
+                val immutableExpectation = automatic?.expectation
+                    ?: automatic?.let { req ->
+                        com.mirage.vpn.vpn.AutomaticStartExpectation(
+                            expectedConfigDigest = req.expectedConfigDigest.orEmpty(),
+                            hasNetworkExpectation = true,
+                            selectionGeneration = req.generation,
+                            expectedNetworkRevision = req.candidate?.boundary?.routeSnapshot?.revision,
+                            expectedNetworkHandle = req.candidate?.boundary?.routeSnapshot?.networkHandle,
+                        )
+                    }
+                VpnIpc.startVpnIfCurrent(
+                    context = applicationContext,
+                    profileId = profileId,
+                    stamp = stamp,
+                    canCommit = canCommit,
+                    expectedConfigDigest = automatic?.expectedConfigDigest,
+                    automaticExpectation = immutableExpectation,
+                    isAutomaticStart = automatic != null,
+                    allowTunReplacement = allowTunReplacement,
                 )
             },
             isAutomaticCurrentForCommit = viewModel::isAutomaticRequestCurrentForCommitOnIo,
@@ -289,8 +321,9 @@ class MainActivity : ComponentActivity() {
         profileId: String,
         automatic: AutomaticConnection.Request? = null,
         selectBeforeStart: Boolean = false,
+        allowTunReplacement: Boolean = true,
     ) {
-        startCoordinator.start(profileId, automatic, selectBeforeStart)
+        startCoordinator.start(profileId, automatic, selectBeforeStart, allowTunReplacement)
     }
 
     private fun importFromClipboard() {
@@ -388,7 +421,11 @@ class MainActivity : ComponentActivity() {
                     val request = pendingConnection ?: return@LaunchedEffect
                     if (!viewModel.claimConnection(request)) return@LaunchedEffect
                     if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                        startVpnFlow(request.profileId, request)
+                        startVpnFlow(
+                            profileId = request.profileId,
+                            automatic = request,
+                            allowTunReplacement = viewModel.vpnState.state != VpnConnectionState.RUNNING,
+                        )
                     } else {
                         viewModel.finishAutomaticStart(request)
                     }
@@ -494,16 +531,18 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var switch by remember { mutableStateOf<PendingProfileSwitch?>(null) }
-                val requestProfile: (VpnProfile, Boolean) -> Unit = { target, select ->
+                var switchAllowsTunReplacement by remember { mutableStateOf(false) }
+                val requestProfile: (VpnProfile, Boolean, Boolean) -> Unit = { target, select, allowTunReplacement ->
                     val source = viewModel.vpnState.activeSession()
                     if (source != null && source.profileId != target.id &&
                         viewModel.vpnState.state == VpnConnectionState.RUNNING
                     ) {
                         clearStartPreparation()
                         viewModel.cancelAutoSelection()
+                        switchAllowsTunReplacement = allowTunReplacement
                         switch = PendingProfileSwitch(source, target, settings.hy2ViaXray, VpnIpc.captureStartStamp())
                     } else {
-                        startVpnFlow(target.id, selectBeforeStart = select)
+                        startVpnFlow(target.id, selectBeforeStart = select, allowTunReplacement = allowTunReplacement)
                         if (select) viewModel.selectTab(NullSpaceTab.HOME)
                     }
                 }
@@ -515,11 +554,16 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             TextButton(onClick = {
                                 if (switch !== pending) return@TextButton
+                                val allowReplacement = switchAllowsTunReplacement
                                 switch = null
                                 if (pending.isCurrent(viewModel.vpnState, viewModel.profiles,
                                         viewModel.settings.hy2ViaXray, VpnIpc::isStartStampCurrent)
                                 ) {
-                                    startVpnFlow(pending.id, selectBeforeStart = true)
+                                    startVpnFlow(
+                                        pending.id,
+                                        selectBeforeStart = true,
+                                        allowTunReplacement = allowReplacement,
+                                    )
                                     viewModel.selectTab(NullSpaceTab.HOME)
                                 } else viewModel.showMessage("Подключение или профиль изменились. Повторите выбор.")
                             }) { Text("Переподключить") }
@@ -531,7 +575,7 @@ class MainActivity : ComponentActivity() {
                 val reconnectNow: () -> Unit = {
                     when (val plan = ReconnectTargetPolicy.resolve(vpnState, profiles, settings.selectedProfileId)) {
                         is ReconnectPlan.StartExisting -> {
-                            requestProfile(plan.targetProfile, plan.replacesMissingActiveProfile)
+                            requestProfile(plan.targetProfile, plan.replacesMissingActiveProfile, true)
                         }
 
                         ReconnectPlan.EmptyLibrary -> {
@@ -575,6 +619,7 @@ class MainActivity : ComponentActivity() {
                                 dns = settings.dnsServer,
                                 needsReconnect = viewModel.needsVpnReconnect,
                                 needsBaseReturn = viewModel.needsBaseReturn,
+                                tunReplacement = viewModel.pendingTunReplacement,
                                 invalidSplitTunnelMessage = viewModel.invalidSplitTunnelMessage,
                                 onFixSplitTunnel = { viewModel.selectTab(NullSpaceTab.SETTINGS) },
                                 subscriptions = subscriptions,
@@ -614,7 +659,7 @@ class MainActivity : ComponentActivity() {
                                 onScanQrGallery = { qrGalleryLauncher.launch("image/*") },
                                 onSelectProfile = { profile ->
                                     if (vpnState.state == VpnConnectionState.RUNNING) {
-                                        requestProfile(profile, true)
+                                        requestProfile(profile, true, false)
                                     } else {
                                         clearStartPreparation()
                                         viewModel.selectProfile(profile)
@@ -669,6 +714,8 @@ class MainActivity : ComponentActivity() {
                                 packageRevision = viewModel.packageRevision,
                                 connectionRuntime = com.mirage.vpn.ui.ConnectionRuntimeState.fromSnapshot(vpnState),
                                 needsReconnect = viewModel.needsVpnReconnect,
+                                tunReplacement = viewModel.pendingTunReplacement,
+                                lockdownEnabled = vpnState.lockdown,
                                 invalidSplitTunnelMessage = viewModel.invalidSplitTunnelMessage,
                                 onReconnectNow = reconnectNow,
                                 onUpdateSettings = viewModel::updateSettings,

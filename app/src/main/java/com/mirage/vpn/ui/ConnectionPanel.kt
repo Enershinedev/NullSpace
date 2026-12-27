@@ -66,6 +66,7 @@ internal fun ConnectionPanel(
     dns: String,
     needsReconnect: Boolean,
     needsBaseReturn: Boolean = false,
+    tunReplacement: com.mirage.vpn.vpn.TunReplacementKind = com.mirage.vpn.vpn.TunReplacementKind.NONE,
     latency: String?,
     toggle: () -> Unit,
     reconnect: () -> Unit,
@@ -215,6 +216,21 @@ internal fun ConnectionPanel(
             } else if (needsReconnect) {
                 Text("Для новых настроек переподключите VPN",
                     Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+                if (!vpnState.lockdown && tunReplacement != com.mirage.vpn.vpn.TunReplacementKind.NONE) {
+                    Text(
+                        when (tunReplacement) {
+                            com.mirage.vpn.vpn.TunReplacementKind.APP_RULES ->
+                                "Смена списка приложений пересоздаёт TUN: без системной блокировки Android возможен краткий прямой выход трафика."
+                            com.mirage.vpn.vpn.TunReplacementKind.LINK_PROPERTIES ->
+                                "Смена параметров сети заменяет TUN: без системной блокировки Android возможен краткий прямой выход трафика."
+                            com.mirage.vpn.vpn.TunReplacementKind.NONE -> ""
+                        },
+                        Modifier.padding(top = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NullSpacePalette.TextSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
             if (isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)) {
                 TextButton(reconnect) {

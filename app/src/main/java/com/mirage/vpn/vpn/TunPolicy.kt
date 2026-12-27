@@ -11,6 +11,22 @@ internal enum class EffectiveSplitTunnelMode {
     INCLUDE,
 }
 
+/**
+ * Классификация замены действующего TUN-интерфейса при переподключении.
+ * В Android (AOSP Vpn.java):
+ * - [NONE] — дескриптор переиспользуется без вызова Builder.establish().
+ * - [LINK_PROPERTIES] — меняются маршруты/IPv6/DNS/MTU при тех же приложениях;
+ *   Vpn.establish() асинхронно обновляет LinkProperties и синхронно вызывает jniReset(oldInterface).
+ * - [APP_RULES] — меняются списки или режим split-tunneling;
+ *   Vpn.establish() пересоздаёт NetworkAgent (startNewNetworkAgent), отключая старый агент до
+ *   асинхронной готовности нового NetworkMonitor.
+ */
+enum class TunReplacementKind {
+    NONE,
+    LINK_PROPERTIES,
+    APP_RULES,
+}
+
 internal sealed interface TunPolicyResolution {
     data object Pending : TunPolicyResolution
     data class Resolved(val policy: TunPolicy) : TunPolicyResolution
@@ -49,6 +65,24 @@ internal data class TunPolicy(
             resolvedApps = apps,
             hy2ViaXray = hy2ViaXray,
         )
+
+    fun replacementKindTo(next: TunPolicy): TunReplacementKind = when {
+        this == next -> TunReplacementKind.NONE
+        includeOnly != next.includeOnly || apps != next.apps -> TunReplacementKind.APP_RULES
+        else -> TunReplacementKind.LINK_PROPERTIES
+    }
+
+    /**
+     * Выравнивает сетевые параметры настроек под уже активный TUN при переподключении
+     * без замены TUN (смена сервера, ядра, failover, внутреннее восстановление),
+     * сохраняя независимые параметры ядра и мониторинга (например, hy2ViaXray).
+     */
+    fun alignNetworkSettings(settings: AppSettings): AppSettings = settings.copy(
+        mtu = mtu,
+        ipv6Enabled = ipv6,
+        bypassLan = bypassLan,
+        dnsServer = dns.joinToString(", "),
+    )
 
     fun routes(): List<Pair<String, Int>> = buildList {
         if (bypassLan) addAll(NetworkValidators.computeIpv4PublicRoutesExcludingLan())
@@ -196,10 +230,16 @@ internal data class TunPolicy(
 // Owned exclusively under CoreVpnService.stateMutex. Failed establishment must
 // leave the old descriptor available for the next recovery attempt or STOP.
 internal class TunOwner<T : java.io.Closeable> {
+    private data class TunState<T : java.io.Closeable>(
+        val descriptor: T,
+        val policy: TunPolicy,
+    )
+
     @Volatile
-    var current: T? = null
-        private set
-    private var policy: TunPolicy? = null
+    private var state: TunState<T>? = null
+
+    val current: T? get() = state?.descriptor
+    val activePolicy: TunPolicy? get() = state?.policy
 
     // A replacement can be held before the bridge has ever run. Its routes are already
     // installed, but it has no successfully connected profile yet.
@@ -207,42 +247,178 @@ internal class TunOwner<T : java.io.Closeable> {
         private set
     var profileDigest: String? = null
         private set
-    val mtu: Int? get() = policy?.mtu
+    val mtu: Int? get() = state?.policy?.mtu
+
+    fun activePolicyIfValid(valid: (T) -> Boolean): TunPolicy? {
+        val snapshot = state ?: return null
+        return if (valid(snapshot.descriptor)) snapshot.policy else null
+    }
 
     fun markConnected(descriptor: T, hy2ViaXray: Boolean, connectedProfileDigest: String) {
-        check(descriptor === current)
-        configDigest = checkNotNull(policy).appliedTunnelConfigDigest(hy2ViaXray)
+        val snapshot = checkNotNull(state)
+        check(descriptor === snapshot.descriptor)
+        configDigest = snapshot.policy.appliedTunnelConfigDigest(hy2ViaXray)
         profileDigest = connectedProfileDigest
     }
 
     fun matchesCurrent(request: TunPolicy, valid: (T) -> Boolean): Boolean {
-        val old = current ?: return false
-        return policy == request && valid(old)
+        val snapshot = state ?: return false
+        return snapshot.policy == request && valid(snapshot.descriptor)
     }
 
     fun acquire(
         request: TunPolicy,
         valid: (T) -> Boolean,
         hy2ViaXray: Boolean = true,
+        allowReplacement: Boolean = true,
+        retireOld: (old: T, replacement: T, kind: TunReplacementKind) -> Unit = { oldFd, _, _ -> oldFd.close() },
         establish: (TunPolicy) -> T,
     ): T {
-        val old = current
-        if (policy == request && old != null && valid(old)) return old
+        val previous = state
+        if (previous != null && valid(previous.descriptor)) {
+            if (previous.policy == request) return previous.descriptor
+            if (!allowReplacement) {
+                configDigest = previous.policy.appliedTunnelConfigDigest(hy2ViaXray)
+                return previous.descriptor
+            }
+        }
+        val kind = previous?.policy?.replacementKindTo(request) ?: TunReplacementKind.NONE
         val digest = request.appliedTunnelConfigDigest(hy2ViaXray)
         val replacement = establish(request)
-        current = replacement
-        policy = request
+        state = TunState(replacement, request)
         configDigest = digest
         profileDigest = null
-        old?.close()
+        if (previous != null) {
+            retireOld(previous.descriptor, replacement, kind)
+        }
         return replacement
     }
 
     fun close() {
-        current?.close()
-        current = null
-        policy = null
+        val previous = state
+        state = null
         configDigest = null
         profileDigest = null
+        previous?.descriptor?.close()
+    }
+}
+
+/**
+ * Управляет безопасным закрытием заменённого TUN-дескриптора после подтверждения
+ * переключения интерфейса в ConnectivityService (или по ограниченному резервному таймеру).
+ * Исключает гонку преждевременного close() с removeInterfaceFromNetwork/removeRoute (ENODEV)
+ * и гарантирует немедленное закрытие всех дескрипторов при STOP / onRevoke / onDestroy.
+ */
+internal class TunRetirementCoordinator<T : java.io.Closeable>(
+    private val fallbackTimeoutMs: Long = DEFAULT_FALLBACK_TIMEOUT_MS,
+    private val scheduleFallback: (delayMs: Long, task: Runnable) -> (() -> Unit),
+    private val registerHandoverObserver: (expectedIface: String, onObserved: () -> Unit) -> (() -> Unit)? = { _, _ -> null },
+) {
+    private data class PendingRetirement<T : java.io.Closeable>(
+        val token: Long,
+        val descriptor: T,
+        val expectedIface: String?,
+        var cancelFallback: (() -> Unit)? = null,
+        var unregisterObserver: (() -> Unit)? = null,
+    )
+
+    private val lock = Any()
+    private var nextToken = 0L
+    private var pending: PendingRetirement<T>? = null
+
+    val hasPending: Boolean
+        get() = synchronized(lock) { pending != null }
+
+    fun retire(
+        oldDescriptor: T,
+        newInterfaceName: String?,
+        kind: TunReplacementKind,
+    ) {
+        val normalizedIface = newInterfaceName?.trim()?.ifBlank { null }
+        if (kind == TunReplacementKind.NONE || normalizedIface == null) {
+            closeAllNow()
+            runCatching { oldDescriptor.close() }
+            return
+        }
+
+        val evicted: PendingRetirement<T>?
+        val entry: PendingRetirement<T>
+        synchronized(lock) {
+            evicted = pending
+            val token = ++nextToken
+            entry = PendingRetirement(token = token, descriptor = oldDescriptor, expectedIface = normalizedIface)
+            pending = entry
+        }
+        finalizeEntry(evicted)
+
+        val cancelTimer = runCatching {
+            scheduleFallback(fallbackTimeoutMs, Runnable { completeIfCurrent(entry.token) })
+        }.getOrNull()
+
+        val unregister = runCatching {
+            registerHandoverObserver(normalizedIface) { completeIfCurrent(entry.token) }
+        }.getOrNull()
+
+        var shouldCleanupImmediately = false
+        synchronized(lock) {
+            if (pending?.token == entry.token) {
+                entry.cancelFallback = cancelTimer
+                entry.unregisterObserver = unregister
+                if (unregister == null && cancelTimer == null) {
+                    pending = null
+                    shouldCleanupImmediately = true
+                }
+            } else {
+                shouldCleanupImmediately = true
+            }
+        }
+        if (shouldCleanupImmediately) {
+            runCatching { unregister?.invoke() }
+            runCatching { cancelTimer?.invoke() }
+            if (unregister == null && cancelTimer == null) {
+                runCatching { oldDescriptor.close() }
+            }
+        }
+    }
+
+    fun onVpnInterfaceObserved(interfaceName: String?) {
+        val observed = interfaceName?.trim()?.ifBlank { null } ?: return
+        val matchedToken = synchronized(lock) {
+            pending?.takeIf { it.expectedIface == observed }?.token
+        } ?: return
+        completeIfCurrent(matchedToken)
+    }
+
+    fun closeAllNow() {
+        val current = synchronized(lock) {
+            val prev = pending
+            pending = null
+            prev
+        }
+        finalizeEntry(current)
+    }
+
+    private fun completeIfCurrent(token: Long) {
+        val matched = synchronized(lock) {
+            val cur = pending
+            if (cur != null && cur.token == token) {
+                pending = null
+                cur
+            } else {
+                null
+            }
+        }
+        finalizeEntry(matched)
+    }
+
+    private fun finalizeEntry(entry: PendingRetirement<T>?) {
+        if (entry == null) return
+        runCatching { entry.unregisterObserver?.invoke() }
+        runCatching { entry.cancelFallback?.invoke() }
+        runCatching { entry.descriptor.close() }
+    }
+
+    companion object {
+        internal const val DEFAULT_FALLBACK_TIMEOUT_MS = 1_500L
     }
 }

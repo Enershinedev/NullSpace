@@ -257,6 +257,42 @@ class CoreVpnService : VpnService() {
     private val tun = TunOwner<ParcelFileDescriptor>()
     private val tunInterface get() = tun.current
     @Volatile private var tunEstablishCount: Long = 0L
+    private val tunRetirementHandler by lazy { android.os.Handler(mainLooper) }
+    private val tunRetirement by lazy {
+        TunRetirementCoordinator<ParcelFileDescriptor>(
+            scheduleFallback = { delayMs, task ->
+                tunRetirementHandler.postDelayed(task, delayMs)
+                val cancel: () -> Unit = { tunRetirementHandler.removeCallbacks(task) }
+                cancel
+            },
+            registerHandoverObserver = { expectedIface, onObserved ->
+                val cm = getSystemService(ConnectivityManager::class.java)
+                if (cm == null) {
+                    null
+                } else {
+                    val req = android.net.NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build()
+                    val cb = object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            val iface = runCatching { cm.getLinkProperties(network)?.interfaceName }.getOrNull()
+                            if (iface == expectedIface) onObserved()
+                        }
+
+                        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                            if (linkProperties.interfaceName == expectedIface) onObserved()
+                        }
+                    }
+                    runCatching<() -> Unit> {
+                        cm.registerNetworkCallback(req, cb, tunRetirementHandler)
+                        val unregister: () -> Unit = { runCatching { cm.unregisterNetworkCallback(cb) } }
+                        unregister
+                    }.getOrNull()
+                }
+            },
+        )
+    }
     private val adaptiveTrialStarts = java.util.concurrent.atomic.AtomicLong(0L)
     private var isolatedObserveReceiverRegistered = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -522,6 +558,7 @@ class CoreVpnService : VpnService() {
                 val profileId = intent?.getStringExtra(VpnIpc.EXTRA_PROFILE_ID)
                 val expectedConfigDigest = intent?.getStringExtra(VpnIpc.EXTRA_EXPECTED_CONFIG_DIGEST)?.ifBlank { null }
                 val automaticExpectation = VpnIpc.parseAutomaticExpectation(intent)
+                val allowTunReplacement = intent?.getBooleanExtra(VpnIpc.EXTRA_ALLOW_TUN_REPLACEMENT, true) ?: true
                 commandAdmission.onStartIntent(
                     profileId = profileId,
                     expectedConfigDigest = expectedConfigDigest,
@@ -529,6 +566,7 @@ class CoreVpnService : VpnService() {
                     commandId = commandId,
                     receivedNs = receivedNs,
                     automaticExpectation = automaticExpectation,
+                    allowTunReplacement = allowTunReplacement,
                 )
             }
         }
@@ -542,6 +580,7 @@ class CoreVpnService : VpnService() {
 
     override fun onRevoke() {
         NullSpaceLogger.w(applicationContext, TAG, "Система отозвала разрешение VPN (onRevoke)", mapOf("state" to currentState.name))
+        tunRetirement.closeAllNow()
         commandAdmission.onRevoke()
     }
 
@@ -576,6 +615,7 @@ class CoreVpnService : VpnService() {
         }
         commands.close()
         alerts.close()
+        tunRetirement.closeAllNow()
         serviceScope.cancel()
         if (currentSnapshot.state != VpnConnectionState.STOPPED) {
             publishState(VpnStatusSnapshot(state = VpnConnectionState.STOPPED, operationId = currentSnapshot.operationId))
@@ -687,7 +727,10 @@ class CoreVpnService : VpnService() {
             readLatestCommand = { runCatching { VpnIpc.readLatestCommand(applicationContext) } },
             readLibraryWithStamp = { runCatching { NullSpaceStorage.readLibraryWithStamp(applicationContext) } },
             readLibraryStamp = { runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) } },
-            resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
+            resolveTunPolicy = { settings ->
+                tun.activePolicyIfValid { it.fileDescriptor.valid() }
+                    ?: TunPolicy.resolve(applicationContext, settings)
+            },
             currentPingNetworkType = { recovery.link.pingNetworkType },
             withTunnelLock = { block -> stateMutex.withLock { block() } },
             onAlertStartAccepted = { onStartCommandAccepted(commandId = null, resetExternalSession = true) },
@@ -703,6 +746,7 @@ class CoreVpnService : VpnService() {
                     queuedNs = VpnTiming.now(),
                     verifiedTarget = target,
                     lockHeld = true,
+                    allowTunReplacement = false,
                 )
             },
             onSwitchExhausted = { settings -> confirmLoss(ConnectionHealth.EXHAUSTED, settings) },
@@ -757,16 +801,22 @@ class CoreVpnService : VpnService() {
             hasActiveTunnel = { currentState != VpnConnectionState.STOPPED || hasResources() },
             readLatestCommand = { runCatching { VpnIpc.readLatestCommand(applicationContext) } },
             verifyTarget = { profileId, expectedConfigDigest ->
-                verifyStartTarget(profileId, expectedConfigDigest, null)
+                verifyStartTarget(profileId, expectedConfigDigest, null, allowTunReplacement = true)
             },
             verifyTargetWithExpectation = { profileId, expectedConfigDigest, expectation ->
-                verifyStartTarget(profileId, expectedConfigDigest, expectation)
+                verifyStartTarget(profileId, expectedConfigDigest, expectation, allowTunReplacement = true)
+            },
+            verifyTargetWithOptions = { profileId, expectedConfigDigest, expectation, allowTunReplacement ->
+                verifyStartTarget(profileId, expectedConfigDigest, expectation, allowTunReplacement)
             },
             reverifyBeforePromote = { profileId, expectedConfigDigest, initial ->
-                reverifyStartTarget(profileId, expectedConfigDigest, null, initial)
+                reverifyStartTarget(profileId, expectedConfigDigest, null, allowTunReplacement = true, initial)
             },
             reverifyBeforePromoteWithExpectation = { profileId, expectedConfigDigest, expectation, initial ->
-                reverifyStartTarget(profileId, expectedConfigDigest, expectation, initial)
+                reverifyStartTarget(profileId, expectedConfigDigest, expectation, allowTunReplacement = true, initial)
+            },
+            reverifyBeforePromoteWithOptions = { profileId, expectedConfigDigest, expectation, allowTunReplacement, initial ->
+                reverifyStartTarget(profileId, expectedConfigDigest, expectation, allowTunReplacement, initial)
             },
             reconcileRejectedStart = { rejectedCommandId, activeCommandId ->
                 VpnIpc.reconcileRejectedStart(applicationContext, rejectedCommandId, activeCommandId)
@@ -803,6 +853,7 @@ class CoreVpnService : VpnService() {
                     expectedConfigDigest = request.expectedConfigDigest,
                     verifiedTarget = request.verifiedTarget,
                     lockHeld = true,
+                    allowTunReplacement = request.allowTunReplacement,
                 )
             },
             onStopAccepted = { cmdId -> onStopCommandAccepted(cmdId) },
@@ -865,26 +916,36 @@ class CoreVpnService : VpnService() {
         profileId: String?,
         expectedConfigDigest: String?,
         automaticExpectation: AutomaticStartExpectation?,
+        allowTunReplacement: Boolean,
         initial: VerifiedStartTarget?,
     ): ServiceStartVerificationOutcome {
         val isAutomatic = expectedConfigDigest != null || automaticExpectation != null
+        val pinnedPolicy = if (!allowTunReplacement) {
+            tun.activePolicyIfValid { it.fileDescriptor.valid() }
+        } else {
+            null
+        }
         val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }
             .getOrElse { err -> return ServiceStartVerificationOutcome.ReadFailure(err) }
         if (!isAutomatic &&
             initial != null &&
             AdaptiveLibraryStamp.matches(initial.libraryStamp, currentStamp)
         ) {
+            if (pinnedPolicy != null) {
+                return ServiceStartVerificationOutcome.Valid(initial.copy(tunPolicy = pinnedPolicy))
+            }
             return ServiceStartTargetCheck.reverifyTunPolicy(initial) { settings ->
                 TunPolicy.resolve(applicationContext, settings)
             }
         }
-        return verifyStartTarget(profileId, expectedConfigDigest, automaticExpectation)
+        return verifyStartTarget(profileId, expectedConfigDigest, automaticExpectation, allowTunReplacement)
     }
 
     private suspend fun verifyStartTarget(
         profileId: String?,
         expectedConfigDigest: String?,
         automaticExpectation: AutomaticStartExpectation? = null,
+        allowTunReplacement: Boolean = true,
     ): ServiceStartVerificationOutcome {
         val libraryResult = runCatching {
             NullSpaceStorage.readLibraryWithStamp(applicationContext)
@@ -893,6 +954,11 @@ class CoreVpnService : VpnService() {
             return ServiceStartVerificationOutcome.ReadFailure(libraryResult.exceptionOrNull() ?: Exception())
         }
         val library = libraryResult.getOrThrow()
+        val pinnedPolicy = if (!allowTunReplacement) {
+            tun.activePolicyIfValid { it.fileDescriptor.valid() }
+        } else {
+            null
+        }
         val currentNetInfo = if (automaticExpectation?.hasNetworkExpectation == true) {
             com.mirage.vpn.core.currentPingNetworkInfo(applicationContext)
         } else {
@@ -900,7 +966,7 @@ class CoreVpnService : VpnService() {
         }
         return ServiceStartTargetCheck.verifyForAdmission(
             profiles = library.profiles,
-            settings = library.settings,
+            settings = pinnedPolicy?.alignNetworkSettings(library.settings) ?: library.settings,
             requestedProfileId = profileId,
             expectedConfigDigest = expectedConfigDigest,
             libraryStamp = library.stamp,
@@ -908,7 +974,7 @@ class CoreVpnService : VpnService() {
             currentNetworkType = currentNetInfo?.type,
             currentNetworkHandle = currentNetInfo?.networkHandle,
             checkCurrentNetwork = automaticExpectation?.hasNetworkExpectation == true,
-            resolveTunPolicy = { settings -> TunPolicy.resolve(applicationContext, settings) },
+            resolveTunPolicy = { settings -> pinnedPolicy ?: TunPolicy.resolve(applicationContext, settings) },
         )
     }
 
@@ -1003,6 +1069,7 @@ class CoreVpnService : VpnService() {
         expectedConfigDigest: String? = null,
         verifiedTarget: VerifiedStartTarget? = null,
         lockHeld: Boolean = false,
+        allowTunReplacement: Boolean = true,
     ): Boolean {
         require(failover == null || adaptiveDecision == null) { "failover and adaptiveDecision are mutually exclusive" }
         val effectiveOrigin = origin ?: when {
@@ -1186,16 +1253,27 @@ class CoreVpnService : VpnService() {
                         return@withLock
                     }
 
+                    val effectiveAllowTunReplacement = allowTunReplacement &&
+                        effectiveOrigin == StartOrigin.USER_MANUAL &&
+                        !isInternalReconnect &&
+                        !retryFromHeldTun &&
+                        !automatic &&
+                        failover == null
+                    val livePinnedPolicy = if (!effectiveAllowTunReplacement) {
+                        tun.activePolicyIfValid { it.fileDescriptor.valid() }
+                    } else {
+                        null
+                    }
                     val profiles: List<VpnProfile>
-                    val settings: AppSettings
+                    val rawSettings: AppSettings
                     val profile: VpnProfile?
                     val policy: TunPolicy?
                     val observedNetwork = recovery.link.pingNetworkType
                     if (verifiedTarget != null && failover == null) {
                         profile = verifiedTarget.profile
-                        settings = verifiedTarget.settings
-                        policy = verifiedTarget.tunPolicy
-                        profiles = verifiedTarget.profiles ?: if (settings.autoFailoverEnabled && !isInternalReconnect) {
+                        rawSettings = verifiedTarget.settings
+                        policy = livePinnedPolicy ?: verifiedTarget.tunPolicy
+                        profiles = verifiedTarget.profiles ?: if (rawSettings.autoFailoverEnabled && !isInternalReconnect) {
                             runCatching { NullSpaceStorage.readLibrary(applicationContext).second }.getOrDefault(emptyList())
                         } else {
                             emptyList()
@@ -1203,19 +1281,19 @@ class CoreVpnService : VpnService() {
                     } else {
                         val (_, loadedProfiles, loadedSettings) = NullSpaceStorage.readLibrary(applicationContext)
                         profiles = loadedProfiles
-                        settings = loadedSettings
-                        val target = profileId ?: settings.selectedProfileId
+                        rawSettings = loadedSettings
+                        val target = profileId ?: rawSettings.selectedProfileId
                         val localPingContext = FailoverPingContext(
                             if (failover != null) failover.networkType
                             else observedNetwork ?: currentPingNetworkType(applicationContext),
-                            settings.hy2ViaXray,
+                            rawSettings.hy2ViaXray,
                         )
                         profile = when {
                             failover != null -> Outage.next(profiles, failover.profileId, failover.tried, localPingContext)
                             else -> when (
                                 val checked = ServiceStartTargetCheck.verifyTarget(
                                     profiles = profiles,
-                                    settings = settings,
+                                    settings = rawSettings,
                                     requestedProfileId = target,
                                     expectedConfigDigest = expectedConfigDigest,
                                 )
@@ -1247,8 +1325,9 @@ class CoreVpnService : VpnService() {
                                 }
                             }
                         }
-                        policy = profile?.let { TunPolicy.resolve(applicationContext, settings) }
+                        policy = profile?.let { livePinnedPolicy ?: TunPolicy.resolve(applicationContext, rawSettings) }
                     }
+                    val settings = livePinnedPolicy?.alignNetworkSettings(rawSettings) ?: rawSettings
                     val pingContext by lazy(LazyThreadSafetyMode.NONE) {
                         val networkType = if (failover != null) failover.networkType
                             else observedNetwork ?: currentPingNetworkType(applicationContext)
@@ -1323,7 +1402,17 @@ class CoreVpnService : VpnService() {
                     if (settings.autoFailoverEnabled && !isInternalReconnect && !adaptiveColdStartWithoutTun) {
                         next = Outage.next(profiles, profile.id, failoverTriedIds, pingContext)
                     }
-                    connectLocked(profile, settings, policy, opId, started, failoverTriedIds, isInternalReconnect, effectiveOrigin)
+                    connectLocked(
+                        profile = profile,
+                        settings = settings,
+                        policy = policy,
+                        opId = opId,
+                        connectStartMs = started,
+                        failoverTriedIds = failoverTriedIds,
+                        isInternalReconnect = isInternalReconnect,
+                        origin = effectiveOrigin,
+                        allowTunReplacement = effectiveAllowTunReplacement,
+                    )
                 }
                 if (lockHeld) executeLocked() else stateMutex.withLock { executeLocked() }
             }
@@ -1473,6 +1562,7 @@ class CoreVpnService : VpnService() {
         isInternalReconnect: Boolean,
         origin: StartOrigin,
         adaptiveAdmission: AdaptiveAdmission<ParcelFileDescriptor>? = null,
+        allowTunReplacement: Boolean = true,
     ) {
         val sid = generateSessionId()
         val effectiveMtu = policy.mtu
@@ -1610,15 +1700,55 @@ class CoreVpnService : VpnService() {
         activeBootstrapDns = settings.dnsServer
         NullSpaceStorage.saveActiveSocksAuth(applicationContext, socksAuth)
 
+        val yaml = HevConfigGenerator.buildYaml(
+            mtu = effectiveMtu,
+            socksPort = socksPort,
+            ipv6Enabled = settings.ipv6Enabled,
+            socksUser = socksAuth.username,
+            socksPassword = socksAuth.password,
+        )
+        val preparedHevSession = HevSession(File(cacheDir, "hev_tunnel.yml"), yaml)
+        preparedHevSession.prepare()
+
+        coroutineContext.ensureActive()
+        if (!commands.isCurrent(opId)) return
+
         val tTun = SystemClock.elapsedRealtime()
         val previousTun = tunInterface
+        val previousPolicy = tun.activePolicy
+        val replacementKind = previousPolicy?.replacementKindTo(policy) ?: TunReplacementKind.NONE
+        val effectiveAllowReplacement = allowTunReplacement && adaptiveAdmission == null
         VpnTiming.mark(opId, TimingStage.TUN_ACQUIRING)
-        val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, settings.hy2ViaXray, ::establishTunInterface)
+        val pfd = tun.acquire(
+            request = policy,
+            valid = { it.fileDescriptor.valid() },
+            hy2ViaXray = settings.hy2ViaXray,
+            allowReplacement = effectiveAllowReplacement,
+            retireOld = { oldFd, newFd, kind ->
+                val newIface = readTunInterfaceName(newFd)
+                tunRetirement.retire(oldFd, newIface, kind)
+            },
+            establish = ::establishTunInterface,
+        )
         if (adaptiveAdmission != null) {
             check(pfd === adaptiveAdmission.expectedTun) { "При переключении изменился TUN-интерфейс" }
         }
         VpnTiming.mark(opId, if (pfd === previousTun) TimingStage.TUN_REUSED else TimingStage.TUN_ESTABLISHED)
         val tunEstablishMs = SystemClock.elapsedRealtime() - tTun
+        if (previousTun != null && pfd !== previousTun) {
+            val lockdownOn = runCatching { isLockdownEnabled }.getOrDefault(false)
+            NullSpaceLogger.w(
+                applicationContext,
+                TAG,
+                "Замена TUN-интерфейса",
+                mapOf(
+                    "sid" to sid,
+                    "kind" to replacementKind.name,
+                    "lockdown" to lockdownOn,
+                    "tunMs" to tunEstablishMs,
+                ),
+            )
+        }
         NullSpaceLogger.i(
             applicationContext,
             TAG,
@@ -1632,19 +1762,12 @@ class CoreVpnService : VpnService() {
             ),
         )
 
-        val yaml = HevConfigGenerator.buildYaml(
-            mtu = effectiveMtu,
-            socksPort = socksPort,
-            ipv6Enabled = settings.ipv6Enabled,
-            socksUser = socksAuth.username,
-            socksPassword = socksAuth.password,
-        )
-        hevSession = HevSession(File(cacheDir, "hev_tunnel.yml"), yaml)
+        hevSession = preparedHevSession
 
         if (adaptiveAdmission != null) ensureAdaptiveReady(opId, adaptiveAdmission)
         val tHev = SystemClock.elapsedRealtime()
         VpnTiming.mark(opId, TimingStage.HEV_STARTING)
-        startBridge()
+        startBridge(alreadyPrepared = true)
         VpnTiming.mark(opId, TimingStage.HEV_RUNNING)
         val hevStartMs = SystemClock.elapsedRealtime() - tHev
         check(nativeCall { engine.isRunning() }) { "Ядро остановилось при запуске HEV" }
@@ -1966,14 +2089,21 @@ class CoreVpnService : VpnService() {
         VpnTiming.mark(id, TimingStage.CORE_START_RETURNED)
     }
 
-    private suspend fun startBridge() {
+    private suspend fun startBridge(alreadyPrepared: Boolean = false) {
         val pfd = checkNotNull(tunInterface) { "Отсутствует TUN" }
         check(pfd.fileDescriptor.valid()) { "Дескриптор TUN закрыт" }
         val session = checkNotNull(hevSession) { "Отсутствуют параметры HEV" }
-        session.prepare()
+        if (!alreadyPrepared) session.prepare()
         nativeCall { session.start(pfd.fd) }
         synchronized(networkLock) { bridgeGeneration++ }
     }
+
+    private fun readTunInterfaceName(pfd: ParcelFileDescriptor): String? = runCatching {
+        if (!pfd.fileDescriptor.valid()) return@runCatching null
+        com.mirage.vpn.data.StandCheckContract.parseTunInterfaceFromFdInfo(
+            File("/proc/self/fdinfo/${pfd.fd}").readText(),
+        ).ifBlank { null }
+    }.getOrNull()
 
     private suspend fun stopInternalLocked(keepTun: Boolean = false, observeNetwork: Boolean = false) {
         statsJob?.cancel()
@@ -2013,7 +2143,10 @@ class CoreVpnService : VpnService() {
             activeEngine?.let { engine -> nativeCall { engine.stopChecked() } }
             activeEngine = null
         }
-        if (!keepTun) cleanup { tun.close() }
+        if (!keepTun) {
+            cleanup { tunRetirement.closeAllNow() }
+            cleanup { tun.close() }
+        }
         activeConfigToRun = null
         activeSocksPort = 0
         activeSocksAuth = null

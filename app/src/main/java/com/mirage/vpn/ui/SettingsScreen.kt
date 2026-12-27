@@ -157,6 +157,8 @@ fun SettingsScreen(
     packageRevision: Long = 0L,
     connectionRuntime: ConnectionRuntimeState = ConnectionRuntimeState(),
     needsReconnect: Boolean = false,
+    tunReplacement: com.mirage.vpn.vpn.TunReplacementKind = com.mirage.vpn.vpn.TunReplacementKind.NONE,
+    lockdownEnabled: Boolean = false,
     invalidSplitTunnelMessage: String? = null,
     onReconnectNow: () -> Unit = {},
     onUpdateSettings: (AppSettings) -> Unit,
@@ -305,6 +307,19 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.Connecting,
                     )
+                    if (!lockdownEnabled && tunReplacement != com.mirage.vpn.vpn.TunReplacementKind.NONE) {
+                        Text(
+                            text = when (tunReplacement) {
+                                com.mirage.vpn.vpn.TunReplacementKind.APP_RULES ->
+                                    "Без системной блокировки Android при смене списка приложений возможен краткий прямой выход трафика во время пересоздания TUN. Включите «Блокировать подключения без VPN» в настройках Android для непрерывной защиты (исключённые приложения могут остаться без интернета)."
+                                com.mirage.vpn.vpn.TunReplacementKind.LINK_PROPERTIES ->
+                                    "Без системной блокировки Android при изменении параметров сети (IPv6, DNS, LAN, MTU) возможен краткий прямой выход трафика во время замены TUN."
+                                com.mirage.vpn.vpn.TunReplacementKind.NONE -> ""
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NullSpacePalette.TextSecondary,
+                        )
+                    }
                     Button(
                         onClick = onReconnectNow,
                         modifier = Modifier.fillMaxWidth(),

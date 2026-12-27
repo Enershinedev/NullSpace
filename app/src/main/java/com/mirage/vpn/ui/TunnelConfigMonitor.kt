@@ -10,6 +10,7 @@ import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.vpn.TunPolicyResolution
+import com.mirage.vpn.vpn.TunReplacementKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -152,6 +153,15 @@ internal class AppliedTunnelSections {
                 hy2ViaXray != applied.hy2ViaXray,
             apps = current.includeOnly != previous.includeOnly || current.apps != previous.apps,
         )
+    }
+
+    fun tunReplacementKind(snapshot: VpnStatusSnapshot, resolution: TunPolicyResolution): TunReplacementKind {
+        val applied = match ?: return TunReplacementKind.NONE
+        if (snapshot.state != VpnConnectionState.RUNNING || snapshot.socksPort <= 0 ||
+            snapshot.appliedConfigDigest != applied.digest
+        ) return TunReplacementKind.NONE
+        val current = (resolution as? TunPolicyResolution.Resolved)?.policy ?: return TunReplacementKind.NONE
+        return applied.policy.replacementKindTo(current)
     }
 }
 

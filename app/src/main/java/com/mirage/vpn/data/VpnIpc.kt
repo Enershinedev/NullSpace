@@ -365,6 +365,7 @@ object VpnIpc {
     const val EXTRA_OPERATION_ID = "extra_operation_id"
 
     const val EXTRA_COMMAND_ID = "extra_command_id"
+    internal const val EXTRA_ALLOW_TUN_REPLACEMENT = "extra_allow_tun_replacement"
     internal const val EXTRA_EXPECTED_CONFIG_DIGEST = "extra_expected_config_digest"
     internal const val EXTRA_AUTO_START = "extra_auto_start"
     internal const val EXTRA_AUTO_HAS_NETWORK = "extra_auto_has_network"
@@ -572,6 +573,7 @@ object VpnIpc {
         expectedConfigDigest: String? = null,
         automaticExpectation: com.mirage.vpn.vpn.AutomaticStartExpectation? = null,
         isAutomaticStart: Boolean = false,
+        allowTunReplacement: Boolean = true,
         canCommit: () -> Boolean = { true },
     ): VpnStartDispatchResult = commandGate.dispatchStart(
         bootCount = bootCount(context),
@@ -591,6 +593,7 @@ object VpnIpc {
                 action = ACTION_START
                 putExtra(EXTRA_PROFILE_ID, profileId)
                 putExtra(EXTRA_COMMAND_ID, id)
+                putExtra(EXTRA_ALLOW_TUN_REPLACEMENT, allowTunReplacement)
                 if (autoFields != null) {
                     putExtra(EXTRA_AUTO_START, true)
                     autoFields.expectedConfigDigest?.let { putExtra(EXTRA_EXPECTED_CONFIG_DIGEST, it) }

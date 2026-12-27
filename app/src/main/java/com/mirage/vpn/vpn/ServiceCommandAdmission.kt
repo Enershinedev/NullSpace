@@ -26,6 +26,7 @@ internal data class ServiceStartRequest(
     val dispatchedElapsedNs: Long = 0L,
     val verifiedTarget: VerifiedStartTarget? = null,
     val automaticExpectation: AutomaticStartExpectation? = null,
+    val allowTunReplacement: Boolean = true,
 )
 
 internal sealed interface ServiceStartVerificationOutcome {
@@ -69,6 +70,8 @@ internal class ServiceCommandAdmission(
     private val reverifyBeforePromote: (suspend (profileId: String?, expectedConfigDigest: String?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
     private val verifyTargetWithExpectation: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?) -> ServiceStartVerificationOutcome)? = null,
     private val reverifyBeforePromoteWithExpectation: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
+    private val verifyTargetWithOptions: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?, allowTunReplacement: Boolean) -> ServiceStartVerificationOutcome)? = null,
+    private val reverifyBeforePromoteWithOptions: (suspend (profileId: String?, expectedConfigDigest: String?, expectation: AutomaticStartExpectation?, allowTunReplacement: Boolean, initial: VerifiedStartTarget?) -> ServiceStartVerificationOutcome)? = null,
     private val reconcileRejectedStart: (rejectedCommandId: Long, activeCommandId: Long?) -> Unit = { _, _ -> },
     private val onVerificationRejected: (outcome: ServiceStartVerificationOutcome, hasActiveTunnel: Boolean) -> Unit = { _, _ -> },
     private val onStopSessionReadError: (Throwable) -> Unit = {},
@@ -89,6 +92,7 @@ internal class ServiceCommandAdmission(
         commandId: Long,
         receivedNs: Long,
         automaticExpectation: AutomaticStartExpectation? = null,
+        allowTunReplacement: Boolean = true,
     ) {
         val latestCmd = readLatestCommand().getOrNull()
         if (commandId != 0L) {
@@ -136,7 +140,8 @@ internal class ServiceCommandAdmission(
         ) { token ->
             val verification = withContext(ioDispatcher) {
                 if (!commands.isPendingCurrent(token)) return@withContext null
-                verifyTargetWithExpectation?.invoke(profileId, expectedConfigDigest, automaticExpectation)
+                verifyTargetWithOptions?.invoke(profileId, expectedConfigDigest, automaticExpectation, allowTunReplacement)
+                    ?: verifyTargetWithExpectation?.invoke(profileId, expectedConfigDigest, automaticExpectation)
                     ?: verifyTarget(profileId, expectedConfigDigest)
             } ?: return@registerPendingStart
 
@@ -160,11 +165,19 @@ internal class ServiceCommandAdmission(
                 }
 
                 var finalVerification: ServiceStartVerificationOutcome = verification
-                val hasReverify = reverifyBeforePromoteWithExpectation != null || reverifyBeforePromote != null
+                val hasReverify = reverifyBeforePromoteWithOptions != null ||
+                    reverifyBeforePromoteWithExpectation != null ||
+                    reverifyBeforePromote != null
                 if (hasReverify) {
                     finalVerification = withContext(ioDispatcher) {
                         if (!commands.isPendingCurrent(token)) return@withContext null
-                        reverifyBeforePromoteWithExpectation?.invoke(
+                        reverifyBeforePromoteWithOptions?.invoke(
+                            profileId,
+                            expectedConfigDigest,
+                            automaticExpectation,
+                            allowTunReplacement,
+                            verification.target,
+                        ) ?: reverifyBeforePromoteWithExpectation?.invoke(
                             profileId,
                             expectedConfigDigest,
                             automaticExpectation,
@@ -197,6 +210,7 @@ internal class ServiceCommandAdmission(
                     },
                     verifiedTarget = finalVerification.target,
                     automaticExpectation = automaticExpectation,
+                    allowTunReplacement = allowTunReplacement,
                 )
                 val currentJob = checkNotNull(coroutineContext[Job])
                 val opId = commands.adoptPending(
