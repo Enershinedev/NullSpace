@@ -2,9 +2,7 @@ package com.mirage.vpn.ui
 
 import android.app.Activity
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.DrawableRes
@@ -24,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -58,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -94,18 +96,13 @@ import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.R
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private data class InstalledAppItem(
-    val packageName: String,
-    val label: String,
-)
 
 private data class DnsPreset(
     val label: String,
@@ -152,10 +149,17 @@ fun SettingsScreen(
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     backupInProgress: Boolean = false,
+    splitAppCatalogLoader: SplitAppCatalogLoader? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var showAppPicker by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+    val latestSettings by rememberUpdatedState(settings)
+    val catalogLoader = splitAppCatalogLoader ?: remember(context) {
+        PackageManagerSplitAppCatalogLoader(context.applicationContext)
+    }
+    var splitDraft by rememberSaveable(stateSaver = SplitPickerDraftSaver) { mutableStateOf<SplitPickerDraft?>(null) }
+    var splitCheckJob by remember { mutableStateOf<Job?>(null) }
     var showCustomIntervalDialog by remember { mutableStateOf(false) }
     var showDailyTimeDialog by remember { mutableStateOf(false) }
     var showBackupExportDialog by rememberSaveable { mutableStateOf(false) }
@@ -229,7 +233,7 @@ fun SettingsScreen(
                             .weight(1f)
                             .padding(end = 10.dp),
                     )
-                    Button(onClick = { showAppPicker = true }) {
+                    Button(onClick = { splitDraft = SplitSelection.openFixIncludeDraft(latestSettings) }) {
                         Text("Исправить список", maxLines = 1)
                     }
                 }
@@ -619,54 +623,119 @@ fun SettingsScreen(
 
             SettingsSection(
                 "Раздельное туннелирование",
-                if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) {
-                    "Только выбранные · ${settings.allowedApps.size}"
-                } else {
-                    "Исключено приложений · ${settings.excludedApps.size}"
-                },
+                SplitSelection.sectionSummary(settings),
                 R.drawable.ic_swap,
             ) {
                 ReconnectHint()
-                Row(
+                val excludedCount = com.mirage.vpn.data.TunnelConfigDigest.canonicalApps(settings.excludedApps).size
+                val allowedCount = com.mirage.vpn.data.TunnelConfigDigest.canonicalApps(settings.allowedApps).size
+                val activeCount = SplitSelection.activeListCount(settings)
+                SwitchRow(
+                    title = "Раздельное туннелирование",
+                    subtitle = if (settings.splitTunnelEnabled) {
+                        if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) {
+                            "Через VPN идут только выбранные приложения"
+                        } else {
+                            "Из VPN исключены выбранные приложения и NullSpace"
+                        }
+                    } else {
+                        "В паузе · прежний режим: ${SplitSelection.modeLabel(settings.splitTunnelMode)} ($activeCount)"
+                    },
+                    checked = settings.splitTunnelEnabled,
+                    onCheckedChange = { enabled ->
+                        val snapshot = latestSettings
+                        splitCheckJob?.cancel()
+                        splitCheckJob = coroutineScope.launch {
+                            when (
+                                val outcome = SplitSelection.evaluateToggleEnabled(
+                                    currentSettings = snapshot,
+                                    enabled = enabled,
+                                    checkAvailable = catalogLoader::hasAvailableExternalUid,
+                                    readLatestSettings = { latestSettings },
+                                )
+                            ) {
+                                is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
+                                is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
+                                SplitActionOutcome.NoChange,
+                                SplitActionOutcome.StaleLibrary,
+                                -> Unit
+                            }
+                        }
+                    },
+                )
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    FilterChip(
+                    SplitRadioRow(
+                        title = "Исключить выбранные",
+                        subtitle = "Через VPN идут все приложения, кроме отмеченных ($excludedCount) и NullSpace.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.EXCLUDE,
-                        onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.EXCLUDE)) },
-                        label = { Text("Исключить", maxLines = 1) },
+                        onClick = {
+                            val snapshot = latestSettings
+                            splitCheckJob?.cancel()
+                            splitCheckJob = coroutineScope.launch {
+                                when (
+                                    val outcome = SplitSelection.evaluateSelectMode(
+                                        currentSettings = snapshot,
+                                        mode = SplitTunnelMode.EXCLUDE,
+                                        checkAvailable = catalogLoader::hasAvailableExternalUid,
+                                        readLatestSettings = { latestSettings },
+                                    )
+                                ) {
+                                    is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
+                                    is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
+                                    SplitActionOutcome.NoChange,
+                                    SplitActionOutcome.StaleLibrary,
+                                    -> Unit
+                                }
+                            }
+                        },
                     )
-                    FilterChip(
+                    SplitRadioRow(
+                        title = "Только выбранные",
+                        subtitle = "Через VPN идут только отмеченные приложения ($allowedCount). Для подключения выберите хотя бы одно приложение кроме NullSpace.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
-                        onClick = { onUpdateSettings(settings.copy(splitTunnelMode = SplitTunnelMode.INCLUDE)) },
-                        label = { Text("Только эти", maxLines = 1) },
+                        onClick = {
+                            val snapshot = latestSettings
+                            splitCheckJob?.cancel()
+                            splitCheckJob = coroutineScope.launch {
+                                when (
+                                    val outcome = SplitSelection.evaluateSelectMode(
+                                        currentSettings = snapshot,
+                                        mode = SplitTunnelMode.INCLUDE,
+                                        checkAvailable = catalogLoader::hasAvailableExternalUid,
+                                        readLatestSettings = { latestSettings },
+                                    )
+                                ) {
+                                    is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
+                                    is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
+                                    SplitActionOutcome.NoChange,
+                                    SplitActionOutcome.StaleLibrary,
+                                    -> Unit
+                                }
+                            }
+                        },
                     )
                 }
-                val isIncludeMode = settings.splitTunnelMode == SplitTunnelMode.INCLUDE
-                val count = if (isIncludeMode) settings.allowedApps.size else settings.excludedApps.size
-                Text(
-                    text = if (isIncludeMode) {
-                        "Через VPN идут только выбранные приложения ($count). Для подключения выберите хотя бы одно приложение кроме NullSpace."
-                    } else {
-                        "Из VPN исключены выбранные приложения ($count) и NullSpace."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NullSpacePalette.TextSecondary,
-                )
                 Text(
                     text = "Чтобы блокировать трафик при разрыве, в настройках VPN Android включите постоянное VPN-подключение и «Блокировать соединения без VPN». Исключённые приложения могут потерять доступ к сети.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
                 OutlinedButton(
-                    onClick = { showAppPicker = true },
+                    onClick = { splitDraft = SplitSelection.openCurrentListDraft(latestSettings) },
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Выбрать приложения ($count)",
+                        text = if (settings.splitTunnelEnabled) {
+                            "Выбрать приложения ($activeCount)"
+                        } else {
+                            "Изменить сохранённый список ($activeCount)"
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -881,23 +950,26 @@ fun SettingsScreen(
         )
     }
 
-    if (showAppPicker) {
-        val isIncludeMode = settings.splitTunnelMode == SplitTunnelMode.INCLUDE
+    val activeDraft = splitDraft
+    if (activeDraft != null) {
         AppPickerDialog(
-            selfPackage = context.packageName,
-            isIncludeMode = isIncludeMode,
-            initialSelected = if (isIncludeMode) settings.allowedApps else settings.excludedApps,
-            onDismiss = { showAppPicker = false },
-            onSave = { updated ->
-                val clean = updated - context.packageName
-                onUpdateSettings(
-                    if (isIncludeMode) {
-                        settings.copy(allowedApps = clean)
-                    } else {
-                        settings.copy(excludedApps = clean)
-                    },
-                )
-                showAppPicker = false
+            draft = activeDraft,
+            loader = catalogLoader,
+            onDraftChange = { splitDraft = it },
+            onDismiss = { splitDraft = null },
+            onSave = { submittedDraft, loadedCatalog ->
+                when (val outcome = SplitSelection.commitDraft(latestSettings, submittedDraft, loadedCatalog)) {
+                    is SplitSaveOutcome.Save -> {
+                        onUpdateSettings(outcome.updatedSettings)
+                        splitDraft = null
+                    }
+                    SplitSaveOutcome.NoChange,
+                    SplitSaveOutcome.StaleLibrary,
+                    -> {
+                        splitDraft = null
+                    }
+                    SplitSaveOutcome.InvalidInclude -> Unit
+                }
             },
         )
     }
@@ -1156,47 +1228,93 @@ private fun SwitchRow(
 }
 
 @Composable
-private fun AppPickerDialog(
-    selfPackage: String,
-    isIncludeMode: Boolean,
-    initialSelected: Set<String>,
-    onDismiss: () -> Unit,
-    onSave: (Set<String>) -> Unit,
+private fun SplitRadioRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
 ) {
-    val context = LocalContext.current
-    var query by remember { mutableStateOf("") }
-    var selected by remember(initialSelected, isIncludeMode) { mutableStateOf(initialSelected) }
-
-    var apps by remember { mutableStateOf<List<InstalledAppItem>?>(null) }
-    LaunchedEffect(Unit) {
-        apps = withContext(Dispatchers.IO) {
-            val pm = context.packageManager
-            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, 0)
-            }
-            resolved
-                .map { info ->
-                    val pkg = info.activityInfo.packageName
-                    val label = info.loadLabel(pm).toString()
-                    InstalledAppItem(pkg, label)
-                }
-                .distinctBy { it.packageName }
-                .sortedBy { it.label.lowercase() }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ProfileStyle.rowShape)
+            .background(ProfileStyle.surface)
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .alpha(if (enabled) 1f else .55f)
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(
+            selected = selected,
+            onClick = null,
+            enabled = enabled,
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = NullSpacePalette.TextSecondary,
+            )
         }
     }
+}
 
-    val filtered = remember(apps, query, selected) {
-        val loaded = apps ?: return@remember emptyList()
-        val base = if (query.isBlank()) loaded else loaded.filter {
-            it.label.contains(query, ignoreCase = true) ||
-                it.packageName.contains(query, ignoreCase = true)
-        }
-        base.sortedByDescending { selected.contains(it.packageName) }
+@Composable
+private fun AppPickerDialog(
+    draft: SplitPickerDraft,
+    loader: SplitAppCatalogLoader,
+    onDraftChange: (SplitPickerDraft) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (SplitPickerDraft, SplitAppCatalog) -> Unit,
+) {
+    var catalog by remember(draft.initialSelected, draft.baseResetGeneration, loader) {
+        mutableStateOf<SplitAppCatalog?>(null)
     }
+    LaunchedEffect(draft.initialSelected, draft.baseResetGeneration, loader) {
+        catalog = loader.loadCatalog(draft.initialSelected)
+    }
+
+    val loadedCatalog = catalog
+    val isIncludeMode = draft.targetMode == SplitTunnelMode.INCLUDE
+    val filtered = remember(loadedCatalog, draft.query, draft.selectedPackages) {
+        if (loadedCatalog == null) {
+            emptyList()
+        } else {
+            SplitSelection.filteredAvailableApps(loadedCatalog, draft.query, draft.selectedPackages)
+        }
+    }
+    val selectedUnavailable = remember(loadedCatalog, draft.selectedPackages) {
+        if (loadedCatalog == null) {
+            emptyList()
+        } else {
+            SplitSelection.selectedUnavailablePackages(draft.selectedPackages, loadedCatalog)
+        }
+    }
+    val selectedCount = remember(loadedCatalog, draft.selectedPackages) {
+        SplitSelection.selectedAppCount(draft.selectedPackages, loadedCatalog)
+    }
+    val sharedPeersWarning = remember(loadedCatalog, draft.selectedPackages) {
+        if (loadedCatalog == null) {
+            emptyList()
+        } else {
+            SplitSelection.affectedSharedUidPeers(draft.selectedPackages, loadedCatalog)
+        }
+    }
+    val canSave = SplitSelection.canSave(draft, loadedCatalog)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1211,27 +1329,43 @@ private fun AppPickerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Выбрано: ${selected.size}",
+                        text = "Выбрано: $selectedCount",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
-                    if (selected.isNotEmpty()) {
+                    if (draft.selectedPackages.isNotEmpty()) {
                         TextButton(
-                            onClick = { selected = emptySet() },
+                            onClick = { onDraftChange(draft.copy(selectedPackages = emptySet())) },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
                             Text("Сбросить все")
                         }
                     }
                 }
+                if (loadedCatalog != null && draft.targetEnabled && isIncludeMode &&
+                    !SplitSelection.hasAvailableExternalUid(draft.selectedPackages, loadedCatalog)
+                ) {
+                    Text(
+                        text = "Выберите хотя бы одно доступное приложение кроме NullSpace.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NullSpacePalette.Connecting,
+                    )
+                }
+                if (sharedPeersWarning.isNotEmpty()) {
+                    Text(
+                        text = "Общий UID: правило также затронет связанные приложения (${sharedPeersWarning.joinToString(", ") { it.label }}).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NullSpacePalette.Connecting,
+                    )
+                }
                 OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
+                    value = draft.query,
+                    onValueChange = { onDraftChange(draft.copy(query = it)) },
                     placeholder = { Text("Поиск приложения") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (apps == null) {
+                if (loadedCatalog == null) {
                     Text(
                         text = "Загрузка списка приложений…",
                         style = MaterialTheme.typography.bodyMedium,
@@ -1240,59 +1374,113 @@ private fun AppPickerDialog(
                     )
                 } else {
                     LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-                    items(filtered, key = { it.packageName }) { app ->
-                        val isSelf = app.packageName == selfPackage
-                        val isChecked = if (isIncludeMode) {
-                            !isSelf && selected.contains(app.packageName)
-                        } else {
-                            isSelf || selected.contains(app.packageName)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = !isSelf) {
-                                    selected = if (selected.contains(app.packageName)) {
-                                        selected - app.packageName
-                                    } else {
-                                        selected + app.packageName
-                                    }
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = isChecked,
-                                enabled = !isSelf,
-                                onCheckedChange = { checked ->
-                                    if (!isSelf) {
-                                        selected = if (checked) {
-                                            selected + app.packageName
-                                        } else {
-                                            selected - app.packageName
-                                        }
-                                    }
-                                },
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                val suffix = when {
-                                    isSelf && isIncludeMode -> " (нельзя пустить в VPN)"
-                                    isSelf -> " (всегда исключено)"
-                                    else -> ""
-                                }
+                        if (selectedUnavailable.isNotEmpty()) {
+                            item(key = "unavailable_header") {
                                 Text(
-                                    text = "${app.label}$suffix",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = app.packageName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = NullSpacePalette.TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = "Недоступные приложения (${selectedUnavailable.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NullSpacePalette.Connecting,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                                 )
                             }
+                            items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = pkg,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "Приложение не найдено",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = NullSpacePalette.TextSecondary,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            onDraftChange(
+                                                draft.copy(
+                                                    selectedPackages = SplitSelection.removeUnavailable(
+                                                        draft.selectedPackages,
+                                                        pkg,
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "Удалить $pkg"
+                                        },
+                                    ) {
+                                        Text("Удалить")
+                                    }
+                                }
+                            }
+                        }
+                        items(filtered, key = { "app:${it.packageName}" }) { app ->
+                            val isChecked = SplitSelection.isAppChecked(app, draft.selectedPackages, loadedCatalog)
+                            val peers = SplitSelection.sharedUidPeers(app, loadedCatalog)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = isChecked,
+                                        role = Role.Checkbox,
+                                        onValueChange = {
+                                            onDraftChange(
+                                                draft.copy(
+                                                    selectedPackages = SplitSelection.toggleApp(
+                                                        draft.selectedPackages,
+                                                        app,
+                                                        loadedCatalog,
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = null,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NullSpacePalette.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!app.hasLauncher) {
+                                        Text(
+                                            text = "Без ярлыка",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = NullSpacePalette.TextSecondary,
+                                        )
+                                    }
+                                    if (peers.isNotEmpty()) {
+                                        Text(
+                                            text = "Общий UID: ${peers.joinToString(", ") { it.label }}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = NullSpacePalette.Connecting,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1300,7 +1488,13 @@ private fun AppPickerDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(selected) }) {
+            Button(
+                enabled = canSave,
+                onClick = {
+                    val ready = loadedCatalog ?: return@Button
+                    onSave(draft, ready)
+                },
+            ) {
                 Text("Сохранить")
             }
         },
