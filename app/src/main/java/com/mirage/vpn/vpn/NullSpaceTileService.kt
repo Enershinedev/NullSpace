@@ -10,6 +10,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.mirage.vpn.MainActivity
+import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
@@ -27,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -289,6 +291,17 @@ internal class NullSpaceTileController(
             }
             if (outcome.changed) {
                 renderCurrentIfListening()
+            }
+            // A cold service may miss the initial broadcast. Keep the aged label
+            // until a live response arrives, and stop retries when the panel closes.
+            for (retryMs in listOf(500L, 1_500L, 3_000L)) {
+                val current = consumer.snapshot
+                if (!listening || destroyed || current.state != VpnConnectionState.RUNNING ||
+                    nowMs() - current.updatedAtMs <= LIVE_STATE_FRESH_MS
+                ) break
+                delay(retryMs)
+                if (consumer.snapshot !== current) break
+                requestStateSync()
             }
         }
     }

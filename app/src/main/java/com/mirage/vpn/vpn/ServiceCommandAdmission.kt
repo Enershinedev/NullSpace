@@ -23,6 +23,7 @@ internal data class ServiceStartRequest(
     val receivedNs: Long,
     val dispatchedCommandId: Long,
     val origin: StartOrigin,
+    val dispatchedElapsedNs: Long = 0L,
     val verifiedTarget: VerifiedStartTarget? = null,
     val automaticExpectation: AutomaticStartExpectation? = null,
 )
@@ -188,6 +189,7 @@ internal class ServiceCommandAdmission(
                     acceptedCommandId = acceptedCommandId,
                     receivedNs = receivedNs,
                     dispatchedCommandId = commandId,
+                    dispatchedElapsedNs = latestCmd?.takeIf { it.id == commandId }?.elapsedNs ?: 0L,
                     origin = if (expectedConfigDigest != null || automaticExpectation != null) {
                         StartOrigin.USER_AUTO_SELECT
                     } else {

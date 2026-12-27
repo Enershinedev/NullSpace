@@ -555,19 +555,17 @@ internal fun evaluateWorkerRunAdmission(
         return WorkerRunAdmission.Rejected("profile_digest_mismatch")
     }
 
+    if (!settings.adaptiveRecovery) return WorkerRunAdmission.Rejected("adaptive_recovery_disabled")
+    val admittedSettings = ProbeDigest.admittedSettings(request, settings)
+        ?: return WorkerRunAdmission.Rejected("settings_digest_mismatch")
     val effectivePolicy = AdaptiveEffectivePolicy.resolve(
-        settings = settings,
+        settings = admittedSettings,
         isDebugBuild = isDebugBuild,
         configuredMaxSlots = configuredMaxSlots,
         nativeHy2GateEnabled = nativeHy2GateEnabled,
     )
     if (!effectivePolicy.adaptiveRecovery) {
         return WorkerRunAdmission.Rejected("adaptive_recovery_disabled")
-    }
-
-    val actualSettingsDigest = ProbeDigest.settingsDigest(request.nonce, settings)
-    if (actualSettingsDigest != request.settingsDigest) {
-        return WorkerRunAdmission.Rejected("settings_digest_mismatch")
     }
 
     if (!effectivePolicy.isStrategyAllowed(
@@ -581,7 +579,7 @@ internal fun evaluateWorkerRunAdmission(
     }
 
     val group = subscriptions.firstOrNull { it.id == profile.subscriptionId }
-    val effectiveSettings = effectivePolicy.applyTo(settings)
+    val effectiveSettings = effectivePolicy.applyTo(admittedSettings)
     return WorkerRunAdmission.Admitted(
         profile = profile,
         group = group,

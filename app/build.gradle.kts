@@ -45,6 +45,11 @@ android {
     }
 
     testBuildType = "isolatedDebug"
+    testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions.unitTests.all {
+        it.maxHeapSize = "1024m"
+        it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    }
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -242,6 +247,7 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation("junit:junit:4.13.2")
+    add("testDebugImplementation", "org.robolectric:robolectric:4.16")
     testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("junit:junit:4.13.2")

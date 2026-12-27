@@ -84,9 +84,9 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
 
     // A settings broadcast, Doze exit or passive stall can wake the consumer
     // during the first failed round. It is not a second observation in time.
-    fun scheduleConfirmation(ticket: Ticket): Long {
+    fun scheduleConfirmation(ticket: Ticket, roundFinishedMs: Long? = null): Long {
         if (!valid(ticket)) return 0L
-        retryAt = now() + 3_000L
+        retryAt = (roundFinishedMs ?: now()) + 3_000L
         return delayMs()
     }
 

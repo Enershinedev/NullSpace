@@ -259,12 +259,13 @@ object SubscriptionFetcher {
         cancelHandle?.checkCancelled()
         checkCancelled()
         if (url.trim().startsWith("http://", ignoreCase = true)) {
-            NullSpaceLogger.w(context, TAG, "Небезопасная загрузка подписки по HTTP без TLS")
+            throw SafeSubscriptionException("Подписки по незащищённому HTTP не поддерживаются. Используйте HTTPS.")
         }
         val snapshot = NullSpaceStorage.readSubscriptionVpnState(context)
+        val livePid = VpnStateSync.findVpnProcessPid(context)
         return fetch(
-            snapshot, VpnStateSync.findVpnProcessPid(context), NullSpaceStorage.readActiveSocksAuth(context),
-            startPending = VpnIpc.lastStartId(context)?.let { it != snapshot?.commandId } == true,
+            snapshot, livePid, NullSpaceStorage.readActiveSocksAuth(context),
+            startPending = VpnIpc.subscriptionStartPending(context, snapshot, livePid),
             direct = { SubscriptionFetcher.fetchDirect(url, userAgent, cancelHandle, onConnectionOpen, checkCancelled) },
             viaTunnel = { SubscriptionFetcher.fetchViaSocks(url, it, userAgent, cancelHandle, checkCancelled) },
         )

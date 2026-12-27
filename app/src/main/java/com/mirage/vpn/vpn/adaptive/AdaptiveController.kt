@@ -726,6 +726,11 @@ internal class AdaptiveController(
             return AdaptiveTransition(next, cancels + publishEffect(next), activeVerified = verifiedNow)
         }
 
+        // Only recovery, a local fault or the scheduled wake may end a timed backoff.
+        if (state.phase == AdaptivePhase.BACKOFF && state.nextRetryAtElapsedMs > 0L) {
+            return AdaptiveTransition(state, listOf(AdaptiveEffect.WakeAt(state.nextRetryAtElapsedMs)))
+        }
+
         // Mixed TARGET/TRANSPORT or incomplete round -> clear pair, drop winner, no switch.
         if (!state.linkUsable || !evidence.bothTransportFailures) {
             val nextPhase = if (state.phase == AdaptivePhase.VERIFY) AdaptivePhase.BACKOFF else AdaptivePhase.WATCH
@@ -748,7 +753,7 @@ internal class AdaptiveController(
             first.activeKey == event.activeKey
 
         if (!matchesFirst) {
-            val confirmAt = nowElapsedMs + CONFIRM_MIN_DELAY_MS
+            val confirmAt = evidence.finishedElapsedMs + CONFIRM_MIN_DELAY_MS
             val next = state.copy(
                 phase = AdaptivePhase.CONFIRM,
                 reason = AdaptiveReason.PATH_FAILURE,
@@ -756,7 +761,7 @@ internal class AdaptiveController(
                 firstFailure = FirstFailureRecord(
                     linkEpoch = state.linkEpoch,
                     activeKey = event.activeKey,
-                    finishedElapsedMs = nowElapsedMs,
+                    finishedElapsedMs = evidence.finishedElapsedMs,
                     confirmAtElapsedMs = confirmAt,
                 ),
                 nextRetryAtElapsedMs = confirmAt,
@@ -770,15 +775,15 @@ internal class AdaptiveController(
         }
 
         // If more than 30 s elapsed since first failure, restart pair from this round.
-        if (nowElapsedMs - first.finishedElapsedMs > CONFIRM_MAX_WINDOW_MS) {
-            val confirmAt = nowElapsedMs + CONFIRM_MIN_DELAY_MS
+        if (evidence.finishedElapsedMs - first.finishedElapsedMs > CONFIRM_MAX_WINDOW_MS) {
+            val confirmAt = evidence.finishedElapsedMs + CONFIRM_MIN_DELAY_MS
             val next = state.copy(
                 phase = AdaptivePhase.CONFIRM,
                 reason = AdaptiveReason.PATH_FAILURE,
                 firstFailure = FirstFailureRecord(
                     linkEpoch = state.linkEpoch,
                     activeKey = event.activeKey,
-                    finishedElapsedMs = nowElapsedMs,
+                    finishedElapsedMs = evidence.finishedElapsedMs,
                     confirmAtElapsedMs = confirmAt,
                 ),
                 nextRetryAtElapsedMs = confirmAt,

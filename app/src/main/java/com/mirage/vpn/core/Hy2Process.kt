@@ -13,6 +13,13 @@ internal fun cleanupLegacyHy2Files(cache: File) {
     }?.forEach { it.delete() }
 }
 
+// Called only by the VPN service under its tunnel lock, before starting an engine.
+internal fun cleanupStaleHy2VpnFiles(cache: File) {
+    File(cache, "hy2-vpn").listFiles()?.filter {
+        it.isFile && (it.name == "active.json" || it.name.startsWith("active-") && it.extension == "json")
+    }?.forEach { it.delete() }
+}
+
 internal fun hy2Directory(cache: File, probe: Boolean): File {
     val dir = File(cache, if (probe) "hy2-probes" else "hy2-vpn")
     check(dir.mkdirs() || dir.isDirectory) { "Не удалось создать каталог Hysteria 2" }

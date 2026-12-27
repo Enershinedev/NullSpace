@@ -113,22 +113,18 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                 runCatching {
                     val bin = binaryFile()
                     check(bin.exists()) { "Бинарник Hysteria 2 не найден" }
-                    if (process?.isAlive == true) {
+                    if (process != null) {
                         stopInternal()
                     }
                     stopping.set(false)
                     val prepared = Hysteria2ConfigHelper.prepareConfig(config, socksPort, socksAuth)
-                    val cfg = File(hy2Directory(appContext.cacheDir, probe = false), "active.json")
+                    val dir = hy2Directory(appContext.cacheDir, probe = false)
+                    // A retiring guard may still unlink its own file after the next start.
+                    val cfg = File.createTempFile("active-", ".json", dir)
                     configFile = cfg
                     cfg.writeText(prepared, Charsets.UTF_8)
 
-                    val proc = ProcessBuilder(
-                        bin.absolutePath,
-                        "-c",
-                        cfg.absolutePath,
-                        "--disable-update-check",
-                        "client",
-                    )
+                    val proc = ProcessBuilder(buildHy2ProbeCommand(bin, cfg, requireGuard = true))
                         .redirectErrorStream(true)
                         .start()
                     process = proc
@@ -171,7 +167,12 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                         mutex.withLock watch@{
                             if (stopping.get() || process !== proc) return@watch
                             // waitFor can fail even while the child is still alive.
-                            if (!proc.isAlive) process = null
+                            if (!proc.isAlive) {
+                                closeProcessStreams(proc)
+                                process = null
+                                cfg.delete()
+                                configFile = null
+                            }
                             NullSpaceLogger.e(appContext, "Hy2", "Процесс Hysteria 2 завершился неожиданно", mapOf("exitCode" to code))
                             reportExit?.invoke(code)
                         }

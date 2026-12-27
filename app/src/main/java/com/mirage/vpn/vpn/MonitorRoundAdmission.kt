@@ -228,6 +228,7 @@ internal object MonitorRoundAdmission {
         bridgeAlive: Boolean = true,
         currentBridgeGenerationProvider: () -> Long = { currentBridgeGeneration },
         currentLinkEpochProvider: () -> Long = { currentLinkEpoch },
+        roundFinishedMs: Long? = null,
         onBeforeSample: () -> Unit = {},
         onAdmittedSample: (ConnectionHealth) -> Unit = {},
         onConfirmLoss: (ConnectionHealth) -> Unit = {},
@@ -311,7 +312,7 @@ internal object MonitorRoundAdmission {
                         } else if (outage.failure == null && currentHealth() != result) {
                             onPublishHealth(result)
                         }
-                        nextWaitMs = recovery.scheduleConfirmation(context.ticket)
+                        nextWaitMs = recovery.scheduleConfirmation(context.ticket, roundFinishedMs)
                     }
                     ConnectionHealth.HEALTHY -> {
                         recordVerifiedProbeStart = true

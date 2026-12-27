@@ -289,6 +289,7 @@ fun SettingsScreen(
         SettingsSection(
             "Контроль соединения",
             when {
+                !settings.monitorEnabled && adaptiveActive && settings.adaptiveRecovery -> "Проверки для восстановления VPN"
                 !settings.monitorEnabled && failoverChecking -> "Проверки для автопереключения"
                 !settings.monitorEnabled -> "Мониторинг выключен"
                 settings.adaptiveMonitoring -> "Адаптивные проверки"
@@ -298,7 +299,9 @@ fun SettingsScreen(
         ) {
             SwitchRow(
                 title = "Контроль доступности сервера",
-                subtitle = if (!settings.monitorEnabled && failoverChecking) {
+                subtitle = if (!settings.monitorEnabled && adaptiveActive && settings.adaptiveRecovery) {
+                    "Адаптивное восстановление продолжает проверять VPN, когда доступен маршрут"
+                } else if (!settings.monitorEnabled && failoverChecking) {
                     "Автопереключение в текущем подключении продолжает проверять доступ через VPN даже без трафика"
                 } else {
                     "Проверять доступ в интернет через VPN даже без трафика. При активном автопереключении проверки продолжаются и после выключения."

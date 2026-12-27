@@ -274,9 +274,7 @@ internal class VpnStartCoordinator(
                 waitingForPermissionSlot = intent
                 return true
             }
-            inFlightPermission = InFlightPermission(intent.generation, PermissionKind.NOTIFICATION)
-            launchNotificationPermission()
-            return true
+            return requestPermission(intent, PermissionKind.NOTIFICATION, launchNotificationPermission)
         }
 
         if (needsVpnPrepare()) {
@@ -288,13 +286,28 @@ internal class VpnStartCoordinator(
                 waitingForPermissionSlot = intent
                 return true
             }
-            inFlightPermission = InFlightPermission(intent.generation, PermissionKind.VPN)
-            launchVpnPermission()
-            return true
+            return requestPermission(intent, PermissionKind.VPN, launchVpnPermission)
         }
 
         commitDispatch(intent)
         return true
+    }
+
+    private fun requestPermission(intent: StartIntent, kind: PermissionKind, launch: () -> Unit): Boolean {
+        val request = InFlightPermission(intent.generation, kind)
+        inFlightPermission = request
+        return try {
+            launch()
+            true
+        } catch (_: Exception) {
+            if (inFlightPermission === request) {
+                inFlightPermission = null
+                invalidateIntent(intent)
+                onMessage("Не удалось открыть запрос разрешения. Повторите попытку.")
+                resumeQueuedPermissionWaiter()
+            }
+            false
+        }
     }
 
     private fun resumeQueuedPermissionWaiter() {

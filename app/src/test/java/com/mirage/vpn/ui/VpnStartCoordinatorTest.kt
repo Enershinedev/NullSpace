@@ -65,6 +65,7 @@ class VpnStartCoordinatorTest {
         val stoppedCommandIds = mutableListOf<Long>()
         val messages = mutableListOf<String>()
         val failures = mutableListOf<Pair<String, Throwable>>()
+        var failPrompt = false
         var notificationPromptCount = 0
         var vpnPromptCount = 0
 
@@ -84,8 +85,8 @@ class VpnStartCoordinatorTest {
             validateTunPolicy = { tunPolicyGate?.await() ?: Result.success(Unit) },
             hasNotificationPermission = { hasNotificationPermission },
             needsVpnPrepare = { needsVpnPrepare },
-            launchNotificationPermission = { notificationPromptCount++ },
-            launchVpnPermission = { vpnPromptCount++ },
+            launchNotificationPermission = { notificationPromptCount++; check(!failPrompt) },
+            launchVpnPermission = { vpnPromptCount++; check(!failPrompt) },
             canShowPermissionPrompt = { canShowPermissionPrompt },
             dispatchStart = { profileId, stamp, _, canCommit ->
                 beforeDispatchHook?.invoke()
@@ -277,6 +278,29 @@ class VpnStartCoordinatorTest {
             assertEquals(stopId, VpnIpc.stopId(h.commandFile.readText()))
         } finally {
             h.close()
+        }
+    }
+
+    @Test
+    fun permissionLaunchFailureReleasesSlotForNextClick() {
+        for (vpn in listOf(true, false)) {
+            val h = Harness(hasNotificationPermission = vpn, needsVpnPrepare = vpn)
+            try {
+                h.failPrompt = true
+                h.coordinator.start("A")
+                h.drainAll()
+                assertTrue(h.messages.single().contains("разрешения"))
+                h.failPrompt = false
+                h.coordinator.start("B")
+                h.drainAll()
+                assertEquals(2, h.notificationPromptCount + h.vpnPromptCount)
+                if (vpn) h.coordinator.onVpnPermissionResult(true)
+                else h.coordinator.onNotificationPermissionResult(true)
+                h.drainAll()
+                assertEquals(listOf("B"), h.startedProfiles)
+            } finally {
+                h.close()
+            }
         }
     }
 

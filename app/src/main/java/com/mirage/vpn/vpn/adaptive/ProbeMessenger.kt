@@ -282,11 +282,33 @@ internal object ProbeDigest {
         nonce: String,
         settings: AppSettings,
         strategyListVersion: Int = AttemptToken.STRATEGY_LIST_VERSION,
-    ): String = hmacHex(
-        nonce,
-        "probe_settings_v2",
-        *AdaptiveEffectivePolicy.canonicalDigestParts(settings, strategyListVersion),
-    )
+    ): String {
+        val policy = AdaptivePolicySnapshot.capture(settings)
+        val grants = listOf(
+            policy.autoFailoverEnabled, policy.adaptiveOtherGroups, policy.adaptiveExperiments,
+            policy.dualSlotConsent, policy.autoNativeHy2Consent, policy.adaptiveRemember, policy.adaptiveCarrierHint,
+        ).joinToString("") { if (it) "1" else "0" }
+        val digest = hmacHex(nonce, "probe_settings_v3", grants,
+            *AdaptiveEffectivePolicy.canonicalDigestParts(settings, strategyListVersion))
+        return "$grants:$digest"
+    }
+
+    // Intersect the session's grants with disk before recomputing the entire digest.
+    // A revocation, generation change or different tunnel config must still reject RUN.
+    fun admittedSettings(request: ProbeRunRequest, disk: AppSettings): AppSettings? {
+        val grants = request.settingsDigest.substringBefore(':')
+        if (grants.length != 7 || grants.any { it != '0' && it != '1' }) return null
+        val effective = AdaptivePolicySnapshot.capture(disk).copy(
+            autoFailoverEnabled = grants[0] == '1',
+            adaptiveOtherGroups = grants[1] == '1',
+            adaptiveExperiments = grants[2] == '1',
+            dualSlotConsent = grants[3] == '1',
+            autoNativeHy2Consent = grants[4] == '1',
+            adaptiveRemember = grants[5] == '1',
+            adaptiveCarrierHint = grants[6] == '1',
+        ).toEffectiveSettings(disk)
+        return effective.takeIf { settingsDigest(request.nonce, it) == request.settingsDigest }
+    }
 
     private fun hmacHex(nonce: String, vararg parts: String): String {
         val mac = Mac.getInstance("HmacSHA256")

@@ -32,6 +32,7 @@ import com.mirage.vpn.core.Hysteria2Engine
 import com.mirage.vpn.core.EnginePlan
 import com.mirage.vpn.core.ProfileConfigException
 import com.mirage.vpn.core.cleanupLegacyHy2Files
+import com.mirage.vpn.core.cleanupStaleHy2VpnFiles
 import com.mirage.vpn.core.sweepStaleHy2ProbeFiles
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.core.awaitAuthenticatedSocks
@@ -472,10 +473,12 @@ class CoreVpnService : VpnService() {
                 // Yield even if we acquired the process lock on the main thread.
                 kotlinx.coroutines.yield()
                 cleanupLegacyHy2Files(cacheDir)
+                if (!hysteriaEngine.isRunning()) cleanupStaleHy2VpnFiles(cacheDir)
                 sweepStaleHy2ProbeFiles(cacheDir)
                 NullSpaceStorage.saveActiveSocksAuth(applicationContext, null)
             }
         }
+        serviceScope.launch { serveStateSyncRequests() }
         ensureNotificationChannel()
         alerts.createChannel()
         VpnIpc.registerInternalReceiver(
@@ -616,10 +619,15 @@ class CoreVpnService : VpnService() {
             ?: error("Превышено время операции VPN (${timeoutMs / 1000} с)")
     }
 
+    private val stateSyncRequests = Channel<Unit>(Channel.CONFLATED)
+
     private fun verifyLiveStateAndPublish() {
-        serviceScope.launch {
-            if (!stateMutex.tryLock()) return@launch
-            try {
+        stateSyncRequests.trySend(Unit)
+    }
+
+    private suspend fun serveStateSyncRequests() {
+        for (request in stateSyncRequests) {
+            stateMutex.withLock {
                 val snapshot = currentSnapshot
                 val id = snapshot.operationId
                 if (currentState == VpnConnectionState.RUNNING && snapshot.socksPort > 0) {
@@ -630,12 +638,10 @@ class CoreVpnService : VpnService() {
                     }.getOrDefault(false)
                     if (!alive) {
                         signalLocalFailure(id)
-                        return@launch
+                        return@withLock
                     }
                 }
                 commands.commit(id) { publishState(currentSnapshot) }
-            } finally {
-                stateMutex.unlock()
             }
         }
     }
@@ -781,8 +787,8 @@ class CoreVpnService : VpnService() {
             onStartAccepted = { cmdId, _ -> onStartCommandAccepted(cmdId, resetExternalSession = true) },
             runStart = { opId, request ->
                 if (request.receivedNs != 0L) {
-                    if (request.dispatchedCommandId != 0L) {
-                        VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = request.dispatchedCommandId)
+                    if (request.dispatchedElapsedNs != 0L) {
+                        VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = request.dispatchedElapsedNs)
                     }
                     VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = request.receivedNs)
                 }
@@ -959,7 +965,6 @@ class CoreVpnService : VpnService() {
         origin: StartOrigin? = null,
         commandId: Long? = null,
         receivedNs: Long = 0L,
-        dispatchedCommandId: Long = 0L,
         queuedNs: Long = VpnTiming.now(),
         expectedConfigDigest: String? = null,
         resetExternalSession: Boolean? = null,
@@ -977,7 +982,6 @@ class CoreVpnService : VpnService() {
             onAccepted = { onStartCommandAccepted(commandId, resetExternalSession = shouldResetSession) },
         ) { opId ->
             if (receivedNs != 0L) {
-                if (dispatchedCommandId != 0L) VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = dispatchedCommandId)
                 VpnTiming.mark(opId, TimingStage.COMMAND_RECEIVED, atNs = receivedNs)
             }
             startRequestedProfile(
@@ -2580,7 +2584,7 @@ class CoreVpnService : VpnService() {
                     wait = Long.MAX_VALUE
                     continue
                 }
-                if (adaptiveRuntime != null && adaptiveRuntime.isSearchInFlight()) {
+                if (adaptiveRuntime != null && (mode == MonitorRoundMode.WAIT || adaptiveRuntime.isSearchInFlight())) {
                     wait = adaptiveRuntime.nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
                     continue
                 }
@@ -2630,10 +2634,6 @@ class CoreVpnService : VpnService() {
                 lastVerifiedProbeStart = null
                 val roundId = ++roundSequence
                 val liveLinkEpochAtStart = adaptiveLinkTracker?.snapshot()?.linkEpoch ?: latestAdaptiveLinkSnapshot.linkEpoch
-                if (mode == MonitorRoundMode.WAIT) {
-                    wait = checkNotNull(adaptiveRuntime).nextWaitMs(SystemClock.elapsedRealtime(), Long.MAX_VALUE)
-                    continue
-                }
                 if (mode != MonitorRoundMode.REGULAR && liveLinkEpochAtStart != latestAdaptiveLinkSnapshot.linkEpoch) {
                     wait = 0L
                     continue
@@ -2701,6 +2701,7 @@ class CoreVpnService : VpnService() {
                     synchronized(networkLock) { if (activeProbe === task) activeProbe = null }
                 }
                 val probeFinishedNs = VpnTiming.now()
+                val roundFinishedMs = checkNotNull(roundEvidence).finishedElapsedMs
                 ensureActive()
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var qualityWarning: QualityWarning? = null
@@ -2742,6 +2743,7 @@ class CoreVpnService : VpnService() {
                     val verdict = probe.verdict
                     MonitorRoundAdmission.applyLocked(
                         context = roundContext,
+                        roundFinishedMs = roundFinishedMs,
                         recovery = recovery,
                         currentBridgeGeneration = bridgeGeneration,
                         currentLinkEpoch = liveLinkEpoch,
@@ -2921,7 +2923,7 @@ class CoreVpnService : VpnService() {
                         evidence = admittedEvidence,
                         activeKey = activeKey,
                         profileId = profileId,
-                        nowRoundMs = SystemClock.elapsedRealtime(),
+                        nowRoundMs = roundFinishedMs,
                         fallbackWaitMs = wait,
                         adaptiveSession = adaptiveSession,
                         adaptiveRuntime = adaptiveRuntime,

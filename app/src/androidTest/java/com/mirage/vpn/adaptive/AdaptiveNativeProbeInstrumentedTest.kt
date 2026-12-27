@@ -1,5 +1,12 @@
 package com.mirage.vpn.adaptive
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.os.Message
+import android.os.Messenger
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
@@ -257,6 +264,43 @@ class AdaptiveNativeProbeInstrumentedTest {
             assertEquals(sentinelContent, activeSentinel.readText())
         } finally {
             activeSentinel.delete()
+        }
+    }
+
+    @Test
+    fun d7ManualEngineParentSigkillRemovesGuardClientConfigAndListener() {
+        IsolatedStorageFixture.requireIsolated(context)
+        assertTrue(listOwnHy2AndGuardPids().isEmpty())
+        val dir = hy2Directory(context.cacheDir, probe = false)
+        val before = dir.listFiles().orEmpty().toSet()
+        val creds = SocksCredentials.generate(allocateFreePort())
+        val connected = java.util.concurrent.CompletableFuture<IBinder>()
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                connected.complete(service)
+            }
+            override fun onServiceDisconnected(name: ComponentName) = Unit
+        }
+        val intent = Intent(context, ManualHy2TestService::class.java)
+            .putExtra("port", creds.port)
+            .putExtra("user", creds.username)
+            .putExtra("password", creds.password)
+        assertTrue(context.bindService(intent, connection, Context.BIND_AUTO_CREATE))
+        try {
+            val parent = connected.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            Messenger(parent).send(Message.obtain(null, 2))
+            assertTrue(waitUntil(5_000L) { runCatching { Socks5Client.checkReady(creds) }.isSuccess })
+            val config = dir.listFiles().orEmpty().single { it !in before && it.name.startsWith("active-") }
+            val processes = listOwnHy2AndGuardPids().values
+            assertTrue(processes.any { it.substringBefore(' ').endsWith("libhy2guard.so") && config.path in it })
+            assertTrue(processes.any { it.substringBefore(' ').endsWith("libhysteria2.so") && config.path in it })
+            Messenger(parent).send(Message.obtain(null, 1))
+            assertTrue("Parent did not die", waitUntil(2_000L) { !parent.isBinderAlive })
+            assertTrue("Guard or Hy2 survived", waitUntil(2_000L) { listOwnHy2AndGuardPids().isEmpty() })
+            assertFalse("Config survived", config.exists())
+            assertTrue("SOCKS port survived", waitUntil(2_000L) { canBindTcpAndUdp(creds.port) })
+        } finally {
+            context.unbindService(connection)
         }
     }
 

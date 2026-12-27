@@ -1,6 +1,7 @@
 package com.mirage.vpn.vpn
 
 import com.mirage.vpn.core.ProbeVerdict
+import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.VpnConnectionState
@@ -21,6 +22,7 @@ internal fun VpnStatusSnapshot.healthWithoutRegularProbes(
     health == ConnectionHealth.LOCAL_ERROR || failure == ConnectionHealth.LOCAL_ERROR -> ConnectionHealth.LOCAL_ERROR
     !physicalNetworkPresent -> ConnectionHealth.OFFLINE
     health == ConnectionHealth.HEALTHY || health == ConnectionHealth.RESTORED -> health
+    adaptiveActive && adaptivePhase == AdaptivePhase.WAIT_LINK -> ConnectionHealth.CHECKING
     else -> ConnectionHealth.UNVERIFIED
 }
 
