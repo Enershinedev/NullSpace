@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Process
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
+import com.mirage.vpn.ui.AppIconRegistry
 import java.util.concurrent.atomic.AtomicBoolean
 
 class NullSpaceApplication : Application() {
@@ -42,6 +43,7 @@ class NullSpaceApplication : Application() {
             ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "COMPLETE"
             else -> return
         }
+        AppIconRegistry.clearCache()
         NullSpaceLogger.w(
             this,
             "SYS",

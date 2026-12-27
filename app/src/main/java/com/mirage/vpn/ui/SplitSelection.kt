@@ -2,6 +2,8 @@ package com.mirage.vpn.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
@@ -11,14 +13,38 @@ import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.TunnelConfigDigest
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class SplitAppEntry(
     val packageName: String,
     val label: String,
     val uid: Int,
     val hasLauncher: Boolean = true,
+    val isSystem: Boolean = false,
+    val versionCode: Long = 0L,
+    val lastUpdateTime: Long = 0L,
+) {
+    val userId: Int get() = if (uid >= 0) uid / PER_USER_RANGE else 0
+
+    companion object {
+        const val PER_USER_RANGE: Int = 100_000
+    }
+}
+
+internal fun isSystemApplicationFlags(flags: Int): Boolean =
+    (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+
+internal data class RawLauncherCandidate(
+    val packageName: String,
+    val uid: Int?,
+    val loadEntry: () -> SplitAppEntry?,
 )
 
 data class SplitAppCatalog(
@@ -35,6 +61,7 @@ internal data class SplitPickerDraft(
     val query: String = "",
     val baseResetGeneration: Long = 0L,
     val initialSelected: Set<String> = selectedPackages,
+    val showSystemApps: Boolean = false,
 )
 
 internal sealed interface SplitActionOutcome {
@@ -77,6 +104,7 @@ internal class PackageManagerSplitAppCatalogLoader(
     }
 
     override suspend fun loadCatalog(initialSelected: Set<String>): SplitAppCatalog = withContext(ioDispatcher) {
+        currentCoroutineContext().ensureActive()
         val pm = context.packageManager
         val ownUid = ownUidProvider()
         val selfPackage = context.packageName
@@ -87,31 +115,58 @@ internal class PackageManagerSplitAppCatalogLoader(
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(intent, 0)
         }
-        val launcherApps = resolved.mapNotNull { info ->
-            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
+        val candidates = resolved.mapNotNull { info ->
+            val activityInfo = info.activityInfo ?: return@mapNotNull null
+            val pkg = activityInfo.packageName?.trim().orEmpty()
             if (pkg.isEmpty()) return@mapNotNull null
-            val uid = info.activityInfo.applicationInfo?.uid ?: getPackageUidOrNull(pm, pkg) ?: return@mapNotNull null
-            val label = runCatching { info.loadLabel(pm).toString() }.getOrNull()?.ifBlank { pkg } ?: pkg
-            SplitAppEntry(packageName = pkg, label = label, uid = uid, hasLauncher = true)
+            val appInfo = activityInfo.applicationInfo
+            RawLauncherCandidate(
+                packageName = pkg,
+                uid = appInfo?.uid,
+                loadEntry = {
+                    val uid = appInfo?.uid ?: getPackageUidOrNull(pm, pkg) ?: return@RawLauncherCandidate null
+                    val label = runCatching { info.loadLabel(pm).toString() }.getOrNull()?.ifBlank { pkg } ?: pkg
+                    val pkgInfo = getPackageInfoOrNull(pm, pkg)
+                    val resolvedAppInfo = appInfo ?: pkgInfo?.applicationInfo
+                    val isSystem = resolvedAppInfo != null && isSystemApplicationFlags(resolvedAppInfo.flags)
+                    SplitAppEntry(
+                        packageName = pkg,
+                        label = label,
+                        uid = uid,
+                        hasLauncher = true,
+                        isSystem = isSystem,
+                        versionCode = pkgInfo?.longVersionCode ?: 0L,
+                        lastUpdateTime = pkgInfo?.lastUpdateTime ?: 0L,
+                    )
+                },
+            )
         }
-        SplitSelection.buildCatalog(
+        val ctx = currentCoroutineContext()
+        SplitSelection.buildCatalogFromCandidates(
             selfPackage = selfPackage,
             ownUid = ownUid,
-            launcherApps = launcherApps,
+            launcherCandidates = candidates,
             initialSelected = initialSelected,
             resolvePackage = { pkg ->
-                val uid = getPackageUidOrNull(pm, pkg) ?: return@buildCatalog null
+                ctx.ensureActive()
+                val uid = getPackageUidOrNull(pm, pkg) ?: return@buildCatalogFromCandidates null
+                val pkgInfo = getPackageInfoOrNull(pm, pkg)
+                val appInfo = pkgInfo?.applicationInfo ?: getApplicationInfoOrNull(pm, pkg)
                 val label = runCatching {
-                    val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        pm.getApplicationInfo(pkg, 0)
-                    }
-                    pm.getApplicationLabel(appInfo).toString().ifBlank { pkg }
+                    if (appInfo != null) pm.getApplicationLabel(appInfo).toString().ifBlank { pkg } else pkg
                 }.getOrDefault(pkg)
-                SplitAppEntry(packageName = pkg, label = label, uid = uid, hasLauncher = false)
+                val isSystem = appInfo != null && isSystemApplicationFlags(appInfo.flags)
+                SplitAppEntry(
+                    packageName = pkg,
+                    label = label,
+                    uid = uid,
+                    hasLauncher = false,
+                    isSystem = isSystem,
+                    versionCode = pkgInfo?.longVersionCode ?: 0L,
+                    lastUpdateTime = pkgInfo?.lastUpdateTime ?: 0L,
+                )
             },
+            onCheckActive = { ctx.ensureActive() },
         )
     }
 
@@ -119,6 +174,64 @@ internal class PackageManagerSplitAppCatalogLoader(
         pm.getPackageUid(packageName, 0)
     } catch (_: PackageManager.NameNotFoundException) {
         null
+    }
+
+    private fun getApplicationInfoOrNull(pm: PackageManager, packageName: String): ApplicationInfo? = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getApplicationInfo(packageName, 0)
+        }
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    private fun getPackageInfoOrNull(pm: PackageManager, packageName: String): PackageInfo? = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(packageName, 0)
+        }
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
+}
+
+internal class AppListFilterController(
+    private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
+    private val latestSeq = AtomicLong(0L)
+    private val _items = MutableStateFlow<List<SplitAppEntry>>(emptyList())
+    val items: StateFlow<List<SplitAppEntry>> = _items.asStateFlow()
+
+    suspend fun submit(
+        catalog: SplitAppCatalog,
+        query: String,
+        selected: Set<String>,
+        showSystemApps: Boolean,
+    ): List<SplitAppEntry> {
+        val seq = latestSeq.incrementAndGet()
+        val result = withContext(dispatcher) {
+            currentCoroutineContext().ensureActive()
+            SplitSelection.filteredAvailableApps(
+                catalog = catalog,
+                query = query,
+                selected = selected,
+                showSystemApps = showSystemApps,
+            )
+        }
+        currentCoroutineContext().ensureActive()
+        if (latestSeq.get() == seq) {
+            _items.value = result
+        }
+        return result
+    }
+
+    fun reset(items: List<SplitAppEntry> = emptyList()) {
+        latestSeq.incrementAndGet()
+        _items.value = items
     }
 }
 
@@ -183,18 +296,47 @@ internal object SplitSelection {
         launcherApps: List<SplitAppEntry>,
         initialSelected: Set<String>,
         resolvePackage: (String) -> SplitAppEntry?,
+    ): SplitAppCatalog = buildCatalogFromCandidates(
+        selfPackage = selfPackage,
+        ownUid = ownUid,
+        launcherCandidates = launcherApps.map { entry ->
+            RawLauncherCandidate(
+                packageName = entry.packageName,
+                uid = entry.uid,
+                loadEntry = { entry },
+            )
+        },
+        initialSelected = initialSelected,
+        resolvePackage = resolvePackage,
+    )
+
+    fun buildCatalogFromCandidates(
+        selfPackage: String,
+        ownUid: Int,
+        launcherCandidates: List<RawLauncherCandidate>,
+        initialSelected: Set<String>,
+        resolvePackage: (String) -> SplitAppEntry?,
+        onCheckActive: () -> Unit = {},
     ): SplitAppCatalog {
+        val seenPackages = HashSet<String>(launcherCandidates.size)
         val byPackage = LinkedHashMap<String, SplitAppEntry>()
-        for (entry in launcherApps) {
-            val pkg = entry.packageName.trim()
-            if (pkg.isEmpty() || isOwnPackage(pkg, entry.uid, selfPackage, ownUid)) continue
-            byPackage.putIfAbsent(pkg, entry.copy(packageName = pkg))
+        for (candidate in launcherCandidates) {
+            onCheckActive()
+            val pkg = candidate.packageName.trim()
+            if (pkg.isEmpty() || !seenPackages.add(pkg)) continue
+            if (isOwnPackage(pkg, candidate.uid, selfPackage, ownUid)) continue
+            val entry = candidate.loadEntry() ?: continue
+            if (isOwnPackage(pkg, entry.uid, selfPackage, ownUid)) continue
+            byPackage[pkg] = entry.copy(packageName = pkg, hasLauncher = true)
         }
 
         val unavailable = LinkedHashSet<String>()
+        val trimmedInitial = LinkedHashSet<String>()
         for (raw in initialSelected) {
+            onCheckActive()
             val pkg = raw.trim()
             if (pkg.isEmpty() || pkg == selfPackage) continue
+            trimmedInitial += pkg
             if (byPackage.containsKey(pkg)) continue
             val resolved = resolvePackage(pkg)
             if (resolved == null) {
@@ -204,8 +346,19 @@ internal object SplitSelection {
             }
         }
 
+        val initialSelectedUids = HashSet<Int>()
+        for (app in byPackage.values) {
+            if (app.packageName in trimmedInitial && app.uid != ownUid) {
+                initialSelectedUids += app.uid
+            }
+        }
+
         val sortedAvailable = byPackage.values.sortedWith(
-            compareBy<SplitAppEntry> { it.label.lowercase(Locale.ROOT) }.thenBy { it.packageName },
+            compareByDescending<SplitAppEntry> {
+                it.packageName in trimmedInitial || it.uid in initialSelectedUids
+            }
+                .thenBy { it.label.lowercase(Locale.ROOT) }
+                .thenBy { it.packageName },
         )
         return SplitAppCatalog(
             ownUid = ownUid,
@@ -306,21 +459,26 @@ internal object SplitSelection {
         catalog: SplitAppCatalog,
         query: String,
         selected: Set<String>,
+        showSystemApps: Boolean = true,
     ): List<SplitAppEntry> {
-        val base = if (query.isBlank()) {
-            catalog.availableApps
+        val trimmedQuery = query.trim()
+        val hasQuery = trimmedQuery.isNotEmpty()
+        val selectedUids = if (showSystemApps) emptySet() else selectedAvailableUids(selected, catalog)
+        val trimmedSelected = if (showSystemApps) {
+            emptySet()
         } else {
-            catalog.availableApps.filter {
-                it.label.contains(query, ignoreCase = true) ||
-                    it.packageName.contains(query, ignoreCase = true)
-            }
+            selected.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
         }
-        val selectedUids = selectedAvailableUids(selected, catalog)
-        return base.sortedWith(
-            compareByDescending<SplitAppEntry> { it.uid in selectedUids }
-                .thenBy { it.label.lowercase(Locale.ROOT) }
-                .thenBy { it.packageName },
-        )
+        return catalog.availableApps.filter { app ->
+            val passesSystemFilter = showSystemApps ||
+                !app.isSystem ||
+                app.packageName in trimmedSelected ||
+                app.uid in selectedUids
+            if (!passesSystemFilter) return@filter false
+            if (!hasQuery) return@filter true
+            app.label.contains(trimmedQuery, ignoreCase = true) ||
+                app.packageName.contains(trimmedQuery, ignoreCase = true)
+        }
     }
 
     fun canSave(draft: SplitPickerDraft, catalog: SplitAppCatalog?): Boolean {
@@ -478,6 +636,7 @@ internal val SplitPickerDraftSaver: Saver<SplitPickerDraft?, Any> = Saver(
                 draft.query,
                 draft.baseResetGeneration,
                 ArrayList(draft.initialSelected),
+                draft.showSystemApps,
             )
         }
     },
@@ -491,6 +650,7 @@ internal val SplitPickerDraftSaver: Saver<SplitPickerDraft?, Any> = Saver(
         val query = list[3] as? String ?: ""
         val baseResetGeneration = (list[4] as? Number)?.toLong() ?: 0L
         val initialSelected = (list[5] as? List<*>)?.filterIsInstance<String>()?.toCollection(LinkedHashSet()) ?: selected
+        val showSystemApps = (list.getOrNull(6) as? Boolean) ?: false
         SplitPickerDraft(
             targetEnabled = targetEnabled,
             targetMode = targetMode,
@@ -498,6 +658,7 @@ internal val SplitPickerDraftSaver: Saver<SplitPickerDraft?, Any> = Saver(
             query = query,
             baseResetGeneration = baseResetGeneration,
             initialSelected = initialSelected,
+            showSystemApps = showSystemApps,
         )
     },
 )

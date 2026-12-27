@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -55,8 +56,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,8 +68,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -96,6 +101,9 @@ import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -150,6 +158,8 @@ fun SettingsScreen(
     onImportBackup: () -> Unit = {},
     backupInProgress: Boolean = false,
     splitAppCatalogLoader: SplitAppCatalogLoader? = null,
+    appIconLoader: AppIconLoader<LoadedAppIcon>? = null,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -157,6 +167,9 @@ fun SettingsScreen(
     val latestSettings by rememberUpdatedState(settings)
     val catalogLoader = splitAppCatalogLoader ?: remember(context) {
         PackageManagerSplitAppCatalogLoader(context.applicationContext)
+    }
+    val iconLoader = appIconLoader ?: remember(context) {
+        AppIconRegistry.get(context.applicationContext)
     }
     var splitDraft by rememberSaveable(stateSaver = SplitPickerDraftSaver) { mutableStateOf<SplitPickerDraft?>(null) }
     var splitCheckJob by remember { mutableStateOf<Job?>(null) }
@@ -955,6 +968,8 @@ fun SettingsScreen(
         AppPickerDialog(
             draft = activeDraft,
             loader = catalogLoader,
+            iconLoader = iconLoader,
+            filterDispatcher = filterDispatcher,
             onDraftChange = { splitDraft = it },
             onDismiss = { splitDraft = null },
             onSave = { submittedDraft, loadedCatalog ->
@@ -1273,30 +1288,104 @@ private fun SplitRadioRow(
     }
 }
 
+private sealed interface AppCatalogLoadState {
+    data object Loading : AppCatalogLoadState
+    data class Loaded(val catalog: SplitAppCatalog) : AppCatalogLoadState
+    data object Error : AppCatalogLoadState
+}
+
+@Composable
+private fun AppIconBox(
+    label: String,
+    iconKey: AppIconKey,
+    iconLoader: AppIconLoader<LoadedAppIcon>,
+) {
+    var loadedIcon by remember(iconKey, iconLoader) {
+        mutableStateOf(iconLoader.getCached(iconKey))
+    }
+    LaunchedEffect(iconKey, iconLoader) {
+        val cached = iconLoader.getCached(iconKey)
+        if (cached != null) {
+            loadedIcon = cached
+            return@LaunchedEffect
+        }
+        val fetched = iconLoader.load(iconKey)
+        if (fetched == null || fetched.key == iconKey) {
+            loadedIcon = fetched
+        }
+    }
+    val currentIcon = loadedIcon?.takeIf { it.key == iconKey }
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(ProfileStyle.surface),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (currentIcon != null) {
+            Image(
+                bitmap = currentIcon.imageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(36.dp),
+            )
+        } else {
+            val initial = label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.labelMedium,
+                color = NullSpacePalette.TextSecondary,
+            )
+        }
+    }
+}
+
 @Composable
 private fun AppPickerDialog(
     draft: SplitPickerDraft,
     loader: SplitAppCatalogLoader,
+    iconLoader: AppIconLoader<LoadedAppIcon>,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
     onDraftChange: (SplitPickerDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: (SplitPickerDraft, SplitAppCatalog) -> Unit,
 ) {
-    var catalog by remember(draft.initialSelected, draft.baseResetGeneration, loader) {
-        mutableStateOf<SplitAppCatalog?>(null)
+    var retryToken by remember(draft.initialSelected, draft.baseResetGeneration, loader) {
+        mutableIntStateOf(0)
     }
-    LaunchedEffect(draft.initialSelected, draft.baseResetGeneration, loader) {
-        catalog = loader.loadCatalog(draft.initialSelected)
+    var loadState by remember(draft.initialSelected, draft.baseResetGeneration, loader) {
+        mutableStateOf<AppCatalogLoadState>(AppCatalogLoadState.Loading)
     }
-
-    val loadedCatalog = catalog
-    val isIncludeMode = draft.targetMode == SplitTunnelMode.INCLUDE
-    val filtered = remember(loadedCatalog, draft.query, draft.selectedPackages) {
-        if (loadedCatalog == null) {
-            emptyList()
-        } else {
-            SplitSelection.filteredAvailableApps(loadedCatalog, draft.query, draft.selectedPackages)
+    LaunchedEffect(draft.initialSelected, draft.baseResetGeneration, loader, retryToken) {
+        loadState = AppCatalogLoadState.Loading
+        try {
+            val loaded = loader.loadCatalog(draft.initialSelected)
+            iconLoader.pruneForCatalog(loaded)
+            loadState = AppCatalogLoadState.Loaded(loaded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            loadState = AppCatalogLoadState.Error
         }
     }
+
+    val loadedCatalog = (loadState as? AppCatalogLoadState.Loaded)?.catalog
+    val isIncludeMode = draft.targetMode == SplitTunnelMode.INCLUDE
+    val filterController = remember(filterDispatcher) { AppListFilterController(filterDispatcher) }
+    val filtered by filterController.items.collectAsState()
+    LaunchedEffect(loadedCatalog, draft.query, draft.selectedPackages, draft.showSystemApps, filterController) {
+        if (loadedCatalog == null) {
+            filterController.reset()
+        } else {
+            filterController.submit(
+                catalog = loadedCatalog,
+                query = draft.query,
+                selected = draft.selectedPackages,
+                showSystemApps = draft.showSystemApps,
+            )
+        }
+    }
+
     val selectedUnavailable = remember(loadedCatalog, draft.selectedPackages) {
         if (loadedCatalog == null) {
             emptyList()
@@ -1315,6 +1404,8 @@ private fun AppPickerDialog(
         }
     }
     val canSave = SplitSelection.canSave(draft, loadedCatalog)
+    val iconSizePx = with(LocalDensity.current) { 36.dp.roundToPx().coerceAtLeast(1) }
+    val densityDpi = LocalContext.current.resources.displayMetrics.densityDpi
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1365,120 +1456,161 @@ private fun AppPickerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (loadedCatalog == null) {
-                    Text(
-                        text = "Загрузка списка приложений…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = NullSpacePalette.TextSecondary,
-                        modifier = Modifier.padding(vertical = 12.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = draft.showSystemApps,
+                        onClick = { onDraftChange(draft.copy(showSystemApps = !draft.showSystemApps)) },
+                        label = { Text("Системные") },
                     )
-                } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-                        if (selectedUnavailable.isNotEmpty()) {
-                            item(key = "unavailable_header") {
-                                Text(
-                                    text = "Недоступные приложения (${selectedUnavailable.size})",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = NullSpacePalette.Connecting,
-                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
-                                )
+                }
+                when (loadState) {
+                    AppCatalogLoadState.Loading -> {
+                        Text(
+                            text = "Загрузка списка приложений…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NullSpacePalette.TextSecondary,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    }
+                    AppCatalogLoadState.Error -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Не удалось загрузить список приложений.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NullSpacePalette.Error,
+                            )
+                            OutlinedButton(onClick = { retryToken++ }) {
+                                Text("Повторить")
                             }
-                            items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
+                        }
+                    }
+                    is AppCatalogLoadState.Loaded -> {
+                        val readyCatalog = loadedCatalog!!
+                        LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                            if (selectedUnavailable.isNotEmpty()) {
+                                item(key = "unavailable_header") {
+                                    Text(
+                                        text = "Недоступные приложения (${selectedUnavailable.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = NullSpacePalette.Connecting,
+                                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                                    )
+                                }
+                                items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 52.dp)
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = pkg,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "Приложение не найдено",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NullSpacePalette.TextSecondary,
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                onDraftChange(
+                                                    draft.copy(
+                                                        selectedPackages = SplitSelection.removeUnavailable(
+                                                            draft.selectedPackages,
+                                                            pkg,
+                                                        ),
+                                                    ),
+                                                )
+                                            },
+                                            modifier = Modifier.semantics {
+                                                contentDescription = "Удалить $pkg"
+                                            },
+                                        ) {
+                                            Text("Удалить")
+                                        }
+                                    }
+                                }
+                            }
+                            items(filtered, key = { "app:${it.packageName}" }) { app ->
+                                val isChecked = SplitSelection.isAppChecked(app, draft.selectedPackages, readyCatalog)
+                                val peers = SplitSelection.sharedUidPeers(app, readyCatalog)
+                                val iconKey = app.iconKey(iconSizePx, densityDpi)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 52.dp)
+                                        .toggleable(
+                                            value = isChecked,
+                                            role = Role.Checkbox,
+                                            onValueChange = {
+                                                onDraftChange(
+                                                    draft.copy(
+                                                        selectedPackages = SplitSelection.toggleApp(
+                                                            draft.selectedPackages,
+                                                            app,
+                                                            readyCatalog,
+                                                        ),
+                                                    ),
+                                                )
+                                            },
+                                        )
                                         .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = null,
+                                    )
+                                    AppIconBox(
+                                        label = app.label,
+                                        iconKey = iconKey,
+                                        iconLoader = iconLoader,
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = pkg,
+                                            text = app.label,
                                             style = MaterialTheme.typography.bodyMedium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = "Приложение не найдено",
+                                            text = app.packageName,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = NullSpacePalette.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            onDraftChange(
-                                                draft.copy(
-                                                    selectedPackages = SplitSelection.removeUnavailable(
-                                                        draft.selectedPackages,
-                                                        pkg,
-                                                    ),
-                                                ),
+                                        if (!app.hasLauncher) {
+                                            Text(
+                                                text = "Без ярлыка",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NullSpacePalette.TextSecondary,
                                             )
-                                        },
-                                        modifier = Modifier.semantics {
-                                            contentDescription = "Удалить $pkg"
-                                        },
-                                    ) {
-                                        Text("Удалить")
-                                    }
-                                }
-                            }
-                        }
-                        items(filtered, key = { "app:${it.packageName}" }) { app ->
-                            val isChecked = SplitSelection.isAppChecked(app, draft.selectedPackages, loadedCatalog)
-                            val peers = SplitSelection.sharedUidPeers(app, loadedCatalog)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .toggleable(
-                                        value = isChecked,
-                                        role = Role.Checkbox,
-                                        onValueChange = {
-                                            onDraftChange(
-                                                draft.copy(
-                                                    selectedPackages = SplitSelection.toggleApp(
-                                                        draft.selectedPackages,
-                                                        app,
-                                                        loadedCatalog,
-                                                    ),
-                                                ),
+                                        }
+                                        if (peers.isNotEmpty()) {
+                                            Text(
+                                                text = "Общий UID: ${peers.joinToString(", ") { it.label }}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NullSpacePalette.Connecting,
                                             )
-                                        },
-                                    )
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = isChecked,
-                                    onCheckedChange = null,
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = app.label,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = app.packageName,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = NullSpacePalette.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (!app.hasLauncher) {
-                                        Text(
-                                            text = "Без ярлыка",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = NullSpacePalette.TextSecondary,
-                                        )
-                                    }
-                                    if (peers.isNotEmpty()) {
-                                        Text(
-                                            text = "Общий UID: ${peers.joinToString(", ") { it.label }}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = NullSpacePalette.Connecting,
-                                        )
+                                        }
                                     }
                                 }
                             }
