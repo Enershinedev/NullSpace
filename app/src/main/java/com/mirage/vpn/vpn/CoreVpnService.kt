@@ -307,6 +307,8 @@ class CoreVpnService : VpnService() {
         ConnectionAlerts(this) { stateWriteGate.isServiceCurrent(statePublisher.serviceGeneration) }
     }
     private val outage = Outage()
+    private val partialDetector = PartialConnectivityDetector()
+    @Volatile private var lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     private val adaptiveSession = AdaptiveSession()
     private val recoveryOwner = RecoveryOwnerGate(adaptiveSession)
@@ -990,6 +992,8 @@ class CoreVpnService : VpnService() {
             cancelReloads()
             alerts.clear()
             outage.recovered()
+            partialDetector.reset()
+            lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
             promoteToForeground("Подключение...")
             budget = RecoveryBudget(SystemClock::elapsedRealtime)
         } else {
@@ -1008,6 +1012,8 @@ class CoreVpnService : VpnService() {
         cancelReloads()
         alerts.clear()
         outage.recovered()
+        partialDetector.reset()
+        lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
     }
 
     private fun requestStart(
@@ -2865,6 +2871,7 @@ class CoreVpnService : VpnService() {
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var qualityWarning: QualityWarning? = null
                 var qualityEntry: QualityHistoryEntry? = null
+                var pendingDiagReport: ConnectionDiagnosticReport? = null
                 if (adaptiveRuntime != null && mode != MonitorRoundMode.REGULAR) {
                     // Disk and ConnectivityManager calls stay outside networkLock. A callback
                     // during these reads is still fenced by the ticket and link epoch at commit.
@@ -2969,6 +2976,37 @@ class CoreVpnService : VpnService() {
                                     )
                                 }
                             }
+                            val diagNowMs = SystemClock.elapsedRealtime()
+                            if (stall) {
+                                partialDetector.observeTraffic(
+                                    revision = revision,
+                                    nowMs = diagNowMs,
+                                    txBytesDelta = 1L,
+                                    rxBytesDelta = 0L,
+                                    stallSignal = true,
+                                )
+                            }
+                            if (verdict == ProbeVerdict.SUCCESS) {
+                                partialDetector.observeSmallProbeSuccess(revision, diagNowMs)
+                            }
+                            val diagReport = ConnectionDiagnostics.evaluate(
+                                DiagnosticInputs(
+                                    health = result,
+                                    link = recovery.link,
+                                    lastProbe = probe,
+                                    localFault = null,
+                                    rttDegraded = qualityWarning == QualityWarning.RTT_RISE,
+                                    partialConnectivity = partialDetector.isPartial,
+                                    transferStalled = stall,
+                                    routeStable = !ticket.roaming,
+                                    payloadProbeResult = partialDetector.payloadStatus,
+                                    measuredAtMs = diagNowMs,
+                                ),
+                            )
+                            if (diagReport.state != lastDiagnosticState) {
+                                lastDiagnosticState = diagReport.state
+                                pendingDiagReport = diagReport
+                            }
                         },
                         onConfirmLoss = { health -> confirmLoss(health, settings, opId = id) },
                         onPublishHealth = { health -> publishState(currentSnapshot.copy(health = health)) },
@@ -3006,6 +3044,22 @@ class CoreVpnService : VpnService() {
                 val failover = applied.failover
                 val admittedEvidence = roundEvidence
                 roundEvidence = null
+                pendingDiagReport?.let { diag ->
+                    NullSpaceLogger.i(
+                        applicationContext,
+                        "Diag",
+                        "Состояние диагностики соединения",
+                        mapOf(
+                            "state" to diag.state.name,
+                            "op" to id,
+                            "revision" to ticket.revision,
+                            "dns" to diag.dns.name,
+                            "tls" to diag.tls.name,
+                            "http" to diag.http.name,
+                            "payload" to diag.payload.name,
+                        ),
+                    )
+                }
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 qualityEntry?.let { entry ->
                     qualityHistory.record(entry)

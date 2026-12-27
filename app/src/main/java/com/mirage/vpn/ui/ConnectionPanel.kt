@@ -78,6 +78,7 @@ internal fun ConnectionPanel(
     testing: Set<String>,
     invalidSplitTunnelMessage: String? = null,
     onFixSplitTunnel: () -> Unit = {},
+    diagnosticSummary: String? = null,
 ) {
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
@@ -247,6 +248,7 @@ internal fun ConnectionPanel(
                         add("${vpnState.engineName} · MTU ${vpnState.mtu}")
                         if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
                         add("DNS в настройках · $dns")
+                        if (!diagnosticSummary.isNullOrBlank()) add("Диагностика · $diagnosticSummary")
                         if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
                         add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
                         add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
