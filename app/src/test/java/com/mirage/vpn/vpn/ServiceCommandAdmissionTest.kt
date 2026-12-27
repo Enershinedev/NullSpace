@@ -11,6 +11,7 @@ import com.mirage.vpn.data.VpnCommandRecord
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStatusSnapshot
+import com.mirage.vpn.parser.SubscriptionRoute
 import com.mirage.vpn.ui.ToggleClickGate
 import com.mirage.vpn.ui.isToggleStopState
 import kotlinx.coroutines.CompletableDeferred
@@ -659,6 +660,9 @@ class ServiceCommandAdmissionTest {
         val startedRequests = mutableListOf<ServiceStartRequest>()
         val stopRuns = mutableListOf<Pair<Long, String>>()
         val startAcceptedCalls = mutableListOf<Long?>()
+        val idleErrors = mutableListOf<String>()
+        val publishedSnapshots = mutableListOf<VpnStatusSnapshot>()
+        var onStartApplied: ((ServiceStartRequest) -> Unit)? = null
         var activeTeardownCount = 0
         var ioSawNetworkLockHeld = false
         var ioSawCommandsLockHeld = false
@@ -705,19 +709,26 @@ class ServiceCommandAdmissionTest {
             promoteToForeground = {},
             stopForegroundRemove = {},
             stopSelfResult = { true },
-            publishIdleError = { _, _ -> },
+            publishIdleError = { _, msg -> idleErrors += msg },
             onStartAccepted = { cmdId, _ -> startAcceptedCalls += cmdId },
             runStart = { opId, req ->
                 if (activeTunnel) activeTeardownCount++
                 startedRequests += req
+                onStartApplied?.invoke(req)
                 activeTunnel = true
+                val appliedDigest = req.verifiedTarget?.let { target ->
+                    target.tunPolicy.appliedTunnelConfigDigest(target.settings.hy2ViaXray)
+                }
                 snapshot = VpnStatusSnapshot(
                     state = VpnConnectionState.RUNNING,
                     profileId = req.profileId,
                     servicePid = pid,
                     operationId = opId,
                     commandId = req.acceptedCommandId ?: 0L,
+                    socksPort = 10808,
+                    appliedConfigDigest = appliedDigest,
                 )
+                publishedSnapshots += snapshot
             },
             onStopAccepted = {},
             runStop = { opId, initiator, _ ->
@@ -1262,6 +1273,251 @@ class ServiceCommandAdmissionTest {
             assertEquals(listOf("A", "B", "B"), h.startedRequests.map { it.profileId })
             assertFalse(h.startedRequests.last().verifiedTarget!!.tunPolicy.includeOnly)
             assertTrue(h.startedRequests.last().verifiedTarget!!.tunPolicy.apps.isEmpty())
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun delayedStopDuringExcludeReverifyPreservesStopPriorityAndBlocksDirectRefreshWhileTrafficHeld() {
+        val h = LockedHarness()
+        try {
+            val validA = sampleVlessProfile("A", host = "a.example.net")
+            val validB = sampleVlessProfile("B", host = "b.example.net")
+            val excludeSettings = AppSettings(
+                selectedProfileId = "B",
+                hy2ViaXray = false,
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = setOf("com.bank.app"),
+            )
+            val uids = mapOf("com.bank.app" to 7001)
+            val tunOwner = TunOwner<java.io.Closeable>()
+            var establishCount = 0
+            h.onStartApplied = { req ->
+                val policy = req.verifiedTarget?.tunPolicy
+                    ?: TunPolicy.resolve(AppSettings(), ownUid = 42) { null }
+                tunOwner.acquire(policy, { true }) {
+                    establishCount++
+                    java.io.Closeable { }
+                }
+            }
+
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validA, validB),
+                    settings = AppSettings(selectedProfileId = "A"),
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = "s0",
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { s -> TunPolicy.resolve(s, ownUid = 42) { uids[it] } },
+                )
+            }
+            h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            assertEquals(1, establishCount)
+            val initialDigest = h.snapshot.appliedConfigDigest
+
+            // Simulate active tunnel in trafficHeld state (socksPort=0, trafficHeld=true).
+            h.snapshot = h.snapshot.copy(socksPort = 0, trafficHeld = true)
+            val heldError = runCatching {
+                SubscriptionRoute().fetch(
+                    snapshot = h.snapshot,
+                    livePid = h.pid,
+                    auth = null,
+                    startPending = false,
+                    direct = { error("direct refresh must be blocked while trafficHeld") },
+                    viaTunnel = { error("no socks while trafficHeld") },
+                )
+            }.exceptionOrNull()
+            assertTrue(heldError is IllegalStateException)
+
+            val reverifyEntered = CompletableDeferred<Unit>()
+            val releaseReverify = CompletableDeferred<Unit>()
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validA, validB),
+                    settings = excludeSettings,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = "s1",
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { s -> TunPolicy.resolve(s, ownUid = 42) { uids[it] } },
+                )
+            }
+            h.reverifyHandler = { _, _, _, initial ->
+                reverifyEntered.complete(Unit)
+                releaseReverify.await()
+                ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) { s ->
+                    TunPolicy.resolve(s, ownUid = 42) { uids[it] }
+                }
+            }
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll()
+            assertTrue(reverifyEntered.isCompleted)
+
+            // STOP is written to disk while B is blocked inside EXCLUDE UID reverify under stateMutex.
+            h.diskCommand = VpnCommandRecord(isStop = true, id = 250L)
+            releaseReverify.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals("No second establish may occur after STOP", 1, establishCount)
+            assertEquals(initialDigest, h.publishedSnapshots.single().appliedConfigDigest)
+            assertEquals(1, h.stopRuns.size)
+            assertEquals("STOP_BEFORE_START", h.stopRuns.single().second)
+            assertEquals(VpnConnectionState.STOPPED, h.snapshot.state)
+
+            // Late ACTION_STOP(250) deduplicates cleanly.
+            h.admission.onStopIntent(startId = 3, commandId = 250L)
+            h.drainAll()
+            assertEquals(1, h.stopRuns.size)
+            assertFalse(h.ioSawNetworkLockHeld)
+            assertFalse(h.ioSawCommandsLockHeld)
+            assertFalse(h.reverifySawStateMutexUnlocked)
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun lastAllowedUidDisappearingDuringReverifyUnderTrafficHeldPreservesHeldBlockYieldsToStopAndNewStart() {
+        val h = LockedHarness()
+        try {
+            val validA = sampleVlessProfile("A", host = "a.example.net")
+            val validB = sampleVlessProfile("B", host = "b.example.net")
+            val validC = sampleVlessProfile("C", host = "c.example.net")
+            val includeSettings = AppSettings(
+                selectedProfileId = "B",
+                hy2ViaXray = false,
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.INCLUDE,
+                allowedApps = setOf("com.only.app"),
+            )
+            val excludeSettingsC = AppSettings(
+                selectedProfileId = "C",
+                hy2ViaXray = false,
+                splitTunnelEnabled = true,
+                splitTunnelMode = SplitTunnelMode.EXCLUDE,
+                excludedApps = setOf("com.bank.app"),
+            )
+            val tunOwner = TunOwner<java.io.Closeable>()
+            var establishCount = 0
+            h.onStartApplied = { req ->
+                val policy = req.verifiedTarget?.tunPolicy
+                    ?: TunPolicy.resolve(AppSettings(), ownUid = 42) { null }
+                tunOwner.acquire(policy, { true }) {
+                    establishCount++
+                    java.io.Closeable { }
+                }
+            }
+
+            // 1. Start A, then place A in trafficHeld state.
+            val opA = h.startRunningA(profileId = "A", startId = 1, commandId = 100L)
+            assertEquals(1, establishCount)
+            val digestA = h.snapshot.appliedConfigDigest
+            h.snapshot = h.snapshot.copy(socksPort = 0, trafficHeld = true)
+
+            var includeUids = mapOf("com.only.app" to 8100)
+            var reverifyGate = CompletableDeferred<Unit>()
+            var reverifyEntered = CompletableDeferred<Unit>()
+            h.verifyHandler = { reqId, reqDigest, exp ->
+                val s = if (reqId == "C") excludeSettingsC else includeSettings
+                val map = if (reqId == "C") mapOf("com.bank.app" to 8200) else includeUids
+                ServiceStartTargetCheck.verifyForAdmission(
+                    profiles = listOf(validA, validB, validC),
+                    settings = s,
+                    requestedProfileId = reqId,
+                    expectedConfigDigest = reqDigest,
+                    libraryStamp = if (reqId == "C") "stamp-c" else "stamp-b",
+                    automaticExpectation = exp,
+                    resolveTunPolicy = { target -> TunPolicy.resolve(target, ownUid = 42) { map[it] } },
+                )
+            }
+            h.reverifyHandler = { reqId, _, _, initial ->
+                if (reqId == "B") {
+                    reverifyEntered.complete(Unit)
+                    reverifyGate.await()
+                    ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) { target ->
+                        TunPolicy.resolve(target, ownUid = 42) { includeUids[it] }
+                    }
+                } else {
+                    ServiceStartTargetCheck.reverifyTunPolicy(checkNotNull(initial)) { target ->
+                        TunPolicy.resolve(target, ownUid = 42) { mapOf("com.bank.app" to 8200)[it] }
+                    }
+                }
+            }
+
+            // Case A: last allowed UID disappears during reverify under trafficHeld -> B rejected,
+            // A stays trafficHeld with direct refresh still blocked and no second establish.
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 200L)
+            h.admission.onStartIntent("B", null, startId = 2, commandId = 200L, receivedNs = 200L)
+            h.drainAll()
+            assertTrue(reverifyEntered.isCompleted)
+
+            includeUids = emptyMap()
+            reverifyGate.complete(Unit)
+            h.drainAll()
+
+            assertTrue(h.commands.isCurrent(opA))
+            assertEquals(listOf("A"), h.startedRequests.map { it.profileId })
+            assertEquals(1, establishCount)
+            assertEquals(digestA, h.snapshot.appliedConfigDigest)
+            assertTrue(h.snapshot.trafficHeld)
+            assertEquals(100L, h.diskCommand?.id)
+            assertTrue(
+                runCatching {
+                    SubscriptionRoute().fetch(h.snapshot, h.pid, null, false, { error("direct") }, { error("tunnel") })
+                }.exceptionOrNull() is IllegalStateException,
+            )
+
+            // Case B: New START(C) with valid EXCLUDE supersedes B blocked in INCLUDE reverify ->
+            // C starts exactly once with fresh EXCLUDE digest, no double establish for B.
+            includeUids = mapOf("com.only.app" to 8100)
+            reverifyEntered = CompletableDeferred()
+            reverifyGate = CompletableDeferred()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 300L)
+            h.admission.onStartIntent("B", null, startId = 3, commandId = 300L, receivedNs = 300L)
+            h.drainAll()
+            assertTrue(reverifyEntered.isCompleted)
+
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 350L)
+            h.admission.onStartIntent("C", null, startId = 4, commandId = 350L, receivedNs = 350L)
+            h.drainAll()
+
+            includeUids = emptyMap()
+            reverifyGate.complete(Unit)
+            h.drainAll()
+
+            val expectedDigestC = TunPolicy.resolve(excludeSettingsC, ownUid = 42) { mapOf("com.bank.app" to 8200)[it] }
+                .appliedTunnelConfigDigest(excludeSettingsC.hy2ViaXray)
+            assertEquals(listOf("A", "C"), h.startedRequests.map { it.profileId })
+            assertEquals(2, establishCount)
+            assertEquals("C", h.snapshot.profileId)
+            assertEquals(expectedDigestC, h.snapshot.appliedConfigDigest)
+
+            // Case C: STOP written during INCLUDE reverify where last UID also disappears ->
+            // STOP priority wins over InvalidTunPolicy and tears down C.
+            includeUids = mapOf("com.only.app" to 8100)
+            reverifyEntered = CompletableDeferred()
+            reverifyGate = CompletableDeferred()
+            h.diskCommand = VpnCommandRecord(isStop = false, id = 400L)
+            h.admission.onStartIntent("B", null, startId = 5, commandId = 400L, receivedNs = 400L)
+            h.drainAll()
+            assertTrue(reverifyEntered.isCompleted)
+
+            includeUids = emptyMap()
+            h.diskCommand = VpnCommandRecord(isStop = true, id = 450L)
+            reverifyGate.complete(Unit)
+            h.drainAll()
+
+            assertEquals(listOf("A", "C"), h.startedRequests.map { it.profileId })
+            assertEquals(2, establishCount)
+            assertEquals(1, h.stopRuns.size)
+            assertEquals("STOP_BEFORE_START", h.stopRuns.single().second)
+            assertEquals(VpnConnectionState.STOPPED, h.snapshot.state)
         } finally {
             h.close()
         }

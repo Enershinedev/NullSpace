@@ -168,6 +168,7 @@ class MainActivity : ComponentActivity() {
                     ?.connectionConfigDigest(viewModel.settings.hy2ViaXray)
             },
             verifyAutomaticCandidate = viewModel::verifyAutomaticRequest,
+            currentResetGeneration = viewModel::currentResetGeneration,
         )
     }
 
@@ -461,7 +462,7 @@ class MainActivity : ComponentActivity() {
                 val currentTab = viewModel.currentTab
                 val subscriptions = viewModel.subscriptions
                 val profiles = viewModel.profiles
-                LaunchedEffect(profiles, settings.hy2ViaXray) {
+                LaunchedEffect(profiles, settings.hy2ViaXray, settings.adaptiveResetGeneration) {
                     startCoordinator.onLibraryUpdated { profileId ->
                         profiles.firstOrNull { it.id == profileId }
                             ?.connectionConfigDigest(settings.hy2ViaXray)

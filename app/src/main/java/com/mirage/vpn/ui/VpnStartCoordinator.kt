@@ -50,6 +50,7 @@ internal class VpnStartCoordinator(
         canCommit: () -> Boolean,
     ) -> VpnStartDispatchResult)? = null,
     private val isAutomaticCurrentForCommit: ((AutomaticConnection.Request) -> Boolean)? = null,
+    private val currentResetGeneration: () -> Long? = { null },
 ) {
     private enum class PermissionKind {
         NOTIFICATION,
@@ -64,6 +65,7 @@ internal class VpnStartCoordinator(
         val initialConfigDigest: String?,
         val stopStamp: VpnStartStamp,
         val startedWithVpn: Boolean,
+        var initialResetGeneration: Long? = null,
         var notificationStepHandled: Boolean = false,
     )
 
@@ -110,6 +112,7 @@ internal class VpnStartCoordinator(
             initialConfigDigest = automatic?.expectedConfigDigest ?: resolveProfileConfigDigest(profileId),
             stopStamp = captureStopStamp(),
             startedWithVpn = state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING,
+            initialResetGeneration = currentResetGeneration(),
         )
         activeIntent = intent
         activeGeneration = intent.generation
@@ -122,6 +125,11 @@ internal class VpnStartCoordinator(
 
     fun onLibraryUpdated(resolveDigest: (profileId: String) -> String? = resolveProfileConfigDigest) {
         val current = activeIntent ?: return
+        val expectedResetGeneration = current.initialResetGeneration
+        if (expectedResetGeneration != null && currentResetGeneration() != expectedResetGeneration) {
+            invalidateIntent(current)
+            return
+        }
         val expected = current.initialConfigDigest ?: return
         val actual = resolveDigest(current.profileId)
         if (actual == null || actual != expected) {
@@ -181,6 +189,8 @@ internal class VpnStartCoordinator(
         if (closed) return false
         if (activeIntent?.generation != intent.generation) return false
         if (!isStopStampCurrent(intent.stopStamp)) return false
+        val expectedResetGeneration = intent.initialResetGeneration
+        if (expectedResetGeneration != null && currentResetGeneration() != expectedResetGeneration) return false
         val automatic = intent.automatic
         if (automatic != null && currentAutomaticStart() != automatic) return false
         return true
@@ -188,6 +198,10 @@ internal class VpnStartCoordinator(
 
     private fun isCurrentForCommit(intent: StartIntent): Boolean {
         if (closed || activeGeneration != intent.generation || !isStopStampCurrent(intent.stopStamp)) {
+            return false
+        }
+        val expectedResetGeneration = intent.initialResetGeneration
+        if (expectedResetGeneration != null && currentResetGeneration() != expectedResetGeneration) {
             return false
         }
         val automatic = intent.automatic
@@ -217,14 +231,16 @@ internal class VpnStartCoordinator(
         var handoffToPermissionOrDispatch = false
         try {
             if (!isCurrent(intent)) return
+            if (!awaitSaved()) return
+            if (!isCurrent(intent)) return
+            if (intent.initialResetGeneration == null) {
+                intent.initialResetGeneration = currentResetGeneration()
+            }
             if (intent.selectBeforeStart && persistSelectionBeforeStart != null) {
                 val persisted = persistSelectionBeforeStart.invoke(intent.profileId) {
                     isCurrentForCommit(intent)
                 }
                 if (!persisted || !isCurrent(intent)) return
-            } else {
-                if (!awaitSaved()) return
-                if (!isCurrent(intent)) return
             }
 
             val validation = validateTunPolicy()

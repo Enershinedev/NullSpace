@@ -2561,7 +2561,7 @@ class CoreVpnService : VpnService() {
                 )
                 commands.commit(id) {
                     adaptiveMonitorOperation = id.takeIf { settings.adaptiveMonitoring && regular }
-                    if (!settings.monitorEnabled || !settings.notifyLoss) alerts.clear()
+                    alerts.syncSettings(settings)
                 }
                 if (lastAdaptive != settings.adaptiveMonitoring || lastInterval != settings.checkIntervalSec) {
                     lastVerifiedProbeStart = null

@@ -71,6 +71,8 @@ internal class VpnCommandGate(
     // Committed IDs also advance past the disk record, even when uptime resets.
     private var lastGeneratedId: Long = 0L
     private var lastCommittedId: Long = 0L
+    @Volatile
+    private var latestCommittedStartStampAt: Long = 0L
 
     private fun allocateCommandId(previous: VpnCommandRecord?, elapsedNs: Long): Long {
         val floor = maxOf(previous?.id ?: 0L, lastCommittedId)
@@ -135,7 +137,9 @@ internal class VpnCommandGate(
     }
 
     fun isStampCurrentInMemory(stamp: VpnStartStamp): Boolean =
-        stamp.stopEpoch == stopEpoch && stamp.stopCommandId == latestStopId
+        stamp.stopEpoch == stopEpoch &&
+            stamp.stopCommandId == latestStopId &&
+            stamp.createdAtCommandId >= latestCommittedStartStampAt
 
     fun recordStop(
         writeCommand: (String) -> Unit,
@@ -250,7 +254,12 @@ internal class VpnCommandGate(
                 // Automatic selection may query ConnectivityManager. Never block STOP on that Binder call.
                 if (!canCommit()) return@withStorageSection true
                 val tick = synchronized(stateLock) {
-                    if (stamp != null && (stamp.stopEpoch != stopEpoch || stamp.stopCommandId != latestStopId)) {
+                    if (stamp != null && (
+                        stamp.stopEpoch != stopEpoch ||
+                            stamp.stopCommandId != latestStopId ||
+                            stamp.createdAtCommandId < latestCommittedStartStampAt
+                        )
+                    ) {
                         return@synchronized null
                     }
                     nextIdLocked()
@@ -259,6 +268,12 @@ internal class VpnCommandGate(
                 val allocatedId = allocateCommandId(current, tick)
                 committedTick = tick
                 writeCommand(encode("start", allocatedId, bootCount, tick))
+                synchronized(stateLock) {
+                    val committedStampAt = stamp?.createdAtCommandId ?: tick
+                    if (committedStampAt > latestCommittedStartStampAt) {
+                        latestCommittedStartStampAt = committedStampAt
+                    }
+                }
                 committedId = allocatedId
                 false
             }

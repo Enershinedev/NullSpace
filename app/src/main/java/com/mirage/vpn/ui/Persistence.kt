@@ -96,6 +96,9 @@ internal class SettingsEdits {
         private set
     var confirmed by mutableStateOf(AppSettings())
         private set
+    @Volatile
+    var confirmedResetGeneration: Long = 0L
+        private set
     var saveFailed by mutableStateOf(false)
         private set
 
@@ -109,6 +112,7 @@ internal class SettingsEdits {
 
     fun confirm(saved: AppSettings) {
         confirmed = saved
+        confirmedResetGeneration = saved.adaptiveResetGeneration
         // A library edit can finish while a newer selection is queued for storage.
         if (completed == requested) value = saved
     }
@@ -163,9 +167,9 @@ internal class ManualSelectionPersister(
         profileId: String,
         canCommit: () -> Boolean,
     ): ManualSelectOutcome {
-        if (!canCommit()) return ManualSelectOutcome.Cancelled
+        if (!canCommit() || settingsEdits.saveFailed) return ManualSelectOutcome.Cancelled
         return writes.withLock {
-            if (!canCommit()) return@withLock ManualSelectOutcome.Cancelled
+            if (!canCommit() || settingsEdits.saveFailed) return@withLock ManualSelectOutcome.Cancelled
             val committedOnDisk = java.util.concurrent.atomic.AtomicReference<AppSettings?>(null)
             val outcome = try {
                 withContext(ioDispatcher) {

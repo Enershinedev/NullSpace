@@ -3,6 +3,7 @@ package com.mirage.vpn.core
 import android.content.ContextWrapper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.parser.SubscriptionFetcher
@@ -23,12 +24,21 @@ class NetworkPolicyIntegrationTest {
 
     @Test fun oldSettingsDropOnlyRetiredKey() {
         val file = folder.newFile("settings.json")
-        file.writeText("""{"bypassRu":true,"mtu":1350,"custom":42}""")
-        assertEquals(1350, NullSpaceStorage.readSettings(isolated).mtu)
+        file.writeText("""{"bypassRu":true,"mtu":1350,"excludedApps":["com.example.bank"],"custom":42}""")
+        val first = NullSpaceStorage.readSettings(isolated)
+        assertEquals(1350, first.mtu)
+        assertTrue(first.splitTunnelEnabled)
+        assertEquals(SplitTunnelMode.EXCLUDE, first.splitTunnelMode)
+        assertEquals(setOf("com.example.bank"), first.excludedApps)
         val migrated = JSONObject(file.readText())
         assertFalse(migrated.has("bypassRu"))
         assertEquals(42, migrated.getInt("custom"))
-        assertEquals(1350, NullSpaceStorage.readSettings(isolated).mtu)
+        assertEquals(1, migrated.getJSONArray("excludedApps").length())
+        assertEquals("com.example.bank", migrated.getJSONArray("excludedApps").getString(0))
+        val reread = NullSpaceStorage.readSettings(isolated)
+        assertEquals(1350, reread.mtu)
+        assertTrue(reread.splitTunnelEnabled)
+        assertEquals(setOf("com.example.bank"), reread.excludedApps)
     }
 
     @Test fun heldTunAndQueuedStartDeferRefreshBeforeOpeningAnyUrl() {
@@ -49,7 +59,7 @@ class NetworkPolicyIntegrationTest {
         )
         assertDeferred()
         NullSpaceStorage.saveVpnState(isolated, VpnStatusSnapshot())
-        folder.newFile("vpn.command").writeText("start:123")
+        folder.newFile("vpn.command").writeText("start:${android.os.SystemClock.elapsedRealtimeNanos()}")
         assertDeferred()
     }
 }

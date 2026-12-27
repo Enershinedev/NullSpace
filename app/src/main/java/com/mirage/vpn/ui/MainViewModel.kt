@@ -159,6 +159,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private var activeAutoPingSession: PingBatchWriter.Session? = null
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
+    @Volatile
     private var libraryLoaded = false
     private val legacySessionTracker = LegacySessionTracker()
     private val splitTunnelPolicyMonitor = SplitTunnelPolicyMonitor(
@@ -363,6 +364,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
     )
 
     suspend fun awaitSaved(): Boolean = writes.withLock { !settingsSaveFailed }
+
+    internal fun currentResetGeneration(): Long? =
+        if (libraryLoaded) settingsEdits.confirmedResetGeneration else null
 
     internal fun useSavedSettings() {
         viewModelScope.launch {

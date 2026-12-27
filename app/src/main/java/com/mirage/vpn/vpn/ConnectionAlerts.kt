@@ -18,7 +18,6 @@ import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
 
 internal fun ConnectionHealth.allowsAlertAction(action: String?): Boolean = when (action) {
     ConnectionAlerts.RECONNECT -> failed && this != ConnectionHealth.OFFLINE
@@ -58,7 +57,18 @@ internal class ConnectionAlertQueue(
         Thread(runnable, "ns-vpn-alerts").apply { isDaemon = true }
     },
 ) {
-    private val generation = AtomicLong(0L)
+    private enum class AlertKind {
+        NONE,
+        LOSS,
+        RECOVERY,
+    }
+
+    private val stateLock = Any()
+
+    @Volatile
+    private var generation = 0L
+
+    private var latestKind = AlertKind.NONE
 
     @Volatile
     private var closed = false
@@ -67,13 +77,16 @@ internal class ConnectionAlertQueue(
     private var showingLoss = false
 
     fun createChannel() {
-        if (closed) return
-        val token = generation.incrementAndGet()
+        val token = synchronized(stateLock) {
+            if (closed) return
+            latestKind = AlertKind.NONE
+            ++generation
+        }
         runCatching {
             executor.execute {
                 if (!isServiceCurrent()) return@execute
                 runCatching { createChannelAction() }
-                if (isServiceCurrent() && generation.get() == token) {
+                if (isServiceCurrent() && generation == token) {
                     runCatching { clearAction() }
                     showingLoss = false
                 }
@@ -82,13 +95,43 @@ internal class ConnectionAlertQueue(
     }
 
     fun clear() {
-        generation.incrementAndGet()
-        if (closed) return
+        synchronized(stateLock) {
+            latestKind = AlertKind.NONE
+            ++generation
+            if (closed) return
+        }
         runCatching {
             executor.execute {
                 if (!isServiceCurrent()) return@execute
                 runCatching { clearAction() }
                 showingLoss = false
+            }
+        }
+    }
+
+    fun syncSettings(settings: AppSettings) {
+        val allowLoss = settings.monitorEnabled && settings.notifyLoss
+        val allowRecovery = settings.monitorEnabled && settings.notifyRecovery
+        val shouldClear = synchronized(stateLock) {
+            if (closed) return
+            val drop = when {
+                !allowLoss && !allowRecovery -> true
+                !allowLoss -> latestKind == AlertKind.LOSS
+                !allowRecovery -> latestKind == AlertKind.RECOVERY
+                else -> false
+            }
+            if (!drop) return
+            latestKind = AlertKind.NONE
+            ++generation
+            true
+        }
+        if (shouldClear) {
+            runCatching {
+                executor.execute {
+                    if (!isServiceCurrent()) return@execute
+                    runCatching { clearAction() }
+                    showingLoss = false
+                }
             }
         }
     }
@@ -99,12 +142,21 @@ internal class ConnectionAlertQueue(
         settings: AppSettings,
         isStillValid: () -> Boolean = { true },
     ) {
-        if (closed) return
-        val token = generation.incrementAndGet()
-        if (!shouldShowConnectionAlert(health, settings)) {
+        val restored = health == ConnectionHealth.RESTORED
+        val allowedBySettings = shouldShowConnectionAlert(health, settings)
+        val token = synchronized(stateLock) {
+            if (closed) return
+            latestKind = when {
+                !allowedBySettings -> AlertKind.NONE
+                restored -> AlertKind.RECOVERY
+                else -> AlertKind.LOSS
+            }
+            ++generation
+        }
+        if (!allowedBySettings) {
             runCatching {
                 executor.execute {
-                    if (!isServiceCurrent() || generation.get() != token) return@execute
+                    if (!isServiceCurrent() || generation != token) return@execute
                     runCatching { clearAction() }
                     showingLoss = false
                 }
@@ -114,10 +166,9 @@ internal class ConnectionAlertQueue(
         runCatching {
             executor.execute {
                 val isCurrent: () -> Boolean = {
-                    !closed && isServiceCurrent() && generation.get() == token && isStillValid()
+                    !closed && isServiceCurrent() && generation == token && isStillValid()
                 }
                 if (!isCurrent()) return@execute
-                val restored = health == ConnectionHealth.RESTORED
                 val allowed = runCatching { canNotifyAction() }.getOrDefault(false)
                 if (!allowed || !isCurrent()) return@execute
                 if (restored || !showingLoss) {
@@ -143,17 +194,21 @@ internal class ConnectionAlertQueue(
     }
 
     fun close() {
-        if (closed) return
-        val finalToken = generation.incrementAndGet()
+        val finalToken = synchronized(stateLock) {
+            if (closed) return
+            latestKind = AlertKind.NONE
+            val token = ++generation
+            closed = true
+            token
+        }
         runCatching {
             executor.execute {
-                if (isServiceCurrent() && generation.get() == finalToken) {
+                if (isServiceCurrent() && generation == finalToken) {
                     runCatching { clearAction() }
                     showingLoss = false
                 }
             }
         }
-        closed = true
         executor.shutdown()
     }
 
@@ -228,6 +283,10 @@ internal class ConnectionAlerts(
 
     fun clear() {
         queue.clear()
+    }
+
+    fun syncSettings(settings: AppSettings) {
+        queue.syncSettings(settings)
     }
 
     fun show(
