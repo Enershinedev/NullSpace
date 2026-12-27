@@ -204,36 +204,23 @@ object NullSpaceStorage {
         readSettingsUnlocked(context)
     }
 
-    private fun readSettingsUnlocked(context: Context, strict: Boolean = false): AppSettings {
-        val file = settingsFile(context)
-        if (!file.exists()) return AppSettings()
-        return runCatching {
-            val json = JSONObject(file.readText(Charsets.UTF_8))
-            // Drop the retired routing flag without rewriting unrelated settings.
-            if (json.has("bypassRu")) {
-                json.remove("bypassRu")
-                AdaptiveLibraryStamp.rotate(context.noBackupFilesDir)
-                writeAtomic(file, json.toString())
-            }
-            val (loaded, shouldMigrateDns) = LibraryJsonCodec.parseSettings(
-                obj = json,
-                migrateLegacyDefaultDns = true,
-                includeRuntimeTimestamps = true,
-            )
-            if (shouldMigrateDns) {
-                saveSettingsUnlocked(context, loaded)
+    private fun readSettingsUnlocked(context: Context, strict: Boolean = false): AppSettings =
+        libraryStore.readSettingsUnlocked(
+            filesDir = context.filesDir,
+            noBackupDir = context.noBackupFilesDir,
+            strict = strict,
+            onWarning = { msg, err ->
+                NullSpaceLogger.w(context, TAG, msg, mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+            },
+            onDnsMigrated = { from, to ->
                 NullSpaceLogger.i(
                     context,
                     TAG,
                     "Мягкая миграция DNS по умолчанию",
-                    mapOf("from" to "1.1.1.1", "to" to NetworkValidators.DEFAULT_DNS_STRING),
+                    mapOf("from" to from, "to" to to),
                 )
-            }
-            loaded
-        }.onFailure { err ->
-            NullSpaceLogger.w(context, TAG, "Ошибка чтения settings.json", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
-        }.getOrElse { if (strict) throw it else AppSettings() }
-    }
+            },
+        )
 
     fun saveSettings(context: Context, settings: AppSettings) = withFileLock(context, "settings") {
         saveSettingsUnlocked(context, settings)

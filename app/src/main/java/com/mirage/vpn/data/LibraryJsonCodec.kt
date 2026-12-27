@@ -33,6 +33,7 @@ internal object LibraryJsonCodec {
             .put("ipv6Enabled", clamped.ipv6Enabled)
             .put("bypassLan", clamped.bypassLan)
             .put("hy2ViaXray", clamped.hy2ViaXray)
+            .put("splitTunnelEnabled", clamped.splitTunnelEnabled)
             .put("excludedApps", JSONArray(clamped.excludedApps.toList()))
             .put("splitTunnelMode", clamped.splitTunnelMode.name)
             .put("allowedApps", JSONArray(clamped.allowedApps.toList()))
@@ -70,21 +71,32 @@ internal object LibraryJsonCodec {
         return json
     }
 
+    fun inferLegacySplitTunnelEnabled(
+        mode: SplitTunnelMode,
+        excludedApps: Set<String>,
+    ): Boolean = mode == SplitTunnelMode.INCLUDE || excludedApps.isNotEmpty()
+
     fun parseSettings(
         obj: JSONObject?,
         migrateLegacyDefaultDns: Boolean,
         includeRuntimeTimestamps: Boolean,
         fromBackup: Boolean = false,
+        strictSplitTunnel: Boolean = false,
+        requireExplicitSplitTunnelEnabled: Boolean = false,
     ): Pair<AppSettings, Boolean> {
         if (obj == null) return AppSettings() to false
         if (fromBackup) {
-            return parseBackupSettings(obj, includeRuntimeTimestamps) to false
+            return parseBackupSettings(
+                obj = obj,
+                includeRuntimeTimestamps = includeRuntimeTimestamps,
+                requireExplicitSplitTunnelEnabled = requireExplicitSplitTunnelEnabled,
+            ) to false
         }
-        val excluded = readStringSet(obj.optJSONArray("excludedApps"))
-        val allowed = readStringSet(obj.optJSONArray("allowedApps"))
-        val splitMode = runCatching {
-            SplitTunnelMode.valueOf(obj.optString("splitTunnelMode", SplitTunnelMode.EXCLUDE.name))
-        }.getOrDefault(SplitTunnelMode.EXCLUDE)
+        val splitTunnel = parseSplitTunnel(
+            obj = obj,
+            strict = strictSplitTunnel,
+            requireExplicitEnabled = requireExplicitSplitTunnelEnabled,
+        )
         val rawDns = obj.optString("dnsServer", NetworkValidators.DEFAULT_DNS_STRING)
             .ifBlank { NetworkValidators.DEFAULT_DNS_STRING }
         val hasCustomFlag = obj.has("dnsCustomSet")
@@ -112,9 +124,10 @@ internal object LibraryJsonCodec {
             ipv6Enabled = obj.optBoolean("ipv6Enabled", false),
             bypassLan = obj.optBoolean("bypassLan", true),
             hy2ViaXray = obj.optBoolean("hy2ViaXray", true),
-            excludedApps = excluded,
-            splitTunnelMode = splitMode,
-            allowedApps = allowed,
+            splitTunnelEnabled = splitTunnel.enabled,
+            excludedApps = splitTunnel.excludedApps,
+            splitTunnelMode = splitTunnel.mode,
+            allowedApps = splitTunnel.allowedApps,
             autoConnectOnBoot = obj.optBoolean("autoConnectOnBoot", false),
             monitorEnabled = obj.optBoolean("monitorEnabled", true),
             notifyLoss = obj.optBoolean("notifyLoss", true),
@@ -528,13 +541,87 @@ internal object LibraryJsonCodec {
         }
     }
 
+    private data class ParsedSplitTunnel(
+        val enabled: Boolean,
+        val mode: SplitTunnelMode,
+        val excludedApps: Set<String>,
+        val allowedApps: Set<String>,
+    )
+
+    private fun parseSplitTunnel(
+        obj: JSONObject,
+        strict: Boolean,
+        requireExplicitEnabled: Boolean,
+    ): ParsedSplitTunnel {
+        val excluded = if (strict) {
+            backupStringSet(obj, "excludedApps")
+        } else {
+            readStringSet(obj.optJSONArray("excludedApps"))
+        }
+        val allowed = if (strict) {
+            backupStringSet(obj, "allowedApps")
+        } else {
+            readStringSet(obj.optJSONArray("allowedApps"))
+        }
+        val mode = if (strict) {
+            backupEnum(obj, "splitTunnelMode", SplitTunnelMode.EXCLUDE, SplitTunnelMode.entries)
+        } else {
+            runCatching {
+                SplitTunnelMode.valueOf(obj.optString("splitTunnelMode", SplitTunnelMode.EXCLUDE.name))
+            }.getOrDefault(SplitTunnelMode.EXCLUDE)
+        }
+        val enabled = parseSplitTunnelEnabled(
+            obj = obj,
+            mode = mode,
+            excludedApps = excluded,
+            strict = strict,
+            requireExplicit = requireExplicitEnabled,
+        )
+        return ParsedSplitTunnel(
+            enabled = enabled,
+            mode = mode,
+            excludedApps = excluded,
+            allowedApps = allowed,
+        )
+    }
+
+    private fun parseSplitTunnelEnabled(
+        obj: JSONObject,
+        mode: SplitTunnelMode,
+        excludedApps: Set<String>,
+        strict: Boolean,
+        requireExplicit: Boolean,
+    ): Boolean {
+        if (!obj.has("splitTunnelEnabled")) {
+            if (requireExplicit) {
+                throw IllegalArgumentException("Настройки: отсутствует обязательное поле splitTunnelEnabled")
+            }
+            return inferLegacySplitTunnelEnabled(mode, excludedApps)
+        }
+        if (obj.isNull("splitTunnelEnabled")) {
+            if (strict) {
+                throw IllegalArgumentException("Настройки: недопустимое значение null для splitTunnelEnabled")
+            }
+            return inferLegacySplitTunnelEnabled(mode, excludedApps)
+        }
+        val raw = obj.opt("splitTunnelEnabled") as? Boolean
+        if (raw != null) return raw
+        if (strict) {
+            throw IllegalArgumentException("Настройки: неверный тип поля splitTunnelEnabled")
+        }
+        return inferLegacySplitTunnelEnabled(mode, excludedApps)
+    }
+
     private fun parseBackupSettings(
         obj: JSONObject,
         includeRuntimeTimestamps: Boolean,
+        requireExplicitSplitTunnelEnabled: Boolean = false,
     ): AppSettings {
-        val excluded = backupStringSet(obj, "excludedApps")
-        val allowed = backupStringSet(obj, "allowedApps")
-        val splitMode = backupEnum(obj, "splitTunnelMode", SplitTunnelMode.EXCLUDE, SplitTunnelMode.entries)
+        val splitTunnel = parseSplitTunnel(
+            obj = obj,
+            strict = true,
+            requireExplicitEnabled = requireExplicitSplitTunnelEnabled,
+        )
         val dnsServer = backupDnsServer(obj)
         val dnsCustomSet = backupBoolean(obj, "dnsCustomSet", false)
         val updateMode = backupEnum(obj, "autoUpdateMode", AutoUpdateMode.INTERVAL, AutoUpdateMode.entries)
@@ -552,9 +639,10 @@ internal object LibraryJsonCodec {
             ipv6Enabled = backupBoolean(obj, "ipv6Enabled", false),
             bypassLan = backupBoolean(obj, "bypassLan", true),
             hy2ViaXray = backupBoolean(obj, "hy2ViaXray", true),
-            excludedApps = excluded,
-            splitTunnelMode = splitMode,
-            allowedApps = allowed,
+            splitTunnelEnabled = splitTunnel.enabled,
+            excludedApps = splitTunnel.excludedApps,
+            splitTunnelMode = splitTunnel.mode,
+            allowedApps = splitTunnel.allowedApps,
             autoConnectOnBoot = backupBoolean(obj, "autoConnectOnBoot", false),
             monitorEnabled = backupBoolean(obj, "monitorEnabled", true),
             notifyLoss = backupBoolean(obj, "notifyLoss", true),

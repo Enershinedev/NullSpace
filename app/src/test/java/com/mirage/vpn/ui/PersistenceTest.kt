@@ -292,4 +292,58 @@ class PersistenceTest {
         assertFalse(mergedSameGen.autoUpdateEnabled)
         assertEquals(55_000L, mergedSameGen.nextAutoUpdateMs)
     }
+
+    @Test fun s2_splitTunnelFlagModeAndListMergeAtomicallyRespectRestoreGenerationAndRollbackOnError() = runBlocking {
+        val base = AppSettings(
+            splitTunnelEnabled = false,
+            splitTunnelMode = com.mirage.vpn.data.SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("com.bank.app"),
+            allowedApps = emptySet(),
+            accent = 0,
+            adaptiveResetGeneration = 1L,
+        )
+        // One user choice updates enabled + mode + allowedApps in a single intent.
+        val userIntent = base.copy(
+            splitTunnelEnabled = true,
+            splitTunnelMode = com.mirage.vpn.data.SplitTunnelMode.INCLUDE,
+            allowedApps = setOf("org.mozilla.firefox"),
+        )
+        val concurrentSameGen = base.copy(accent = 2, nextAutoUpdateMs = 42_000L)
+        val merged = SettingsMergePolicy.applyIntent(base = base, updated = userIntent, latest = concurrentSameGen)
+        assertTrue(merged.splitTunnelEnabled)
+        assertEquals(com.mirage.vpn.data.SplitTunnelMode.INCLUDE, merged.splitTunnelMode)
+        assertEquals(setOf("org.mozilla.firefox"), merged.allowedApps)
+        assertEquals(setOf("com.bank.app"), merged.excludedApps)
+        assertEquals(2, merged.accent)
+        assertEquals(42_000L, merged.nextAutoUpdateMs)
+
+        // Disabling split tunnel keeps both app lists intact.
+        val pausedIntent = merged.copy(splitTunnelEnabled = false)
+        val mergedPaused = SettingsMergePolicy.applyIntent(base = merged, updated = pausedIntent, latest = merged)
+        assertFalse(mergedPaused.splitTunnelEnabled)
+        assertEquals(com.mirage.vpn.data.SplitTunnelMode.INCLUDE, mergedPaused.splitTunnelMode)
+        assertEquals(setOf("org.mozilla.firefox"), mergedPaused.allowedApps)
+        assertEquals(setOf("com.bank.app"), mergedPaused.excludedApps)
+
+        // After backup restore (new adaptiveResetGeneration), stale split-tunnel intent is discarded.
+        val restored = AppSettings(
+            splitTunnelEnabled = false,
+            splitTunnelMode = com.mirage.vpn.data.SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("com.restored.app"),
+            allowedApps = emptySet(),
+            adaptiveResetGeneration = 2L,
+        )
+        assertEquals(restored, SettingsMergePolicy.applyIntent(base = base, updated = userIntent, latest = restored))
+
+        // Failed persistence rolls back UI state to confirmed settings.
+        val edits = SettingsEdits()
+        edits.confirm(base)
+        val rev = edits.stage(userIntent)
+        assertEquals(userIntent, edits.value)
+        val res = edits.save(rev) { throw IllegalArgumentException("corrupt settings.json") }
+        assertTrue(res.isFailure)
+        assertTrue(edits.saveFailed)
+        assertEquals(base, edits.value)
+        assertEquals(base, edits.confirmed)
+    }
 }

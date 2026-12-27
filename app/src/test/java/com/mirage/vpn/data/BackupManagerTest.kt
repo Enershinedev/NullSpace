@@ -52,6 +52,7 @@ class BackupManagerTest {
             ipv6Enabled = true,
             bypassLan = true,
             hy2ViaXray = false,
+            splitTunnelEnabled = true,
             excludedApps = setOf("com.bank.app"),
             splitTunnelMode = SplitTunnelMode.INCLUDE,
             allowedApps = setOf("org.mozilla.firefox"),
@@ -83,7 +84,9 @@ class BackupManagerTest {
         val parsed = BackupManager.parseBackupJson(json).getOrThrow()
 
         assertEquals(settings.mtu, parsed.settings.mtu)
+        assertTrue(parsed.settings.splitTunnelEnabled)
         assertEquals(SplitTunnelMode.INCLUDE, parsed.settings.splitTunnelMode)
+        assertEquals(setOf("com.bank.app"), parsed.settings.excludedApps)
         assertEquals(setOf("org.mozilla.firefox"), parsed.settings.allowedApps)
         assertEquals(true, parsed.settings.autoConnectOnBoot)
         assertEquals(true, parsed.settings.autoFailoverEnabled)
@@ -677,6 +680,7 @@ class BackupManagerTest {
         val uninstalledPkg = "com.uninstalled.synthetic.app"
         val withUninstalled = BackupManager.exportToJson(
             AppSettings(
+                splitTunnelEnabled = true,
                 splitTunnelMode = SplitTunnelMode.INCLUDE,
                 allowedApps = setOf(uninstalledPkg),
                 excludedApps = setOf("com.other.uninstalled"),
@@ -685,6 +689,7 @@ class BackupManagerTest {
             emptyList(),
         )
         val restored = BackupManager.parseBackupJson(withUninstalled).getOrThrow().settings
+        assertTrue(restored.splitTunnelEnabled)
         assertEquals(SplitTunnelMode.INCLUDE, restored.splitTunnelMode)
         assertEquals(setOf(uninstalledPkg), restored.allowedApps)
         assertEquals(setOf("com.other.uninstalled"), restored.excludedApps)
@@ -701,6 +706,7 @@ class BackupManagerTest {
                 .put("allowedApps", JSONArray()),
         )
         val emptyInclude = BackupManager.parseBackupJson(emptyIncludeJson.toString()).getOrThrow().settings
+        assertTrue(emptyInclude.splitTunnelEnabled)
         assertEquals(SplitTunnelMode.INCLUDE, emptyInclude.splitTunnelMode)
         assertTrue(emptyInclude.allowedApps.isEmpty())
         assertThrows(IllegalArgumentException::class.java) {
@@ -1004,5 +1010,295 @@ class BackupManagerTest {
         assertTrue("Expected IllegalArgumentException for chain 8000, got $threadResult", threadResult is IllegalArgumentException)
         assertFalse(preview8000)
         assertTrue(threadResult?.message.orEmpty().contains("Профиль №2"))
+    }
+
+    @Test
+    fun s2_splitTunnelMigrationTableMatchesAcrossDiskReaderCodecAndBackupV1() {
+        data class Case(
+            val label: String,
+            val json: JSONObject,
+            val expectedEnabled: Boolean,
+            val expectedMode: SplitTunnelMode,
+            val expectedExcluded: Set<String>,
+            val expectedAllowed: Set<String>,
+        )
+
+        val cases = listOf(
+            Case(
+                label = "missing key + INCLUDE empty",
+                json = JSONObject().put("splitTunnelMode", "INCLUDE").put("allowedApps", JSONArray()),
+                expectedEnabled = true,
+                expectedMode = SplitTunnelMode.INCLUDE,
+                expectedExcluded = emptySet(),
+                expectedAllowed = emptySet(),
+            ),
+            Case(
+                label = "missing key + INCLUDE non-empty",
+                json = JSONObject()
+                    .put("splitTunnelMode", "INCLUDE")
+                    .put("allowedApps", JSONArray().put("org.mozilla.firefox")),
+                expectedEnabled = true,
+                expectedMode = SplitTunnelMode.INCLUDE,
+                expectedExcluded = emptySet(),
+                expectedAllowed = setOf("org.mozilla.firefox"),
+            ),
+            Case(
+                label = "missing key + EXCLUDE non-empty excludedApps",
+                json = JSONObject()
+                    .put("splitTunnelMode", "EXCLUDE")
+                    .put("excludedApps", JSONArray().put("com.bank.app")),
+                expectedEnabled = true,
+                expectedMode = SplitTunnelMode.EXCLUDE,
+                expectedExcluded = setOf("com.bank.app"),
+                expectedAllowed = emptySet(),
+            ),
+            Case(
+                label = "missing key + EXCLUDE empty excludedApps + non-empty inactive allowedApps",
+                json = JSONObject()
+                    .put("splitTunnelMode", "EXCLUDE")
+                    .put("excludedApps", JSONArray())
+                    .put("allowedApps", JSONArray().put("org.mozilla.firefox")),
+                expectedEnabled = false,
+                expectedMode = SplitTunnelMode.EXCLUDE,
+                expectedExcluded = emptySet(),
+                expectedAllowed = setOf("org.mozilla.firefox"),
+            ),
+            Case(
+                label = "missing key + default empty",
+                json = JSONObject(),
+                expectedEnabled = false,
+                expectedMode = SplitTunnelMode.EXCLUDE,
+                expectedExcluded = emptySet(),
+                expectedAllowed = emptySet(),
+            ),
+            Case(
+                label = "explicit false overrides INCLUDE and non-empty lists",
+                json = JSONObject()
+                    .put("splitTunnelEnabled", false)
+                    .put("splitTunnelMode", "INCLUDE")
+                    .put("excludedApps", JSONArray().put("com.bank.app"))
+                    .put("allowedApps", JSONArray().put("org.mozilla.firefox")),
+                expectedEnabled = false,
+                expectedMode = SplitTunnelMode.INCLUDE,
+                expectedExcluded = setOf("com.bank.app"),
+                expectedAllowed = setOf("org.mozilla.firefox"),
+            ),
+            Case(
+                label = "explicit true with EXCLUDE empty",
+                json = JSONObject()
+                    .put("splitTunnelEnabled", true)
+                    .put("splitTunnelMode", "EXCLUDE")
+                    .put("excludedApps", JSONArray()),
+                expectedEnabled = true,
+                expectedMode = SplitTunnelMode.EXCLUDE,
+                expectedExcluded = emptySet(),
+                expectedAllowed = emptySet(),
+            ),
+        )
+
+        val store = LibraryFileStore()
+        val tempDir = java.nio.file.Files.createTempDirectory("ns-split-migration").toFile()
+        try {
+            for (c in cases) {
+                val settingsFile = java.io.File(tempDir, "settings.json")
+                settingsFile.writeText(c.json.toString(), Charsets.UTF_8)
+
+                // Disk reader (strict) used by NullSpaceStorage and LibraryTransaction.
+                val fromDiskStrict = store.readSettingsUnlocked(tempDir, noBackupDir = null, strict = true)
+                assertEquals("${c.label}: disk strict enabled", c.expectedEnabled, fromDiskStrict.splitTunnelEnabled)
+                assertEquals("${c.label}: disk strict mode", c.expectedMode, fromDiskStrict.splitTunnelMode)
+                assertEquals("${c.label}: disk strict excluded", c.expectedExcluded, fromDiskStrict.excludedApps)
+                assertEquals("${c.label}: disk strict allowed", c.expectedAllowed, fromDiskStrict.allowedApps)
+
+                // Disk reader (lenient).
+                val fromDiskLenient = store.readSettingsUnlocked(tempDir, noBackupDir = null, strict = false)
+                assertEquals("${c.label}: disk lenient", fromDiskStrict, fromDiskLenient)
+
+                // Backup v1 reader.
+                val fromV1 = BackupManager.parseBackupJson(backup().put("settings", JSONObject(c.json.toString())).toString())
+                    .getOrThrow().settings
+                assertEquals("${c.label}: v1 enabled", c.expectedEnabled, fromV1.splitTunnelEnabled)
+                assertEquals("${c.label}: v1 mode", c.expectedMode, fromV1.splitTunnelMode)
+                assertEquals("${c.label}: v1 excluded", c.expectedExcluded, fromV1.excludedApps)
+                assertEquals("${c.label}: v1 allowed", c.expectedAllowed, fromV1.allowedApps)
+
+                // Re-saving preserves explicit flag and both sets.
+                store.saveSettingsUnlocked(tempDir, noBackupDir = null, settings = fromDiskStrict)
+                val savedJson = JSONObject(settingsFile.readText(Charsets.UTF_8))
+                assertTrue("${c.label}: re-saved JSON must contain splitTunnelEnabled", savedJson.has("splitTunnelEnabled"))
+                assertEquals("${c.label}: re-saved flag", c.expectedEnabled, savedJson.getBoolean("splitTunnelEnabled"))
+                val reloaded = store.readSettingsUnlocked(tempDir, noBackupDir = null, strict = true)
+                assertEquals("${c.label}: reloaded after re-save", fromDiskStrict, reloaded)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun s2_b1_backupV1V2ExportImportRejectionsAndNoConsentLeak() {
+        // Paused INCLUDE -> v2 (incompatible with old v1-only importer).
+        val pausedInclude = AppSettings(
+            splitTunnelEnabled = false,
+            splitTunnelMode = SplitTunnelMode.INCLUDE,
+            excludedApps = setOf("com.bank.app"),
+            allowedApps = setOf("org.mozilla.firefox", "com.uninstalled.pkg"),
+            adaptiveRecovery = true,
+            adaptiveConsentVersion = 1,
+            adaptiveDualSlotConsent = true,
+            adaptiveAutoNativeHy2Consent = true,
+            adaptiveExperimentsConsent = true,
+            adaptiveResetGeneration = 7L,
+            lastAutoUpdateMs = 111L,
+            nextAutoUpdateMs = 222L,
+        )
+        val exportedPausedInclude = BackupManager.exportToJson(pausedInclude, emptyList(), emptyList(), nowMs = 500L)
+        val pausedIncludeRoot = JSONObject(exportedPausedInclude)
+        assertEquals(BackupManager.BACKUP_VERSION_V2, pausedIncludeRoot.getInt("backupVersion"))
+        // Old v1-only importer refuses incompatible backupVersion != 1.
+        assertFalse(pausedIncludeRoot.getInt("backupVersion") == BackupManager.BACKUP_VERSION)
+        val pausedSettingsJson = pausedIncludeRoot.getJSONObject("settings")
+        assertEquals(false, pausedSettingsJson.getBoolean("splitTunnelEnabled"))
+        assertEquals("INCLUDE", pausedSettingsJson.getString("splitTunnelMode"))
+        assertEquals(1, pausedSettingsJson.getJSONArray("excludedApps").length())
+        assertEquals(2, pausedSettingsJson.getJSONArray("allowedApps").length())
+        // Must not export runtime timers or DEBUG/adaptive consents.
+        for (forbidden in listOf(
+            "lastAutoUpdateMs", "nextAutoUpdateMs", "adaptiveRecovery", "adaptiveConsentVersion",
+            "adaptiveDualSlotConsent", "adaptiveAutoNativeHy2Consent", "adaptiveExperimentsConsent",
+            "adaptiveResetGeneration",
+        )) {
+            assertFalse("Must not export $forbidden", pausedSettingsJson.has(forbidden))
+        }
+        val restoredPausedInclude = BackupManager.parseBackupJson(exportedPausedInclude).getOrThrow().settings
+        assertFalse(restoredPausedInclude.splitTunnelEnabled)
+        assertEquals(SplitTunnelMode.INCLUDE, restoredPausedInclude.splitTunnelMode)
+        assertEquals(setOf("com.bank.app"), restoredPausedInclude.excludedApps)
+        assertEquals(setOf("org.mozilla.firefox", "com.uninstalled.pkg"), restoredPausedInclude.allowedApps)
+        assertFalse(restoredPausedInclude.adaptiveRecovery)
+        assertEquals(0, restoredPausedInclude.adaptiveConsentVersion)
+        assertFalse(restoredPausedInclude.adaptiveDualSlotConsent)
+        assertFalse(restoredPausedInclude.adaptiveAutoNativeHy2Consent)
+        assertFalse(restoredPausedInclude.adaptiveExperimentsConsent)
+
+        // Paused EXCLUDE with non-empty excludedApps -> v2, preserves both lists when OFF.
+        val pausedExclude = AppSettings(
+            splitTunnelEnabled = false,
+            splitTunnelMode = SplitTunnelMode.EXCLUDE,
+            excludedApps = setOf("com.bank.app"),
+            allowedApps = setOf("org.mozilla.firefox"),
+        )
+        val exportedPausedExclude = BackupManager.exportToJson(pausedExclude, emptyList(), emptyList(), nowMs = 500L)
+        assertEquals(BackupManager.BACKUP_VERSION_V2, JSONObject(exportedPausedExclude).getInt("backupVersion"))
+        val restoredPausedExclude = BackupManager.parseBackupJson(exportedPausedExclude).getOrThrow().settings
+        assertFalse(restoredPausedExclude.splitTunnelEnabled)
+        assertEquals(SplitTunnelMode.EXCLUDE, restoredPausedExclude.splitTunnelMode)
+        assertEquals(setOf("com.bank.app"), restoredPausedExclude.excludedApps)
+        assertEquals(setOf("org.mozilla.firefox"), restoredPausedExclude.allowedApps)
+
+        // Enabled EXCLUDE with empty excludedApps -> v2.
+        val enabledEmptyExclude = AppSettings(splitTunnelEnabled = true, splitTunnelMode = SplitTunnelMode.EXCLUDE)
+        val exportedEnabledEmpty = BackupManager.exportToJson(enabledEmptyExclude, emptyList(), emptyList(), nowMs = 500L)
+        assertEquals(BackupManager.BACKUP_VERSION_V2, JSONObject(exportedEnabledEmpty).getInt("backupVersion"))
+        assertTrue(BackupManager.parseBackupJson(exportedEnabledEmpty).getOrThrow().settings.splitTunnelEnabled)
+
+        // v2 without splitTunnelEnabled key -> rejected.
+        val v2MissingKey = backup()
+            .put("backupVersion", BackupManager.BACKUP_VERSION_V2)
+            .put("settings", JSONObject().put("splitTunnelMode", "EXCLUDE"))
+        assertTrue(BackupManager.parseBackupJson(v2MissingKey.toString()).isFailure)
+
+        // Version 99 -> rejected.
+        val v99 = backup().put("backupVersion", 99)
+        assertTrue(BackupManager.parseBackupJson(v99.toString()).isFailure)
+
+        // Corrupted split-tunnel fields rejected in BOTH v1 and v2.
+        val corruptedPayloads = listOf(
+            JSONObject().put("splitTunnelEnabled", JSONObject.NULL),
+            JSONObject().put("splitTunnelEnabled", "false"),
+            JSONObject().put("splitTunnelEnabled", 0),
+            JSONObject().put("splitTunnelEnabled", true).put("splitTunnelMode", "UNKNOWN_MODE"),
+            JSONObject().put("splitTunnelEnabled", true).put("excludedApps", JSONArray().put("")),
+            JSONObject().put("splitTunnelEnabled", true).put("allowedApps", JSONArray().put("   ")),
+        )
+        for (version in listOf(BackupManager.BACKUP_VERSION, BackupManager.BACKUP_VERSION_V2)) {
+            for (bad in corruptedPayloads) {
+                val root = backup().put("backupVersion", version).put("settings", bad)
+                assertTrue("Expected failure for v$version $bad", BackupManager.parseBackupJson(root.toString()).isFailure)
+            }
+        }
+
+        // Restoring backup with injected DEBUG/adaptive consents drops all consents and disables adaptiveRecovery.
+        val withInjectedConsents = backup()
+            .put("backupVersion", BackupManager.BACKUP_VERSION_V2)
+            .put(
+                "settings",
+                JSONObject()
+                    .put("splitTunnelEnabled", false)
+                    .put("splitTunnelMode", "INCLUDE")
+                    .put("adaptiveRecovery", true)
+                    .put("adaptiveConsentVersion", 1)
+                    .put("adaptiveDualSlotConsent", true)
+                    .put("adaptiveAutoNativeHy2Consent", true)
+                    .put("adaptiveExperimentsConsent", true),
+            )
+        val restoredNoConsents = BackupManager.parseBackupJson(withInjectedConsents.toString()).getOrThrow().settings
+        assertFalse(restoredNoConsents.adaptiveRecovery)
+        assertEquals(0, restoredNoConsents.adaptiveConsentVersion)
+        assertFalse(restoredNoConsents.adaptiveDualSlotConsent)
+        assertFalse(restoredNoConsents.adaptiveAutoNativeHy2Consent)
+        assertFalse(restoredNoConsents.adaptiveExperimentsConsent)
+    }
+
+    @Test
+    fun s2_corruptedDiskSettingsFailStrictReadWithoutOverwritingOrWideningToAllApps() {
+        val store = LibraryFileStore()
+        val tempDir = java.nio.file.Files.createTempDirectory("ns-split-corrupt").toFile()
+        try {
+            val settingsFile = java.io.File(tempDir, "settings.json")
+            val corruptedCases = listOf(
+                JSONObject().put("splitTunnelMode", "INCLUDE").put("splitTunnelEnabled", JSONObject.NULL),
+                JSONObject().put("splitTunnelMode", "INCLUDE").put("splitTunnelEnabled", "false"),
+                JSONObject().put("splitTunnelMode", "EXCLUDE")
+                    .put("excludedApps", JSONArray().put("com.bank.app"))
+                    .put("splitTunnelEnabled", 0),
+                JSONObject().put("splitTunnelMode", "UNKNOWN_MODE").put("dnsServer", "1.1.1.1"),
+                JSONObject().put("splitTunnelMode", "INCLUDE").put("allowedApps", JSONArray().put("")),
+                JSONObject().put("splitTunnelMode", "EXCLUDE").put("excludedApps", JSONArray().put("   ")),
+            )
+            for (bad in corruptedCases) {
+                val originalText = bad.toString()
+                settingsFile.writeText(originalText, Charsets.UTF_8)
+                assertThrows(IllegalArgumentException::class.java) {
+                    store.readSettingsUnlocked(tempDir, noBackupDir = null, strict = true)
+                }
+                // File on disk must remain untouched (no silent overwrite with defaults).
+                assertEquals(originalText, settingsFile.readText(Charsets.UTF_8))
+            }
+
+            // Even in non-strict codec parse, corrupted splitTunnelEnabled on an active rule must not become false.
+            for (badFlag in listOf(JSONObject.NULL, "false", 0)) {
+                val (parsedInclude, _) = LibraryJsonCodec.parseSettings(
+                    obj = JSONObject().put("splitTunnelMode", "INCLUDE").put("splitTunnelEnabled", badFlag),
+                    migrateLegacyDefaultDns = false,
+                    includeRuntimeTimestamps = true,
+                    strictSplitTunnel = false,
+                )
+                assertTrue("Corrupted flag $badFlag must not disable INCLUDE", parsedInclude.splitTunnelEnabled)
+
+                val (parsedExclude, _) = LibraryJsonCodec.parseSettings(
+                    obj = JSONObject()
+                        .put("splitTunnelMode", "EXCLUDE")
+                        .put("excludedApps", JSONArray().put("com.bank.app"))
+                        .put("splitTunnelEnabled", badFlag),
+                    migrateLegacyDefaultDns = false,
+                    includeRuntimeTimestamps = true,
+                    strictSplitTunnel = false,
+                )
+                assertTrue("Corrupted flag $badFlag must not disable non-empty EXCLUDE", parsedExclude.splitTunnelEnabled)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

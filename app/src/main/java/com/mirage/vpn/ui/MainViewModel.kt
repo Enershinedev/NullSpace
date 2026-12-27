@@ -819,6 +819,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 updated.dnsServer != prev.dnsServer ||
                 updated.ipv6Enabled != prev.ipv6Enabled ||
                 updated.bypassLan != prev.bypassLan ||
+                updated.splitTunnelEnabled != prev.splitTunnelEnabled ||
                 updated.excludedApps != prev.excludedApps ||
                 updated.splitTunnelMode != prev.splitTunnelMode ||
                 updated.allowedApps != prev.allowedApps ||

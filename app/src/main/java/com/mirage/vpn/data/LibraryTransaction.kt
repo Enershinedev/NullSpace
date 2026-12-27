@@ -919,19 +919,19 @@ internal class LibraryFileStore(
         if (!file.exists()) return AppSettings()
         return runCatching {
             val json = JSONObject(file.readText(Charsets.UTF_8))
-            if (json.has("bypassRu")) {
-                json.remove("bypassRu")
-                if (noBackupDir != null) AdaptiveLibraryStamp.rotate(noBackupDir)
-                writeAtomic(file, json.toString())
-            }
             val (loaded, shouldMigrateDns) = LibraryJsonCodec.parseSettings(
                 obj = json,
                 migrateLegacyDefaultDns = true,
                 includeRuntimeTimestamps = true,
+                strictSplitTunnel = strict,
             )
             if (shouldMigrateDns) {
                 saveSettingsUnlocked(filesDir, noBackupDir, loaded)
                 onDnsMigrated("1.1.1.1", NetworkValidators.DEFAULT_DNS_STRING)
+            } else if (json.has("bypassRu")) {
+                json.remove("bypassRu")
+                if (noBackupDir != null) AdaptiveLibraryStamp.rotate(noBackupDir)
+                writeAtomic(file, json.toString())
             }
             loaded
         }.onFailure { err ->

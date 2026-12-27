@@ -350,6 +350,7 @@ internal object SettingsMergePolicy {
             ipv6Enabled = if (updated.ipv6Enabled != base.ipv6Enabled) updated.ipv6Enabled else latest.ipv6Enabled,
             bypassLan = if (updated.bypassLan != base.bypassLan) updated.bypassLan else latest.bypassLan,
             hy2ViaXray = if (updated.hy2ViaXray != base.hy2ViaXray) updated.hy2ViaXray else latest.hy2ViaXray,
+            splitTunnelEnabled = if (updated.splitTunnelEnabled != base.splitTunnelEnabled) updated.splitTunnelEnabled else latest.splitTunnelEnabled,
             excludedApps = if (updated.excludedApps != base.excludedApps) updated.excludedApps else latest.excludedApps,
             splitTunnelMode = if (updated.splitTunnelMode != base.splitTunnelMode) updated.splitTunnelMode else latest.splitTunnelMode,
             allowedApps = if (updated.allowedApps != base.allowedApps) updated.allowedApps else latest.allowedApps,

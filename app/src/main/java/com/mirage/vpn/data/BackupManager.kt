@@ -46,8 +46,17 @@ internal class BackupRestorePreview(payload: BackupPayload) {
 object BackupManager {
 
     const val BACKUP_VERSION = 1
+    const val BACKUP_VERSION_V2 = 2
     private const val MAX_BACKUP_MIB = 32
     internal const val MAX_BACKUP_BYTES = MAX_BACKUP_MIB * 1024 * 1024
+
+    internal fun exportVersionFor(settings: AppSettings): Int {
+        val legacyEnabled = LibraryJsonCodec.inferLegacySplitTunnelEnabled(
+            mode = settings.splitTunnelMode,
+            excludedApps = settings.excludedApps,
+        )
+        return if (settings.splitTunnelEnabled == legacyEnabled) BACKUP_VERSION else BACKUP_VERSION_V2
+    }
 
     fun defaultBackupFileName(nowMs: Long = System.currentTimeMillis()): String {
         val fmt = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
@@ -60,13 +69,14 @@ object BackupManager {
         profiles: List<VpnProfile>,
         nowMs: Long = System.currentTimeMillis(),
     ): String {
+        val version = exportVersionFor(settings)
         val root = JSONObject()
-            .put("backupVersion", BACKUP_VERSION)
+            .put("backupVersion", version)
             .put("exportedAtMs", nowMs)
             .put("settings", LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = false))
             .put("subscriptions", LibraryJsonCodec.serializeSubscriptions(subscriptions))
             .put("profiles", LibraryJsonCodec.serializeProfiles(profiles))
-        validateBackup(root)
+        validateBackup(root, version)
         return root.toString(2).also(::requireWithinSize)
     }
 
@@ -97,11 +107,15 @@ object BackupManager {
         } catch (_: JSONException) {
             throw IllegalArgumentException("Некорректный JSON резервной копии")
         }
-        require(root.opt("backupVersion") == BACKUP_VERSION) { "Неподдерживаемая версия резервной копии" }
-        return validateBackup(root)
+        val version = when (root.opt("backupVersion")) {
+            BACKUP_VERSION -> BACKUP_VERSION
+            BACKUP_VERSION_V2 -> BACKUP_VERSION_V2
+            else -> throw IllegalArgumentException("Неподдерживаемая версия резервной копии")
+        }
+        return validateBackup(root, version)
     }
 
-    private fun validateBackup(root: JSONObject): BackupPayload {
+    private fun validateBackup(root: JSONObject, backupVersion: Int): BackupPayload {
         val settings = requireNotNull(root.optJSONObject("settings")) {
             "В резервной копии отсутствуют или повреждены настройки"
         }
@@ -133,6 +147,7 @@ object BackupManager {
             migrateLegacyDefaultDns = false,
             includeRuntimeTimestamps = false,
             fromBackup = true,
+            requireExplicitSplitTunnelEnabled = backupVersion == BACKUP_VERSION_V2,
         )
 
         val resolvedSelected = rawSettings.selectedProfileId?.takeIf { it in profileIds } ?: profiles.firstOrNull()?.id

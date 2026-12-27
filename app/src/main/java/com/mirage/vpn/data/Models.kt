@@ -182,6 +182,7 @@ data class AppSettings(
     val ipv6Enabled: Boolean = false,
     val bypassLan: Boolean = true,
     val hy2ViaXray: Boolean = true,
+    val splitTunnelEnabled: Boolean = false,
     val excludedApps: Set<String> = emptySet(),
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE,
     val allowedApps: Set<String> = emptySet(),
@@ -230,6 +231,7 @@ data class AppSettings(
             append("|dns=").append(canonicalDns)
             append("|ipv6=").append(ipv6Enabled)
             append("|lan=").append(bypassLan)
+            append("|split=").append(splitTunnelEnabled)
             append("|mode=").append(splitTunnelMode.name)
             append("|ex=").append(excluded)
             append("|al=").append(allowed)

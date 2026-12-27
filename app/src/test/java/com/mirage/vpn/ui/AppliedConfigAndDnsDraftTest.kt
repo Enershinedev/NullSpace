@@ -53,6 +53,7 @@ class AppliedConfigAndDnsDraftTest {
         assertNotEquals(baseDigest, base.copy(dnsServer = "9.9.9.9").appliedTunnelConfigDigest())
         assertNotEquals(baseDigest, base.copy(ipv6Enabled = true).appliedTunnelConfigDigest())
         assertNotEquals(baseDigest, base.copy(bypassLan = false).appliedTunnelConfigDigest())
+        assertNotEquals(baseDigest, base.copy(splitTunnelEnabled = true).appliedTunnelConfigDigest())
         assertNotEquals(baseDigest, base.copy(splitTunnelMode = SplitTunnelMode.INCLUDE).appliedTunnelConfigDigest())
         assertNotEquals(baseDigest, base.copy(excludedApps = setOf("com.example.alpha")).appliedTunnelConfigDigest())
         assertNotEquals(baseDigest, base.copy(allowedApps = setOf("com.example.gamma", "com.example.delta")).appliedTunnelConfigDigest())
