@@ -5,6 +5,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HeldTunRecoveryTest {
+    @Test fun stableLinkGetsATimerAndReRegistrationDoesNotRestartBackoff() {
+        var time = 0L
+        val gate = HeldTunRecovery("wifi", 3, true,
+            ReconnectBackoffPolicy(baseDelayMs = 1000, jitterFraction = 0.0), { time })
+        assertEquals(1000L, gate.retryDelayMs("wifi", true))
+        time = 900
+        assertEquals(100L, gate.retryDelayMs("wifi", true))
+        assertFalse(gate.claim("wifi", true))
+        time = 1000
+        assertTrue(gate.claim("wifi", true))
+        assertEquals(2000L, gate.retryDelayMs("wifi", true))
+        time += 2000
+        assertTrue(gate.claim("wifi", true))
+        assertEquals(4000L, gate.retryDelayMs("wifi", true))
+        time += 4000
+        assertTrue(gate.claim("wifi", true))
+        assertNull(gate.retryDelayMs("wifi", true))
+        gate.cancelByManualStop()
+        assertNull(gate.retryDelayMs("cell", true))
+        assertFalse(gate.claim("cell", true))
+    }
+
+    @Test fun switchWhileTimerPendingRequiresNewValidatedLink() {
+        val gate = HeldTunRecovery("wifi", 3, true)
+        assertTrue(gate.retryDelayMs("wifi", true)!! > 0)
+        assertNull(gate.retryDelayMs("cell", false))
+        assertEquals(0L, gate.retryDelayMs("cell", true))
+        assertTrue(gate.claim("cell", true))
+        assertTrue(gate.retryDelayMs("cell", true)!! > 0)
+    }
+
     @Test fun missingNetworkNeedsValidationAndOneAttemptOnly() {
         val gate = HeldTunRecovery(null)
         assertFalse(gate.claim(null, false))

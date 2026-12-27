@@ -15,12 +15,14 @@ internal class HeldTunRecovery(
 ) {
     private var lostValidation = false
     private var consumed = false
-    private var stoppedByUser = false
+    @Volatile private var stoppedByUser = false
+    private var initialDelayArmed = false
     private var activeNetworkKey: String? = failedValidatedNetwork
     private var attemptsOnActiveNetwork = 0
 
     val isCancelledByUser: Boolean get() = stoppedByUser
 
+    @Synchronized
     fun cancelByManualStop() {
         stoppedByUser = true
         consumed = true
@@ -30,6 +32,28 @@ internal class HeldTunRecovery(
     fun claim(network: String?, validated: Boolean): Boolean =
         canClaimAt(network, validated, nowMs())
 
+    // Called on every physical link callback, including re-registration after
+    // a failed internal start. Duplicate callbacks must not push the deadline out.
+    @Synchronized
+    fun retryDelayMs(network: String?, validated: Boolean): Long? {
+        if (stoppedByUser) return null
+        if (network == null || !validated) {
+            lostValidation = true
+            return null
+        }
+        if (network != activeNetworkKey) return 0L
+        if (attemptsOnActiveNetwork >= maxAttemptsPerNetwork) return null
+        val now = nowMs()
+        if (!initialDelayArmed && attemptsOnActiveNetwork == 0 &&
+            !lostValidation && network == failedValidatedNetwork
+        ) {
+            backoff.recordAttempt(now) ?: return null
+            initialDelayArmed = true
+        }
+        return backoff.remainingDelayMs(now).takeUnless { it == Long.MAX_VALUE }
+    }
+
+    @Synchronized
     fun canClaimAt(network: String?, validated: Boolean, currentNowMs: Long): Boolean {
         if (stoppedByUser) return false
         if (!allowRetryOnNewNetwork && maxAttemptsPerNetwork <= 1) {
@@ -47,7 +71,7 @@ internal class HeldTunRecovery(
             lostValidation = true
             return false
         }
-        val isSameFailedInitially = !lostValidation && network == failedValidatedNetwork && attemptsOnActiveNetwork == 0
+        val isSameFailedInitially = !initialDelayArmed && !lostValidation && network == failedValidatedNetwork && attemptsOnActiveNetwork == 0
         if (isSameFailedInitially) return false
 
         if (network != activeNetworkKey) {

@@ -300,7 +300,7 @@ class CoreVpnService : VpnService() {
     private var observedPhysicalNetwork: Network? = null
     private val networkLock = Any()
     @Volatile private var recovery = RecoveryCoordinator(SystemClock::elapsedRealtime)
-    private var budget = RecoveryBudget(SystemClock::elapsedRealtime)
+    private var budget = RecoveryBudget(SystemClock::elapsedRealtime, maxHeldAttempts = 3)
     private var activeProbe: Job? = null
 
     private val alerts by lazy {
@@ -309,6 +309,7 @@ class CoreVpnService : VpnService() {
     private val outage = Outage()
     private val partialDetector = PartialConnectivityDetector()
     @Volatile private var lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
+    private var heldRetryJob: Job? = null
     @Volatile private var activeHeldTunRecovery: HeldTunRecovery? = null
     private val monitorWake = Channel<Unit>(Channel.CONFLATED)
     private val adaptiveSession = AdaptiveSession()
@@ -706,6 +707,8 @@ class CoreVpnService : VpnService() {
     }
 
     private fun cancelReloads() {
+        heldRetryJob?.cancel()
+        heldRetryJob = null
         recoveryOwner.release()
         activeAdaptiveRuntime?.closeOwner()
         activeAdaptiveRuntime = null
@@ -1501,12 +1504,16 @@ class CoreVpnService : VpnService() {
             } else {
                 val temporary = !adaptiveColdStartWithoutTun &&
                     (isInternalReconnect || (effectiveOrigin.allowsHeldTunRecoveryOnFailure && !recovery.link.ready)) &&
-                    !retryFromHeldTun && !badProfile && failed != null &&
+                    !badProfile && failed != null &&
                     !replacing && err !is IllegalArgumentException
                 holdOrStop(
                     opId, msg, failed?.id ?: profileId,
                     exhausted = badProfile && !isInternalReconnect && !adaptiveColdStartWithoutTun && failed != null,
-                    recovery = if (temporary) HeldTunRecovery(failedLink.takeIf { recovery.link.ready }) else null,
+                    recovery = when {
+                        !temporary -> null
+                        retryFromHeldTun -> activeHeldTunRecovery
+                        else -> newHeldRecovery(failedLink)
+                    },
                 )
             }
         }
@@ -2337,6 +2344,13 @@ class CoreVpnService : VpnService() {
         }
     }
 
+    private fun newHeldRecovery(failedLink: String?) = HeldTunRecovery(
+        failedValidatedNetwork = failedLink,
+        maxAttemptsPerNetwork = 3,
+        allowRetryOnNewNetwork = true,
+        nowMs = SystemClock::elapsedRealtime,
+    )
+
     // A failed internal start must not remove an established VPN route. Only an
     // explicit STOP (or Android revocation) releases this descriptor.
     private fun holdOrStop(
@@ -2344,12 +2358,7 @@ class CoreVpnService : VpnService() {
         message: String,
         profileId: String? = currentSnapshot.profileId,
         exhausted: Boolean = false,
-        recovery: HeldTunRecovery? = HeldTunRecovery(
-            failedValidatedNetwork = this.recovery.link.takeIf { it.ready }?.id,
-            maxAttemptsPerNetwork = 3,
-            allowRetryOnNewNetwork = true,
-            nowMs = SystemClock::elapsedRealtime,
-        ),
+        recovery: HeldTunRecovery?,
         adaptiveFailedKey: CandidateKey? = null,
         heldReason: HeldReason? = null,
     ) {
@@ -2455,16 +2464,29 @@ class CoreVpnService : VpnService() {
                         }
                     }
                 } else if (stopped && recovery != null && !exhausted && profileId != null && commands.isCurrent(op)) {
-                    activeHeldTunRecovery = recovery
+                    if (!commands.commit(op) { activeHeldTunRecovery = recovery }) return@withLock
                     // Only observe the physical link. There is no live bridge to hot-reload.
                     runCatching {
                         registerUnderlyingNetworkCallback { network, validated ->
-                            if (!recovery.isCancelledByUser && recovery.claim(network?.toString(), validated)) {
-                                commands.commit(op) {
-                                    if (recovery.isCancelledByUser) return@commit
-                                    if (!budget.claimHeld()) return@commit
-                                    requestStart(profileId, expected = op, failoverTriedIds = outage.tried,
-                                        isInternalReconnect = true, retryFromHeldTun = true, automatic = true)
+                            commands.commit(op) {
+                                heldRetryJob?.cancel()
+                                val key = network?.toString()
+                                val wait = recovery.retryDelayMs(key, validated) ?: return@commit
+                                val owner = this@CoreVpnService.recovery
+                                val revision = owner.revision
+                                heldRetryJob = serviceScope.launch {
+                                    delay(wait)
+                                    synchronized(networkLock) {
+                                        if (!isActive || owner !== this@CoreVpnService.recovery ||
+                                            owner.revision != revision || !owner.link.ready || owner.link.id != key
+                                        ) return@synchronized
+                                        commands.commit(op) retry@{
+                                            if (activeHeldTunRecovery !== recovery || !recovery.claim(key, true)) return@retry
+                                            if (!budget.claimHeld()) return@retry
+                                            requestStart(profileId, expected = op, failoverTriedIds = outage.tried,
+                                                isInternalReconnect = true, retryFromHeldTun = true, automatic = true)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4007,7 +4029,7 @@ class CoreVpnService : VpnService() {
                     holdOrStop(
                         id = id,
                         message = "Локальный туннель недоступен",
-                        recovery = if (adaptiveActive) null else HeldTunRecovery(if (ticket.ready) recovery.link.id else null),
+                        recovery = if (adaptiveActive) null else newHeldRecovery(if (ticket.ready) recovery.link.id else null),
                         heldReason = if (adaptiveActive) {
                             if (action == Repair.WAIT) HeldReason.REPAIR_WAIT else HeldReason.REPAIR_HOLD
                         } else {
@@ -4069,7 +4091,7 @@ class CoreVpnService : VpnService() {
                         holdOrStop(
                             id = id,
                             message = "Не удалось восстановить туннель",
-                            recovery = if (adaptiveActive) null else HeldTunRecovery(this.recovery.link.takeIf { it.ready }?.id),
+                            recovery = if (adaptiveActive) null else newHeldRecovery(this.recovery.link.takeIf { it.ready }?.id),
                             heldReason = if (adaptiveActive) {
                                 if (!recovery.link.ready) HeldReason.REPAIR_WAIT else HeldReason.REPAIR_HOLD
                             } else {
