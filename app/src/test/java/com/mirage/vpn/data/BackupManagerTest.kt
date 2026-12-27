@@ -757,7 +757,7 @@ class BackupManagerTest {
         assertFalse(preview.clearsLibrary)
         assertTrue(preview.clearsProfiles)
         val warning = checkNotNull(preview.warningText())
-        assertTrue("Warning must explain 0 profiles consequence: $warning", warning.contains("нет профилей"))
+        assertTrue("Warning must explain 0 profiles consequence: $warning", warning.contains("нет серверов"))
 
         // Before confirmation: zero side effects.
         assertEquals(0, storageWrites)

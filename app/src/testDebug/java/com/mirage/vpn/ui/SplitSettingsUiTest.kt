@@ -174,7 +174,7 @@ class SplitSettingsUiTest {
     private fun clickSplitSwitch() {
         val toggle = allNodes().first {
             it.config.getOrNull(SemanticsProperties.Role) == Role.Switch &&
-                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Раздельное туннелирование" }
+                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Использовать список" }
         }
         assertTrue(toggle.config[SemanticsActions.OnClick].action?.invoke() == true)
         settle()
@@ -207,10 +207,10 @@ class SplitSettingsUiTest {
         try {
             settle()
             // Open Split Tunneling section.
-            click("Раздельное туннелирование")
+            click("VPN по приложениям")
 
             // 1. Switch from active EXCLUDE to empty INCLUDE -> opens draft without mutating settings (0 saves).
-            click("Только выбранные")
+            click("VPN только для выбранных")
             assertEquals(0, SplitSettingsHostActivity.saveCalls.size)
             assertEquals(SplitTunnelMode.EXCLUDE, SplitSettingsHostActivity.currentSettings.splitTunnelMode)
             assertTrue("Save must be disabled for empty active INCLUDE", isButtonDisabled("Сохранить"))
@@ -222,7 +222,7 @@ class SplitSettingsUiTest {
             assertEquals(initial, SplitSettingsHostActivity.currentSettings)
 
             // 2. Open INCLUDE draft again, verify single Checkbox semantics and double-tap (off -> on -> off).
-            click("Только выбранные")
+            click("VPN только для выбранных")
             val alphaRow = findClickable("Alpha")
             assertEquals(Role.Checkbox, alphaRow.config.getOrNull(SemanticsProperties.Role))
             assertEquals(ToggleableState.Off, alphaRow.config.getOrNull(SemanticsProperties.ToggleableState))
@@ -245,7 +245,7 @@ class SplitSettingsUiTest {
 
             // 3. Reset all in active INCLUDE disables Save; write failure keeps confirmed settings.
             click("Выбрать приложения (1)")
-            click("Сбросить все")
+            click("Снять все отметки")
             assertTrue("Save must be disabled after Reset All in active INCLUDE", isButtonDisabled("Сохранить"))
             SplitSettingsHostActivity.failNextWrite = true
             click("Beta")
@@ -269,14 +269,14 @@ class SplitSettingsUiTest {
             assertTrue("Без ярлыка" in allTexts())
             assertTrue("Недоступные приложения (1)" in allTexts())
             assertTrue(removedPkg in allTexts())
-            assertTrue("Выбрано: 2" in allTexts())
+            assertTrue("Выбрано · 2. Недоступно · 1." in allTexts())
 
             // Filter by "Shared One": counter stays 2, toggling Shared One warns about Shared Two without adding Shared Two to persisted set.
             setQuery("Shared One")
-            assertTrue("Выбрано: 2" in allTexts())
+            assertTrue("Выбрано · 2. Недоступно · 1." in allTexts())
             click("Shared One")
-            assertTrue(allTexts().any { it.contains("Общий UID") && it.contains("Shared Two") })
-            assertTrue("Выбрано: 4" in allTexts())
+            assertTrue(allTexts().any { it.contains("Связанные приложения") && it.contains("Shared Two") })
+            assertTrue("Выбрано · 4. Недоступно · 1." in allTexts())
 
             // Clear filter, remove unavailable package one by one, uncheck non-launcher package, save while paused.
             setQuery("")
@@ -315,7 +315,7 @@ class SplitSettingsUiTest {
             clickSplitSwitch()
             assertEquals(callsBeforeDraft, SplitSettingsHostActivity.saveCalls.size)
             click("Alpha")
-            assertTrue("Выбрано: 1" in allTexts())
+            assertTrue("Выбрано · 1. Недоступно · 0." in allTexts())
 
             // Rotate Activity via configurationChange -> draft and selection survive.
             val beforeRotate = ctrl.get()
@@ -329,8 +329,8 @@ class SplitSettingsUiTest {
             assertTrue(beforeRotate !== ctrl.get())
             ctrl.visible()
             settle()
-            assertTrue("Draft dialog must survive rotation", "Разрешить для VPN" in allTexts())
-            assertTrue("Draft selection count must survive rotation", "Выбрано: 1" in allTexts())
+            assertTrue("Draft dialog must survive rotation", "Через VPN" in allTexts())
+            assertTrue("Draft selection count must survive rotation", "Выбрано · 1. Недоступно · 0." in allTexts())
             assertEquals(ToggleableState.On, findClickable("Alpha").config.getOrNull(SemanticsProperties.ToggleableState))
 
             // Restore another library (adaptiveResetGeneration 10 -> 11) over open draft -> Save rejected (0 new saves).

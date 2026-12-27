@@ -136,8 +136,7 @@ class ConnectionSettingsTest {
             val ui = ConnectionSettingsLogic.buildUiState(paused)
             assertEquals(mode, ui.alertMode)
             assertFalse(ui.alertsEnabled)
-            assertTrue(ui.alertsNote.contains("паузе", ignoreCase = true))
-            assertTrue(ui.alertsNote.contains("Android", ignoreCase = true))
+            assertTrue(ui.alertsNote.contains("Включите проверку связи", ignoreCase = true))
         }
     }
 
@@ -161,8 +160,7 @@ class ConnectionSettingsTest {
         assertEquals(EffectiveProbeSource.NONE, ui.effectiveProbeSource)
         assertFalse(ui.showCheckInterval)
         assertFalse(ui.savedAdaptiveAffectsSchedule)
-        assertTrue(ui.failoverSubtitle.contains("после переподключения", ignoreCase = true))
-        assertTrue(ui.failoverSubtitle.contains("не работает", ignoreCase = true))
+        assertTrue(ui.failoverSubtitle.contains("Включится после переподключения", ignoreCase = true))
     }
 
     @Test
@@ -189,9 +187,8 @@ class ConnectionSettingsTest {
         assertNotNull(ui.intervalNote)
         assertNotNull(ui.checkModeNote)
         assertTrue(ui.checkModeNote!!.contains("Реже при стабильной связи"))
-        assertTrue(ui.failoverSubtitle.contains("ещё активна", ignoreCase = true))
-        assertTrue(ui.failoverSubtitle.contains("после переподключения", ignoreCase = true))
-        assertEquals("Проверки для смены сервера", ui.sectionSummary)
+        assertTrue(ui.failoverSubtitle.contains("Выключится после переподключения", ignoreCase = true))
+        assertEquals("Для смены сервера", ui.sectionSummary)
     }
 
     @Test
@@ -225,9 +222,9 @@ class ConnectionSettingsTest {
         assertEquals(EffectiveProbeSource.NONE, ui.effectiveProbeSource)
         assertFalse(ui.showCheckInterval)
         assertFalse(ui.savedAdaptiveAffectsSchedule)
-        assertTrue(ui.failoverSubtitle.contains("не работает", ignoreCase = true))
+        assertTrue(ui.failoverSubtitle.contains("Включится после переподключения", ignoreCase = true))
         assertNotNull(ui.adaptiveStateNote)
-        assertTrue(ui.adaptiveStateNote!!.contains("не включается", ignoreCase = true))
+        assertTrue(ui.adaptiveStateNote!!.contains("Поиск остановлен", ignoreCase = true))
     }
 
     @Test

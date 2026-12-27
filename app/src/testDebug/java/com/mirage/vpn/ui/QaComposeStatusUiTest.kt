@@ -158,17 +158,21 @@ class QaComposeStatusUiTest {
             click("Главная")
             requireLabel("Подключить")
             click("Настройки")
-            click("Контроль соединения")
+            click("Проверка связи")
             val beforeSettings = NullSpaceStorage.readSettings(app)
             val label = "Реже при стабильной связи"
-            assertTrue(node(label).config[SemanticsProperties.Role] == Role.RadioButton)
-            assertTrue(node(label).config[SemanticsProperties.Selected] == false)
+            fun radioNode() = views.filter { it.view.isAttachedToWindow }
+                .flatMap { tree(it.semanticsOwner.rootSemanticsNode) }
+                .first {
+                    it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton &&
+                        it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == label }
+                }
+            assertTrue(radioNode().config[SemanticsProperties.Selected] == false)
             click(label)
-            assertTrue(node(label).config[SemanticsProperties.Selected] == true)
+            assertTrue(radioNode().config[SemanticsProperties.Selected] == true)
             click("Закрыть")
-            click("Контроль соединения")
-            assertTrue(node(label).config[SemanticsProperties.Role] == Role.RadioButton)
-            assertTrue(node(label).config[SemanticsProperties.Selected] == true)
+            click("Проверка связи")
+            assertTrue(radioNode().config[SemanticsProperties.Selected] == true)
             repeat(50) {
                 if (NullSpaceStorage.readSettings(app).adaptiveMonitoring) return@repeat
                 settle()

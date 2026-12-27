@@ -25,14 +25,14 @@ internal class BackupRestorePreview(payload: BackupPayload) {
     private var pendingPayload: BackupPayload? = payload
 
     fun warningText(): String? = when {
-        clearsLibrary -> "Копия пуста. Продолжение удалит все текущие профили и группы."
-        clearsProfiles -> "В копии нет профилей. Продолжение удалит все текущие серверы и оставит только группы подписок ($groupCount)."
+        clearsLibrary -> "Копия пуста. Вы потеряете все текущие серверы и группы."
+        clearsProfiles -> "В копии нет серверов. Останутся только группы подписок — $groupCount."
         else -> null
     }
 
     fun confirmButtonLabel(): String = when {
-        clearsLibrary -> "Очистить библиотеку"
-        clearsProfiles -> "Заменить без серверов"
+        clearsLibrary -> "Удалить все серверы и группы"
+        clearsProfiles -> "Заменить данные и удалить серверы"
         else -> "Восстановить"
     }
 

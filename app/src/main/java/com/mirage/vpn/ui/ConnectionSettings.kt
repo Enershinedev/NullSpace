@@ -17,15 +17,15 @@ internal enum class ConnectionCheckMode(
 ) {
     OFF(
         title = "Выкл.",
-        subtitle = "Не выполнять обычные проверки связи в фоне",
+        subtitle = "Обычные проверки и сообщения о сбоях приостановлены.",
     ),
     REGULAR(
         title = "Регулярно",
-        subtitle = "Проверять доступ через VPN по заданному интервалу",
+        subtitle = "Проверять регулярно, даже когда вы не пользуетесь интернетом.",
     ),
     ADAPTIVE(
         title = "Реже при стабильной связи",
-        subtitle = "Увеличивать паузу при двустороннем трафике, выключенном экране или Doze",
+        subtitle = "При устойчивой связи или выключенном экране проверки могут идти реже.",
     );
 
     companion object {
@@ -48,22 +48,22 @@ internal enum class ConnectionAlertMode(
     OFF(
         notifyLoss = false,
         notifyRecovery = false,
-        title = "Выкл.",
+        title = "Нет",
     ),
     LOSS_ONLY(
         notifyLoss = true,
         notifyRecovery = false,
-        title = "Только о потере связи",
+        title = "О сбое",
     ),
     RECOVERY_ONLY(
         notifyLoss = false,
         notifyRecovery = true,
-        title = "Только о восстановлении",
+        title = "О восстановлении",
     ),
     LOSS_AND_RECOVERY(
         notifyLoss = true,
         notifyRecovery = true,
-        title = "О потере и восстановлении",
+        title = "Об обоих событиях",
     );
 
     companion object {
@@ -250,21 +250,21 @@ internal object ConnectionSettingsLogic {
 
         val alertsEnabled = settings.monitorEnabled
         val alertsNote = if (alertsEnabled) {
-            "Обязательное системное уведомление Android о работе VPN остаётся видимым."
+            "Системное уведомление Android о работе VPN остаётся видимым."
         } else {
-            "На паузе, пока проверки связи выключены. Сохранённый выбор восстановится после включения проверок. Обязательное системное уведомление Android о VPN не скрывается."
+            "Включите проверку связи, чтобы получать уведомления."
         }
 
         val adaptiveStateNote = when {
             startedAsAdaptive && settings.adaptiveRecovery -> when {
-                runtime.isHeld -> "Активно в текущем подключении, туннель на удержании."
-                runtime.isWaitingNetwork -> "Активно в текущем подключении, ожидание сети или маршрута."
-                else -> "Активно в текущем подключении."
+                runtime.isHeld -> "Работает сейчас. Ожидание восстановления."
+                runtime.isWaitingNetwork -> "Работает сейчас. Ожидание сети."
+                else -> "Работает сейчас."
             }
             startedAsAdaptive && !settings.adaptiveRecovery ->
-                "Сессия начата с BASE: поиск остановлен, обычная автосмена до переподключения не включается."
+                "Поиск остановлен. Обычный режим вернётся после переподключения."
             !startedAsAdaptive && settings.adaptiveRecovery && (needsReconnect || runtime.isRunning) ->
-                "Вступит в силу после переподключения."
+                "Включится после переподключения."
             else -> null
         }
 
@@ -312,11 +312,11 @@ internal object ConnectionSettingsLogic {
         }
         return when (effectiveProbeSource) {
             EffectiveProbeSource.ADAPTIVE_RECOVERY ->
-                if (runsProbesNow) "Проверки для восстановления" else "Восстановление в ожидании"
-            EffectiveProbeSource.FAILOVER_REQUIRED -> "Проверки для смены сервера"
-            EffectiveProbeSource.NONE -> "Проверки выключены"
+                if (runsProbesNow) "Для восстановления VPN" else "Обычные проверки выключены"
+            EffectiveProbeSource.FAILOVER_REQUIRED -> "Для смены сервера"
+            EffectiveProbeSource.NONE -> "Обычные проверки выключены"
             EffectiveProbeSource.REGULAR -> if (settings.adaptiveMonitoring) {
-                "Реже при стабильной связи · ${settings.checkIntervalSec} с"
+                "Реже при стабильной связи"
             } else {
                 "Каждые ${settings.checkIntervalSec} с"
             }
@@ -346,15 +346,15 @@ internal object ConnectionSettingsLogic {
         if (!settings.monitorEnabled) {
             when (effectiveProbeSource) {
                 EffectiveProbeSource.FAILOVER_REQUIRED -> {
-                    parts += "В текущей сессии активна автосмена сервера, поэтому проверки продолжаются до переподключения."
+                    parts += "Проверки нужны для автоматической смены сервера."
                 }
                 EffectiveProbeSource.ADAPTIVE_RECOVERY -> {
-                    parts += "В текущей сессии разрешено адаптивное восстановление, поэтому проверки для него продолжаются."
+                    parts += "NullSpace сможет проверить связь, когда сеть станет доступна."
                 }
                 else -> Unit
             }
             if (savedAdaptiveAffectsSchedule) {
-                parts += "Сохранённый режим «Реже при стабильной связи» продолжает влиять на их расписание."
+                parts += "Реже при стабильной связи — продолжает влиять на расписание проверок."
             }
         }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
@@ -365,29 +365,18 @@ internal object ConnectionSettingsLogic {
         runtime: ConnectionRuntimeState,
         relation: FailoverSessionRelation,
     ): String {
-        val base = "При подтверждённом сбое попробует другой сервер."
+        val base = "Если повторная проверка подтвердит сбой, NullSpace попробует другой сервер."
         val stateNote = when (relation) {
-            FailoverSessionRelation.NOT_RUNNING ->
-                if (settings.autoFailoverEnabled) "Включится при подключении." else "Выключена."
-            FailoverSessionRelation.ACTIVE_MATCH -> when {
-                runtime.isHeld -> "Включена в текущей сессии; сейчас туннель на удержании."
-                runtime.isWaitingNetwork -> "Включена в текущей сессии; сейчас ожидание сети."
-                else -> "Работает в текущей сессии."
-            }
-            FailoverSessionRelation.INACTIVE_MATCH -> "Выключена в текущей сессии."
-            FailoverSessionRelation.PENDING_ENABLE ->
-                "Запрошена на будущее: в текущей сессии не работает, включится после переподключения."
-            FailoverSessionRelation.ACTIVE_PENDING_DISABLE ->
-                "В текущей сессии ещё активна; отключится после переподключения."
+            FailoverSessionRelation.NOT_RUNNING -> null
+            FailoverSessionRelation.ACTIVE_MATCH -> null
+            FailoverSessionRelation.INACTIVE_MATCH -> null
+            FailoverSessionRelation.PENDING_ENABLE -> "Включится после переподключения."
+            FailoverSessionRelation.ACTIVE_PENDING_DISABLE -> "Выключится после переподключения."
             FailoverSessionRelation.SUPPRESSED_BY_ADAPTIVE_SESSION ->
-                "В этой сессии управляется адаптивным восстановлением."
+                "В этой сессии управляется поиском рабочего подключения."
             FailoverSessionRelation.DISABLED_AFTER_BASE_STOP ->
-                if (settings.autoFailoverEnabled) {
-                    "В текущей сессии после отключения адаптивного восстановления обычная автосмена не работает; включится после переподключения."
-                } else {
-                    "Выключена; после отключения адаптивного восстановления обычная автосмена в этой сессии не запускается."
-                }
+                if (settings.autoFailoverEnabled) "Включится после переподключения." else null
         }
-        return "$base $stateNote"
+        return listOfNotNull(base, stateNote).joinToString(" ")
     }
 }
