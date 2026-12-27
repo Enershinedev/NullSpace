@@ -5,7 +5,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EffectiveSplitTunnelConfig
-import com.mirage.vpn.data.SplitTunnelMode
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStatusSnapshot
@@ -63,13 +62,7 @@ internal class SplitTunnelPolicyMonitor(
         } else if (!forceRefresh) {
             val existing = resolution as? TunPolicyResolution.Resolved
             if (existing != null) {
-                val updated = existing.policy.copy(
-                    mtu = settings.effectiveMtu(),
-                    ipv6 = settings.ipv6Enabled,
-                    bypassLan = settings.bypassLan,
-                    dns = settings.canonicalDnsList(),
-                    includeOnly = split.mode == SplitTunnelMode.INCLUDE,
-                )
+                val updated = existing.policy.withNetworkSettings(settings)
                 resolution = TunPolicyResolution.Resolved(updated)
                 onResolved(settings, updated)
                 return
@@ -94,6 +87,13 @@ internal class SplitTunnelPolicyMonitor(
         launchResolution(settings)
     }
 
+    private fun TunPolicy.withNetworkSettings(settings: AppSettings) = copy(
+        mtu = settings.effectiveMtu(),
+        ipv6 = settings.ipv6Enabled,
+        bypassLan = settings.bypassLan,
+        dns = settings.canonicalDnsList(),
+    )
+
     private fun launchResolution(settings: AppSettings) {
         val generation = ++requestGeneration
         refreshInFlight = true
@@ -107,8 +107,11 @@ internal class SplitTunnelPolicyMonitor(
             if (generation != requestGeneration) return@launch
             refreshInFlight = false
             outcome.onSuccess { policy ->
-                resolution = TunPolicyResolution.Resolved(policy)
-                onResolved(settings, policy)
+                // Same split revision can receive new network settings during a UID refresh.
+                val latest = currentSettings ?: return@launch
+                val updated = policy.withNetworkSettings(latest)
+                resolution = TunPolicyResolution.Resolved(updated)
+                onResolved(latest, updated)
             }.onFailure { err ->
                 resolution = if (err is IllegalArgumentException && err.message == TunPolicy.EMPTY_INCLUDE_ERROR) {
                     TunPolicyResolution.InvalidInclude(TunPolicy.EMPTY_INCLUDE_ERROR)
@@ -119,6 +122,40 @@ internal class SplitTunnelPolicyMonitor(
         }
     }
 }
+
+// Only attribute changes to sections when we have actually matched an applied tc2.
+internal class AppliedTunnelSections {
+    private data class Match(val digest: String, val policy: TunPolicy, val hy2ViaXray: Boolean)
+    private var match by mutableStateOf<Match?>(null)
+
+    fun observe(snapshot: VpnStatusSnapshot, policy: TunPolicy?, hy2ViaXray: Boolean) {
+        val digest = snapshot.appliedConfigDigest
+        if (snapshot.state == VpnConnectionState.STOPPED || match?.digest != digest) match = null
+        if (snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0 &&
+            policy != null && digest != null && match == null &&
+            policy.appliedTunnelConfigDigest(hy2ViaXray) == digest
+        ) {
+            match = Match(digest, policy, hy2ViaXray)
+        }
+    }
+
+    fun changed(snapshot: VpnStatusSnapshot, resolution: TunPolicyResolution, hy2ViaXray: Boolean): ReconnectSections {
+        val applied = match ?: return ReconnectSections()
+        if (snapshot.state != VpnConnectionState.RUNNING || snapshot.socksPort <= 0 ||
+            snapshot.appliedConfigDigest != applied.digest
+        ) return ReconnectSections()
+        val current = (resolution as? TunPolicyResolution.Resolved)?.policy ?: return ReconnectSections()
+        val previous = applied.policy
+        return ReconnectSections(
+            network = current.mtu != previous.mtu || current.ipv6 != previous.ipv6 ||
+                current.bypassLan != previous.bypassLan || current.dns != previous.dns ||
+                hy2ViaXray != applied.hy2ViaXray,
+            apps = current.includeOnly != previous.includeOnly || current.apps != previous.apps,
+        )
+    }
+}
+
+data class ReconnectSections(val network: Boolean = false, val apps: Boolean = false)
 
 internal data class LegacySessionBaseline(
     val servicePid: Int,

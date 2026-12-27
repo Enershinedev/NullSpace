@@ -591,6 +591,41 @@ class NetworkPolicyTest {
         }
     }
 
+    @Test fun heldDescriptorTracksInstalledRoutesEvenWhenBridgeFailsBeforeRunning() {
+        val owner = TunOwner<Closeable>()
+        val a = policy()
+        val b = policy(AppSettings(mtu = 1400, splitTunnelEnabled = true, excludedApps = setOf("valid")))
+        var closed = 0
+        val first = owner.acquire(a, { true }) { Closeable { closed++ } }
+        owner.markConnected(first, true, "profileA")
+        assertThrows(IllegalStateException::class.java) {
+            owner.acquire(b, { true }, false) { error("establish failed") }
+        }
+        assertEquals(a.appliedTunnelConfigDigest(true), owner.configDigest)
+        assertEquals("profileA", owner.profileDigest)
+        assertSame(first, owner.current)
+        val second = owner.acquire(b, { true }, false) {
+            assertEquals(a.appliedTunnelConfigDigest(true), owner.configDigest)
+            Closeable { closed++ }
+        }
+        // Bridge startup fails. No markConnected until the next successful START.
+        assertEquals(1, closed)
+        assertEquals(b.mtu, owner.mtu)
+        assertEquals(b.appliedTunnelConfigDigest(false), owner.configDigest)
+        assertNull(owner.profileDigest)
+        assertThrows(IllegalStateException::class.java) { owner.markConnected(first, true, "stale") }
+        assertSame(second, owner.acquire(b, { true }) { error("unnecessary replacement") })
+        assertNull(owner.profileDigest)
+        owner.markConnected(second, true, "profileB")
+        assertEquals(b.appliedTunnelConfigDigest(true), owner.configDigest)
+        assertEquals("profileB", owner.profileDigest)
+        owner.close()
+        assertNull(owner.configDigest)
+        assertNull(owner.profileDigest)
+        assertNull(owner.mtu)
+        assertEquals(2, closed)
+    }
+
     @Test fun switchKeepsCompatibleTunAndHandoverIsTransactional() {
         val owner = TunOwner<Closeable>()
         var closed = 0

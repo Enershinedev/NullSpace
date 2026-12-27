@@ -551,6 +551,10 @@ internal object LibraryJsonCodec {
         val allowedApps: Set<String>,
     )
 
+    internal fun validateSplitTunnel(obj: JSONObject) {
+        parseSplitTunnel(obj, strict = true, requireExplicitEnabled = false)
+    }
+
     private fun parseSplitTunnel(
         obj: JSONObject,
         strict: Boolean,

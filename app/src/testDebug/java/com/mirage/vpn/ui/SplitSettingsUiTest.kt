@@ -53,6 +53,7 @@ class SplitSettingsHostActivity : ComponentActivity() {
                         }
                     },
                     splitAppCatalogLoader = currentLoader,
+                    filterDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
                 )
             }
         }
@@ -136,6 +137,7 @@ class SplitSettingsUiTest {
         repeat(20) {
             Snapshot.sendApplyNotifications()
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(24))
+            views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
         }
     }
 
@@ -189,8 +191,156 @@ class SplitSettingsUiTest {
     private fun isButtonDisabled(label: String): Boolean =
         findClickable(label).config.getOrNull(SemanticsProperties.Disabled) != null
 
+    private fun saveChecksLivePackagesAndIgnoresCancelledOrRestoredSelection() {
+        var present = true
+        var gate = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        var checks = 0
+        val loader = object : SplitAppCatalogLoader {
+            override suspend fun hasAvailableExternalUid(packages: Set<String>): Boolean {
+                checks++
+                return gate.await()
+            }
+
+            override suspend fun loadCatalog(initialSelected: Set<String>): SplitAppCatalog =
+                FakeSplitCatalogLoader(launcherApps = if (present) FakeSplitCatalogLoader.defaultApps else emptyList())
+                    .loadCatalog(initialSelected)
+        }
+        val original = AppSettings(splitTunnelEnabled = true)
+        SplitSettingsHostActivity.reset(original, loader)
+        val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
+        try {
+            settle()
+            click("VPN по приложениям")
+            click("VPN только для выбранных")
+            setQuery("does.not.exist")
+            assertTrue(allTexts().toString(), "Ничего не найдено" in allTexts())
+            setQuery("")
+            click("Alpha")
+            click("Сохранить")
+            assertTrue(isButtonDisabled("Сохранить"))
+            click("Отмена")
+            gate.complete(true)
+            settle()
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+            gate = kotlinx.coroutines.CompletableDeferred()
+            click("VPN только для выбранных")
+            click("Alpha")
+            click("Сохранить")
+            present = false
+            gate.complete(false)
+            settle()
+            assertTrue(isButtonDisabled("Сохранить"))
+            assertTrue("Выбрано · 0. Недоступно · 1." in allTexts())
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+            click("Отмена")
+            present = true
+            gate = kotlinx.coroutines.CompletableDeferred()
+            click("VPN только для выбранных")
+            click("Alpha")
+            click("Сохранить")
+            gate.completeExceptionally(SecurityException("PackageManager failure"))
+            settle()
+            assertTrue("Не удалось загрузить приложения." in allTexts())
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+            click("Повторить")
+            assertFalse(isButtonDisabled("Сохранить"))
+            gate = kotlinx.coroutines.CompletableDeferred()
+            click("Снять все отметки")
+            click("Beta")
+            click("Сохранить")
+            SplitSettingsHostActivity.currentSettings = original.copy(adaptiveResetGeneration = 9L)
+            settle()
+            gate.complete(true)
+            settle()
+            assertEquals(4, checks)
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
+    }
+
+    private fun customDnsAndExactMtuDoNotWriteOnOpen() {
+        SplitSettingsHostActivity.reset(AppSettings(mtu = 1247, dnsServer = "9.9.9.9", dnsCustomSet = true))
+        val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
+        try {
+            settle()
+            click("Сеть и адреса сайтов")
+            assertFalse(allTexts().any { it.contains("Основные адреса") || it.contains("До переподключения") })
+            assertTrue(allTexts().toString(), "Сохранено — 9.9.9.9." in allTexts())
+            click("Дополнительные настройки сети")
+            assertTrue("Размер пакета (MTU) · 1247 байт" in allTexts())
+            assertFalse(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
+            click("Другое значение")
+            assertTrue(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
+    }
+
+    private fun verifyPickerBounds(scale: Float) {
+        org.robolectric.RuntimeEnvironment.setFontScale(scale)
+        SplitSettingsHostActivity.reset(AppSettings(splitTunnelEnabled = true))
+        val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
+        try {
+            settle()
+            click("VPN по приложениям")
+            click("VPN только для выбранных")
+            click("Alpha")
+            listOf("Показывать системные", "Снять все отметки", "Alpha", "Beta", "Отмена", "Сохранить").forEach {
+                val node = findClickable(it)
+                assertTrue("$it has no visible bounds at $scale", !node.boundsInRoot.isEmpty)
+                assertTrue("$it is too narrow", node.boundsInRoot.width >= 80f)
+            }
+            click("Beta")
+            click("Alpha")
+            click("Сохранить")
+            assertEquals(setOf(FakeSplitCatalogLoader.beta.packageName), SplitSettingsHostActivity.saveCalls.single().allowedApps)
+        } finally {
+            ctrl.pause().stop().destroy()
+            org.robolectric.RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
+    private fun verifyLargeCatalogScroll() {
+        val apps = List(1000) {
+            SplitAppEntry("example.app$it", "App ${it.toString().padStart(4, '0')}", uid = 11000 + it)
+        }
+        SplitSettingsHostActivity.reset(AppSettings(splitTunnelEnabled = true), FakeSplitCatalogLoader(launcherApps = apps))
+        val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
+        try {
+            settle()
+            click("VPN по приложениям")
+            click("VPN только для выбранных")
+            assertTrue("App 0000" in allTexts())
+            assertFalse("App 0999" in allTexts())
+            val list = allNodes().last { it.config.getOrNull(SemanticsActions.ScrollToIndex) != null }
+            assertTrue(list.config[SemanticsActions.ScrollToIndex].action?.invoke(1000) == true)
+            settle()
+            assertFalse(findClickable("App 0999").boundsInRoot.isEmpty)
+            click("App 0999")
+            click("Сохранить")
+            assertEquals(setOf("example.app999"), SplitSettingsHostActivity.saveCalls.single().allowedApps)
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
+    }
+
+    // Keep a single Compose frame clock for the native graphics matrix.
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pickerVisibleBoundsAcrossScreenSizes() {
+        for ((size, scale) in listOf("320dp-h640" to 1.5f, "320dp-h640" to 1f, "360dp-h800" to 1.5f, "400dp-h900" to 1f)) {
+            org.robolectric.RuntimeEnvironment.setQualifiers("w${size}dp-xhdpi")
+            verifyPickerBounds(scale)
+        }
+        verifyLargeCatalogScroll()
+    }
+
     @Test
     fun splitSettingsFullInteractiveFlowDraftPauseSharedUidRotationRestoreAndWriteFailure() {
+        customDnsAndExactMtuDoNotWriteOnOpen()
+        saveChecksLivePackagesAndIgnoresCancelledOrRestoredSelection()
         val removedPkg = "com.deleted.old"
         val initial = AppSettings(
             splitTunnelEnabled = true,
@@ -244,7 +394,7 @@ class SplitSettingsUiTest {
             assertEquals(setOf(FakeSplitCatalogLoader.beta.packageName), savedInclude.excludedApps)
 
             // 3. Reset all in active INCLUDE disables Save; write failure keeps confirmed settings.
-            click("Выбрать приложения (1)")
+            click("Выбрать приложения")
             click("Снять все отметки")
             assertTrue("Save must be disabled after Reset All in active INCLUDE", isButtonDisabled("Сохранить"))
             SplitSettingsHostActivity.failNextWrite = true
@@ -261,22 +411,22 @@ class SplitSettingsUiTest {
                 allowedApps = setOf(FakeSplitCatalogLoader.noLauncher.packageName, removedPkg),
             )
             settle()
-            assertTrue("Выключено · Только выбранные (2)" in allTexts())
-            assertTrue("Изменить сохранённый список (2)" in allTexts())
+            assertTrue("Для всех приложений" in allTexts())
+            assertTrue("Изменить сохранённый список" in allTexts())
 
-            click("Изменить сохранённый список (2)")
+            click("Изменить сохранённый список")
             assertTrue("Bg Daemon" in allTexts())
             assertTrue("Без ярлыка" in allTexts())
             assertTrue("Недоступные приложения (1)" in allTexts())
             assertTrue(removedPkg in allTexts())
-            assertTrue("Выбрано · 2. Недоступно · 1." in allTexts())
+            assertTrue("Выбрано · 1. Недоступно · 1." in allTexts())
 
-            // Filter by "Shared One": counter stays 2, toggling Shared One warns about Shared Two without adding Shared Two to persisted set.
+            // Filter by "Shared One": available counter stays 1, toggling Shared One warns about Shared Two without adding Shared Two to persisted set.
             setQuery("Shared One")
-            assertTrue("Выбрано · 2. Недоступно · 1." in allTexts())
+            assertTrue("Выбрано · 1. Недоступно · 1." in allTexts())
             click("Shared One")
             assertTrue(allTexts().any { it.contains("Связанные приложения") && it.contains("Shared Two") })
-            assertTrue("Выбрано · 4. Недоступно · 1." in allTexts())
+            assertTrue("Выбрано · 3. Недоступно · 1." in allTexts())
 
             // Clear filter, remove unavailable package one by one, uncheck non-launcher package, save while paused.
             setQuery("")

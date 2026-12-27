@@ -241,7 +241,7 @@ class ConnectionSettingsTest {
                 failoverActive = true,
             ),
         )
-        assertEquals("Туннель на удержании", heldUi.sectionSummary)
+        assertEquals("Трафик заблокирован", heldUi.sectionSummary)
         assertTrue(heldUi.checkModeNote.orEmpty().contains("не подтверждена", ignoreCase = true))
 
         val offlineUi = ConnectionSettingsLogic.buildUiState(

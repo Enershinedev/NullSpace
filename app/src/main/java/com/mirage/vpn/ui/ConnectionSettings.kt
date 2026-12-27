@@ -301,7 +301,7 @@ internal object ConnectionSettingsLogic {
         runsProbesNow: Boolean,
     ): String {
         if (runtime.isHeld) {
-            return "Туннель на удержании"
+            return "Трафик заблокирован"
         }
         if (runtime.isWaitingNetwork) {
             return if (runtime.adaptiveActive && runtime.adaptivePhase == AdaptivePhase.WAIT_LINK) {
@@ -332,13 +332,13 @@ internal object ConnectionSettingsLogic {
         val parts = mutableListOf<String>()
         when {
             runtime.isHeld -> {
-                parts += "Сейчас туннель на удержании — связь не подтверждена."
+                parts += "VPN блокирует трафик, пока связь не подтверждена."
             }
             runtime.isWaitingNetwork -> {
                 val waitingText = if (runtime.adaptiveActive && runtime.adaptivePhase == AdaptivePhase.WAIT_LINK) {
-                    "Сейчас ожидание сети или маршрута — связь не подтверждена."
+                    "Ждём подключения к сети. Связь пока не подтверждена."
                 } else {
-                    "Нет физической сети — связь не подтверждена."
+                    "Нет подключения к сети. Связь не подтверждена."
                 }
                 parts += waitingText
             }
@@ -354,7 +354,7 @@ internal object ConnectionSettingsLogic {
                 else -> Unit
             }
             if (savedAdaptiveAffectsSchedule) {
-                parts += "Реже при стабильной связи — продолжает влиять на расписание проверок."
+                parts += "Режим «Реже при стабильной связи» по-прежнему влияет на частоту проверок."
             }
         }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")

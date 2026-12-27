@@ -1613,7 +1613,7 @@ class CoreVpnService : VpnService() {
         val tTun = SystemClock.elapsedRealtime()
         val previousTun = tunInterface
         VpnTiming.mark(opId, TimingStage.TUN_ACQUIRING)
-        val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, ::establishTunInterface)
+        val pfd = tun.acquire(policy, { it.fileDescriptor.valid() }, settings.hy2ViaXray, ::establishTunInterface)
         if (adaptiveAdmission != null) {
             check(pfd === adaptiveAdmission.expectedTun) { "При переключении изменился TUN-интерфейс" }
         }
@@ -1723,6 +1723,7 @@ class CoreVpnService : VpnService() {
 
         val totalMs = SystemClock.elapsedRealtime() - connectStartMs
         commands.commit(opId) {
+            tun.markConnected(pfd, settings.hy2ViaXray, profile.connectionConfigDigest(settings.hy2ViaXray))
             transitionState(VpnConnectionState.RUNNING, initiator = "startTunnel", opId = opId, durationMs = totalMs)
             if (totalMs > 5_000L) {
                 NullSpaceLogger.w(applicationContext, TAG, "Медленное подключение VPN", mapOf("totalMs" to totalMs, "engineReadyMs" to engineStartMs, "tunMs" to tunEstablishMs, "hevMs" to hevStartMs))
@@ -1754,8 +1755,8 @@ class CoreVpnService : VpnService() {
                     attemptCount = adaptiveState.attemptCount,
                     nextRetryAtElapsedMs = adaptiveState.nextRetryAtElapsedMs,
                     trafficHeld = effectiveTrafficHeld,
-                    appliedConfigDigest = policy.appliedTunnelConfigDigest(settings.hy2ViaXray),
-                    appliedProfileDigest = profile.connectionConfigDigest(settings.hy2ViaXray),
+                    appliedConfigDigest = tun.configDigest,
+                    appliedProfileDigest = tun.profileDigest,
                     mtu = effectiveMtu,
                     socksPort = socksPort,
                     connectedSinceMs = System.currentTimeMillis(),
@@ -2276,6 +2277,9 @@ class CoreVpnService : VpnService() {
                         attemptCount = if (adaptiveActive) adaptiveState.attemptCount else 0,
                         nextRetryAtElapsedMs = if (adaptiveActive) adaptiveState.nextRetryAtElapsedMs else 0L,
                         trafficHeld = if (adaptiveActive) adaptiveTrafficHeld else false,
+                        appliedConfigDigest = liveAppliedConfigDigest(),
+                        appliedProfileDigest = liveAppliedProfileDigest(),
+                        mtu = tun.mtu ?: currentSnapshot.mtu,
                         profileId = profileId, socksPort = 0, errorMessage = "Трафик заблокирован. $message",
                     ))
                     outage.confirm(health)
@@ -3975,10 +3979,10 @@ class CoreVpnService : VpnService() {
     }
 
     private fun liveAppliedConfigDigest(): String? =
-        if (tunInterface?.fileDescriptor?.valid() == true) currentSnapshot.appliedConfigDigest else null
+        if (tunInterface?.fileDescriptor?.valid() == true) tun.configDigest else null
 
     private fun liveAppliedProfileDigest(): String? =
-        if (tunInterface?.fileDescriptor?.valid() == true) currentSnapshot.appliedProfileDigest else null
+        if (tunInterface?.fileDescriptor?.valid() == true) tun.profileDigest else null
 
     private fun publishState(snapshot: VpnStatusSnapshot) {
         val normalized = statePublisher.normalizeForMemory(

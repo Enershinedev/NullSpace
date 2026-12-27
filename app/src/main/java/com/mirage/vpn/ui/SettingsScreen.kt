@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
@@ -107,6 +111,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -141,12 +146,15 @@ fun SettingsScreen(
     onLogs: () -> Unit,
     settings: AppSettings,
     dnsDraft: String = settings.dnsServer,
+    confirmedDns: String = settings.dnsServer,
+    reconnectSections: ReconnectSections = ReconnectSections(),
     onDnsDraftChange: (String) -> Unit = {},
     onDnsPresetSelected: (String) -> Unit = {},
     onDnsResetToDefault: () -> Unit = {},
     onDnsDebounce: () -> Unit = {},
     onDnsDone: () -> Unit = {},
     onDnsLeaveScreen: (Boolean) -> Unit = {},
+    packageRevision: Long = 0L,
     connectionRuntime: ConnectionRuntimeState = ConnectionRuntimeState(),
     needsReconnect: Boolean = false,
     invalidSplitTunnelMessage: String? = null,
@@ -171,7 +179,36 @@ fun SettingsScreen(
         AppIconRegistry.get(context.applicationContext)
     }
     var splitDraft by rememberSaveable(stateSaver = SplitPickerDraftSaver) { mutableStateOf<SplitPickerDraft?>(null) }
+    var resumeCount by remember { mutableIntStateOf(0) }
     var splitCheckJob by remember { mutableStateOf<Job?>(null) }
+    fun requestSplitChange(enabled: Boolean? = null, mode: SplitTunnelMode? = null) {
+        val snapshot = latestSettings
+        splitCheckJob?.cancel()
+        splitCheckJob = coroutineScope.launch {
+            val outcome = try {
+                if (mode != null) {
+                    SplitSelection.evaluateSelectMode(snapshot, mode, catalogLoader::hasAvailableExternalUid) { latestSettings }
+                } else {
+                    SplitSelection.evaluateToggleEnabled(snapshot, requireNotNull(enabled), catalogLoader::hasAvailableExternalUid) { latestSettings }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Leave the original settings intact and allow a fresh catalog query.
+                SplitActionOutcome.OpenDraft(SplitSelection.openFixIncludeDraft(snapshot).copy(targetEnabled = true))
+            }
+            ensureActive()
+            if (latestSettings.adaptiveResetGeneration != snapshot.adaptiveResetGeneration) return@launch
+            when (outcome) {
+                is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
+                is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
+                SplitActionOutcome.NoChange, SplitActionOutcome.StaleLibrary -> Unit
+            }
+        }
+    }
+    DisposableEffect(packageRevision, resumeCount, catalogLoader) {
+        onDispose { splitCheckJob?.cancel() }
+    }
     var showCustomIntervalDialog by remember { mutableStateOf(false) }
     var showDailyTimeDialog by remember { mutableStateOf(false) }
     var showBackupExportDialog by rememberSaveable { mutableStateOf(false) }
@@ -202,7 +239,9 @@ fun SettingsScreen(
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) splitCheckJob?.cancel()
             if (event == Lifecycle.Event.ON_RESUME) {
+                resumeCount++
                 ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
             }
         }
@@ -424,7 +463,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
-                Advanced("Как часто проверять") {
+                Advanced("Расширенные") {
                     if (connectionUi.showCheckInterval) {
                         Text(
                             "Как часто проверять",
@@ -468,7 +507,9 @@ fun SettingsScreen(
                         checked = settings.qualityDiagnosticsEnabled,
                         onCheckedChange = { onUpdateSettings(settings.copy(qualityDiagnosticsEnabled = it)) },
                     )
-                    if (connectionUi.showAdaptiveSection) {
+                }
+                if (connectionUi.showAdaptiveSection) {
+                    Advanced(if (connectionUi.showDebugControls) "Тестовые функции" else "Восстановление связи") {
                         SwitchRow(
                             title = "Искать рабочее подключение",
                             subtitle = listOfNotNull(
@@ -572,12 +613,8 @@ fun SettingsScreen(
                         latestOnLeave(activity?.isChangingConfigurations == true)
                     }
                 }
-                ReconnectHint()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                if (needsReconnect && reconnectSections.network) ReconnectHint()
+                Column(Modifier.fillMaxWidth()) {
                     Text(
                         text = "Поиск адресов сайтов (DNS)",
                         style = MaterialTheme.typography.titleMedium,
@@ -614,13 +651,16 @@ fun SettingsScreen(
                     value = dnsDraft,
                     onValueChange = onDnsDraftChange,
                     label = { Text("Адреса через запятую") },
+                    placeholder = { Text("Например, 1.1.1.1, 8.8.8.8") },
                     isError = !dnsValid,
                     supportingText = {
                         Text(
-                            if (!dnsValid) {
-                                "Проверьте адреса. Изменения не сохранены. Сохранено ранее — ${settings.dnsServer}."
-                            } else {
-                                "Основные адреса 1.1.1.1 и 8.8.8.8, запасные 1.0.0.1 и 8.8.4.4"
+                            when {
+                                !dnsValid -> "Используйте адреса IPv4 через запятую. Изменения не сохранены. Сохранено ранее — $confirmedDns."
+                                dnsDraft.trim() != confirmedDns.trim() -> "Используйте адреса IPv4. Сохранено ранее — $confirmedDns."
+                                confirmedDns.trim() == NetworkValidators.DEFAULT_DNS_STRING ->
+                                    "Основные адреса 1.1.1.1 и 8.8.8.8, запасные 1.0.0.1 и 8.8.4.4"
+                                else -> "Сохранено — $confirmedDns."
                             },
                         )
                     },
@@ -665,9 +705,9 @@ fun SettingsScreen(
                         onCheckedChange = { onUpdateSettings(settings.copy(ipv6Enabled = it)) },
                     )
                     var sliderMtu by remember(settings.mtu) { mutableFloatStateOf(settings.mtu.toFloat()) }
-                    val snappedMtu = ((sliderMtu / 10f).roundToInt() * 10).coerceIn(1200, 1500)
+                    val displayedMtu = sliderMtu.roundToInt()
                     Text(
-                        text = "Размер пакета (MTU) · $snappedMtu байт",
+                        text = "Размер пакета (MTU) · $displayedMtu байт",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -690,23 +730,26 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Slider(
-                        value = sliderMtu,
-                        onValueChange = { raw ->
-                            sliderMtu = raw
-                        },
-                        onValueChangeFinished = {
-                            val finalMtu = ((sliderMtu / 10f).roundToInt() * 10).coerceIn(1200, 1500)
-                            sliderMtu = finalMtu.toFloat()
-                            if (finalMtu != settings.mtu) {
-                                onUpdateSettings(settings.copy(mtu = finalMtu))
-                            }
-                        },
-                        valueRange = 1200f..1500f,
-                        steps = 29,
-                    )
+                    Advanced("Другое значение") {
+                        Slider(
+                            value = sliderMtu,
+                            onValueChange = { raw ->
+                                sliderMtu = ((raw / 10f).roundToInt() * 10).coerceIn(1200, 1500).toFloat()
+                            },
+                            onValueChangeFinished = {
+                                val finalMtu = sliderMtu.roundToInt()
+                                if (finalMtu != settings.mtu) {
+                                    onUpdateSettings(settings.copy(mtu = finalMtu))
+                                }
+                            },
+                            valueRange = 1200f..1500f,
+                            steps = 29,
+                        )
+                        Text("От 1200 до 1500 байт. С IPv6 используется не меньше 1280 байт.",
+                            style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
+                    }
                     Text(
-                        text = "Если сайты загружаются не полностью, попробуйте другое значение. Обычно подходит 1240 байт. От 1200 до 1500 байт. С IPv6 используется не меньше 1280 байт.",
+                        text = "Если сайты загружаются не полностью, попробуйте другое значение. Обычно подходит 1240 байт.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
@@ -718,34 +761,15 @@ fun SettingsScreen(
                 SplitSelection.sectionSummary(settings),
                 R.drawable.ic_swap,
             ) {
-                ReconnectHint()
+                if (needsReconnect && reconnectSections.apps) ReconnectHint()
                 val excludedCount = com.mirage.vpn.data.TunnelConfigDigest.canonicalApps(settings.excludedApps).size
                 val allowedCount = com.mirage.vpn.data.TunnelConfigDigest.canonicalApps(settings.allowedApps).size
-                val activeCount = SplitSelection.activeListCount(settings)
+
                 SwitchRow(
                     title = "Использовать список",
                     subtitle = "Выключите список, чтобы VPN работал для всех приложений. Отметки сохранятся.",
                     checked = settings.splitTunnelEnabled,
-                    onCheckedChange = { enabled ->
-                        val snapshot = latestSettings
-                        splitCheckJob?.cancel()
-                        splitCheckJob = coroutineScope.launch {
-                            when (
-                                val outcome = SplitSelection.evaluateToggleEnabled(
-                                    currentSettings = snapshot,
-                                    enabled = enabled,
-                                    checkAvailable = catalogLoader::hasAvailableExternalUid,
-                                    readLatestSettings = { latestSettings },
-                                )
-                            ) {
-                                is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
-                                is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
-                                SplitActionOutcome.NoChange,
-                                SplitActionOutcome.StaleLibrary,
-                                -> Unit
-                            }
-                        }
-                    },
+                    onCheckedChange = { requestSplitChange(enabled = it) },
                 )
                 Column(
                     modifier = Modifier
@@ -755,73 +779,40 @@ fun SettingsScreen(
                 ) {
                     SplitRadioRow(
                         title = "VPN для всех, кроме выбранных",
-                        subtitle = "Отметьте приложения, которые должны работать без VPN. Выбрано · $excludedCount.",
+                        subtitle = "Отметьте приложения, которые должны работать без VPN. Сохранено отметок — $excludedCount.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.EXCLUDE,
-                        onClick = {
-                            val snapshot = latestSettings
-                            splitCheckJob?.cancel()
-                            splitCheckJob = coroutineScope.launch {
-                                when (
-                                    val outcome = SplitSelection.evaluateSelectMode(
-                                        currentSettings = snapshot,
-                                        mode = SplitTunnelMode.EXCLUDE,
-                                        checkAvailable = catalogLoader::hasAvailableExternalUid,
-                                        readLatestSettings = { latestSettings },
-                                    )
-                                ) {
-                                    is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
-                                    is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
-                                    SplitActionOutcome.NoChange,
-                                    SplitActionOutcome.StaleLibrary,
-                                    -> Unit
-                                }
-                            }
-                        },
+                        onClick = { requestSplitChange(mode = SplitTunnelMode.EXCLUDE) },
                     )
                     SplitRadioRow(
                         title = "VPN только для выбранных",
-                        subtitle = "Отметьте приложения для VPN. Остальные будут работать без него. Выбрано · $allowedCount.",
+                        subtitle = "Отметьте приложения для VPN. Остальные будут работать без него. Сохранено отметок — $allowedCount.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
-                        onClick = {
-                            val snapshot = latestSettings
-                            splitCheckJob?.cancel()
-                            splitCheckJob = coroutineScope.launch {
-                                when (
-                                    val outcome = SplitSelection.evaluateSelectMode(
-                                        currentSettings = snapshot,
-                                        mode = SplitTunnelMode.INCLUDE,
-                                        checkAvailable = catalogLoader::hasAvailableExternalUid,
-                                        readLatestSettings = { latestSettings },
-                                    )
-                                ) {
-                                    is SplitActionOutcome.Save -> onUpdateSettings(outcome.updatedSettings)
-                                    is SplitActionOutcome.OpenDraft -> splitDraft = outcome.draft
-                                    SplitActionOutcome.NoChange,
-                                    SplitActionOutcome.StaleLibrary,
-                                    -> Unit
-                                }
-                            }
-                        },
+                        onClick = { requestSplitChange(mode = SplitTunnelMode.INCLUDE) },
                     )
                 }
+                Advanced("Почему нет NullSpace") {
+                    Text("NullSpace подключается к серверу вне своего VPN, чтобы соединение не замыкалось на себе.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 Text(
-                    text = "Если Android блокирует интернет без VPN: приложения вне VPN могут остаться без интернета. Это можно изменить в настройках VPN в Android.",
+                    text = "Если Android блокирует интернет без VPN, приложения вне VPN могут остаться без интернета. Это можно изменить в настройках VPN в Android.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
                 OutlinedButton(
-                    onClick = { splitDraft = SplitSelection.openCurrentListDraft(latestSettings) },
+                    onClick = {
+                        splitCheckJob?.cancel()
+                        splitDraft = SplitSelection.openCurrentListDraft(latestSettings)
+                    },
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = if (settings.splitTunnelEnabled) {
-                            "Выбрать приложения ($activeCount)"
+                            "Выбрать приложения"
                         } else {
-                            "Изменить сохранённый список ($activeCount)"
+                            "Изменить сохранённый список"
                         },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1045,28 +1036,31 @@ fun SettingsScreen(
 
     val activeDraft = splitDraft
     if (activeDraft != null) {
-        AppPickerDialog(
-            draft = activeDraft,
-            loader = catalogLoader,
-            iconLoader = iconLoader,
-            filterDispatcher = filterDispatcher,
-            onDraftChange = { splitDraft = it },
-            onDismiss = { splitDraft = null },
-            onSave = { submittedDraft, loadedCatalog ->
-                when (val outcome = SplitSelection.commitDraft(latestSettings, submittedDraft, loadedCatalog)) {
-                    is SplitSaveOutcome.Save -> {
-                        onUpdateSettings(outcome.updatedSettings)
-                        splitDraft = null
+        androidx.compose.runtime.key(packageRevision, resumeCount, catalogLoader) {
+            AppPickerDialog(
+                draft = activeDraft,
+                running = connectionRuntime.isRunning,
+                loader = catalogLoader,
+                iconLoader = iconLoader,
+                filterDispatcher = filterDispatcher,
+                onDraftChange = { splitDraft = it },
+                onDismiss = { splitDraft = null },
+                onSave = { submittedDraft, loadedCatalog ->
+                    if (splitDraft == submittedDraft) {
+                        when (val outcome = SplitSelection.commitDraft(latestSettings, submittedDraft, loadedCatalog)) {
+                            is SplitSaveOutcome.Save -> {
+                                splitDraft = null
+                                onUpdateSettings(outcome.updatedSettings)
+                            }
+                            SplitSaveOutcome.NoChange,
+                            SplitSaveOutcome.StaleLibrary,
+                            -> splitDraft = null
+                            SplitSaveOutcome.InvalidInclude -> Unit
+                        }
                     }
-                    SplitSaveOutcome.NoChange,
-                    SplitSaveOutcome.StaleLibrary,
-                    -> {
-                        splitDraft = null
-                    }
-                    SplitSaveOutcome.InvalidInclude -> Unit
-                }
-            },
-        )
+                },
+            )
+        }
     }
 }
 
@@ -1426,6 +1420,7 @@ private fun AppIconBox(
 @Composable
 private fun AppPickerDialog(
     draft: SplitPickerDraft,
+    running: Boolean,
     loader: SplitAppCatalogLoader,
     iconLoader: AppIconLoader<LoadedAppIcon>,
     filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
@@ -1442,7 +1437,7 @@ private fun AppPickerDialog(
     LaunchedEffect(draft.initialSelected, draft.baseResetGeneration, loader, retryToken) {
         loadState = AppCatalogLoadState.Loading
         try {
-            val loaded = loader.loadCatalog(draft.initialSelected)
+            val loaded = loader.loadCatalog(draft.initialSelected + draft.selectedPackages)
             iconLoader.pruneForCatalog(loaded)
             loadState = AppCatalogLoadState.Loaded(loaded)
         } catch (e: CancellationException) {
@@ -1455,17 +1450,18 @@ private fun AppPickerDialog(
     val loadedCatalog = (loadState as? AppCatalogLoadState.Loaded)?.catalog
     val isIncludeMode = draft.targetMode == SplitTunnelMode.INCLUDE
     val filterController = remember(filterDispatcher) { AppListFilterController(filterDispatcher) }
-    val filtered by filterController.items.collectAsState()
-    LaunchedEffect(loadedCatalog, draft.query, draft.selectedPackages, draft.showSystemApps, filterController) {
-        if (loadedCatalog == null) {
+    val results by filterController.items.collectAsState()
+    // The catalog is already sorted. Showing all apps needs no filter pass on each tap.
+    val showAll = draft.showSystemApps && draft.query.isBlank()
+    val filtered = if (showAll) loadedCatalog?.availableApps.orEmpty() else results
+    val filterSelection = if (draft.showSystemApps) emptySet() else draft.selectedPackages
+    var filterReady by remember(loadedCatalog, draft.query, draft.showSystemApps) { mutableStateOf(false) }
+    LaunchedEffect(loadedCatalog, draft.query, filterSelection, draft.showSystemApps, filterController) {
+        if (loadedCatalog == null || showAll) {
             filterController.reset()
         } else {
-            filterController.submit(
-                catalog = loadedCatalog,
-                query = draft.query,
-                selected = draft.selectedPackages,
-                showSystemApps = draft.showSystemApps,
-            )
+            filterController.submit(loadedCatalog, draft.query, filterSelection, draft.showSystemApps)
+            filterReady = true
         }
     }
 
@@ -1476,8 +1472,11 @@ private fun AppPickerDialog(
             SplitSelection.selectedUnavailablePackages(draft.selectedPackages, loadedCatalog)
         }
     }
-    val selectedCount = remember(loadedCatalog, draft.selectedPackages) {
-        SplitSelection.selectedAppCount(draft.selectedPackages, loadedCatalog)
+    val selectedUids = remember(loadedCatalog, draft.selectedPackages) {
+        loadedCatalog?.let { SplitSelection.selectedAvailableUids(draft.selectedPackages, it) }.orEmpty()
+    }
+    val selectedCount = remember(loadedCatalog, selectedUids) {
+        loadedCatalog?.let { SplitSelection.selectedAppCount(draft.selectedPackages, it) } ?: 0
     }
     val sharedPeersWarning = remember(loadedCatalog, draft.selectedPackages) {
         if (loadedCatalog == null) {
@@ -1486,99 +1485,146 @@ private fun AppPickerDialog(
             SplitSelection.affectedSharedUidPeers(draft.selectedPackages, loadedCatalog)
         }
     }
-    val canSave = SplitSelection.canSave(draft, loadedCatalog)
+    val canSave = loadedCatalog != null && (!draft.targetEnabled || !isIncludeMode || selectedUids.isNotEmpty())
     val iconSizePx = with(LocalDensity.current) { 36.dp.roundToPx().coerceAtLeast(1) }
     val densityDpi = LocalContext.current.resources.displayMetrics.densityDpi
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(if (isIncludeMode) "Через VPN" else "Без VPN")
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Выбрано · $selectedCount. Недоступно · ${selectedUnavailable.size}.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NullSpacePalette.TextSecondary,
-                    )
-                    if (draft.selectedPackages.isNotEmpty()) {
-                        TextButton(
-                            onClick = { onDraftChange(draft.copy(selectedPackages = emptySet())) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text("Снять все отметки")
-                        }
-                    }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf<Job?>(null) }
+    val pickerLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(pickerLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) saving?.cancel()
+        }
+        pickerLifecycle.addObserver(observer)
+        onDispose { pickerLifecycle.removeObserver(observer) }
+    }
+    fun cancelCheck() {
+        saving?.cancel()
+        saving = null
+    }
+    fun dismiss() {
+        cancelCheck()
+        onDismiss()
+    }
+    fun change(next: SplitPickerDraft) {
+        cancelCheck()
+        onDraftChange(next)
+    }
+    fun save() {
+        val ready = loadedCatalog ?: return
+        if (saving?.isActive == true || !canSave) return
+        saving = scope.launch {
+            if (draft.targetEnabled && isIncludeMode) {
+                val available = try {
+                    loader.hasAvailableExternalUid(SplitSelection.sanitizeForSave(draft.selectedPackages, ready))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    loadState = AppCatalogLoadState.Error
+                    return@launch
                 }
-                if (loadedCatalog != null && draft.targetEnabled && isIncludeMode &&
-                    !SplitSelection.hasAvailableExternalUid(draft.selectedPackages, loadedCatalog)
-                ) {
-                    Text(
-                        text = "Выберите хотя бы одно доступное приложение. Иначе VPN не сможет подключиться в этом режиме.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NullSpacePalette.Connecting,
-                    )
+                ensureActive()
+                if (!available) {
+                    loadState = AppCatalogLoadState.Loading
+                    retryToken++
+                    return@launch
                 }
-                if (sharedPeersWarning.isNotEmpty()) {
-                    Text(
-                        text = "Связанные приложения: Android применяет одно правило ко всем приложениям этой группы (${sharedPeersWarning.joinToString(", ") { it.label }}).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NullSpacePalette.Connecting,
-                    )
-                }
-                OutlinedTextField(
-                    value = draft.query,
-                    onValueChange = { onDraftChange(draft.copy(query = it)) },
-                    placeholder = { Text("Поиск по названию или имени пакета") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FilterChip(
-                        selected = draft.showSystemApps,
-                        onClick = { onDraftChange(draft.copy(showSystemApps = !draft.showSystemApps)) },
-                        label = { Text("Показывать системные") },
-                    )
-                }
-                when (loadState) {
-                    AppCatalogLoadState.Loading -> {
-                        Text(
-                            text = "Загружаем приложения…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = NullSpacePalette.TextSecondary,
-                            modifier = Modifier.padding(vertical = 12.dp),
-                        )
-                    }
-                    AppCatalogLoadState.Error -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "Не удалось загрузить приложения.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = NullSpacePalette.Error,
+            }
+            onSave(draft, ready)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = ::dismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.imePadding().padding(12.dp).widthIn(max = 560.dp).fillMaxSize(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                    item(key = "controls") {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(if (isIncludeMode) "Через VPN" else "Без VPN",
+                                style = MaterialTheme.typography.titleLarge)
+                            if (loadedCatalog != null) {
+                                Text("Выбрано · $selectedCount. Недоступно · ${selectedUnavailable.size}.",
+                                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
+                            }
+                            if (draft.selectedPackages.isNotEmpty()) {
+                                TextButton(onClick = { change(draft.copy(selectedPackages = emptySet())) }) {
+                                    Text("Снять все отметки")
+                                }
+                            }
+                            OutlinedTextField(
+                                value = draft.query,
+                                onValueChange = { change(draft.copy(query = it)) },
+                                placeholder = { Text("Поиск по названию или имени пакета") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                            OutlinedButton(onClick = { retryToken++ }) {
-                                Text("Повторить")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Start,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChip(
+                                    selected = draft.showSystemApps,
+                                    onClick = { change(draft.copy(showSystemApps = !draft.showSystemApps)) },
+                                    label = { Text("Показывать системные") },
+                                )
+                            }
+                            if (loadedCatalog != null && draft.targetEnabled && isIncludeMode && selectedUids.isEmpty()) {
+                                Text("Выберите хотя бы одно доступное приложение. Иначе VPN не сможет подключиться в этом режиме.",
+                                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting)
+                            }
+                            if (sharedPeersWarning.isNotEmpty()) {
+                                Text(
+                                    "Связанные приложения · ${sharedPeersWarning.joinToString(", ", limit = 3) { it.label }}. " +
+                                        "Android применяет одно правило ко всем приложениям этой группы.",
+                                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting,
+                                )
+                            }
+                            if (running && draft.targetEnabled && draft.selectedPackages != draft.initialSelected) {
+                                Text("Новые правила начнут действовать после переподключения.",
+                                    style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting)
                             }
                         }
                     }
-                    is AppCatalogLoadState.Loaded -> {
-                        val readyCatalog = loadedCatalog!!
-                        LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                    when (val state = loadState) {
+                        AppCatalogLoadState.Loading -> item {
+                            Text(
+                                text = "Загружаем приложения…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NullSpacePalette.TextSecondary,
+                                modifier = Modifier.padding(vertical = 12.dp),
+                            )
+                        }
+                        AppCatalogLoadState.Error -> item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Не удалось загрузить приложения.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = NullSpacePalette.Error,
+                                )
+                                OutlinedButton(onClick = { retryToken++ }) {
+                                    Text("Повторить")
+                                }
+                            }
+                        }
+                        is AppCatalogLoadState.Loaded -> {
+                            val readyCatalog = state.catalog
+                            if (filtered.isEmpty() && (showAll || filterReady) && (draft.query.isNotBlank() || selectedUnavailable.isEmpty())) {
+                                item(key = "empty") { Text("Ничего не найдено", Modifier.padding(vertical = 8.dp)) }
+                            }
                             if (selectedUnavailable.isNotEmpty()) {
                                 item(key = "unavailable_header") {
                                     Text(
@@ -1587,6 +1633,10 @@ private fun AppPickerDialog(
                                         color = NullSpacePalette.Connecting,
                                         modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                                     )
+                                }
+                                item(key = "unavailable_hint") {
+                                    Text("Android не видит эти приложения. Можно снять отметки или оставить их на будущее.",
+                                        style = MaterialTheme.typography.bodySmall)
                                 }
                                 items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
                                     Row(
@@ -1612,7 +1662,7 @@ private fun AppPickerDialog(
                                         }
                                         TextButton(
                                             onClick = {
-                                                onDraftChange(
+                                                change(
                                                     draft.copy(
                                                         selectedPackages = SplitSelection.removeUnavailable(
                                                             draft.selectedPackages,
@@ -1631,7 +1681,7 @@ private fun AppPickerDialog(
                                 }
                             }
                             items(filtered, key = { "app:${it.packageName}" }) { app ->
-                                val isChecked = SplitSelection.isAppChecked(app, draft.selectedPackages, readyCatalog)
+                                val isChecked = app.uid in selectedUids
                                 val peers = SplitSelection.sharedUidPeers(app, readyCatalog)
                                 val iconKey = app.iconKey(iconSizePx, densityDpi)
                                 Row(
@@ -1642,7 +1692,7 @@ private fun AppPickerDialog(
                                             value = isChecked,
                                             role = Role.Checkbox,
                                             onValueChange = {
-                                                onDraftChange(
+                                                change(
                                                     draft.copy(
                                                         selectedPackages = SplitSelection.toggleApp(
                                                             draft.selectedPackages,
@@ -1689,7 +1739,7 @@ private fun AppPickerDialog(
                                         }
                                         if (peers.isNotEmpty()) {
                                             Text(
-                                                text = "Общий UID: ${peers.joinToString(", ") { it.label }}",
+                                                text = "В одной группе с ${peers.joinToString(", ", limit = 3) { it.label }}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = NullSpacePalette.Connecting,
                                             )
@@ -1700,23 +1750,14 @@ private fun AppPickerDialog(
                         }
                     }
                 }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = ::dismiss, modifier = Modifier.weight(1f)) { Text("Отмена") }
+                    Button(onClick = ::save, enabled = canSave && saving?.isActive != true,
+                        modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("Сохранить")
+                    }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = canSave,
-                onClick = {
-                    val ready = loadedCatalog ?: return@Button
-                    onSave(draft, ready)
-                },
-            ) {
-                Text("Сохранить")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена")
-            }
-        },
-    )
+        }
+    }
 }

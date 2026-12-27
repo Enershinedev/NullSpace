@@ -1196,10 +1196,10 @@ class BackupManagerTest {
         assertEquals(setOf("com.bank.app"), restoredPausedExclude.excludedApps)
         assertEquals(setOf("org.mozilla.firefox"), restoredPausedExclude.allowedApps)
 
-        // Enabled EXCLUDE with empty excludedApps -> v2.
+        // Enabled EXCLUDE with empty excludedApps -> v1 (same routing on legacy clients).
         val enabledEmptyExclude = AppSettings(splitTunnelEnabled = true, splitTunnelMode = SplitTunnelMode.EXCLUDE)
         val exportedEnabledEmpty = BackupManager.exportToJson(enabledEmptyExclude, emptyList(), emptyList(), nowMs = 500L)
-        assertEquals(BackupManager.BACKUP_VERSION_V2, JSONObject(exportedEnabledEmpty).getInt("backupVersion"))
+        assertEquals(BackupManager.BACKUP_VERSION, JSONObject(exportedEnabledEmpty).getInt("backupVersion"))
         assertTrue(BackupManager.parseBackupJson(exportedEnabledEmpty).getOrThrow().settings.splitTunnelEnabled)
 
         // v2 without splitTunnelEnabled key -> rejected.
@@ -1275,6 +1275,23 @@ class BackupManagerTest {
                 // File on disk must remain untouched (no silent overwrite with defaults).
                 assertEquals(originalText, settingsFile.readText(Charsets.UTF_8))
             }
+
+            for (bad in corruptedCases) {
+                val original = bad.put("dnsServer", "1.1.1.1").toString()
+                settingsFile.writeText(original)
+                repeat(2) {
+                    store.readSettingsUnlocked(tempDir, null, strict = false)
+                    assertEquals(original, settingsFile.readText())
+                    assertThrows(IllegalArgumentException::class.java) {
+                        store.readSettingsUnlocked(tempDir, null, strict = true)
+                    }
+                }
+            }
+            settingsFile.writeText("""{"dnsServer":"1.1.1.1","excludedApps":["com.bank.app"]}""")
+            val migrated = store.readSettingsUnlocked(tempDir, null)
+            assertEquals(setOf("com.bank.app"), migrated.excludedApps)
+            assertTrue(JSONObject(settingsFile.readText()).has("dnsCustomSet"))
+            assertEquals(migrated, store.readSettingsUnlocked(tempDir, null, strict = true))
 
             // Even in non-strict codec parse, corrupted splitTunnelEnabled on an active rule must not become false.
             for (badFlag in listOf(JSONObject.NULL, "false", 0)) {

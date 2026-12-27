@@ -925,6 +925,10 @@ internal class LibraryFileStore(
                 includeRuntimeTimestamps = true,
                 strictSplitTunnel = strict,
             )
+            // A lenient UI read must never persist repaired/default rules over corrupt input.
+            if (!strict && (shouldMigrateDns || json.has("bypassRu"))) {
+                LibraryJsonCodec.validateSplitTunnel(json)
+            }
             if (shouldMigrateDns) {
                 saveSettingsUnlocked(filesDir, noBackupDir, loaded)
                 onDnsMigrated("1.1.1.1", NetworkValidators.DEFAULT_DNS_STRING)

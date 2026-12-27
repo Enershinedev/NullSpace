@@ -201,17 +201,39 @@ internal class TunOwner<T : java.io.Closeable> {
         private set
     private var policy: TunPolicy? = null
 
+    // A replacement can be held before the bridge has ever run. Its routes are already
+    // installed, but it has no successfully connected profile yet.
+    var configDigest: String? = null
+        private set
+    var profileDigest: String? = null
+        private set
+    val mtu: Int? get() = policy?.mtu
+
+    fun markConnected(descriptor: T, hy2ViaXray: Boolean, connectedProfileDigest: String) {
+        check(descriptor === current)
+        configDigest = checkNotNull(policy).appliedTunnelConfigDigest(hy2ViaXray)
+        profileDigest = connectedProfileDigest
+    }
+
     fun matchesCurrent(request: TunPolicy, valid: (T) -> Boolean): Boolean {
         val old = current ?: return false
         return policy == request && valid(old)
     }
 
-    fun acquire(request: TunPolicy, valid: (T) -> Boolean, establish: (TunPolicy) -> T): T {
+    fun acquire(
+        request: TunPolicy,
+        valid: (T) -> Boolean,
+        hy2ViaXray: Boolean = true,
+        establish: (TunPolicy) -> T,
+    ): T {
         val old = current
         if (policy == request && old != null && valid(old)) return old
+        val digest = request.appliedTunnelConfigDigest(hy2ViaXray)
         val replacement = establish(request)
         current = replacement
         policy = request
+        configDigest = digest
+        profileDigest = null
         old?.close()
         return replacement
     }
@@ -220,5 +242,7 @@ internal class TunOwner<T : java.io.Closeable> {
         current?.close()
         current = null
         policy = null
+        configDigest = null
+        profileDigest = null
     }
 }

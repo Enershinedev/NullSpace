@@ -52,7 +52,10 @@ data class SplitAppCatalog(
     val selfPackage: String,
     val availableApps: List<SplitAppEntry>,
     val unavailablePackages: List<String>,
-)
+) {
+    internal val byPackage = availableApps.associateBy { it.packageName }
+    internal val byUid = availableApps.groupBy { it.uid }
+}
 
 internal data class SplitPickerDraft(
     val targetEnabled: Boolean,
@@ -61,7 +64,7 @@ internal data class SplitPickerDraft(
     val query: String = "",
     val baseResetGeneration: Long = 0L,
     val initialSelected: Set<String> = selectedPackages,
-    val showSystemApps: Boolean = false,
+    val showSystemApps: Boolean = true,
 )
 
 internal sealed interface SplitActionOutcome {
@@ -242,11 +245,6 @@ internal object SplitSelection {
         return trimmed == selfPackage || (uid != null && uid == ownUid)
     }
 
-    fun modeLabel(mode: SplitTunnelMode): String = when (mode) {
-        SplitTunnelMode.INCLUDE -> "Только выбранные"
-        SplitTunnelMode.EXCLUDE -> "Исключить выбранные"
-    }
-
     fun activeList(settings: AppSettings): Set<String> = when (settings.splitTunnelMode) {
         SplitTunnelMode.INCLUDE -> settings.allowedApps
         SplitTunnelMode.EXCLUDE -> settings.excludedApps
@@ -256,19 +254,9 @@ internal object SplitSelection {
         TunnelConfigDigest.canonicalApps(activeList(settings)).size
 
     fun sectionSummary(settings: AppSettings): String {
-        val count = activeListCount(settings)
-        return if (!settings.splitTunnelEnabled) {
-            val modeText = if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) {
-                "Только выбранные"
-            } else {
-                "Исключить"
-            }
-            "Выключено · $modeText ($count)"
-        } else if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) {
-            "Только выбранные · $count"
-        } else {
-            "Исключено приложений · $count"
-        }
+        if (!settings.splitTunnelEnabled) return "Для всех приложений"
+        val mode = if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) "Через VPN" else "Без VPN"
+        return "$mode · сохранено отметок — ${activeListCount(settings)}"
     }
 
     fun openCurrentListDraft(settings: AppSettings): SplitPickerDraft {
@@ -370,14 +358,9 @@ internal object SplitSelection {
 
     fun selectedAvailableUids(selected: Set<String>, catalog: SplitAppCatalog): Set<Int> {
         if (selected.isEmpty()) return emptySet()
-        val trimmedSelected = selected.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
-        val uids = HashSet<Int>()
-        for (app in catalog.availableApps) {
-            if (app.packageName in trimmedSelected && app.uid != catalog.ownUid) {
-                uids += app.uid
-            }
+        return selected.mapNotNullTo(HashSet()) { pkg ->
+            catalog.byPackage[pkg.trim()]?.uid?.takeIf { it != catalog.ownUid }
         }
-        return uids
     }
 
     fun isAppChecked(app: SplitAppEntry, selected: Set<String>, catalog: SplitAppCatalog): Boolean {
@@ -391,11 +374,7 @@ internal object SplitSelection {
         if (isOwnPackage(app.packageName, app.uid, catalog.selfPackage, catalog.ownUid)) return selected
         val normalized = selected.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.toCollection(LinkedHashSet())
         return if (isAppChecked(app, normalized, catalog)) {
-            val groupPackages = catalog.availableApps
-                .asSequence()
-                .filter { it.uid == app.uid }
-                .map { it.packageName }
-                .toHashSet()
+            val groupPackages = catalog.byUid[app.uid].orEmpty().mapTo(HashSet()) { it.packageName }
             groupPackages += app.packageName
             normalized.filterNotTo(LinkedHashSet()) { it in groupPackages }
         } else {
@@ -420,13 +399,13 @@ internal object SplitSelection {
     }
 
     fun sharedUidPeers(app: SplitAppEntry, catalog: SplitAppCatalog): List<SplitAppEntry> =
-        catalog.availableApps.filter { it.uid == app.uid && it.packageName != app.packageName }
+        catalog.byUid[app.uid].orEmpty().filter { it.packageName != app.packageName }
 
     fun affectedSharedUidPeers(selected: Set<String>, catalog: SplitAppCatalog): List<SplitAppEntry> {
         val selectedUids = selectedAvailableUids(selected, catalog)
         if (selectedUids.isEmpty()) return emptyList()
         val trimmed = selected.asSequence().map { it.trim() }.toHashSet()
-        val peersByUid = catalog.availableApps.groupBy { it.uid }
+        val peersByUid = catalog.byUid
         val result = ArrayList<SplitAppEntry>()
         for (uid in selectedUids) {
             val members = peersByUid[uid].orEmpty()
@@ -445,15 +424,8 @@ internal object SplitSelection {
     fun hasAvailableExternalUid(selected: Set<String>, catalog: SplitAppCatalog): Boolean =
         selectedAvailableUids(selected, catalog).isNotEmpty()
 
-    fun selectedAppCount(selected: Set<String>, catalog: SplitAppCatalog?): Int {
-        if (catalog == null) {
-            return selected.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().count()
-        }
-        val selectedUids = selectedAvailableUids(selected, catalog)
-        val availableCount = catalog.availableApps.count { it.uid in selectedUids }
-        val unavailableCount = selectedUnavailablePackages(selected, catalog).size
-        return availableCount + unavailableCount
-    }
+    fun selectedAppCount(selected: Set<String>, catalog: SplitAppCatalog): Int =
+        selectedAvailableUids(selected, catalog).sumOf { catalog.byUid[it].orEmpty().size }
 
     fun filteredAvailableApps(
         catalog: SplitAppCatalog,
@@ -493,7 +465,7 @@ internal object SplitSelection {
         val ownPackages = buildSet {
             add(catalog.selfPackage)
         }
-        val availableByPkg = catalog.availableApps.associateBy { it.packageName }
+        val availableByPkg = catalog.byPackage
         return selected.asSequence()
             .map { it.trim() }
             .filter { pkg ->
@@ -567,7 +539,11 @@ internal object SplitSelection {
         }
         val hasAvailable = checkAvailable(currentSettings.allowedApps)
         val latest = readLatestSettings()
-        if (latest.adaptiveResetGeneration != baseGen) return SplitActionOutcome.StaleLibrary
+        if (latest.adaptiveResetGeneration != baseGen ||
+            latest.allowedApps != currentSettings.allowedApps ||
+            latest.splitTunnelEnabled != currentSettings.splitTunnelEnabled ||
+            latest.splitTunnelMode != currentSettings.splitTunnelMode
+        ) return SplitActionOutcome.StaleLibrary
         return if (hasAvailable) {
             SplitActionOutcome.Save(latest.copy(splitTunnelEnabled = true))
         } else {
@@ -607,7 +583,11 @@ internal object SplitSelection {
         }
         val hasAvailable = checkAvailable(currentSettings.allowedApps)
         val latest = readLatestSettings()
-        if (latest.adaptiveResetGeneration != baseGen) return SplitActionOutcome.StaleLibrary
+        if (latest.adaptiveResetGeneration != baseGen ||
+            latest.allowedApps != currentSettings.allowedApps ||
+            latest.splitTunnelEnabled != currentSettings.splitTunnelEnabled ||
+            latest.splitTunnelMode != currentSettings.splitTunnelMode
+        ) return SplitActionOutcome.StaleLibrary
         return if (hasAvailable) {
             SplitActionOutcome.Save(latest.copy(splitTunnelMode = SplitTunnelMode.INCLUDE))
         } else {
@@ -650,7 +630,7 @@ internal val SplitPickerDraftSaver: Saver<SplitPickerDraft?, Any> = Saver(
         val query = list[3] as? String ?: ""
         val baseResetGeneration = (list[4] as? Number)?.toLong() ?: 0L
         val initialSelected = (list[5] as? List<*>)?.filterIsInstance<String>()?.toCollection(LinkedHashSet()) ?: selected
-        val showSystemApps = (list.getOrNull(6) as? Boolean) ?: false
+        val showSystemApps = (list.getOrNull(6) as? Boolean) ?: true
         SplitPickerDraft(
             targetEnabled = targetEnabled,
             targetMode = targetMode,

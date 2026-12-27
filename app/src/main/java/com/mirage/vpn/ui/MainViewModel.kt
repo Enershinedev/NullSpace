@@ -161,12 +161,18 @@ class MainViewModel(application: Application, private val savedState: SavedState
         private set
     @Volatile
     private var libraryLoaded = false
+    private val appliedSections = AppliedTunnelSections()
+    internal val confirmedDns get() = settingsEdits.confirmed.dnsServer
+    internal val reconnectSections get() = appliedSections.changed(
+        vpnState, splitTunnelPolicyMonitor.resolution, settingsEdits.confirmed.hy2ViaXray,
+    )
     private val legacySessionTracker = LegacySessionTracker()
     private val splitTunnelPolicyMonitor = SplitTunnelPolicyMonitor(
         scope = viewModelScope,
         ioDispatcher = Dispatchers.IO,
         resolvePolicy = { target -> TunPolicy.resolve(appCtx, target) },
         onResolved = { confirmed, policy ->
+            appliedSections.observe(vpnState, policy, confirmed.hy2ViaXray)
             legacySessionTracker.onResolvedPolicy(confirmed, policy)
         },
     )
@@ -632,7 +638,11 @@ class MainViewModel(application: Application, private val savedState: SavedState
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
     }
 
+    var packageRevision by mutableStateOf(0L)
+        private set
+
     fun onPackageChanged(packageName: String?) {
+        packageRevision++
         splitTunnelPolicyMonitor.onPackageChanged(packageName)
     }
 
@@ -770,6 +780,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             (newSession || previous.state != VpnConnectionState.RUNNING || previous.socksPort == 0)
         ) requestLiveState()
         val resolvedPolicy = (splitTunnelPolicyMonitor.resolution as? TunPolicyResolution.Resolved)?.policy
+        appliedSections.observe(snapshot, resolvedPolicy, settingsEdits.confirmed.hy2ViaXray)
         legacySessionTracker.onVpnState(
             snapshot = snapshot,
             confirmedSettings = settingsEdits.confirmed,

@@ -125,18 +125,19 @@ class SplitSelectionTest {
         assertTrue(cat.availableApps.any { it.packageName == noLauncher.packageName && !it.hasLauncher })
         assertEquals(listOf(removed1, removed2), cat.unavailablePackages)
         assertTrue(SplitSelection.hasAvailableExternalUid(initial, cat))
-        // 2 available (appA, noLauncher) + 2 unavailable (removed1, removed2); self excluded.
-        assertEquals(4, SplitSelection.selectedAppCount(initial, cat))
+        // Count available apps separately from the two unavailable packages.
+        assertEquals(2, SplitSelection.selectedUnavailablePackages(initial, cat).size)
+        assertEquals(2, SplitSelection.selectedAppCount(initial, cat))
 
         // Search filter does not change selectedAppCount.
         val filtered = SplitSelection.filteredAvailableApps(cat, query = "Alpha", selected = initial)
         assertEquals(listOf(appA), filtered)
-        assertEquals(4, SplitSelection.selectedAppCount(initial, cat))
+        assertEquals(2, SplitSelection.selectedAppCount(initial, cat))
 
         // Can uncheck non-launcher package and remove unavailable packages one by one.
         val afterUncheckNoLauncher = SplitSelection.toggleApp(initial, noLauncher, cat)
         assertFalse(SplitSelection.isAppChecked(noLauncher, afterUncheckNoLauncher, cat))
-        assertEquals(3, SplitSelection.selectedAppCount(afterUncheckNoLauncher, cat))
+        assertEquals(1, SplitSelection.selectedAppCount(afterUncheckNoLauncher, cat))
 
         val afterRemoveOne = SplitSelection.removeUnavailable(afterUncheckNoLauncher, removed1)
         assertEquals(listOf(removed2), SplitSelection.selectedUnavailablePackages(afterRemoveOne, cat))
@@ -208,7 +209,7 @@ class SplitSelectionTest {
         assertEquals(SplitTunnelMode.INCLUDE, paused.splitTunnelMode)
         assertEquals(setOf(appA.packageName), paused.allowedApps)
         assertEquals(setOf(appB.packageName), paused.excludedApps)
-        assertEquals("Выключено · Только выбранные (1)", SplitSelection.sectionSummary(paused))
+        assertEquals("Для всех приложений", SplitSelection.sectionSummary(paused))
 
         // Edit saved list while paused, even clearing it to empty (allowed while OFF).
         val pausedDraft = SplitSelection.openCurrentListDraft(paused).copy(selectedPackages = emptySet())

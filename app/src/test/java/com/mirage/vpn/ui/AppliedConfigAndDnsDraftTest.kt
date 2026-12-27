@@ -677,6 +677,72 @@ class AppliedConfigAndDnsDraftTest {
     }
 
     @Test
+    fun sectionHintsRequireMatchedRunningSessionAndEffectiveChange() {
+        val tracker = AppliedTunnelSections()
+        val settings = AppSettings(mtu = 1247, ipv6Enabled = true)
+        val policy = TunPolicy.resolve(settings, 10000) { null }
+        val running = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, socksPort = 10808,
+            appliedConfigDigest = policy.appliedTunnelConfigDigest(true))
+        fun changes(p: TunPolicy, state: VpnStatusSnapshot = running) =
+            tracker.changed(state, TunPolicyResolution.Resolved(p), true)
+        val changedNetwork = policy.copy(mtu = 1400)
+        val changedApps = policy.copy(apps = mapOf("com.example" to 123))
+        tracker.observe(running, changedNetwork, true)
+        assertEquals(ReconnectSections(), changes(changedNetwork))
+        tracker.observe(running, policy, true)
+        assertEquals(ReconnectSections(network = true), changes(changedNetwork))
+        assertEquals(ReconnectSections(apps = true), changes(changedApps))
+        assertEquals(ReconnectSections(true, true), changes(changedApps.copy(mtu = 1400)))
+        assertEquals(ReconnectSections(), changes(policy))
+        assertEquals(ReconnectSections(), changes(TunPolicy.resolve(
+            settings.copy(mtu = 1250, autoFailoverEnabled = !settings.autoFailoverEnabled), 10000) { null }))
+        assertEquals(ReconnectSections(), changes(changedApps, running.copy(socksPort = 0)))
+        assertEquals(ReconnectSections(), changes(changedApps, running.copy(state = VpnConnectionState.STARTING)))
+        tracker.observe(running.copy(state = VpnConnectionState.STOPPED), null, true)
+        assertEquals(ReconnectSections(), changes(changedApps))
+    }
+
+    @Test
+    fun resumeRefreshUsesLatestConfirmedNetworkFieldsAndFreshUid() {
+        val tasks = java.util.ArrayDeque<Runnable>()
+        val io = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                tasks.add(block)
+            }
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined)
+        var uid = 10001
+        var delivered: AppSettings? = null
+        val monitor = SplitTunnelPolicyMonitor(scope, io,
+            resolvePolicy = { TunPolicy.resolve(it, 10000) { uid } },
+            onResolved = { settings, _ -> delivered = settings },
+        )
+        val a = AppSettings(mtu = 1240, splitTunnelEnabled = true, excludedApps = setOf("a.example"))
+        monitor.onConfirmedSettings(a)
+        tasks.remove().run()
+        val original = (monitor.resolution as TunPolicyResolution.Resolved).policy
+        monitor.onResume()
+        assertTrue(monitor.refreshInFlight)
+        val b = a.copy(mtu = 1400, dnsServer = "9.9.9.9", bypassLan = !a.bypassLan, ipv6Enabled = true)
+        monitor.onConfirmedSettings(b)
+        uid++
+        tasks.remove().run()
+        assertEquals(b, delivered)
+        assertEquals(TunPolicyResolution.Resolved(TunPolicy.resolve(b, 10000) { uid }), monitor.resolution)
+        assertFalse(monitor.refreshInFlight)
+        val running = VpnStatusSnapshot(state = VpnConnectionState.RUNNING,
+            appliedConfigDigest = original.appliedTunnelConfigDigest(a.hy2ViaXray))
+        assertEquals(TunnelConfigReconnectStatus.RECONNECT_REQUIRED,
+            VpnStateSync.evaluateTunnelConfigReconnect(running, b, monitor.resolution))
+        monitor.onResume()
+        val paused = b.copy(splitTunnelEnabled = false)
+        monitor.onConfirmedSettings(paused)
+        tasks.remove().run()
+        assertEquals(paused, delivered)
+        assertEquals(TunPolicy.resolveImmediateOrNull(paused), monitor.resolution)
+    }
+
+    @Test
     fun s4_tc1Compatibility_noPauseRule_uncertaintyReconnect_andTransitionToTc2() {
         val ownUid = 9999
         val uids = mapOf("com.app.a" to 10001, "com.app.b" to 10002)
@@ -712,8 +778,22 @@ class AppliedConfigAndDnsDraftTest {
         val runningTc1Active = runningTc1Empty.copy(appliedConfigDigest = tc1Active)
         val resolvedActive = TunPolicyResolution.Resolved(TunPolicy.resolve(activeExclude, ownUid) { uids[it] })
         assertEquals(
-            TunnelConfigReconnectStatus.UP_TO_DATE,
+            TunnelConfigReconnectStatus.RECONNECT_REQUIRED,
             VpnStateSync.evaluateTunnelConfigReconnect(runningTc1Active, activeExclude, resolvedActive),
+        )
+        for (uid in listOf(19501, null)) {
+            val refreshed = TunPolicyResolution.Resolved(TunPolicy.resolve(activeExclude, ownUid) { uid })
+            assertEquals(
+                TunnelConfigReconnectStatus.RECONNECT_REQUIRED,
+                VpnStateSync.evaluateTunnelConfigReconnect(runningTc1Active, activeExclude, refreshed),
+            )
+        }
+        assertEquals(
+            TunnelConfigReconnectStatus.UP_TO_DATE,
+            VpnStateSync.evaluateTunnelConfigReconnect(
+                runningTc1Active.copy(appliedConfigDigest = resolvedActive.policy.appliedTunnelConfigDigest(activeExclude.hy2ViaXray)),
+                activeExclude, resolvedActive,
+            ),
         )
         val pausedExclude = activeExclude.copy(splitTunnelEnabled = false)
         assertEquals(

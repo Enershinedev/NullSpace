@@ -55,7 +55,7 @@ object BackupManager {
             mode = settings.splitTunnelMode,
             excludedApps = settings.excludedApps,
         )
-        return if (settings.splitTunnelEnabled == legacyEnabled) BACKUP_VERSION else BACKUP_VERSION_V2
+        return if (!settings.splitTunnelEnabled && legacyEnabled) BACKUP_VERSION_V2 else BACKUP_VERSION
     }
 
     fun defaultBackupFileName(nowMs: Long = System.currentTimeMillis()): String {

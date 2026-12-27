@@ -241,7 +241,9 @@ object VpnStateSync {
                             confirmedSettings.excludedApps.any { it.trim().isNotEmpty() }
                         )
                     when {
-                        pausedWithNonEmptyOrInclude -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
+                        // tc1 records package names only. Even identical names can now have new UIDs.
+                        confirmedSettings.effectiveSplitTunnelConfig().apps.isNotEmpty() ||
+                            pausedWithNonEmptyOrInclude -> TunnelConfigReconnectStatus.RECONNECT_REQUIRED
                         applied != confirmedSettings.legacyTc1TunnelConfigDigest() ->
                             TunnelConfigReconnectStatus.RECONNECT_REQUIRED
                         effectiveResolution is TunPolicyResolution.Pending || refreshInFlight ->
