@@ -25,6 +25,29 @@ class ProfileSorterTest {
     )
 
     @Test
+    fun favoritesStayFirstWithinEachSubscriptionAndRespectEverySortMode() {
+        val rows = listOf(
+            node("a", "Zeta", 0, PingStatus.INCONCLUSIVE).copy(isFavorite = true),
+            node("b", "Alpha", 1, PingStatus.REACHABLE, 10L),
+            node("c", "Beta", 2, PingStatus.REACHABLE, 50L).copy(isFavorite = true),
+            node("d", "Delta", 3, PingStatus.REACHABLE, 5L),
+        )
+        val expected = mapOf(
+            ServerSortMode.DEFAULT to listOf("a", "c", "b", "d"),
+            ServerSortMode.PING_ASC to listOf("c", "a", "d", "b"),
+            ServerSortMode.AVAILABLE_FIRST to listOf("c", "a", "b", "d"),
+            ServerSortMode.NAME_ASC to listOf("c", "a", "b", "d"),
+        )
+        for (mode in ServerSortMode.entries) {
+            val ordered = ProfileSorter.sort(rows, mode)
+            assertEquals(expected.getValue(mode), ordered.map { it.id })
+            assertEquals(ordered.take(2), ProfileSorter.sort(rows.filter { it.isFavorite }, mode))
+        }
+        val unstarred = rows.map { it.copy(isFavorite = false) }
+        assertEquals(unstarred, ProfileSorter.sort(unstarred, ServerSortMode.DEFAULT))
+    }
+
+    @Test
     fun sortModes_orderCorrectly() {
         val list = listOf(
             node("a", "Zeta", 0, PingStatus.INCONCLUSIVE, null),

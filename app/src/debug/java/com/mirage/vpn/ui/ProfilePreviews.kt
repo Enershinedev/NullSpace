@@ -55,7 +55,6 @@ internal fun ProfilePreview(
         }
     }
     var collapsed by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    var favoritesCollapsed by rememberSaveable { mutableStateOf(true) }
     val groups = demoGroups.filter { group -> profiles.any { it.subscriptionId == group.id } }
         .map { it.copy(isCollapsed = it.id in collapsed) }
     val now = System.currentTimeMillis()
@@ -75,7 +74,7 @@ internal fun ProfilePreview(
                     vpnState = snapshot, dns = "", trafficStats = TrafficStatsSnapshot(
                         rxBytesPerSec = 1280000, txBytesPerSec = 42000),
                     needsReconnect = false, subscriptions = groups, profiles = profiles,
-                    selectedProfileId = selected, favoritesCollapsed = favoritesCollapsed, isBusy = false,
+                    selectedProfileId = selected, isBusy = false,
                     isPinging = false, testingProfileIds = emptySet(), tunnelLatencyText = null,
                     onToggleConnect = {}, onReconnectNow = {}, onAutoSelectFastest = {},
                     onScanQrCamera = {}, onScanQrGallery = {},
@@ -88,7 +87,6 @@ internal fun ProfilePreview(
                     onToggleSubscriptionFavorite = {},
                     onRenameSubscription = { _, _ -> }, onDeleteSubscription = {},
                     onRefreshSubscription = {}, onPingSubscription = {}, onChangeSubscriptionSort = { _, _ -> },
-                    onToggleFavoritesCollapsed = { favoritesCollapsed = !favoritesCollapsed },
                     onImportClipboard = {}, onImportBatch = {},
                     onPingAll = {}, onCancelPing = {}, onActiveTunnelTest = {}, onCopied = {},
                 )

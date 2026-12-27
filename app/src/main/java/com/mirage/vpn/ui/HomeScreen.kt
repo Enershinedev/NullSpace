@@ -65,7 +65,6 @@ fun HomeScreen(
     subscriptions: List<SubscriptionGroup>,
     profiles: List<VpnProfile>,
     selectedProfileId: String?,
-    favoritesCollapsed: Boolean,
     isBusy: Boolean,
     isPinging: Boolean,
     testingProfileIds: Set<String>,
@@ -89,7 +88,6 @@ fun HomeScreen(
     onRefreshSubscription: (SubscriptionGroup) -> Unit,
     onPingSubscription: (SubscriptionGroup) -> Unit,
     onChangeSubscriptionSort: (SubscriptionGroup, ServerSortMode) -> Unit,
-    onToggleFavoritesCollapsed: () -> Unit,
     onImportClipboard: () -> Unit,
     onImportBatch: (String) -> Unit,
     onPingAll: () -> Unit,
@@ -138,24 +136,19 @@ fun HomeScreen(
             group.id to ProfileSorter.sort(visible[group.id].orEmpty(), group.sortMode)
         }
     }
-    val pinned = remember(profiles) {
-        ProfileSorter.sort(profiles.filter { it.isFavorite }, ServerSortMode.PING_ASC)
-    }
     val focus = LocalFocusManager.current
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
     fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, selected?.id, sessionNowMs)
 
-    fun LazyListScope.profileRows(rows: List<VpnProfile>, pinnedRow: Boolean = false) {
-        val prefix = if (pinnedRow) "pin_" else "server_"
-        itemsIndexed(rows, key = { _, profile -> prefix + profile.id }, contentType = { _, _ -> "profile" }) { i, profile ->
+    fun LazyListScope.profileRows(rows: List<VpnProfile>) {
+        itemsIndexed(rows, key = { _, profile -> "server_${profile.id}" }, contentType = { _, _ -> "profile" }) { i, profile ->
             val state = role(profile)
             val gap = state.highlighted || (i > 0 && role(rows[i - 1]).highlighted)
             // Keep each subscription's rows attached to the header as its details expand.
-            val joined = home && !pinnedRow
-            val motion = if (joined) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
-            ProfileSlice(i == 0, i == rows.lastIndex, gap, motion, joined = joined) {
+            val motion = if (home) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
+            ProfileSlice(i == 0, i == rows.lastIndex, gap, motion, joined = home) {
                 val select = {
                     focus.clearFocus()
                     onSelectProfile(profile)
@@ -164,7 +157,6 @@ fun HomeScreen(
                     ProfileEntry(profile, state, profile.id in testingProfileIds, onSelect = select)
                 } else ProfileItem(
                     profile = profile,
-                    subtitlePrefix = if (pinnedRow) names[profile.subscriptionId] else null,
                     role = state,
                     isTesting = profile.id in testingProfileIds,
                     onSelect = select,
@@ -257,13 +249,6 @@ fun HomeScreen(
             item("search") { ProfileSearchField(search, profiles, visible.isEmpty()) }
         }
         if (picking && profiles.isNotEmpty()) item("hint") { SelectionHint(running) }
-        if (home && !filtering && pinned.isNotEmpty()) {
-            item("pinned") {
-                ProfileGroupTitle("Избранные профили", pinned.size, favoritesCollapsed, onToggleFavoritesCollapsed,
-                    Modifier.animateItem().padding(top = 8.dp))
-            }
-            if (!favoritesCollapsed) profileRows(pinned, true)
-        }
         var firstGroup = picking
         groups.forEach { group ->
             val matches = sorted[group.id].orEmpty()
@@ -524,7 +509,6 @@ private fun Favorite(active: Boolean, label: String, toggle: () -> Unit) {
 @Composable
 private fun ProfileItem(
     profile: VpnProfile,
-    subtitlePrefix: String?,
     role: ProfileRole,
     isTesting: Boolean,
     onSelect: () -> Unit,
@@ -536,7 +520,7 @@ private fun ProfileItem(
     onShareQr: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    ProfileEntry(profile, role, isTesting, group = subtitlePrefix, onSelect = onSelect, onPing = onPingSingle) {
+    ProfileEntry(profile, role, isTesting, onSelect = onSelect, onPing = onPingSingle) {
         Favorite(profile.isFavorite, profile.name, onToggleFavorite)
         Actions("Меню профиля ${profile.name}") {
             if (profile.pingStatus != PingStatus.UNTESTED) {

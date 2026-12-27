@@ -580,7 +580,6 @@ class MainActivity : ComponentActivity() {
                                 subscriptions = subscriptions,
                                 profiles = profiles,
                                 selectedProfileId = settings.selectedProfileId,
-                                favoritesCollapsed = settings.favoritesCollapsed,
                                 isBusy = viewModel.isBusy,
                                 isPinging = viewModel.isPinging,
                                 testingProfileIds = viewModel.testingProfileIds,
@@ -640,7 +639,6 @@ class MainActivity : ComponentActivity() {
                                     viewModel.startUrlTest(groupProfiles, label = group.name)
                                 },
                                 onChangeSubscriptionSort = viewModel::setSubscriptionSort,
-                                onToggleFavoritesCollapsed = viewModel::toggleFavoritesCollapsed,
                                 onImportClipboard = { importFromClipboard() },
                                 onImportBatch = viewModel::importBatch,
                                 onPingAll = { viewModel.startUrlTest(profiles, label = "all") },

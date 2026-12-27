@@ -5,31 +5,27 @@ import java.util.Locale
 object ProfileSorter {
 
     fun sort(profiles: List<VpnProfile>, mode: ServerSortMode): List<VpnProfile> {
-        return when (mode) {
-            ServerSortMode.DEFAULT -> profiles.sortedBy { it.originalOrder }
+        val order = when (mode) {
+            ServerSortMode.DEFAULT -> compareBy<VpnProfile> { it.originalOrder }
 
-            ServerSortMode.PING_ASC -> profiles.sortedWith(
-                compareBy<VpnProfile>(
-                    { availabilityBucket(it) },
-                    { if (availabilityBucket(it) == 0) it.latencyMs ?: Long.MAX_VALUE else 0L },
-                    { it.originalOrder },
-                ),
+            ServerSortMode.PING_ASC -> compareBy<VpnProfile>(
+                { availabilityBucket(it) },
+                { if (availabilityBucket(it) == 0) it.latencyMs ?: Long.MAX_VALUE else 0L },
+                { it.originalOrder },
             )
 
-            ServerSortMode.AVAILABLE_FIRST -> profiles.sortedWith(
-                compareBy<VpnProfile>(
-                    { availabilityBucket(it) },
-                    { it.originalOrder },
-                ),
+            ServerSortMode.AVAILABLE_FIRST -> compareBy<VpnProfile>(
+                { availabilityBucket(it) },
+                { it.originalOrder },
             )
 
-            ServerSortMode.NAME_ASC -> profiles.sortedWith(
-                compareBy<VpnProfile>(
-                    { it.name.lowercase(Locale.ROOT) },
-                    { it.originalOrder },
-                ),
+            ServerSortMode.NAME_ASC -> compareBy<VpnProfile>(
+                { it.name.lowercase(Locale.ROOT) },
+                { it.originalOrder },
             )
         }
+        // Called per subscription, including filtered results. Keep the chosen order in each tier.
+        return profiles.sortedWith(compareByDescending<VpnProfile> { it.isFavorite }.then(order))
     }
 
     private fun availabilityBucket(profile: VpnProfile): Int = when {

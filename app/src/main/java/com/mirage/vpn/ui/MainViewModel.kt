@@ -931,13 +931,6 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    fun toggleFavoritesCollapsed() {
-        val nextValue = !settings.favoritesCollapsed
-        saveChange(settings.copy(favoritesCollapsed = nextValue)) {
-            NullSpaceStorage.updateSettings(appCtx) { it.copy(favoritesCollapsed = nextValue) }
-        }
-    }
-
     private suspend fun commitLibraryState(transform: (LibraryState) -> LibraryState): Result<LibraryEdit> =
         libraryEdits.commit(transform)
 

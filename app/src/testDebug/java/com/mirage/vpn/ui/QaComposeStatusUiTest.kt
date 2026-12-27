@@ -120,7 +120,7 @@ class QaComposeStatusUiTest {
         val cities = listOf("Хельсинки", "Стокгольм", "Осло") + (4..10).map { "Профиль $it" }
         val profiles = cities.mapIndexed { i, city ->
             com.mirage.vpn.data.VpnProfile("p$i", city, com.mirage.vpn.data.ProfileProtocol.VLESS,
-                "example.invalid", 443, "", "{}", 28L + i * 7L, subscriptionId = group.id)
+                "example.invalid", 443, "", "{}", 28L + i * 7L, subscriptionId = group.id, isFavorite = i == 2)
         }
         NullSpaceStorage.saveSettings(app, AppSettings(selectedProfileId = "p0"))
         NullSpaceStorage.saveSubscriptions(app, listOf(group))
@@ -138,6 +138,9 @@ class QaComposeStatusUiTest {
             assertTrue(scroll(2))
             settle()
             views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
+            requireAbsent("Избранные профили")
+            assertTrue(node("Осло").boundsInRoot.top < node("Хельсинки").boundsInRoot.top)
+            org.junit.Assert.assertEquals(1, allLabels().count { it == "Осло" })
             requireLabel("20 ГБ из 50 ГБ")
             requireLabel("Пинг")
             requireLabel("Обновить")
