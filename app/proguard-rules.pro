@@ -1,6 +1,10 @@
 -keep class go.** { *; }
 -keep class libXray.** { *; }
 -keep class hev.htproxy.** { *; }
+-keep class androidx.work.impl.WorkDatabase_Impl { public <init>(); }
+-keep class * extends androidx.room.RoomDatabase { public <init>(); }
+-keep class * extends androidx.work.ListenableWorker { public <init>(android.content.Context, androidx.work.WorkerParameters); }
+-keep class * extends androidx.startup.Initializer { public <init>(); }
 -dontwarn go.**
 -dontwarn libXray.**
 -dontwarn com.google.zxing.**
