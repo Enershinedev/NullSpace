@@ -52,11 +52,14 @@ internal class TrafficTelemetry {
 
 /** Evaluates one full interval on the same validated network and bridge. */
 internal class StallTrafficWindow(private val intervalMs: Long) {
+    var completedTunDelta: TrafficCounters? = null
+        private set
     private var baseline: HevTrafficSample? = null
     private var baselineUid: TrafficCounters? = null
     private var lastHev: TrafficCounters? = null
 
     fun record(sample: HevTrafficSample, readUid: () -> TrafficCounters?): Boolean {
+        completedTunDelta = null
         if (sample.networkRevision == null) {
             baseline = null
             baselineUid = null
@@ -80,6 +83,7 @@ internal class StallTrafficWindow(private val intervalMs: Long) {
 
         val uid = readUid()
         val tunDelta = counters?.deltaSince(old.counters)
+        completedTunDelta = tunDelta
         val uidDelta = uid?.deltaSince(baselineUid)
         baseline = sample
         baselineUid = uid

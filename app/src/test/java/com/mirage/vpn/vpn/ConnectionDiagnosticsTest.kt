@@ -13,6 +13,28 @@ import javax.net.ssl.SSLException
 
 class ConnectionDiagnosticsTest {
 
+    @Test fun physicalLossOverridesPartialAndOptionalStateRoundTrips() {
+        val partial = ConnectionDiagnosticState.PARTIAL
+        assertEquals(ConnectionDiagnosticState.NO_INTERNET, ConnectionDiagnostics.forSnapshot(ConnectionHealth.OFFLINE, partial))
+        assertEquals(partial, ConnectionDiagnostics.forSnapshot(ConnectionHealth.HEALTHY, partial))
+        val snapshot = com.mirage.vpn.data.VpnStatusSnapshot(
+            state = com.mirage.vpn.data.VpnConnectionState.RUNNING, diagnosticStateName = partial.name,
+        )
+        val json = com.mirage.vpn.data.LibraryJsonCodec.serializeVpnState(snapshot)
+        assertEquals(partial.name, com.mirage.vpn.data.LibraryJsonCodec.parseVpnState(json).diagnosticStateName)
+        json.remove("diagnosticState")
+        assertEquals(null, com.mirage.vpn.data.LibraryJsonCodec.parseVpnState(json).diagnosticStateName)
+        val raw = com.mirage.vpn.data.VpnIpc.RawVpnSnapshotFields("RUNNING", diagnosticStateName = partial.name)
+        assertEquals(partial.name, com.mirage.vpn.data.VpnIpc.parseSnapshotFields(raw)?.snapshot?.diagnosticStateName)
+    }
+
+    @Test fun uidStallAloneCannotConfirmPayloadFailure() {
+        val result = ConnectionDiagnostics.evaluate(DiagnosticInputs(
+            ConnectionHealth.HEALTHY, readyWifi, ActiveProbe.success(50), transferStalled = true,
+        ))
+        assertEquals(ConnectionDiagnosticState.DEGRADED, result.state)
+    }
+
     private val readyWifi = PhysicalLink(id = "wifi-1", transport = "WIFI", validated = true)
 
     @Test

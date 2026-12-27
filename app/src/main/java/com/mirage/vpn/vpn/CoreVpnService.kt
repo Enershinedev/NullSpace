@@ -2233,6 +2233,8 @@ class CoreVpnService : VpnService() {
     }
 
     private fun startTrafficStatsLoop(profileName: String) {
+        partialDetector.reset()
+        lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
         statsJob?.cancel()
         trafficEvidence = null
         val id = currentSnapshot.operationId
@@ -2273,14 +2275,20 @@ class CoreVpnService : VpnService() {
                         activity = null
                         trafficEvidence = null
                     }
-                    if (stallWindow.record(sample) {
+                    val stalled = stallWindow.record(sample) {
                         val tx = TrafficStats.getUidTxBytes(uid)
                         val rx = TrafficStats.getUidRxBytes(uid)
                         if (tx >= 0 && rx >= 0) TrafficCounters(tx, rx) else null
-                    }) {
-                        synchronized(networkLock) {
-                            if (sample.networkRevision == recovery.revision && recovery.link.ready) {
-                                commands.commit(id) {
+                    }
+                    synchronized(networkLock) {
+                        if (sample.networkRevision == recovery.revision && recovery.link.ready) {
+                            commands.commit(id) {
+                                partialDetector.observeHev(sample, stallWindow.completedTunDelta)
+                                if (!partialDetector.isPartial && lastDiagnosticState == ConnectionDiagnosticState.PARTIAL) {
+                                    lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
+                                    publishState(currentSnapshot)
+                                }
+                                if (stalled) {
                                     stallSignal = sample
                                     monitorWake.trySend(Unit)
                                 }
@@ -3011,15 +3019,6 @@ class CoreVpnService : VpnService() {
                                 }
                             }
                             val diagNowMs = SystemClock.elapsedRealtime()
-                            if (stall) {
-                                partialDetector.observeTraffic(
-                                    revision = revision,
-                                    nowMs = diagNowMs,
-                                    txBytesDelta = 1L,
-                                    rxBytesDelta = 0L,
-                                    stallSignal = true,
-                                )
-                            }
                             if (verdict == ProbeVerdict.SUCCESS) {
                                 partialDetector.observeSmallProbeSuccess(revision, diagNowMs)
                             }
@@ -3028,10 +3027,10 @@ class CoreVpnService : VpnService() {
                                     health = result,
                                     link = recovery.link,
                                     lastProbe = probe,
-                                    localFault = null,
+                                    localFault = Fault.SOCKS.takeIf { verdict == ProbeVerdict.LOCAL },
                                     rttDegraded = qualityWarning == QualityWarning.RTT_RISE,
                                     partialConnectivity = partialDetector.isPartial,
-                                    transferStalled = stall,
+                                    transferStalled = partialDetector.isPartial,
                                     routeStable = !ticket.roaming,
                                     payloadProbeResult = partialDetector.payloadStatus,
                                     measuredAtMs = diagNowMs,
@@ -3079,6 +3078,12 @@ class CoreVpnService : VpnService() {
                 val admittedEvidence = roundEvidence
                 roundEvidence = null
                 pendingDiagReport?.let { diag ->
+                    synchronized(networkLock) {
+                        if (recovery.valid(ticket)) commands.commit(id) {
+                            val state = ConnectionDiagnostics.forSnapshot(currentSnapshot.health, lastDiagnosticState)
+                            if (currentSnapshot.diagnosticStateName != state.name) publishState(currentSnapshot)
+                        }
+                    }
                     NullSpaceLogger.i(
                         applicationContext,
                         "Diag",
@@ -4206,8 +4211,13 @@ class CoreVpnService : VpnService() {
         if (tunInterface?.fileDescriptor?.valid() == true) tun.profileDigest else null
 
     private fun publishState(snapshot: VpnStatusSnapshot) {
+        val diagnostic = when (snapshot.state) {
+            VpnConnectionState.RUNNING -> ConnectionDiagnostics.forSnapshot(snapshot.health, lastDiagnosticState)
+            VpnConnectionState.STARTING -> ConnectionDiagnostics.forSnapshot(snapshot.health, ConnectionDiagnosticState.UNKNOWN)
+            else -> null
+        }
         val normalized = statePublisher.normalizeForMemory(
-            snapshot = snapshot,
+            snapshot = snapshot.copy(diagnosticStateName = diagnostic?.name),
             commandId = acceptedCommandId,
             servicePid = Process.myPid(),
             nowMs = System.currentTimeMillis(),

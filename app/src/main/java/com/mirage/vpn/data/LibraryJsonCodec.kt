@@ -387,6 +387,7 @@ internal object LibraryJsonCodec {
         .put("lockdown", snapshot.lockdown)
         .put("networkNotice", snapshot.networkNotice)
         .put("health", snapshot.health.name)
+        .put("diagnosticState", snapshot.diagnosticStateName ?: "")
         .put("failoverActive", snapshot.failoverActive)
         .put("adaptiveActive", snapshot.adaptiveActive)
         .put("adaptivePhase", snapshot.adaptivePhase.name)
@@ -455,6 +456,7 @@ internal object LibraryJsonCodec {
             trafficHeld = effectiveTrafficHeld,
             appliedConfigDigest = optionalNonBlankString(json, "appliedConfigDigest"),
             appliedProfileDigest = optionalNonBlankString(json, "appliedProfileDigest"),
+            diagnosticStateName = optionalNonBlankString(json, "diagnosticState"),
         )
     }
 

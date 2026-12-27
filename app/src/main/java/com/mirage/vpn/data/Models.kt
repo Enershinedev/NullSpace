@@ -424,6 +424,7 @@ data class VpnStatusSnapshot(
     val trafficHeld: Boolean = false,
     val appliedConfigDigest: String? = null,
     val appliedProfileDigest: String? = null,
+    val diagnosticStateName: String? = null,
 ) {
     internal fun activeSession(): VpnSession? {
         if (state != VpnConnectionState.RUNNING && state != VpnConnectionState.STARTING) return null

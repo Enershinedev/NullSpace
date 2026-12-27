@@ -15,7 +15,7 @@ enum class ConnectionDiagnosticState(val titleRu: String) {
     HEALTHY("Соединение стабильно"),
     DEGRADED("Соединение нестабильно"),
     PARTIAL("Частичная передача данных"),
-    UNREACHABLE("Сервер недоступен"),
+    UNREACHABLE("Нет связи через VPN"),
     NO_INTERNET("Нет доступа в интернет"),
     RECOVERING("Восстановление соединения"),
     UNKNOWN("Состояние не определено"),
@@ -54,6 +54,22 @@ internal data class DiagnosticInputs(
 )
 
 internal object ConnectionDiagnostics {
+
+    // Only an admitted round may refine a healthy snapshot. Never carry a
+    // partial verdict into a new operation, local failure or offline state.
+    fun forSnapshot(health: ConnectionHealth, lastRound: ConnectionDiagnosticState): ConnectionDiagnosticState =
+        when (health) {
+            ConnectionHealth.OFFLINE -> ConnectionDiagnosticState.NO_INTERNET
+            ConnectionHealth.RECONNECTING, ConnectionHealth.SWITCHING -> ConnectionDiagnosticState.RECOVERING
+            ConnectionHealth.UNVERIFIED, ConnectionHealth.CHECKING -> ConnectionDiagnosticState.UNKNOWN
+            ConnectionHealth.HEALTHY, ConnectionHealth.RESTORED -> when (lastRound) {
+                ConnectionDiagnosticState.PARTIAL, ConnectionDiagnosticState.DEGRADED -> lastRound
+                else -> ConnectionDiagnosticState.HEALTHY
+            }
+            ConnectionHealth.PROBE_ERROR -> if (lastRound == ConnectionDiagnosticState.NO_INTERNET) lastRound
+                else ConnectionDiagnosticState.DEGRADED
+            else -> ConnectionDiagnosticState.UNREACHABLE
+        }
 
     fun evaluate(input: DiagnosticInputs): ConnectionDiagnosticReport {
         val physical = when {
@@ -127,7 +143,7 @@ internal object ConnectionDiagnostics {
             input.health == ConnectionHealth.PATH_UNAVAILABLE ||
                 input.health == ConnectionHealth.SERVER_DOWN ||
                 input.health == ConnectionHealth.EXHAUSTED -> ConnectionDiagnosticState.UNREACHABLE
-            input.partialConnectivity || (input.transferStalled && probe?.verdict == ProbeVerdict.SUCCESS) ||
+            input.partialConnectivity ||
                 input.payloadProbeResult == DiagnosticCheckStatus.FAILED -> ConnectionDiagnosticState.PARTIAL
             input.health == ConnectionHealth.CHECKING || input.health == ConnectionHealth.UNVERIFIED ->
                 ConnectionDiagnosticState.UNKNOWN
@@ -168,7 +184,7 @@ internal object ConnectionDiagnostics {
         localFault == Fault.XRAY || localFault == Fault.HY2 -> "Сбой локального VPN-ядра"
         localFault == Fault.HEV || localFault == Fault.TUN -> "Сбой локального моста TUN/HEV"
         localFault == Fault.SOCKS -> "Локальный SOCKS не отвечает"
-        state == ConnectionDiagnosticState.NO_INTERNET -> "Сеть есть, но доступ в интернет не подтверждён"
+        state == ConnectionDiagnosticState.NO_INTERNET -> state.titleRu
         state == ConnectionDiagnosticState.PARTIAL -> "Короткие запросы проходят, но загрузка данных зависает"
         isDnsFailure -> "Не удалось разрешить адрес (DNS)"
         isTlsFailure -> "Ошибка защищённого соединения (TLS)"

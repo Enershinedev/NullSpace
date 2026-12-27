@@ -1,6 +1,7 @@
 package com.mirage.vpn.ui
 
 import android.os.SystemClock
+import com.mirage.vpn.vpn.ConnectionDiagnosticState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
@@ -78,8 +79,9 @@ internal fun ConnectionPanel(
     testing: Set<String>,
     invalidSplitTunnelMessage: String? = null,
     onFixSplitTunnel: () -> Unit = {},
-    diagnosticSummary: String? = null,
 ) {
+    val diagnostic = ConnectionDiagnosticState.entries.firstOrNull { it.name == vpnState.diagnosticStateName }
+    val diagnosticSummary = diagnostic?.titleRu
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
@@ -152,6 +154,9 @@ internal fun ConnectionPanel(
                     14, ProfileStyle.dim)
                 vpnState.state == VpnConnectionState.STARTING -> ProfileText("Нажмите, чтобы отменить", 14, ProfileStyle.dim)
                 isConnected -> {
+                    if (diagnostic == ConnectionDiagnosticState.PARTIAL || diagnostic == ConnectionDiagnosticState.DEGRADED) {
+                        ProfileText(diagnostic.titleRu, 14, NullSpacePalette.Connecting)
+                    }
                     if (!timerInside && sessionDurationText != null) ProfileText(sessionDurationText, 17, ProfileStyle.dim)
                     TrafficRates(traffic, label.tone == Tone.CONNECTED)
                 }

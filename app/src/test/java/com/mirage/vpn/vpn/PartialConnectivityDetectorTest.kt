@@ -6,6 +6,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PartialConnectivityDetectorTest {
+    @Test fun onlyCompletedTunnelWindowsCountAndRxClearsBeforeNextWindow() {
+        val detector = PartialConnectivityDetector()
+        val window = StallTrafficWindow(15_000)
+        fun sample(time: Long, tx: Long, rx: Long) {
+            val item = HevTrafficSample(time, 1, 1, TrafficCounters(tx, rx))
+            window.record(item) { TrafficCounters(time, 0) }
+            detector.observeHev(item, window.completedTunDelta)
+        }
+        sample(0, 0, 0)
+        sample(15_000, 0, 0)
+        detector.observeSmallProbeSuccess(1, 15_001)
+        assertFalse(detector.isPartial)
+        sample(30_000, 8192, 0)
+        detector.observeSmallProbeSuccess(1, 30_001)
+        assertTrue(detector.isPartial)
+        sample(31_000, 8192, 512)
+        assertFalse(detector.isPartial)
+    }
+
+    @Test fun uidStallWithoutTunnelTxIsNotPartial() {
+        val detector = PartialConnectivityDetector()
+        detector.observeSmallProbeSuccess(1, 0)
+        detector.observeTraffic(1, 1, 0, 0, true)
+        assertFalse(detector.isPartial)
+    }
+
+    @Test fun staleStallExpiresAndReceiveOnlyTrafficClearsIt() {
+        val detector = PartialConnectivityDetector()
+        detector.observeSmallProbeSuccess(1, 0)
+        detector.observeTraffic(1, 1, 8192, 0, true)
+        assertTrue(detector.isPartial)
+        detector.observeSmallProbeSuccess(1, 100_000)
+        assertFalse(detector.isPartial)
+        detector.observeTraffic(1, 100_001, 8192, 0, true)
+        assertTrue(detector.isPartial)
+        detector.observeTraffic(1, 100_002, 0, 512, false)
+        assertFalse(detector.isPartial)
+    }
+
 
     @Test
     fun idleTrafficNeverTriggersPartialOrActiveProbe() {

@@ -336,6 +336,7 @@ internal class VpnCommandGate(
 object VpnIpc {
 
     const val ACTION_MONITOR_CHANGED = "com.mirage.vpn.action.MONITOR_CHANGED"
+    private const val EXTRA_DIAGNOSTIC_STATE = "extra_diagnostic_state"
     private const val EXTRA_HEALTH = "extra_health"
     const val ACTION_START = "com.mirage.vpn.action.START"
     const val ACTION_STOP = "com.mirage.vpn.action.STOP"
@@ -895,6 +896,7 @@ object VpnIpc {
         val trafficHeld: Boolean = false,
         val appliedConfigDigest: String? = null,
         val appliedProfileDigest: String? = null,
+        val diagnosticStateName: String? = null,
     )
 
     internal fun parseSnapshotFields(raw: RawVpnSnapshotFields): ParsedVpnSnapshot? {
@@ -957,6 +959,7 @@ object VpnIpc {
             lockdown = raw.lockdown,
             networkNotice = raw.networkNotice.orEmpty(),
             health = effectiveHealth,
+            diagnosticStateName = raw.diagnosticStateName,
             failoverActive = raw.failoverActive,
             adaptiveActive = effectiveActive,
             adaptivePhase = effectivePhase,
@@ -989,6 +992,7 @@ object VpnIpc {
             putExtra(EXTRA_LOCKDOWN, snapshot.lockdown)
             putExtra(EXTRA_NOTICE, snapshot.networkNotice)
             putExtra(EXTRA_HEALTH, snapshot.health.name)
+            putExtra(EXTRA_DIAGNOSTIC_STATE, snapshot.diagnosticStateName)
             putExtra(EXTRA_FAILOVER, snapshot.failoverActive)
             putExtra(EXTRA_ADAPTIVE_ACTIVE, snapshot.adaptiveActive)
             putExtra(EXTRA_ADAPTIVE_PHASE, snapshot.adaptivePhase.name)
@@ -1025,6 +1029,7 @@ object VpnIpc {
                 lockdown = intent.getBooleanExtra(EXTRA_LOCKDOWN, false),
                 networkNotice = intent.getStringExtra(EXTRA_NOTICE),
                 healthName = intent.getStringExtra(EXTRA_HEALTH),
+                diagnosticStateName = intent.getStringExtra(EXTRA_DIAGNOSTIC_STATE),
                 failoverActive = intent.getBooleanExtra(EXTRA_FAILOVER, false),
                 adaptiveActive = intent.getBooleanExtra(EXTRA_ADAPTIVE_ACTIVE, false),
                 adaptivePhaseName = intent.getStringExtra(EXTRA_ADAPTIVE_PHASE),
