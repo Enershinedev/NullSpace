@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.mirage.vpn.R
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.PingScanMode
+import com.mirage.vpn.core.PingScope
 import com.mirage.vpn.core.ProbeVerdict
 import com.mirage.vpn.core.XrayCoreEngine
 import com.mirage.vpn.data.AppSettings
@@ -153,6 +155,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
         private set
     private val automaticConnection = AutomaticConnection()
     private val manualPingTracker = ManualPingTracker()
+    private val pingProgressTracker = PingProgressTracker()
+    val pingProgress: PingProgressSnapshot get() = pingProgressTracker.snapshot
     val isPinging: Boolean get() = manualPingTracker.isPinging || automaticConnection.isPinging
     val testingProfileIds: Set<String> get() = manualPingTracker.testingProfileIds + automaticConnection.testingProfileIds
     private var activeManualPingSession: PingBatchWriter.Session? = null
@@ -1106,7 +1110,29 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    fun startUrlTest(targets: List<VpnProfile>, label: String) {
+    fun dismissPingSummary() {
+        pingProgressTracker.dismiss()
+    }
+
+    fun startPartialUrlTest(scope: PingScope, mode: PingScanMode = PingScanMode.FAST) {
+        val current = profiles
+        val targets = when (scope) {
+            PingScope.All -> current
+            is PingScope.Subscription -> current.filter { it.subscriptionId == scope.groupId }
+            is PingScope.Single -> current.filter { it.id == scope.profileId }
+            PingScope.UnreachableOnly -> current.filter { it.pingStatus == PingStatus.INCONCLUSIVE }
+            PingScope.InconclusiveOnly -> current.filter { it.pingStatus == PingStatus.INCONCLUSIVE }
+            PingScope.Favorites -> current.filter { it.isFavorite }
+        }
+        startUrlTest(targets, label = scope.toString(), mode = mode, scope = scope)
+    }
+
+    fun startUrlTest(
+        targets: List<VpnProfile>,
+        label: String,
+        mode: PingScanMode = PingScanMode.FAST,
+        scope: PingScope = PingScope.All,
+    ) {
         if (targets.isEmpty()) {
             showMessage("Нет серверов для проверки")
             return
@@ -1119,36 +1145,58 @@ class MainViewModel(application: Application, private val savedState: SavedState
             pingJob?.cancel()
         }
         val runId = manualPingTracker.begin()
+        pingProgressTracker.begin(runId = runId, totalCount = targets.size, mode = mode, scope = scope)
         val testedProfiles = targets.associateBy { it.id }
         val batchSession = pingBatchWriter.openSession(testedProfiles)
         activeManualPingSession = batchSession
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             try {
-                NullSpaceLogger.i(appCtx, "Ping", "Старт URL-теста", mapOf("count" to targets.size))
-                val results = LatencyTester.testProfiles(
+                NullSpaceLogger.i(
+                    appCtx,
+                    "Ping",
+                    "Старт URL-теста",
+                    mapOf("count" to targets.size, "mode" to mode.name),
+                )
+                val results = LatencyTester.testProfilesWithMode(
                     context = appCtx,
                     xrayEngine = xrayEngine,
                     profiles = targets,
                     settings = settings,
-                    maxConcurrency = 5,
-                    timeoutSec = 4,
+                    mode = mode,
+                    maxConcurrency = if (mode == PingScanMode.DEEP) 3 else 2,
                     onProfileStarting = { ids ->
                         manualPingTracker.updateTestingProfiles(runId, started = ids)
                     },
                     onBatchResult = { batch ->
                         if (manualPingTracker.isCurrent(runId)) {
                             manualPingTracker.updateTestingProfiles(runId, finished = batch.keys)
+                            pingProgressTracker.onBatchResult(runId, batch)
                             batchSession.accept(batch)
+                        }
+                    },
+                    onRetryBatchResult = { retryBatch ->
+                        if (manualPingTracker.isCurrent(runId)) {
+                            manualPingTracker.updateTestingProfiles(runId, finished = retryBatch.keys)
+                            pingProgressTracker.onBatchResult(runId, retryBatch)
+                            batchSession.accept(retryBatch)
+                        }
+                    },
+                    onPhaseChange = { phase ->
+                        if (manualPingTracker.isCurrent(runId)) {
+                            pingProgressTracker.onPhaseChange(runId, phase)
                         }
                     },
                 )
                 batchSession.finishAndFlush(results)
+                pingProgressTracker.complete(runId, results)
             } catch (error: CancellationException) {
                 batchSession.stopAcceptingAndFlushAsync()
+                pingProgressTracker.cancel(runId)
                 NullSpaceLogger.i(appCtx, "Ping", "URL-тест отменён пользователем", mapOf("count" to targets.size))
                 throw error
             } catch (t: Throwable) {
                 batchSession.stopAcceptingAndFlushAsync()
+                pingProgressTracker.fail(runId, t.message ?: "Ошибка URL-теста")
                 NullSpaceLogger.e(
                     appCtx,
                     "Ping",
@@ -1217,6 +1265,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             activeManualPingSession = null
             val job = pingJob
             pingJob = null
+            pingProgressTracker.cancel()
             manualPingTracker.cancel()
             job?.cancel()
             showMessage("Проверка остановлена")

@@ -95,6 +95,12 @@ fun HomeScreen(
     onCancelPing: () -> Unit,
     onActiveTunnelTest: () -> Unit,
     onCopied: () -> Unit,
+    pingProgress: PingProgressSnapshot = PingProgressSnapshot(),
+    onDismissPingSummary: () -> Unit = {},
+    onPingDeepAll: () -> Unit = {},
+    onPingUnreachable: () -> Unit = {},
+    onPingInconclusive: () -> Unit = {},
+    onPingFavorites: () -> Unit = {},
 ) {
     val picking = screen == NullSpaceTab.PICKER
     val home = !picking
@@ -187,11 +193,22 @@ fun HomeScreen(
         MaterialTheme.colorScheme.background else ProfileStyle.background
     val entrance = remember(screen) { Animatable(.7f) }
     LaunchedEffect(screen) { entrance.animateTo(1f, tween(ProfileStyle.motion)) }
-    LazyColumn(
-        state = listState,
+    Column(
         modifier = Modifier.fillMaxSize().background(background).graphicsLayer { alpha = entrance.value },
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
     ) {
+        if (home && pingProgress.isVisible) {
+            PingProgressCard(
+                progress = pingProgress,
+                onCancel = onCancelPing,
+                onRetryInconclusive = onPingInconclusive,
+                onDismiss = onDismissPingSummary,
+            )
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        ) {
         item("header") {
             if (home) {
                 val compact = LocalConfiguration.current.screenHeightDp < 500
@@ -215,10 +232,13 @@ fun HomeScreen(
                 onFixSplitTunnel = onFixSplitTunnel,
             )
         }
-        if (isBusy || isPinging) {
+        if (isBusy) {
             item("progress") {
-                if (isPinging) TextButton(onCancelPing) { Text("Остановить проверку") }
-                else Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
+                Text("Обработка данных…", Modifier.padding(8.dp), color = NullSpacePalette.Connecting)
+            }
+        } else if (isPinging && !pingProgress.isVisible) {
+            item("progress") {
+                TextButton(onCancelPing) { Text("Остановить проверку") }
             }
         }
         if (home && (groups.isNotEmpty() || filtering)) item("subscriptions") {
@@ -240,7 +260,18 @@ fun HomeScreen(
                 }
                 Actions("Действия с подписками") {
                     Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
-                    Action("URL-тест всех профилей", !isPinging && profiles.isNotEmpty(), onPingAll)
+                    Action("Быстрая проверка всех", !isPinging && profiles.isNotEmpty(), onPingAll)
+                    Action("Глубокая проверка всех", !isPinging && profiles.isNotEmpty(), onPingDeepAll)
+                    Action(
+                        "Проверить недоступные",
+                        !isPinging && profiles.any { it.pingStatus == PingStatus.INCONCLUSIVE },
+                        onPingUnreachable,
+                    )
+                    Action(
+                        "Проверить избранные",
+                        !isPinging && profiles.any { it.isFavorite },
+                        onPingFavorites,
+                    )
                     Action("Вставить из буфера", !isBusy, onImportClipboard)
                     Action("Сканировать QR-код", !isBusy, onScanQrCamera)
                 }
@@ -309,6 +340,7 @@ fun HomeScreen(
                 Button({ showImportDialog = true }, enabled = !isBusy) { Text("Добавить подписку или ключ") }
             }
         }
+    }
     }
 
     if (showImportDialog) {

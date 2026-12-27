@@ -686,10 +686,16 @@ class MainActivity : ComponentActivity() {
                                 onChangeSubscriptionSort = viewModel::setSubscriptionSort,
                                 onImportClipboard = { importFromClipboard() },
                                 onImportBatch = viewModel::importBatch,
-                                onPingAll = { viewModel.startUrlTest(profiles, label = "all") },
+                                onPingAll = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.All, com.mirage.vpn.core.PingScanMode.FAST) },
                                 onCancelPing = viewModel::cancelUrlTest,
                                 onActiveTunnelTest = viewModel::testActiveTunnel,
                                 onCopied = { viewModel.showMessage("Скопировано в буфер") },
+                                pingProgress = viewModel.pingProgress,
+                                onDismissPingSummary = viewModel::dismissPingSummary,
+                                onPingDeepAll = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.All, com.mirage.vpn.core.PingScanMode.DEEP) },
+                                onPingUnreachable = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.UnreachableOnly, com.mirage.vpn.core.PingScanMode.DEEP) },
+                                onPingInconclusive = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.InconclusiveOnly, com.mirage.vpn.core.PingScanMode.DEEP) },
+                                onPingFavorites = { viewModel.startPartialUrlTest(com.mirage.vpn.core.PingScope.Favorites, com.mirage.vpn.core.PingScanMode.FAST) },
                             )
 
                             NullSpaceTab.SETTINGS -> SettingsScreen(
