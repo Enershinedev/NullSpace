@@ -103,15 +103,21 @@ internal val ConnectionPresentation.orbitSpeed: Float
     }
 
 // Integrate velocity rather than restarting an orbit when a status update arrives.
-private class OrbitClock {
+internal class OrbitClock {
     var angle by mutableFloatStateOf(-18f)
     var sweep by mutableFloatStateOf(235f)
     var breathing by mutableFloatStateOf(0f)
 
-    fun advance(seconds: Float, speed: Float) {
+    // Only the artwork is paced. Input, status changes and press feedback stay immediate.
+    // Allow a little vsync jitter so a 60/90/120 Hz display does not miss the intended frame.
+    fun advance(elapsedNanos: Long, speed: Float, scale: Float): Boolean {
+        val interval = if (speed > 46f) 16_000_000L else 32_000_000L
+        if (elapsedNanos < interval || scale <= 0f) return false
+        val seconds = (elapsedNanos / 1_000_000_000f).coerceAtMost(.1f) / scale
         angle = (angle + seconds * speed) % 360f
         sweep = (sweep + seconds * 196f) % 360f
         breathing = (breathing + seconds / 3.5f) % 1f
+        return true
     }
 }
 
@@ -128,9 +134,7 @@ private fun rememberOrbitClock(visible: Boolean, speed: State<Float>): OrbitCloc
                 var last = withInfiniteAnimationFrameNanos { it }
                 while (true) {
                     val now = withInfiniteAnimationFrameNanos { it }
-                    val dt = ((now - last) / 1_000_000_000f).coerceAtMost(.1f)
-                    clock.advance(dt / scale, speed.value)
-                    last = now
+                    if (clock.advance(now - last, speed.value, scale)) last = now
                 }
             }
         }
@@ -185,7 +189,7 @@ internal fun OrbitPower(
     Box(Modifier.fillMaxWidth().height(height).onGloballyPositioned {
         visible = !it.boundsInWindow().isEmpty
     }, contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize().graphicsLayer()) {
             val breath = .5f - .5f * cos(clock.breathing * (2 * PI).toFloat())
             drawOrbit(OrbitFrame(clock.angle, clock.sweep, activity, sweep, press.value, glow * breath,
                 confirmation.value), tint, base)

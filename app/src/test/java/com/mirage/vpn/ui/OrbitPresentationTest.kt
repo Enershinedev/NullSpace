@@ -6,6 +6,34 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class OrbitPresentationTest {
+    @Test fun highRefreshDisplaysPreserveSpeedWithoutRedrawingTheWholeOrbitAtEveryVsync() {
+        for (hz in listOf(60, 90, 120)) {
+            val clock = OrbitClock()
+            var last = 0L
+            var redraws = 0
+            for (frame in 1..hz) {
+                val now = frame * 1_000_000_000L / hz
+                if (clock.advance(now - last, 46f, 1f)) {
+                    redraws++
+                    last = now
+                }
+            }
+            assertEquals(30, redraws)
+            assertEquals(28f, clock.angle, .001f)
+        }
+    }
+
+    @Test fun waitingMotionRespectsDurationScaleAndLongPausesAreClamped() {
+        val clock = OrbitClock()
+        assertEquals(false, clock.advance(16_666_667L, 112f, 0f))
+        assertEquals(-18f, clock.angle)
+        assertEquals(true, clock.advance(16_666_667L, 112f, 2f))
+        assertEquals(-18f + 112f / 120, clock.angle, .001f)
+        val before = clock.angle
+        clock.advance(5_000_000_000L, 46f, 1f)
+        assertEquals(before + 4.6f, clock.angle, .001f)
+    }
+
     @Test fun onlyConfirmedConnectionsUseCruisingSpeed() {
         assertEquals(setOf(ConnectionPresentation.CONNECTED, ConnectionPresentation.RESTORED),
             ConnectionPresentation.entries.filter { it.orbitSpeed == 46f }.toSet())
