@@ -178,6 +178,7 @@ internal class ServerQualityScorer(
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
             recoveryAttempts = (prev?.recoveryAttempts ?: 0) + 1,
             recoverySuccesses = (prev?.recoverySuccesses ?: 0) + if (succeeded) 1 else 0,
+            lastFailureAtMs = if (succeeded) prev?.lastFailureAtMs ?: 0L else nowMs,
             lastSuccessAtMs = if (succeeded) nowMs else (prev?.lastSuccessAtMs ?: 0L),
             cooldownUntilMs = if (succeeded) 0L else maxOf(prev?.cooldownUntilMs ?: 0L, nowMs + cooldownDurationMs),
             updatedAtMs = nowMs,

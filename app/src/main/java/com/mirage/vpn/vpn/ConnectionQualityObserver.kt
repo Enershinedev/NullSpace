@@ -10,9 +10,10 @@ internal data class QualityObservation(
     val milestone: QualityMilestone? = null,
     val durationMs: Long? = null,
     val warning: QualityWarning? = null,
+    val recoverySucceeded: Boolean? = null,
 )
 
-/** Observes validated rounds from one command. Its output is for diagnostics only. */
+/** Only validated, admitted rounds from one command may affect future selection. */
 internal class ConnectionQualityObserver(private val connectStartedMs: Long? = null) {
     private var revision: Long? = null
     private var initialLink = true
@@ -24,6 +25,16 @@ internal class ConnectionQualityObserver(private val connectStartedMs: Long? = n
     private var slowDestination: ProbeDestination? = null
     private var slowRounds = 0
 
+    // Never persist an unfinished attempt. Dropping this observer (stop, revoke,
+    // settings change or a new operation) implicitly abandons its pending result.
+    private var verifyingRepair = false
+
+    fun verifyRepair(currentRevision: Long) {
+        useRevision(currentRevision)
+        resetLatency()
+        verifyingRepair = true
+    }
+
     fun resetLatency() {
         baseline.clear()
         lastLatencyMs = null
@@ -34,6 +45,7 @@ internal class ConnectionQualityObserver(private val connectStartedMs: Long? = n
         if (revision == current) return
         if (revision != null) initialLink = false
         revision = current
+        verifyingRepair = false
         verifiedSinceMs = null
         failedSinceMs = null
         resetLatency()
@@ -55,7 +67,15 @@ internal class ConnectionQualityObserver(private val connectStartedMs: Long? = n
         responseMs: Long?,
     ): QualityObservation {
         useRevision(revision)
-        return when (verdict) {
+        if (roaming) verifyingRepair = false
+        val recovery = when {
+            !verifyingRepair -> null
+            verdict == ProbeVerdict.SUCCESS -> true
+            verdict == ProbeVerdict.TRANSPORT && transportConfirmed -> false
+            else -> null
+        }
+        if (recovery != null) verifyingRepair = false
+        val observation = when (verdict) {
             ProbeVerdict.SUCCESS -> {
                 val failedSince = failedSinceMs
                 val milestone = when {
@@ -94,6 +114,7 @@ internal class ConnectionQualityObserver(private val connectStartedMs: Long? = n
                 QualityObservation()
             }
         }
+        return if (recovery == null) observation else observation.copy(recoverySucceeded = recovery)
     }
 
     private fun observeLatency(destination: ProbeDestination, responseMs: Long, nowMs: Long): QualityWarning? {

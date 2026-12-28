@@ -118,6 +118,7 @@ import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.PingEngine
+import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.TrafficStatsFormatter
@@ -1920,6 +1921,7 @@ class CoreVpnService : VpnService() {
                 profile = profile,
                 initial = settings,
                 id = opId,
+                recoveryStart = origin == StartOrigin.INTERNAL_RECOVERY || failoverTriedIds.isNotEmpty(),
                 qualityEngine = qualityEngine,
                 connectStartMs = connectStartMs,
                 actualEngine = actualEngineKind,
@@ -2591,6 +2593,7 @@ class CoreVpnService : VpnService() {
         profile: VpnProfile,
         initial: AppSettings,
         id: Long,
+        recoveryStart: Boolean,
         qualityEngine: PingEngine,
         connectStartMs: Long,
         actualEngine: EngineKind,
@@ -2604,6 +2607,9 @@ class CoreVpnService : VpnService() {
         heldSearchJob?.cancel()
         heldSearchJob = null
         monitorJob?.cancel()
+        val repairRevision = if (recoveryStart) synchronized(networkLock) {
+            recovery.revision.takeIf { recovery.link.ready }
+        } else null
         val expectedSessionEpoch = if (adaptiveSessionActive) adaptiveSession.sessionEpoch else null
         recoveryOwner.claim(
             kind = RecoveryOwnerKind.MONITOR,
@@ -2615,6 +2621,7 @@ class CoreVpnService : VpnService() {
         serviceScope.launch {
             val monitor = ConnectionMonitor()
             var quality = if (initial.qualityDiagnosticsEnabled) ConnectionQualityObserver(connectStartMs) else null
+            repairRevision?.let { quality?.verifyRepair(it) }
             val initialDelayGate = MonitorInitialDelayGate(SystemClock.elapsedRealtime() + POST_RELOAD_VERIFY_DELAY_MS)
             var wait = POST_RELOAD_VERIFY_DELAY_MS
             var attempted = false
@@ -2732,7 +2739,7 @@ class CoreVpnService : VpnService() {
                     wait = 3_000L
                     continue
                 }
-                quality = if (settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
+                quality = if (settingsReadOk && settings.qualityDiagnosticsEnabled) quality ?: ConnectionQualityObserver() else null
                 val mode = MonitorRoundAdmission.planRound(
                     settings, settingsReadOk && adaptiveRuntime != null && adaptiveSession.isSearchAuthorized,
                     adaptiveSession.state, ticket, currentSnapshot.socksPort,
@@ -2772,6 +2779,7 @@ class CoreVpnService : VpnService() {
                     val repairResult = repair(id, ticket, repairHint, settings)
                     when (repairResult) {
                         RepairResult.LOCAL_READY -> {
+                            quality?.verifyRepair(ticket.revision)
                             adaptiveRuntime?.onRepairFinished(repaired = true, nowMs = SystemClock.elapsedRealtime())
                             socksSuccessRecorded = false
                             monitor.reset()
@@ -2921,6 +2929,7 @@ class CoreVpnService : VpnService() {
                 wait = (interval - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1_000L)
                 var qualityWarning: QualityWarning? = null
                 var qualityEntry: QualityHistoryEntry? = null
+                var recoveryResult: Pair<PingNetworkType, Boolean>? = null
                 var pendingDiagReport: ConnectionDiagnosticReport? = null
                 if (adaptiveRuntime != null && mode != MonitorRoundMode.REGULAR) {
                     // Disk and ConnectivityManager calls stay outside networkLock. A callback
@@ -3018,7 +3027,10 @@ class CoreVpnService : VpnService() {
                                 )
                                 qualityWarning = observation.warning
                                 val milestone = observation.milestone
-                                val network = if (milestone != null) recovery.link.pingNetworkType else null
+                                val network = recovery.link.pingNetworkType
+                                if (network != null && observation.recoverySucceeded != null) {
+                                    recoveryResult = network to observation.recoverySucceeded
+                                }
                                 if (milestone != null && network != null) {
                                     qualityEntry = QualityHistoryEntry(
                                         profileId, network, qualityEngine, milestone, System.currentTimeMillis(),
@@ -3108,19 +3120,27 @@ class CoreVpnService : VpnService() {
                     )
                 }
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
-                qualityEntry?.let { entry ->
-                    qualityHistory.record(entry)
+                val entry = qualityEntry
+                val outcome = recoveryResult
+                if ((entry != null || outcome != null) && commands.isCurrent(id)) {
                     serverQuality.update { scores ->
-                        when (entry.milestone) {
+                        when (entry?.milestone) {
                             QualityMilestone.PATH_UNAVAILABLE ->
                                 scores.recordDrop(profile, initial.hy2ViaXray, entry.network, entry.engine, entry.atMs)
-                            QualityMilestone.RECOVERED ->
-                                scores.recordRecovery(profile, initial.hy2ViaXray, entry.network, entry.engine, true, entry.atMs)
-                            QualityMilestone.VERIFIED ->
+                            QualityMilestone.RECOVERED, QualityMilestone.VERIFIED ->
                                 scores.recordProbe(profile, initial.hy2ViaXray, entry.network, entry.engine,
-                                    entry.responseMs, entry.atMs, entry.durationMs)
+                                    entry.responseMs, entry.atMs,
+                                    entry.durationMs.takeIf { entry.milestone == QualityMilestone.VERIFIED })
+                            null -> Unit
+                        }
+                        outcome?.let { (network, succeeded) ->
+                            scores.recordRecovery(profile, initial.hy2ViaXray, network, qualityEngine,
+                                succeeded, entry?.atMs ?: System.currentTimeMillis())
                         }
                     }
+                }
+                if (entry != null) {
+                    qualityHistory.record(entry)
                     NullSpaceLogger.d(applicationContext, "Quality", "История качества VPN", mapOf(
                         "event" to entry.milestone.name, "op" to id, "revision" to ticket.revision,
                         "network" to entry.network.name, "engine" to entry.engine.name,
@@ -3161,8 +3181,8 @@ class CoreVpnService : VpnService() {
                     val repairResult = repair(id, ticket, fault, settings)
                     when (repairResult) {
                         RepairResult.LOCAL_READY -> {
+                            quality?.verifyRepair(ticket.revision)
                             adaptiveRuntime?.onRepairFinished(repaired = true, nowMs = SystemClock.elapsedRealtime())
-                            quality?.resetLatency()
                             socksSuccessRecorded = false
                             monitor.reset()
                             initialDelayGate.arm(SystemClock.elapsedRealtime() + POST_RELOAD_VERIFY_DELAY_MS)

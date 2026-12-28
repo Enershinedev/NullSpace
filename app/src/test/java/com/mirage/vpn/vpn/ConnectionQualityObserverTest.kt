@@ -7,6 +7,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionQualityObserverTest {
+    @Test fun onlyConfirmedRepairOutcomeCountsOnceEvenWhenMilestoneAlreadyReported() {
+        val observer = ConnectionQualityObserver()
+        fun sample(verdict: ProbeVerdict, confirmed: Boolean = false) =
+            observer.observeRound(1, 1000, verdict, confirmed, false, PRIMARY, null).recoverySucceeded
+        assertNull(sample(ProbeVerdict.TRANSPORT, true))
+        observer.verifyRepair(1)
+        assertNull(sample(ProbeVerdict.TARGET))
+        assertNull(sample(ProbeVerdict.TRANSPORT))
+        assertEquals(false, sample(ProbeVerdict.TRANSPORT, true))
+        assertNull(sample(ProbeVerdict.TRANSPORT, true))
+        assertNull(sample(ProbeVerdict.SUCCESS))
+        observer.verifyRepair(1)
+        assertEquals(true, sample(ProbeVerdict.SUCCESS))
+        assertNull(sample(ProbeVerdict.SUCCESS))
+    }
+
+    @Test fun cancelledReplacedOrRoamingAttemptCannotBeChargedToAnotherLink() {
+        val observer = ConnectionQualityObserver()
+        fun failure(o: ConnectionQualityObserver, rev: Long, roaming: Boolean = false) =
+            o.observeRound(rev, 1000, ProbeVerdict.TRANSPORT, true, roaming, PRIMARY, null).recoverySucceeded
+        observer.verifyRepair(1)
+        assertNull(failure(observer, 2))
+        observer.verifyRepair(2)
+        assertNull(failure(observer, 2, roaming = true))
+        assertNull(failure(observer, 2))
+        observer.verifyRepair(2)
+        assertNull(failure(ConnectionQualityObserver(), 2))
+    }
+
     @Test fun historyKeepsOneConfirmationFailureAndRecoveryPerIncident() {
         val observer = ConnectionQualityObserver(connectStartedMs = 100)
         fun round(at: Long, verdict: ProbeVerdict, confirmed: Boolean = false) =

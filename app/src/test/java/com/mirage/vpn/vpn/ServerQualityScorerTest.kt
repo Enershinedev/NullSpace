@@ -13,6 +13,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerQualityScorerTest {
+    @Test fun completedAttemptsPersistButNotAcrossNetworkOrEngine() {
+        val p = profile("p")
+        val scorer = ServerQualityScorer()
+        val wifi = PingNetworkType.WIFI
+        scorer.recordRecovery(p, true, wifi, PingEngine.XRAY, false, 1_000)
+        val failed = scorer.scoreFor(p, true, wifi, PingEngine.XRAY, 1_000)!!
+        assertEquals(1_000L, scorer.snapshot().single().lastFailureAtMs)
+        val restarted = ServerQualityScorer().apply { loadFromJson(scorer.encode(), 1_001) }
+        restarted.recordRecovery(p, true, wifi, PingEngine.XRAY, true, 1_002)
+        assertEquals(2, restarted.snapshot().single().recoveryAttempts)
+        assertEquals(1, restarted.snapshot().single().recoverySuccesses)
+        assertTrue(restarted.scoreFor(p, true, wifi, PingEngine.XRAY, 1_002)!! > failed)
+        assertNull(restarted.scoreFor(p, true, wifi, PingEngine.NATIVE_HY2, 1_002))
+    }
+
+    @Test fun stableNodeWinsOverLowerLatencyWithRepeatedDropsAfterCooldown() {
+        val now = 100_000_000L
+        val wifi = PingNetworkType.WIFI
+        val scorer = ServerQualityScorer()
+        fun candidate(id: String, ms: Long) = profile(id).copy(
+            latencyMs = ms, pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+            pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, wifi),
+        )
+        val stable = candidate("stable", 65)
+        val fast = candidate("fast", 42)
+        repeat(12) {
+            val at = now - (12 - it) * 600_000L
+            for (p in listOf(stable, fast)) scorer.recordProbe(p, true, wifi, PingEngine.XRAY, p.latencyMs, at)
+            scorer.recordDrop(fast, true, wifi, PingEngine.XRAY, at)
+        }
+        val ctx = FailoverPingContext(wifi, true, now)
+        val both = listOf(stable, fast)
+        assertEquals(fast, FailoverSelector.pickFastestReachable(both, ctx))
+        assertEquals(stable, FailoverSelector.pickFastestReachable(both, ctx, qualityScorer = scorer))
+    }
+
 
     @Test fun recentDropCannotOutrankFreshUnscoredSuccess() {
         val scorer = ServerQualityScorer()
