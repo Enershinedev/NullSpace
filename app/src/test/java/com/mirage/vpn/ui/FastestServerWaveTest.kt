@@ -21,6 +21,34 @@ import org.junit.Test
 
 class FastestServerWaveTest {
 
+    @Test fun offlineWaveStopsExpansion() = runBlocking {
+        val auto = AutomaticConnection()
+        val id = auto.begin(VpnConnectionState.STOPPED, 0)
+        var calls = 0
+        val result = auto.findFastestTieredResult(id, makeProfiles(100), { boundary() },
+            test = { wave ->
+                calls++
+                wave.associate { it.id to PingProbeResult(null, outcomeKind = com.mirage.vpn.core.PingOutcomeKind.NO_INTERNET) }
+            },
+            apply = { _, _ -> emptyList() },
+        )
+        assertEquals(1, calls)
+        assertFalse(result is AutomaticFindResult.Selected)
+        assertEquals(AutomaticFindResult.Offline, result)
+    }
+
+    @Test fun plannerReadsEachScoreOnlyOnce() {
+        val profiles = makeProfiles(500)
+        val seen = mutableSetOf<String>()
+        val ordered = com.mirage.vpn.core.PingOrderPlanner.prioritize(profiles, qualityScoreOf = {
+            assertTrue(seen.add(it.id))
+            it.id.substringAfter('_').toDouble()
+        })
+        assertEquals(500, seen.size)
+        assertEquals("srv_1", ordered.first().id)
+        assertEquals("srv_499", ordered[2].id)
+    }
+
     private fun makeProfiles(count: Int) = List(count) { i ->
         VpnProfile(
             id = "srv_$i",

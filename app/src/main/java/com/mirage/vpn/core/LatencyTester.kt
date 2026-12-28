@@ -340,11 +340,6 @@ object LatencyTester {
             fun hy2Option(profile: VpnProfile) = settings.hy2ViaXray.takeIf { profile.protocol == ProfileProtocol.HYSTERIA2 }
             val ownedTracker = if (routeObserver == null) PingNetworkTracker(context) else null
             val network = routeObserver ?: ownedTracker!!
-            val orderedProfiles = PingOrderPlanner.prioritize(
-                profiles = profiles,
-                currentNetwork = network.observe().type,
-                qualityScoreOf = qualityScoreOf,
-            )
             suspend fun runXrayBatch(
                 batch: List<PreparedXrayPing>,
                 url: String,
@@ -375,6 +370,9 @@ object LatencyTester {
                 }
             }
             val allResults = try {
+                val orderedProfiles = withContext(Dispatchers.Default) {
+                    PingOrderPlanner.prioritize(profiles, network.observe().type, qualityScoreOf = qualityScoreOf)
+                }
                 runProfilePingBatchV2(
                     profiles = orderedProfiles,
                     scanConfig = effectiveConfig,
@@ -423,7 +421,7 @@ object LatencyTester {
             }
 
             val durationMs = SystemClock.elapsedRealtime() - startMs
-            val reachable = allResults.values.count { it.delayMs != null }
+            val reachable = allResults.values.count { it.resolvedOutcomeKind() == PingOutcomeKind.REACHABLE }
             val unreachable = allResults.size - reachable
             NullSpaceLogger.i(
                 context,

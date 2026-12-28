@@ -23,11 +23,12 @@ internal object PingOrderPlanner {
         qualityScoreOf: ((VpnProfile) -> Double?)? = null,
     ): List<VpnProfile> {
         if (profiles.size <= 1) return profiles
+        val scores = qualityScoreOf?.let { profiles.map(it) }
         return profiles
             .withIndex()
             .sortedWith(
                 compareBy<IndexedValue<VpnProfile>> { tierOf(it.value, currentNetwork, nowMs, freshWindowMs) }
-                    .thenByDescending { qualityScoreOf?.invoke(it.value) ?: Double.NEGATIVE_INFINITY }
+                    .thenByDescending { scores?.get(it.index) ?: Double.NEGATIVE_INFINITY }
                     .thenBy { latencySortKey(it.value) }
                     .thenBy { it.index },
             )

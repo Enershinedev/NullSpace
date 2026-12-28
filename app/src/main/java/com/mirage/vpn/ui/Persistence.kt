@@ -240,6 +240,7 @@ internal class AutomaticSelectionPersister(
     suspend fun commitAndPublish(
         generation: Long,
         candidate: AutomaticCandidate,
+        partialCoverage: Pair<Int, Int>? = null,
         readCurrentBoundary: (() -> NetworkMeasurementBoundary)? = null,
     ): AutomaticSelectOutcome {
         if (!isStillCurrentOnMain(generation)) return AutomaticSelectOutcome.Cancelled
@@ -316,7 +317,10 @@ internal class AutomaticSelectionPersister(
                         expectation = expectation,
                     )
                     if (published) {
-                        onMessage("Выбран быстрейший: ${outcome.profile.name} (${candidate.profile.latencyMs} мс)")
+                        val coverage = partialCoverage?.let { (checked, total) ->
+                            " · проверено $checked из $total"
+                        }.orEmpty()
+                        onMessage("Выбран сервер ${outcome.profile.name} (${candidate.profile.latencyMs} мс)$coverage")
                     }
                     outcome
                 }

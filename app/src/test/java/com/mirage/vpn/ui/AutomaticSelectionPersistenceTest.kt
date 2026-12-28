@@ -190,6 +190,25 @@ class AutomaticSelectionPersistenceTest {
     )
 
     @Test
+    fun partialSearchPublishesOneMessageWithActualCoverage() {
+        val chosen = profile("B", latencyMs = 20L)
+        val h = Harness(initialProfiles = listOf(profile("A"), chosen))
+        try {
+            val gen = h.automatic.begin(h.vpnState, h.stopId)
+            h.scope.launch {
+                val candidate = AutomaticCandidate(chosen, fromCurrentRun = true, boundary = h.boundary)
+                h.persister.commitAndPublish(gen, candidate, partialCoverage = 10 to 200)
+            }
+            h.drainAll()
+            assertEquals("B", h.automatic.pending?.profileId)
+            assertTrue(h.messages.single().contains("проверено 10 из 200"))
+            assertFalse(h.messages.single().contains("быстрейший"))
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
     fun stopWhileAutoSelectionWaitsForWritesLeavesDiskUiPendingAndMessagesUnchanged() {
         val profileA = profile("A", latencyMs = 90L)
         val profileB = profile("B", latencyMs = 20L)

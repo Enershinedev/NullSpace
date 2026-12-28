@@ -210,6 +210,7 @@ class CoreVpnService : VpnService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serverQuality by lazy { ServerQualityStore(noBackupFilesDir) }
     private val qualityHistory by lazy { QualityHistoryWriter(noBackupFilesDir, serviceScope) }
     private val commands = TunnelCommands(serviceScope)
 
@@ -1303,7 +1304,10 @@ class CoreVpnService : VpnService() {
                             rawSettings.hy2ViaXray,
                         )
                         profile = when {
-                            failover != null -> Outage.next(profiles, failover.profileId, failover.tried, localPingContext)
+                            failover != null -> Outage.next(
+                                profiles, failover.profileId, failover.tried, localPingContext,
+                                if (rawSettings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+                            )
                             else -> when (
                                 val checked = ServiceStartTargetCheck.verifyTarget(
                                     profiles = profiles,
@@ -1414,7 +1418,10 @@ class CoreVpnService : VpnService() {
                         isAdaptiveSwitchDecision = false,
                     )
                     if (settings.autoFailoverEnabled && !isInternalReconnect && !adaptiveColdStartWithoutTun) {
-                        next = Outage.next(profiles, profile.id, failoverTriedIds, pingContext)
+                        next = Outage.next(
+                            profiles, profile.id, failoverTriedIds, pingContext,
+                            if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+                        )
                     }
                     connectLocked(
                         profile = profile,
@@ -3102,6 +3109,17 @@ class CoreVpnService : VpnService() {
                 qualityWarning?.let { logQualityWarning(id, ticket.revision, it) }
                 qualityEntry?.let { entry ->
                     qualityHistory.record(entry)
+                    serverQuality.update { scores ->
+                        when (entry.milestone) {
+                            QualityMilestone.PATH_UNAVAILABLE ->
+                                scores.recordDrop(profile, initial.hy2ViaXray, entry.network, entry.engine, entry.atMs)
+                            QualityMilestone.RECOVERED ->
+                                scores.recordRecovery(profile, initial.hy2ViaXray, entry.network, entry.engine, true, entry.atMs)
+                            QualityMilestone.VERIFIED ->
+                                scores.recordProbe(profile, initial.hy2ViaXray, entry.network, entry.engine,
+                                    entry.responseMs, entry.atMs, entry.durationMs)
+                        }
+                    }
                     NullSpaceLogger.d(applicationContext, "Quality", "История качества VPN", mapOf(
                         "event" to entry.milestone.name, "op" to id, "revision" to ticket.revision,
                         "network" to entry.network.name, "engine" to entry.engine.name,

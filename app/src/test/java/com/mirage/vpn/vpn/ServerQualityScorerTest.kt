@@ -4,6 +4,7 @@ import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
+import kotlinx.coroutines.async
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -12,6 +13,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerQualityScorerTest {
+
+    @Test fun recentDropCannotOutrankFreshUnscoredSuccess() {
+        val scorer = ServerQualityScorer()
+        val context = FailoverPingContext(PingNetworkType.WIFI, true, 10_000)
+        fun candidate(id: String, delay: Long) = profile(id).copy(
+            latencyMs = delay, pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+            pingMeasurement = com.mirage.vpn.data.PingMeasurement(9000, PingNetworkType.WIFI),
+        )
+        val flaky = candidate("a", 15)
+        val stable = candidate("b", 25)
+        scorer.recordDrop(flaky, true, PingNetworkType.WIFI, PingEngine.XRAY, 9500)
+        val profiles = listOf(flaky, stable)
+        assertEquals(stable, FailoverSelector.pickFastestReachable(profiles, context, qualityScorer = scorer))
+        assertEquals(stable, Outage.next(profiles, "active", emptySet(), context, scorer))
+        assertEquals(stable, FailoverSelector.orderedForFailover(profiles, pingContext = context, qualityScorer = scorer).first())
+    }
+
+    @get:org.junit.Rule val temp = org.junit.rules.TemporaryFolder()
+
+    @Test fun concurrentStoreWritersMergeWithoutLosingNewerObservations() = kotlinx.coroutines.runBlocking {
+        val dir = temp.newFolder()
+        val now = System.currentTimeMillis()
+        val writers = List(12) { index ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                ServerQualityStore(dir).update {
+                    it.recordProbe(profile("p$index"), true, PingNetworkType.WIFI, PingEngine.XRAY, 50, now)
+                }
+            }
+        }
+        writers.forEach { assertTrue(it.await()) }
+        val store = ServerQualityStore(dir)
+        assertTrue(store.update {
+            it.recordDrop(profile("p0"), true, PingNetworkType.WIFI, PingEngine.XRAY, now)
+            it.recordProbe(profile("p0"), true, PingNetworkType.WIFI, PingEngine.XRAY, 1, now - 1)
+        })
+        val records = store.load().snapshot()
+        assertEquals(12, records.size)
+        assertEquals(1, records.sumOf { it.recentDrops })
+        assertTrue(records.all { it.emaLatencyMs == 50.0 })
+        assertFalse(dir.listFiles()!!.any { it.name.endsWith(".tmp") })
+    }
+
+    @Test fun historyRequiresConsentAndAnAcceptedMeasurement() {
+        val dir = temp.newFolder()
+        val store = ServerQualityStore(dir)
+        val off = com.mirage.vpn.data.AppSettings(qualityDiagnosticsEnabled = false)
+        val on = off.copy(qualityDiagnosticsEnabled = true)
+        val sample = com.mirage.vpn.data.PingMeasurement(System.currentTimeMillis(), PingNetworkType.WIFI, PingEngine.XRAY)
+        val original = profile("test")
+        val saved = original.copy(latencyMs = 30, pingMeasurement = sample, pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE)
+        val results = mapOf(original.id to com.mirage.vpn.core.PingProbeResult(30, measurement = sample))
+        val tested = mapOf(original.id to original)
+        store.recordScan(results, tested, listOf(saved), off, on)
+        store.recordScan(results, tested, listOf(saved), on, off)
+        store.recordScan(results, tested, listOf(saved.copy(port = 8443)), on, on)
+        store.recordScan(results, tested, listOf(original), on, on)
+        assertTrue(dir.listFiles()!!.isEmpty())
+        store.recordScan(results, tested, listOf(saved), on, on)
+        assertEquals(1, store.load().size())
+    }
 
     private fun profile(id: String, config: String = "{\"a\":1}", favorite: Boolean = false) = VpnProfile(
         id = id,

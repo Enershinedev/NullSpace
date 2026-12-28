@@ -1,17 +1,23 @@
 package com.mirage.vpn.vpn
 
-import android.util.AtomicFile
+import com.mirage.vpn.core.PingOutcomeKind
+import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.core.resolvedOutcomeKind
+import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.PingEngine
 import com.mirage.vpn.data.PingNetworkType
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.pow
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Агрегированная история качества профиля для конкретного типа сети и VPN-ядра.
@@ -78,6 +84,7 @@ internal class ServerQualityScorer(
         val digest = profile.connectionConfigDigest(hy2ViaXray)
         val profileHash = hashKey(profile.id, digest)
         val mapKey = keyOf(profileHash, network, engine)
+        if ((records[mapKey]?.updatedAtMs ?: 0L) > nowMs) return
         val prev = records[mapKey]?.takeIf {
             it.configDigest == digest && isRecent(it.updatedAtMs, nowMs)
         }
@@ -143,6 +150,7 @@ internal class ServerQualityScorer(
         val digest = profile.connectionConfigDigest(hy2ViaXray)
         val profileHash = hashKey(profile.id, digest)
         val mapKey = keyOf(profileHash, network, engine)
+        if ((records[mapKey]?.updatedAtMs ?: 0L) > nowMs) return
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
             recentDrops = (prev?.recentDrops ?: 0) + 1,
@@ -165,6 +173,7 @@ internal class ServerQualityScorer(
         val digest = profile.connectionConfigDigest(hy2ViaXray)
         val profileHash = hashKey(profile.id, digest)
         val mapKey = keyOf(profileHash, network, engine)
+        if ((records[mapKey]?.updatedAtMs ?: 0L) > nowMs) return
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
             recoveryAttempts = (prev?.recoveryAttempts ?: 0) + 1,
@@ -188,7 +197,7 @@ internal class ServerQualityScorer(
         engine: PingEngine = defaultEngineFor(profile, hy2ViaXray),
         nowMs: Long = System.currentTimeMillis(),
     ): Double? {
-        if (network == null) return null
+        if (network == null || records.isEmpty()) return null
         val digest = profile.connectionConfigDigest(hy2ViaXray)
         val profileHash = hashKey(profile.id, digest)
         val record = records[keyOf(profileHash, network, engine)] ?: return null
@@ -247,9 +256,18 @@ internal class ServerQualityScorer(
         return (raw + favoriteBonus - dropPenalty - cooldownPenalty).coerceIn(0.0, 100.0)
     }
 
-    /**
-     * Защита от постоянного переключения между близкими кандидатами (гистерезис).
-     */
+    // An unobserved candidate starts with neutral reliability, not a penalty
+    // larger than every possible cooldown. Only use latency on the same link.
+    fun selectionScore(profile: VpnProfile, context: FailoverPingContext): Double {
+        val hy2 = context.hy2ViaXray ?: true
+        val sample = profile.pingMeasurement
+        val engine = sample?.engine?.takeIf { sample.hy2ViaXray == hy2 } ?: defaultEngineFor(profile, hy2)
+        scoreFor(profile, hy2, context.networkType, engine, context.nowMs)?.let { return it }
+        val latency = profile.latencyMs?.takeIf { sample?.networkType == context.networkType }
+        return 36.0 + (latency?.let { 45.0 * (1 - (it / 2000.0).coerceIn(0.0, 1.0)) } ?: 20.0)
+    }
+
+    // Keep the lower measured latency unless reliability has a clear advantage.
     fun shouldSwitchCandidate(
         currentScore: Double?,
         candidateScore: Double?,
@@ -356,33 +374,69 @@ internal class ServerQualityScorer(
 /**
  * Атомарное файловое хранилище агрегированных метрик качества в `noBackupFilesDir`.
  */
-internal class ServerQualityStore(directory: File) {
-    private val file = AtomicFile(File(directory, FILE_NAME))
+internal class ServerQualityStore(private val directory: File) {
+    private val file = File(directory, FILE_NAME)
 
     fun load(nowMs: Long = System.currentTimeMillis()): ServerQualityScorer {
         val scorer = ServerQualityScorer()
         runCatching {
-            if (file.baseFile.exists() && file.baseFile.length() <= MAX_FILE_BYTES) {
-                scorer.loadFromJson(file.readFully().toString(Charsets.UTF_8), nowMs)
-            }
+            if (file.length() in 1..MAX_FILE_BYTES) scorer.loadFromJson(file.readText(), nowMs)
         }
         return scorer
     }
 
-    fun save(scorer: ServerQualityScorer) {
-        runCatching {
-            val stream = file.startWrite()
-            try {
-                stream.write(scorer.encode().toByteArray(Charsets.UTF_8))
-                file.finishWrite(stream)
-            } catch (e: Exception) {
-                file.failWrite(stream)
-                throw e
+    fun recordScan(
+        results: Map<String, PingProbeResult>,
+        tested: Map<String, VpnProfile>,
+        saved: List<VpnProfile>,
+        scanSettings: AppSettings,
+        currentSettings: AppSettings,
+    ) {
+        if (!scanSettings.qualityDiagnosticsEnabled || !currentSettings.qualityDiagnosticsEnabled) return
+        val current = saved.associateBy { it.id }
+        val accepted = results.filter { (id, result) ->
+            val sample = result.measurement
+            val profile = current[id]
+            sample?.networkType != null && sample.engine != null && profile != null &&
+                profile.pingMeasurement == sample && profile.latencyMs == result.delayMs &&
+                tested[id]?.hasSameConnectionConfig(profile) == true &&
+                when (result.resolvedOutcomeKind()) {
+                    PingOutcomeKind.REACHABLE, PingOutcomeKind.TIMEOUT, PingOutcomeKind.UNREACHABLE -> true
+                    else -> false
+                }
+        }
+        if (accepted.isNotEmpty()) update { scorer ->
+            accepted.forEach { (id, result) ->
+                val sample = checkNotNull(result.measurement)
+                scorer.recordProbe(current.getValue(id), scanSettings.hy2ViaXray,
+                    checkNotNull(sample.networkType), checkNotNull(sample.engine), result.delayMs, sample.measuredAtMs)
             }
         }
     }
 
+    // UI and :vpn can both write. Re-read under the cross-process lock, then
+    // atomically replace the complete snapshot so readers never need to wait.
+    fun update(change: (ServerQualityScorer) -> Unit): Boolean = synchronized(processLock) {
+        runCatching {
+            RandomAccessFile(File(directory, "$FILE_NAME.lock"), "rw").use { lock ->
+                lock.channel.lock().use {
+                    val scorer = load()
+                    change(scorer)
+                    val temp = File(directory, "$FILE_NAME.tmp")
+                    try {
+                        temp.writeText(scorer.encode())
+                        Files.move(temp.toPath(), file.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    } finally {
+                        temp.delete()
+                    }
+                }
+            }
+        }.isSuccess
+    }
+
     companion object {
+        private val processLock = Any()
         internal const val FILE_NAME = "vpn_quality_metrics.json"
         private const val MAX_FILE_BYTES = 256L * 1024L
     }

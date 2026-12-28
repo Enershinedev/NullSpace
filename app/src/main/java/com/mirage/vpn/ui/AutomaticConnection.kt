@@ -3,9 +3,11 @@ package com.mirage.vpn.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.mirage.vpn.core.PingOutcomeKind
 import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.core.PingRouteObserver
 import com.mirage.vpn.core.PingRouteStability
+import com.mirage.vpn.core.resolvedOutcomeKind
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
@@ -14,8 +16,10 @@ import com.mirage.vpn.vpn.AutomaticStartExpectation
 import com.mirage.vpn.vpn.FailoverPingContext
 import com.mirage.vpn.vpn.FailoverSelector
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal sealed interface AutomaticFindResult {
     data class Selected(
@@ -25,6 +29,7 @@ internal sealed interface AutomaticFindResult {
         val totalCount: Int = 0,
     ) : AutomaticFindResult
     data object NetworkChanged : AutomaticFindResult
+    data object Offline : AutomaticFindResult
     data object NoReachable : AutomaticFindResult
     data object Cancelled : AutomaticFindResult
 }
@@ -219,26 +224,26 @@ internal class AutomaticConnection {
         if (initialBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED) {
             return AutomaticFindResult.NetworkChanged
         }
-        FailoverSelector.pickFastestReachable(
-            profiles = profiles,
-            context = initialBoundary.pingContext,
-            qualityScorer = qualityScorer,
-        )?.let { cached ->
+        require(waveSizes.all { it > 0 })
+        val context = initialBoundary.pingContext
+        val cached = withContext(Dispatchers.Default) {
+            FailoverSelector.pickFastestReachable(profiles, context, qualityScorer = qualityScorer)
+        }
+        if (!isCurrent(id)) return AutomaticFindResult.Cancelled
+        if (cached != null) {
             return AutomaticFindResult.Selected(
                 candidate = AutomaticCandidate(cached, fromCurrentRun = false, boundary = initialBoundary),
-                partialSearch = false,
-                checkedCount = 0,
                 totalCount = profiles.size,
             )
         }
-        val hy2 = initialBoundary.pingContext.hy2ViaXray ?: true
-        val candidates = com.mirage.vpn.core.PingOrderPlanner.prioritize(
-            profiles = profiles.filter { it.pingStatus != PingStatus.CONFIG_ERROR },
-            currentNetwork = initialBoundary.pingContext.networkType,
-            qualityScoreOf = { profile ->
-                qualityScorer?.scoreFor(profile, hy2, initialBoundary.pingContext.networkType, nowMs = initialBoundary.pingContext.nowMs)
-            },
-        )
+        val candidates = withContext(Dispatchers.Default) {
+            com.mirage.vpn.core.PingOrderPlanner.prioritize(
+                profiles = profiles.filter { it.pingStatus != PingStatus.CONFIG_ERROR },
+                currentNetwork = context.networkType,
+                nowMs = context.nowMs,
+                qualityScoreOf = { profile -> qualityScorer?.selectionScore(profile, context) },
+            )
+        }
         if (candidates.isEmpty()) return AutomaticFindResult.NoReachable
 
         startPing(id)
@@ -251,7 +256,7 @@ internal class AutomaticConnection {
             currentCoroutineContext().ensureActive()
             if (!isCurrent(id)) return AutomaticFindResult.Cancelled
             val waveSize = waveSizes.getOrNull(waveIndex) ?: (candidates.size - offset)
-            val end = (offset + waveSize).coerceAtMost(candidates.size)
+            val end = offset + waveSize.coerceAtMost(candidates.size - offset)
             val wave = candidates.subList(offset, end)
             offset = end
             waveIndex++
@@ -260,7 +265,8 @@ internal class AutomaticConnection {
             val results = test(wave)
             currentCoroutineContext().ensureActive()
             if (!isCurrent(id)) return AutomaticFindResult.Cancelled
-            totalChecked += wave.size
+            val offline = results.values.count { it.resolvedOutcomeKind() == PingOutcomeKind.NO_INTERNET }
+            totalChecked += results.size - offline
 
             val afterTestBoundary = boundary()
             val updated = apply(results, tested)
@@ -277,16 +283,19 @@ internal class AutomaticConnection {
             if (results.values.any { it.routeStability == PingRouteStability.ROUTE_CHANGED }) {
                 hadRouteChange = true
             }
-            val accepted = updated.filter { profile ->
-                val result = results[profile.id] ?: return@filter false
-                if (result.routeStability == PingRouteStability.ROUTE_CHANGED) return@filter false
-                val resultSnap = result.routeSnapshot
-                val boundarySnap = afterBoundary.routeSnapshot
-                if (resultSnap != null && boundarySnap != null && !resultSnap.isSameRouteAs(boundarySnap)) {
-                    return@filter false
+            if (offline == wave.size) return AutomaticFindResult.Offline
+            val accepted = withContext(Dispatchers.Default) {
+                updated.filter { profile ->
+                    val result = results[profile.id] ?: return@filter false
+                    if (result.routeStability == PingRouteStability.ROUTE_CHANGED) return@filter false
+                    val resultSnap = result.routeSnapshot
+                    val boundarySnap = afterBoundary.routeSnapshot
+                    if (resultSnap != null && boundarySnap != null && !resultSnap.isSameRouteAs(boundarySnap)) {
+                        return@filter false
+                    }
+                    result.measurement != null && profile.pingMeasurement == result.measurement &&
+                        profile.latencyMs == result.delayMs && tested[profile.id]?.hasSameConnectionConfig(profile) == true
                 }
-                result.measurement != null && profile.pingMeasurement == result.measurement &&
-                    profile.latencyMs == result.delayMs && tested[profile.id]?.hasSameConnectionConfig(profile) == true
             }
             val selectionContext = afterBoundary.pingContext.copy(
                 routeStability = when {
@@ -296,12 +305,11 @@ internal class AutomaticConnection {
                     else -> PingRouteStability.STABLE_UNKNOWN
                 },
             )
-            val chosen = FailoverSelector.pickFastestReachable(
-                profiles = accepted,
-                context = selectionContext,
-                fromCurrentRun = true,
-                qualityScorer = qualityScorer,
-            )
+            val chosen = withContext(Dispatchers.Default) {
+                FailoverSelector.pickFastestReachable(accepted, selectionContext,
+                    fromCurrentRun = true, qualityScorer = qualityScorer)
+            }
+            if (!isCurrent(id)) return AutomaticFindResult.Cancelled
             if (chosen != null) {
                 return AutomaticFindResult.Selected(
                     candidate = AutomaticCandidate(chosen, fromCurrentRun = true, boundary = afterBoundary),

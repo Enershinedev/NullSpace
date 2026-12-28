@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.mirage.vpn.R
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.LatencyTester
+import com.mirage.vpn.core.PingProbeResult
 import com.mirage.vpn.core.PingScanMode
 import com.mirage.vpn.core.PingScope
 import com.mirage.vpn.core.ProbeVerdict
@@ -51,6 +52,7 @@ import com.mirage.vpn.vpn.AutomaticSelectOutcome
 import com.mirage.vpn.vpn.FailoverPingContext
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
 import com.mirage.vpn.core.currentPingNetworkType
+import com.mirage.vpn.vpn.ServerQualityStore
 import com.mirage.vpn.vpn.TunPolicy
 import com.mirage.vpn.vpn.TunPolicyResolution
 import com.mirage.vpn.vpn.TunnelConfigReconnectStatus
@@ -1110,6 +1112,18 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
+    private suspend fun saveProbeQuality(
+        results: Map<String, PingProbeResult>,
+        tested: Map<String, VpnProfile>,
+        saved: List<VpnProfile>,
+        scanSettings: AppSettings,
+    ) {
+        if (!scanSettings.qualityDiagnosticsEnabled) return
+        withContext(Dispatchers.IO) {
+            ServerQualityStore(appCtx.noBackupFilesDir).recordScan(results, tested, saved, scanSettings, settings)
+        }
+    }
+
     fun dismissPingSummary() {
         pingProgressTracker.dismiss()
     }
@@ -1148,6 +1162,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
         val runId = manualPingTracker.begin()
         pingProgressTracker.begin(runId = runId, totalCount = targets.size, mode = mode, scope = scope)
+        val scanSettings = settings
         val testedProfiles = targets.associateBy { it.id }
         val batchSession = pingBatchWriter.openSession(testedProfiles)
         activeManualPingSession = batchSession
@@ -1163,7 +1178,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     context = appCtx,
                     xrayEngine = xrayEngine,
                     profiles = targets,
-                    settings = settings,
+                    settings = scanSettings,
                     mode = mode,
                     maxConcurrency = if (mode == PingScanMode.DEEP) 3 else 2,
                     onProfileStarting = { ids ->
@@ -1189,9 +1204,11 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         }
                     },
                 )
-                if (batchSession.finishAndFlush(results) == null) {
+                val saved = batchSession.finishAndFlush(results)
+                if (saved == null) {
                     pingProgressTracker.fail(runId, "Не удалось сохранить часть результатов проверки")
                 } else {
+                    saveProbeQuality(results, testedProfiles, saved, scanSettings)
                     pingProgressTracker.complete(runId, results)
                 }
             } catch (error: CancellationException) {
@@ -1398,7 +1415,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
         cancelAutoSelection()
         pingProgressTracker.dismiss()
         val generation = automaticConnection.begin(vpnState.state, VpnIpc.latestStopRequest.value)
-        val hy2ViaXrayAtStart = settings.hy2ViaXray
+        val scanSettings = settings
+        val hy2ViaXrayAtStart = scanSettings.hy2ViaXray
         val job = viewModelScope.launch(errors, start = CoroutineStart.LAZY) {
             var batchSession: PingBatchWriter.Session? = null
             try {
@@ -1412,8 +1430,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         hy2ViaXray = hy2ViaXrayAtStart,
                     )
                 }
-                val qualityStore = com.mirage.vpn.vpn.ServerQualityStore(appCtx.noBackupFilesDir)
-                val qualityScorer = withContext(Dispatchers.IO) { qualityStore.load() }
+                val qualityScorer = if (scanSettings.qualityDiagnosticsEnabled) {
+                    withContext(Dispatchers.IO) { ServerQualityStore(appCtx.noBackupFilesDir).load() }
+                } else null
                 val findResult = automaticConnection.findFastestTieredResult(
                     id = generation,
                     profiles = currentProfiles,
@@ -1427,7 +1446,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                             context = appCtx,
                             xrayEngine = xrayEngine,
                             profiles = candidates,
-                            settings = settings,
+                            settings = scanSettings,
                             mode = PingScanMode.FAST,
                             maxConcurrency = 2,
                             onProfileStarting = { ids ->
@@ -1440,37 +1459,14 @@ class MainViewModel(application: Application, private val savedState: SavedState
                                 }
                             },
                             routeObserver = routeTracker,
-                            qualityScoreOf = { profile ->
-                                val net = currentBoundary().pingContext.networkType
-                                qualityScorer.scoreFor(profile, hy2ViaXrayAtStart, net)
-                            },
                         )
                     },
                     apply = { results, tested ->
                         cancelAutoSelectionIfStopped()
                         coroutineContext.ensureActive()
-                        val nowMs = System.currentTimeMillis()
-                        results.forEach { (pid, res) ->
-                            val prof = tested[pid] ?: return@forEach
-                            val net = res.measurement?.networkType ?: return@forEach
-                            val eng = res.measurement.engine
-                                ?: com.mirage.vpn.vpn.ServerQualityScorer.defaultEngineFor(prof, hy2ViaXrayAtStart)
-                            qualityScorer.recordProbe(prof, hy2ViaXrayAtStart, net, eng, res.delayMs, nowMs)
-                        }
-                        withContext(Dispatchers.IO) { qualityStore.save(qualityScorer) }
-                        val session = batchSession
-                        if (session != null) {
-                            session.finishAndFlush(results) ?: emptyList()
-                        } else {
-                            editLibrary {
-                                SubscriptionManager.applyPingResults(
-                                    state = it,
-                                    results = results,
-                                    testedProfiles = tested,
-                                    expectedHy2ViaXray = settings.hy2ViaXray,
-                                )
-                            }.after.profiles
-                        }
+                        val saved = checkNotNull(batchSession).finishAndFlush(results).orEmpty()
+                        saveProbeQuality(results, tested, saved, scanSettings)
+                        saved
                     },
                 )
                 coroutineContext.ensureActive()
@@ -1481,11 +1477,11 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         val outcome = automaticSelectionPersister.commitAndPublish(
                             generation = generation,
                             candidate = findResult.candidate,
+                            partialCoverage = if (findResult.partialSearch) {
+                                findResult.checkedCount to findResult.totalCount
+                            } else null,
                             readCurrentBoundary = currentBoundary,
                         )
-                        if (outcome !is AutomaticSelectOutcome.Rejected && findResult.partialSearch) {
-                            showMessage("Найден быстрый сервер (проверено ${findResult.checkedCount} из ${findResult.totalCount})")
-                        }
                         if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
                             val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
                                 "Сеть изменилась во время проверки, повторите автовыбор"
@@ -1498,6 +1494,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     AutomaticFindResult.NetworkChanged -> {
                         showMessage("Сеть изменилась во время проверки, повторите автовыбор")
                     }
+                    AutomaticFindResult.Offline -> showMessage("Нет доступа к сети")
                     AutomaticFindResult.NoReachable -> {
                         showMessage("Доступность серверов не подтверждена")
                     }

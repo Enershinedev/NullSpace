@@ -36,15 +36,11 @@ object FailoverSelector {
             }
             .toList()
         if (eligible.isEmpty()) return null
-        val hy2 = context.hy2ViaXray ?: true
-        if (qualityScorer != null && context.networkType != null) {
-            return eligible.minWithOrNull(
-                compareByDescending<VpnProfile> {
-                    qualityScorer.scoreFor(it, hy2, context.networkType, nowMs = context.nowMs) ?: Double.NEGATIVE_INFINITY
-                }.thenBy { it.latencyMs!! },
-            )
-        }
-        return eligible.minByOrNull { it.latencyMs!! }
+        val fastest = eligible.minBy { it.latencyMs!! }
+        if (qualityScorer == null || context.networkType == null || eligible.size == 1) return fastest
+        val scores = eligible.associate { it.id to qualityScorer.selectionScore(it, context) }
+        val best = eligible.maxBy { scores.getValue(it.id) }
+        return if (qualityScorer.shouldSwitchCandidate(scores[fastest.id], scores[best.id])) best else fastest
     }
 
     internal fun orderedForFailover(
@@ -53,21 +49,16 @@ object FailoverSelector {
         pingContext: FailoverPingContext = FailoverPingContext(),
         qualityScorer: ServerQualityScorer? = null,
     ): List<VpnProfile> {
-        val hy2 = pingContext.hy2ViaXray ?: true
+        val scores = if (qualityScorer != null && pingContext.networkType != null) {
+            profiles.associate { it.id to qualityScorer.selectionScore(it, pingContext) }
+        } else emptyMap()
         return profiles
             .withIndex()
             .filter { it.value.id !in excludeIds }
             .mapNotNull { indexed -> rank(indexed.value, pingContext)?.let { indexed to it } }
             .sortedWith(
                 compareBy<Pair<IndexedValue<VpnProfile>, Rank>> { it.second }
-                    .thenByDescending {
-                        if (qualityScorer != null && pingContext.networkType != null) {
-                            qualityScorer.scoreFor(it.first.value, hy2, pingContext.networkType, nowMs = pingContext.nowMs)
-                                ?: Double.NEGATIVE_INFINITY
-                        } else {
-                            Double.NEGATIVE_INFINITY
-                        }
-                    }
+                    .thenByDescending { scores[it.first.value.id] }
                     .thenBy {
                         if (it.second == Rank.UNTESTED || it.second == Rank.INCONCLUSIVE) {
                             if (it.first.value.isFavorite) 0L else 1L
