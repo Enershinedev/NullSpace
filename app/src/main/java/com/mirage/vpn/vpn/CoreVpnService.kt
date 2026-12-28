@@ -3888,7 +3888,6 @@ class CoreVpnService : VpnService() {
             }
 
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean): Unit = updateLinks {
-                if (routeTracker == null) return
                 val entry = links[network] ?: return
                 entry.blocked = blocked
             }
@@ -3911,7 +3910,9 @@ class CoreVpnService : VpnService() {
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
 
             private fun refreshLocked(): Boolean {
-                val picked = links.entries.maxWithOrNull(
+                // Android can block the app UID while keeping the physical network validated.
+                // A blocked route must never authorize a probe, failover or held-TUN retry.
+                val picked = links.entries.asSequence().filter { it.value.blocked != true }.maxWithOrNull(
                     compareBy<Map.Entry<Network, CandidateLink>>(
                         { isUsable(it.value.caps) && it.value.caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true },
                         { isUsable(it.value.caps) },
@@ -3931,7 +3932,8 @@ class CoreVpnService : VpnService() {
                 val link = selected.takeIf { usable || c == null }
                 observedPhysicalNetwork = link
                 val validated = usable && c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                if (recovery.update(PhysicalLink(link?.toString(), transport, validated, picked?.value?.signature))) {
+                val changed = recovery.update(PhysicalLink(link?.toString(), transport, validated, picked?.value?.signature))
+                if (changed) {
                     VpnTiming.mark(
                         currentSnapshot.operationId,
                         if (recovery.link.ready) TimingStage.NETWORK_VALIDATED else TimingStage.NETWORK_UNVALIDATED,
@@ -3941,7 +3943,7 @@ class CoreVpnService : VpnService() {
                     activeProbe?.cancel()
                     monitorWake.trySend(Unit)
                 }
-                if (selected == null || c != null) onHeldNetwork?.invoke(link, validated)
+                if (changed && (selected == null || c != null)) onHeldNetwork?.invoke(link, validated)
                 val tracker = routeTracker ?: return false
                 val properties = picked?.value?.properties
                 val blocked = picked?.value?.blocked
@@ -3968,7 +3970,11 @@ class CoreVpnService : VpnService() {
         val addrs = lp.linkAddresses.map { it.address }.filterNot { it.isLinkLocalAddress }
             .mapNotNull { it.hostAddress }.sorted()
         if (lp.interfaceName.isNullOrBlank() && addrs.isEmpty()) return null
-        return "${lp.interfaceName.orEmpty()}|${addrs.joinToString(",")}"
+        // A gateway can change without a new Network handle or a new local address.
+        val defaults = lp.routes.filter { it.isDefaultRoute }
+            .map { it.destination.toString() + "@" + it.gateway?.hostAddress }
+            .toSortedSet()
+        return listOf(lp.interfaceName.orEmpty(), addrs.joinToString(","), defaults.joinToString(",")).joinToString("|")
     }
 
     private fun reportRecovery(
