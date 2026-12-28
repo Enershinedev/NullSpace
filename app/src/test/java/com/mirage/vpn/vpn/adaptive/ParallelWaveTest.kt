@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.NativeCandidateProbe
 import com.mirage.vpn.core.NativeProbeTypedResult
@@ -355,6 +356,10 @@ class ParallelWaveTest {
 
         val transition = controller.reduce(initial, AdaptiveEvent.TimerWake, now)
         val launches = transition.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
+        if (!BuildConfig.DEBUG) {
+            transition.assertSearchDenied(ledger.probeStarts)
+            return
+        }
         assertEquals(1, launches.size)
         assertEquals(0, transition.state.ledger.remainingProbeBudget(now, screenOffOrPowerSave = false))
         assertEquals(SearchLedger.MAX_PROBES_2M - 1, transition.state.ledger.probeStarts.size)
@@ -431,6 +436,10 @@ class ParallelWaveTest {
         )
 
         val launches = searchTransition.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
+        if (!BuildConfig.DEBUG) {
+            searchTransition.assertSearchDenied()
+            return
+        }
         assertEquals(2, launches.size)
         assertEquals(0L, launches[0].delayMs)
         assertEquals(AdaptiveController.SECOND_SLOT_STAGGER_MS, launches[1].delayMs)
@@ -526,11 +535,16 @@ class ParallelWaveTest {
             startWallMs.set(System.nanoTime())
             runtime.onMainRoundCompleted(transportEvidence(2L, 15_500L), activeKey, 15_500L)
 
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                runtime.closeOwner()
+                return@runBlocking
+            }
             val elapsedMs = (kotlinx.coroutines.withTimeout(5_000L) { secondStartedAt.await() } - startWallMs.get()) / 1_000_000L
             assertTrue("Expected fast wake < 300ms instead of 400ms stagger, got ${elapsedMs}ms", elapsedMs < 300L)
             runtime.stopSession(15_600L)
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
         }
     }
 
@@ -609,6 +623,7 @@ class ParallelWaveTest {
                 runtime.onMainRoundCompleted(transportEvidence(1L, 12_000L), activeKey, 12_000L)
                 now.set(15_500L)
                 runtime.onMainRoundCompleted(transportEvidence(2L, 15_500L), activeKey, 15_500L)
+                if (!BuildConfig.DEBUG && !dozing && pressure != MemoryPressure.CRITICAL) runtime.assertSearchDenied()
                 val inFlightCount = runtime.currentState.inFlight.size
                 runtime.stopSession(15_600L)
                 return inFlightCount
@@ -617,9 +632,9 @@ class ParallelWaveTest {
             }
         }
 
-        assertEquals(2, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = false))
-        assertEquals(1, waveSizeFor(MemoryPressure.CONSTRAINED, screenOff = false, dozing = false))
-        assertEquals(1, waveSizeFor(MemoryPressure.NORMAL, screenOff = true, dozing = false))
+        assertEquals(if (BuildConfig.DEBUG) 2 else 0, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = false))
+        assertEquals(if (BuildConfig.DEBUG) 1 else 0, waveSizeFor(MemoryPressure.CONSTRAINED, screenOff = false, dozing = false))
+        assertEquals(if (BuildConfig.DEBUG) 1 else 0, waveSizeFor(MemoryPressure.NORMAL, screenOff = true, dozing = false))
         assertEquals(0, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = true))
         assertEquals(0, waveSizeFor(MemoryPressure.CRITICAL, screenOff = false, dozing = false))
     }
@@ -645,7 +660,7 @@ class ParallelWaveTest {
         for (pair in 0 until 30) {
             val cRttMs = 110L + (pair % 5) * 10L
             val adoptAndVerifyMs = 900L + (pair % 3) * 50L
-            oneSlotLatenciesMs[pair] = simulatePairRecoveryMs(
+            val one = simulatePairRecoveryMs(
                 profiles = listOf(pA, pB, pC),
                 group = group,
                 settings = settings,
@@ -654,7 +669,7 @@ class ParallelWaveTest {
                 cRttMs = cRttMs,
                 adoptAndVerifyMs = adoptAndVerifyMs,
             )
-            twoSlotLatenciesMs[pair] = simulatePairRecoveryMs(
+            val two = simulatePairRecoveryMs(
                 profiles = listOf(pA, pB, pC),
                 group = group,
                 settings = settings,
@@ -663,8 +678,16 @@ class ParallelWaveTest {
                 cRttMs = cRttMs,
                 adoptAndVerifyMs = adoptAndVerifyMs,
             )
+            if (!BuildConfig.DEBUG) {
+                assertEquals(null, one)
+                assertEquals(null, two)
+                continue
+            }
+            oneSlotLatenciesMs[pair] = checkNotNull(one)
+            twoSlotLatenciesMs[pair] = checkNotNull(two)
         }
 
+        if (!BuildConfig.DEBUG) return // Neither slot count was allowed to start a wave.
         val p95One = percentile95(oneSlotLatenciesMs)
         val p95Two = percentile95(twoSlotLatenciesMs)
         val reductionRatio = (p95One - p95Two).toDouble() / p95One.toDouble()
@@ -684,7 +707,7 @@ class ParallelWaveTest {
         bTimeoutMs: Long,
         cRttMs: Long,
         adoptAndVerifyMs: Long,
-    ): Long {
+    ): Long? {
         val controller = AdaptiveController(
             planWave = { state, ts ->
                 CandidatePlanner.nextWave(
@@ -738,6 +761,10 @@ class ParallelWaveTest {
         )
         state = tr.state
 
+        if (!BuildConfig.DEBUG) {
+            tr.assertSearchDenied()
+            return null
+        }
         if (maxSlots == 2) {
             val launches = tr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
             assertEquals(2, launches.size)
@@ -948,10 +975,15 @@ class ParallelWaveTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                runtime.closeOwner()
+                return@runBlocking
+            }
             assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
 
             // Wait until slot 1 enters backend1 (slot 0 already returns VERIFIED fast)
-            slot1Started.await()
+            runtime.awaitSignal(slot1Started, "slot1Started")
             // Complete control probe -> winner ready, CancelTrial(slot1), awaitingCleanupForAdmit = true
             controlGate.complete(Unit)
             var waited = 0
@@ -984,7 +1016,8 @@ class ParallelWaveTest {
             assertTrue(pool.isAllSlotsClean())
             runtime.closeOwner()
         } finally {
-            scope.cancel()
+            slot1ReleaseFinally.complete(Unit)
+            scope.finishTestJobs()
             pool.close()
         }
     }
@@ -1079,7 +1112,14 @@ class ParallelWaveTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            slot1Started.await()
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertTrue(pool.isAllSlotsClean())
+                assertTrue(admitted.isEmpty())
+                runtime.closeOwner()
+                return@runBlocking
+            }
+            runtime.awaitSignal(slot1Started, "slot1Started")
             controlGate.complete(Unit)
 
             var waited = 0
@@ -1093,7 +1133,7 @@ class ParallelWaveTest {
             assertTrue("Admit must be forbidden on unconfirmed cleanup", admitted.isEmpty())
             runtime.closeOwner()
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
             pool.close()
         }
     }
@@ -1123,6 +1163,7 @@ class ParallelWaveTest {
             pActive.id, group.id, pActive.id, activeKey, settings, true, true, 1L, 0L, false,
         )
         val releaseStop = CompletableDeferred<Unit>()
+        val releaseOwner = CompletableDeferred<Unit>()
         val slot1EnteredStop = CompletableDeferred<Unit>()
         val admittedStop = CopyOnWriteArrayList<Long>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -1158,7 +1199,15 @@ class ParallelWaveTest {
             )
             rt.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             rt.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            slot1EnteredStop.await()
+            if (!BuildConfig.DEBUG) {
+                rt.assertSearchDenied()
+                rt.stopSession(13_700L)
+                assertTrue(admittedStop.isEmpty())
+                assertEquals(AdaptivePhase.OFF, sessionStop.state.phase)
+                rt.closeOwner()
+                return@runBlocking
+            }
+            rt.awaitSignal(slot1EnteredStop, "slot1EnteredStop")
             rt.stopSession(13_700L)
             releaseStop.complete(Unit)
             rt.drainEvents(13_800L)
@@ -1170,7 +1219,6 @@ class ParallelWaveTest {
             val startedOwner = sessionOwner.startManualSession(
                 pActive.id, group.id, pActive.id, activeKey, settings, true, true, 1L, 0L, false,
             )
-            val releaseOwner = CompletableDeferred<Unit>()
             val slot1EnteredOwner = CompletableDeferred<Unit>()
             val admittedOwner = CopyOnWriteArrayList<Long>()
             val rtOwner = AdaptiveRuntime(
@@ -1204,7 +1252,7 @@ class ParallelWaveTest {
             )
             rtOwner.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             rtOwner.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            slot1EnteredOwner.await()
+            rtOwner.awaitSignal(slot1EnteredOwner, "slot1EnteredOwner")
             // Transfer ownership before slot 1 finishes cleanup
             sessionOwner.transferOwnership()
             releaseOwner.complete(Unit)
@@ -1212,7 +1260,9 @@ class ParallelWaveTest {
             assertTrue(admittedOwner.isEmpty())
             rtOwner.closeOwner()
         } finally {
-            scope.cancel()
+            releaseStop.complete(Unit)
+            releaseOwner.complete(Unit)
+            scope.finishTestJobs()
         }
     }
 
@@ -1309,7 +1359,14 @@ class ParallelWaveTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            slot1RunDispatched.await()
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertTrue(pool.isAllSlotsClean())
+                assertTrue(admitted.isEmpty())
+                runtime.closeOwner()
+                return@runBlocking
+            }
+            runtime.awaitSignal(slot1RunDispatched, "slot1RunDispatched")
             controlGate.complete(Unit)
 
             var waited = 0
@@ -1324,7 +1381,7 @@ class ParallelWaveTest {
             assertTrue(pool.hasUnconfirmedCleanup())
             runtime.closeOwner()
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
             pool.close()
         }
     }

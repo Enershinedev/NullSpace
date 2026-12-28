@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.AdaptiveRouteStaleException
 import com.mirage.vpn.core.CoreValidationResult
@@ -38,7 +39,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
@@ -236,6 +236,13 @@ class AdaptiveNativeBaseTest {
             )
 
             confirmDoubleFailure(runtime, activeKey, clock)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertEquals(0, nativeCalls)
+                assertTrue(pool.isAllSlotsClean())
+                runtime.closeOwner()
+                return@runBlocking
+            }
             withTimeout(3_000L) {
                 while (!admitted.isCompleted) {
                     runtime.drainEvents(clock.get())
@@ -252,7 +259,7 @@ class AdaptiveNativeBaseTest {
             assertTrue(pool.isAllSlotsClean())
         } finally {
             pool.close()
-            scope.cancel()
+            scope.finishTestJobs()
         }
     }
 
@@ -365,6 +372,14 @@ class AdaptiveNativeBaseTest {
             )
 
             confirmDoubleFailure(runtime, activeKey, clock)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertTrue(xrayReqIds.isEmpty())
+                assertTrue(nativeReqIds.isEmpty())
+                assertTrue(pool.isAllSlotsClean())
+                runtime.closeOwner()
+                return@runBlocking
+            }
             withTimeout(3_000L) {
                 while (!admitted.isCompleted) {
                     runtime.drainEvents(clock.get())
@@ -380,7 +395,7 @@ class AdaptiveNativeBaseTest {
             assertEquals("Both Xray and Native attempts must debit probe budget", 2, session.state.ledger.probeStarts.size)
         } finally {
             pool.close()
-            scope.cancel()
+            scope.finishTestJobs()
         }
     }
 
@@ -444,7 +459,7 @@ class AdaptiveNativeBaseTest {
                 assertEquals(0, nativeCalls)
                 assertFalse(fpHy2 in session.state.ledger.nativeFallbackFingerprints)
             } finally {
-                scope.cancel()
+                scope.finishTestJobs()
             }
         }
 
@@ -495,6 +510,13 @@ class AdaptiveNativeBaseTest {
                     dryRunSwitch = false,
                 )
                 confirmDoubleFailure(runtime, activeKey, clock)
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    assertFalse(dirty.get())
+                    assertEquals(0, nativeCalls)
+                    runtime.closeOwner()
+                    return@run
+                }
                 withTimeout(3_000L) {
                     while (session.state.phase != AdaptivePhase.BLOCKED_LOCAL) {
                         runtime.drainEvents(clock.get())
@@ -505,7 +527,7 @@ class AdaptiveNativeBaseTest {
                 assertEquals(0, nativeCalls)
                 assertFalse(fpHy2 in session.state.ledger.nativeFallbackFingerprints)
             } finally {
-                scope.cancel()
+                scope.finishTestJobs()
             }
         }
 
@@ -566,11 +588,17 @@ class AdaptiveNativeBaseTest {
                         kotlinx.coroutines.delay(10L)
                     }
                 }
-                assertEquals(AdaptiveReason.BUDGET, session.state.reason)
                 assertEquals(0, nativeCalls)
-                assertEquals(SearchLedger.MAX_PROBES_2M, session.state.ledger.probeStarts.size)
+                if (BuildConfig.DEBUG) {
+                    assertEquals(AdaptiveReason.BUDGET, session.state.reason)
+                    assertEquals(SearchLedger.MAX_PROBES_2M, session.state.ledger.probeStarts.size)
+                } else {
+                    assertEquals(AdaptiveReason.POLICY_CHANGED, session.state.reason)
+                    assertEquals(almostFullLedger.probeStarts, session.state.ledger.probeStarts)
+                    assertTrue(session.state.ledger.reservedLaunches.isEmpty())
+                }
             } finally {
-                scope.cancel()
+                scope.finishTestJobs()
             }
         }
     }
@@ -1058,7 +1086,7 @@ class AdaptiveNativeBaseTest {
                 }
                 assertEquals(0, nativeCalls)
             } finally {
-                scope.cancel()
+                scope.finishTestJobs()
             }
         }
 
@@ -1112,7 +1140,14 @@ class AdaptiveNativeBaseTest {
                     dryRunSwitch = false,
                 )
                 confirmDoubleFailure(runtime, activeKey, clock)
-                trialDone.await()
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    assertFalse(trialDone.isCompleted)
+                    assertEquals(0, nativeCalls)
+                    runtime.closeOwner()
+                    return@run
+                }
+                runtime.awaitSignal(trialDone, "trialDone")
                 withTimeout(2_000L) {
                     while (!session.state.waveHadNeedsNative) {
                         runtime.drainEvents(clock.get())
@@ -1137,7 +1172,7 @@ class AdaptiveNativeBaseTest {
                 assertFalse(session.state.waveHadNeedsNative)
                 assertEquals(0, nativeCalls)
             } finally {
-                scope.cancel()
+                scope.finishTestJobs()
             }
         }
     }

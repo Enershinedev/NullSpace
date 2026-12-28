@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAdmission
 import com.mirage.vpn.core.ProbeAttemptOutcome
@@ -21,7 +22,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import org.junit.Assert.assertEquals
@@ -235,7 +235,7 @@ class SearchLedgerTest {
             )
             runtime.closeOwner()
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
             pool.close()
             externalLease?.close()
         }
@@ -271,6 +271,12 @@ class SearchLedgerTest {
                 runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
                 now.set(13_500L)
                 runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    assertEquals(13_500L + SearchLedger.EMPTY_LIBRARY_RECHECK_MS, runtime.currentState.nextRetryAtElapsedMs)
+                    runtime.closeOwner()
+                    return@runBlocking
+                }
                 var waited = 0
                 while (runtime.currentState.phase != AdaptivePhase.BACKOFF && waited < 100) {
                     runtime.drainEvents(now.get())
@@ -285,7 +291,7 @@ class SearchLedgerTest {
             }
             assertTrue("Default runtime jitter must produce non-zero spread across runs", deltas.any { it > 5_000L })
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
         }
     }
 
@@ -494,7 +500,14 @@ class SearchLedgerTest {
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
 
-            entered.await()
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertEquals(0, pool.activeSlotCount())
+                assertEquals(0, backendEntries.get())
+                runtime.closeOwner()
+                return@runBlocking
+            }
+            runtime.awaitSignal(entered, "entered")
             assertEquals("Physical slot must be active", 1, pool.activeSlotCount())
             assertEquals(1, backendEntries.get())
 
@@ -518,7 +531,7 @@ class SearchLedgerTest {
                 nowMs = now.get(),
             )
 
-            released.await()
+            runtime.awaitSignal(released, "released")
             var waited = 0
             while (pool.activeSlotCount() > 0 && waited < 100) {
                 Thread.sleep(10)
@@ -537,7 +550,7 @@ class SearchLedgerTest {
             assertTrue("Cancelled candidate must not receive a false penalty", session.state.ledger.penalties.isEmpty())
             runtime.closeOwner()
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
             pool.close()
         }
     }
@@ -641,13 +654,20 @@ class SearchLedgerTest {
                 waited++
             }
             assertEquals(AdaptivePhase.BACKOFF, rt2.currentState.phase)
+            if (!BuildConfig.DEBUG) {
+                rt2.assertSearchDenied()
+                assertEquals(0, pool.activeSlotCount())
+                assertEquals(0, backendEntries.get())
+                rt2.closeOwner()
+                return@runBlocking
+            }
             assertEquals(1, backendEntries.get())
             assertEquals(listOf(23_500L), session2.state.ledger.probeStarts)
             assertTrue(session2.state.ledger.reservedLaunches.isEmpty())
             assertEquals(0, pool.activeSlotCount())
             rt2.closeOwner()
         } finally {
-            scope.cancel()
+            scope.finishTestJobs()
             pool.close()
         }
     }
