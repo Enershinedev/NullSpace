@@ -37,6 +37,7 @@ internal data class MonitorRoundContext(
     val policyDigest: String?,
     val adaptiveActive: Boolean,
     val healthOnly: Boolean = false,
+    val roundId: Long? = null,
 )
 
 internal enum class MonitorRoundRejection {
@@ -276,6 +277,7 @@ internal object MonitorRoundAdmission {
                 )
                 return@commit
             }
+            if (context.roundId != null && !monitor.claimRound(context.roundId)) return@commit
             onBeforeSample()
             val mode = when {
                 context.healthOnly -> MonitorRoundMode.HEALTH_ONLY

@@ -28,6 +28,16 @@ internal fun VpnStatusSnapshot.healthWithoutRegularProbes(
 
 /** A round covers both HTTPS destinations. Never combine different links or failure causes. */
 internal class ConnectionMonitor {
+    // Sequence belongs to this monitor's lifetime. Resetting failure evidence (including
+    // on success) must not make an older completion admissible again.
+    private var lastAppliedRound = 0L
+
+    fun claimRound(roundId: Long): Boolean {
+        if (roundId <= lastAppliedRound) return false
+        lastAppliedRound = roundId
+        return true
+    }
+
     private val failures = ProbeFailures()
     private var lastMode: MonitorRoundMode? = null
     private var lastLinkEpoch = 0L

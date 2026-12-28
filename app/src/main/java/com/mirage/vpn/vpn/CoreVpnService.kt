@@ -2864,6 +2864,7 @@ class CoreVpnService : VpnService() {
                         policyDigest = adaptiveSession.policy?.effectiveSettingsDigest,
                         adaptiveActive = mode == MonitorRoundMode.ADAPTIVE,
                         healthOnly = mode == MonitorRoundMode.HEALTH_ONLY,
+                        roundId = roundId,
                     )
                 }
                 val evidenceCollector = com.mirage.vpn.vpn.adaptive.RoundEvidenceCollector(

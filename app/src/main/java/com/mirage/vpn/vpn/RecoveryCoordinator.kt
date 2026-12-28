@@ -187,6 +187,7 @@ internal class FailoverDecision(
         if (coordinator !== recovery || !ticket.ready || !recovery.link.ready || !recovery.valid(ticket)) return false
         var applied = false
         commands.commit(expected) {
+            if (commands.hasPendingStart()) return@commit
             if (runningProfile != profileId || outage.tried != tried || !outage.canTryAlternative()) return@commit
             apply()
             applied = true
@@ -219,9 +220,11 @@ internal class RecoveryBudget(
         val time = now()
         if (attempts >= 2 || time < nextRepair) return false
         if (fault == Fault.ROAMING && repairedRoaming) return false
+        // Check the full restart window before consuming a per-incident repair.
+        if (repair == Repair.PROFILE && !canRestart(time)) return false
         if (fault == Fault.STALL && (time < nextStall || !outage.claimStallRepair())) return false
         if (fault != Fault.STALL && fault != Fault.ROAMING && !outage.claimLocalRepair()) return false
-        if (repair == Repair.PROFILE && !claimFull()) return false
+        if (repair == Repair.PROFILE) recordRestart(time)
         attempts++
         if (fault == Fault.ROAMING) repairedRoaming = true
         nextRepair = time + (5_000L shl (attempts - 1)) + jitter()
@@ -229,11 +232,17 @@ internal class RecoveryBudget(
         return true
     }
 
-    fun claimFull(): Boolean {
-        val time = now()
-        if (fullAttempts >= 2 || time < nextFull) return false
+    private fun canRestart(time: Long) = fullAttempts < 2 && time >= nextFull
+
+    private fun recordRestart(time: Long) {
         fullAttempts++
         nextFull = time + 15_000
+    }
+
+    fun claimFull(): Boolean {
+        val time = now()
+        if (!canRestart(time)) return false
+        recordRestart(time)
         return true
     }
 

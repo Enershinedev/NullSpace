@@ -38,6 +38,51 @@ import org.junit.Test
 
 class MonitorRoundAdmissionTest {
     @Test
+    fun duplicateDeliveryCannotConfirmFailureOrOverwriteLaterSuccess() = runBlocking {
+        var now = 0L
+        val coordinator = RecoveryCoordinator { now }
+        coordinator.update(PhysicalLink("wifi", "WIFI", true))
+        val commands = TunnelCommands(this)
+        commands.submit { }
+        val context = MonitorRoundContext(
+            1L, coordinator.take(), CoordinatorIdentity(coordinator), 1L,
+            0L, 0L, 0L, null, adaptiveActive = false,
+        )
+        val monitor = ConnectionMonitor()
+        val session = AdaptiveSession()
+        val outage = Outage()
+        val budget = RecoveryBudget({ now })
+        var samples = 0
+        var health = ConnectionHealth.HEALTHY
+        fun deliver(id: Long, verdict: ProbeVerdict) = MonitorRoundAdmission.applyLocked(
+            context.copy(roundId = id), coordinator, 1L, 0L, session, monitor, outage, budget,
+            commands, verdict, coordinator.revision, regular = true, initialAutoFailoverEnabled = true,
+            initialSelectedProfileId = "A", profileId = "A", startedAsAdaptive = false,
+            stall = false, attempted = false, isRunning = { true }, currentHealth = { health },
+            onBeforeSample = { samples++ }, onPublishHealth = { health = it },
+            onConfirmLoss = { health = it },
+        )
+        try {
+            val first = deliver(1, ProbeVerdict.TRANSPORT) as MonitorRoundApplyResult.Applied
+            assertEquals(ConnectionHealth.CHECKING, first.sample)
+            assertNull(first.failover)
+            now += 3_000
+            assertEquals(MonitorRoundApplyResult.Skipped, deliver(1, ProbeVerdict.TRANSPORT))
+            assertEquals(1, samples)
+            assertEquals(ConnectionHealth.CHECKING, health)
+            val second = deliver(2, ProbeVerdict.TRANSPORT) as MonitorRoundApplyResult.Applied
+            assertNotNull(second.failover)
+            assertEquals(ConnectionHealth.PATH_UNAVAILABLE, health)
+            deliver(3, ProbeVerdict.SUCCESS)
+            assertEquals(MonitorRoundApplyResult.Skipped, deliver(2, ProbeVerdict.TRANSPORT))
+            assertEquals(ConnectionHealth.HEALTHY, health)
+            assertEquals(3, samples)
+        } finally {
+            commands.close()
+        }
+    }
+
+    @Test
     fun routeUnknownAllowsExistingSocks204WithoutAdaptiveActions() = runBlocking {
         val now = 10_000L
         val coordinator = RecoveryCoordinator { now }

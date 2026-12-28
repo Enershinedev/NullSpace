@@ -11,6 +11,25 @@ class FailoverDecisionTest {
     private val wifi = PhysicalLink("wifi", "WIFI", true)
     private val cell = PhysicalLink("cell", "CELLULAR", true)
 
+    @Test fun registeredManualStartWinsEvenBeforeItReplacesTheRunningOperation() = runBlocking {
+        val commands = TunnelCommands(this)
+        val recovery = RecoveryCoordinator { 0L }.also { it.update(wifi) }
+        val outage = Outage()
+        commands.submit { }
+        val decision = FailoverDecision(recovery, recovery.take(), "primary", outage.tried)
+        val pending = checkNotNull(commands.registerPendingStart(2, 20L) { })
+        try {
+            assertFalse(decision.commitIfCurrent(commands, 1, recovery, "primary", outage) {
+                fail("A delayed failover cannot overtake the manual command")
+            })
+            assertTrue(commands.isPendingCurrent(pending))
+            assertTrue(commands.isCurrent(1))
+            assertTrue(outage.canTryAlternative())
+        } finally {
+            commands.close()
+        }
+    }
+
     @Test fun delayedSelectionIsDiscardedAfterHandoffOrLossOfValidation() = runBlocking {
         val transitions = listOf(
             wifi to listOf(cell),

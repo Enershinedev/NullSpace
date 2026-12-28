@@ -46,6 +46,18 @@ class RecoveryCoordinatorTest {
         assertFalse(coordinator.take().roaming)
     }
 
+    @Test fun refusedFullRestartDoesNotConsumeAnUnusedLocalRepair() {
+        var time = 0L
+        val budget = RecoveryBudget({ time }, { 0L })
+        val outage = Outage()
+        assertTrue(budget.claimFull())
+        time = 1_000L
+        assertFalse(budget.claim(Fault.TUN, Repair.PROFILE, outage))
+        time = 16_000L
+        assertTrue(budget.claim(Fault.TUN, Repair.PROFILE, outage))
+        assertFalse(budget.claim(Fault.TUN, Repair.PROFILE, outage))
+    }
+
     @Test fun queuedWakeCannotCompressTwoFailuresAndHandoffHasItsOwnDeadline() {
         attach()
         val first = coordinator.take()
