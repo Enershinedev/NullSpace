@@ -53,6 +53,14 @@ class SubscriptionResponseTest {
         }
     }
 
+    @Test fun directAndTunnelReadSameUtf8Headers() {
+        for (tunnel in listOf(false, true)) {
+            val result = response("200 OK\r\naNNoUnce: Привет 🔔\r\nSUPPORT-url: https://example.org/help", tunnel)
+            assertEquals("Привет 🔔", result.info.provider.announcement)
+            assertEquals("https://example.org/help", result.info.provider.supportUrl)
+        }
+    }
+
     @Test fun malformedSocksFramingIsRejected() {
         assertThrows(IllegalStateException::class.java) { response("200 OK\r\nContent-Length: -1", true) }
         for (tail in listOf("oops\r\n0\r\n\r\n", "\r\n7fffffff\r\n")) {

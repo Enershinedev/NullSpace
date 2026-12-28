@@ -27,8 +27,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 internal class SubscriptionUsage(group: SubscriptionGroup) {
-    val sent = group.uploadBytes.coerceAtLeast(0)
-    val received = group.downloadBytes.coerceAtLeast(0)
+    val sent = (group.uploadBytes ?: 0L).coerceAtLeast(0)
+    val received = (group.downloadBytes ?: 0L).coerceAtLeast(0)
     val used = sent + received.coerceAtMost(Long.MAX_VALUE - sent)
     val limit = group.totalBytes.takeIf { it > 0 }
     val remaining = limit?.let { (it - used).coerceAtLeast(0) }

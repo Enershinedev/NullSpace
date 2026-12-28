@@ -10,6 +10,7 @@ data class SubscriptionParseReport(
     val unsupportedCount: Int = 0,
     val invalidCount: Int = 0,
     val firstReason: String? = null,
+    internal val commentHeaders: Map<String, String> = emptyMap(),
 )
 
 object SubscriptionParser {
@@ -56,7 +57,8 @@ object SubscriptionParser {
             return parseXrayJsonArrayDetailed(trimmed)
         }
 
-        val lines = trimmed.lines().map { it.trim() }.filter {
+        val rawLines = trimmed.lines()
+        val lines = rawLines.map { it.trim() }.filter {
             it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//")
         }
         val directProfiles = ArrayList<VpnProfile>(lines.size)
@@ -88,7 +90,7 @@ object SubscriptionParser {
 
         if (directProfiles.isNotEmpty()) {
             return if (directProfiles.size == lines.size) {
-                SubscriptionParseReport(directProfiles)
+                SubscriptionParseReport(directProfiles, commentHeaders = SubscriptionMetadata.comments(rawLines))
             } else {
                 SubscriptionParseReport(
                     profiles = emptyList(),

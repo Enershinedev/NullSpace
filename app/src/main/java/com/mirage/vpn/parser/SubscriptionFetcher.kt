@@ -193,12 +193,10 @@ object SubscriptionFetcher {
             }
             cancelHandle?.checkCancelled()
             checkCancelled()
-            val info = parseHeaders(
-                url = url,
-                userInfoHeader = conn.getHeaderField("subscription-userinfo"),
-                titleHeader = conn.getHeaderField("profile-title"),
-                updateIntervalHeader = conn.getHeaderField("profile-update-interval"),
-            )
+            val headers = conn.headerFields.entries.mapNotNull { (name, values) ->
+                if (name == null || values.isNullOrEmpty()) null else name to values.first()
+            }.toMap()
+            val info = SubscriptionMetadata.parse(url, headers)
             return FetchedSubscription(body = body, info = info)
         } finally {
             connReg?.close()
@@ -243,12 +241,7 @@ object SubscriptionFetcher {
             throw SafeSubscriptionException("HTTP ${resp.statusCode} при загрузке подписки через туннель")
         }
         val body = String(resp.body, StandardCharsets.UTF_8)
-        val info = parseHeaders(
-            url = url,
-            userInfoHeader = resp.headers["subscription-userinfo"],
-            titleHeader = resp.headers["profile-title"],
-            updateIntervalHeader = resp.headers["profile-update-interval"],
-        )
+        val info = SubscriptionMetadata.parse(url, resp.headers)
         return FetchedSubscription(body = body, info = info)
     }
 
@@ -375,11 +368,18 @@ object SubscriptionFetcher {
                 route.fetchSmart(u, ua, requireNotNull(context), cancelHandle, onConnectionOpen, checkCancelled)
             }
         }
+        fun result(source: FetchedSubscription, report: SubscriptionParseReport, agent: String) =
+            FetchedSubscriptionProfiles(
+                source.copy(info = SubscriptionMetadata.withComments(source.info, report.commentHeaders)),
+                report.profiles,
+                agent,
+            )
+
         val primary = request(url, primaryUserAgent)
         checkCancelled()
         val primaryReport = SubscriptionParser.parseDetailed(primary.body)
         if (primaryReport.profiles.isNotEmpty()) {
-            return FetchedSubscriptionProfiles(primary, primaryReport.profiles, primaryUserAgent)
+            return result(primary, primaryReport, primaryUserAgent)
         }
         var bestReason = primaryReport.firstReason
 
@@ -420,7 +420,7 @@ object SubscriptionFetcher {
                         mapOf("userAgent" to fallbackUa, "count" to retryReport.profiles.size),
                     )
                 }
-                return FetchedSubscriptionProfiles(retry, retryReport.profiles, fallbackUa)
+                return result(retry, retryReport, fallbackUa)
             }
             if (bestReason == null && retryReport.firstReason != null) {
                 bestReason = retryReport.firstReason
@@ -436,49 +436,13 @@ object SubscriptionFetcher {
         titleHeader: String?,
         updateIntervalHeader: String?,
         nowMs: Long = System.currentTimeMillis(),
-    ): SubscriptionInfo {
-        var upload = 0L
-        var download = 0L
-        var total = 0L
-        var expire = 0L
-
-        if (!userInfoHeader.isNullOrBlank()) {
-            userInfoHeader.split(";").forEach { part ->
-                val kv = part.trim().split("=", limit = 2)
-                if (kv.size == 2) {
-                    val v = kv[1].trim().toLongOrNull() ?: 0L
-                    when (kv[0].trim().lowercase()) {
-                        "upload" -> upload = v
-                        "download" -> download = v
-                        "total" -> total = v
-                        "expire" -> expire = v
-                    }
-                }
-            }
-        }
-
-        val title = decodeProfileTitle(titleHeader)
-        val interval = updateIntervalHeader?.trim()?.toIntOrNull() ?: 0
-
-        return SubscriptionInfo(
-            url = url,
-            title = title,
-            uploadBytes = upload,
-            downloadBytes = download,
-            totalBytes = total,
-            expireEpochSec = expire,
-            updateIntervalHours = interval,
-            lastUpdatedMs = nowMs,
-        )
-    }
-
-    fun decodeProfileTitle(rawTitle: String?): String {
-        val value = rawTitle?.trim().orEmpty()
-        if (value.isEmpty()) return ""
-        if (value.startsWith("base64:", ignoreCase = true)) {
-            val b64 = value.substringAfter(":")
-            return Base64Helper.decodeLenient(b64)?.trim().orEmpty()
-        }
-        return ShareLinkParsers.percentDecode(value)
-    }
+    ): SubscriptionInfo = SubscriptionMetadata.parse(
+        url,
+        mapOf(
+            "subscription-userinfo" to userInfoHeader.orEmpty(),
+            "profile-title" to titleHeader.orEmpty(),
+            "profile-update-interval" to updateIntervalHeader.orEmpty(),
+        ),
+        nowMs,
+    )
 }

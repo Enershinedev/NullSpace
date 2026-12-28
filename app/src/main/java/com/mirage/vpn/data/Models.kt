@@ -94,13 +94,20 @@ data class VpnProfile(
     }
 }
 
+data class ProviderDetails(
+    val announcement: String = "",
+    val announcementUrl: String? = null,
+    val supportUrl: String? = null,
+    val webPageUrl: String? = null,
+)
+
 data class SubscriptionGroup(
     val id: String,
     val name: String,
     val url: String = "",
     val isManual: Boolean = false,
-    val uploadBytes: Long = 0L,
-    val downloadBytes: Long = 0L,
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
     val totalBytes: Long = 0L,
     val expireEpochSec: Long = 0L,
     val updateIntervalHours: Int = 0,
@@ -109,6 +116,7 @@ data class SubscriptionGroup(
     val isFavorite: Boolean = false,
     val sortMode: ServerSortMode = ServerSortMode.DEFAULT,
     val customName: Boolean = false,
+    val provider: ProviderDetails = ProviderDetails(),
 ) {
     companion object {
         const val MANUAL_GROUP_ID = "manual_keys"
@@ -140,12 +148,13 @@ data class SubscriptionGroup(
 data class SubscriptionInfo(
     val url: String = "",
     val title: String = "",
-    val uploadBytes: Long = 0L,
-    val downloadBytes: Long = 0L,
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
     val totalBytes: Long = 0L,
     val expireEpochSec: Long = 0L,
     val updateIntervalHours: Int = 0,
     val lastUpdatedMs: Long = 0L,
+    val provider: ProviderDetails = ProviderDetails(),
 )
 
 enum class AutoUpdateMode {
