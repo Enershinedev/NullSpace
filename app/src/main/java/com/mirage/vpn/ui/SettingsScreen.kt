@@ -84,7 +84,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -270,23 +269,19 @@ fun SettingsScreen(
                 shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(containerColor = NullSpacePalette.CardSurface),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = invalidSplitTunnelMessage,
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.Connecting,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 10.dp),
                     )
                     Button(onClick = { splitDraft = SplitSelection.openFixIncludeDraft(latestSettings) }) {
-                        Text("Исправить список", maxLines = 1)
+                        Text("Исправить список")
                     }
                 }
             }
@@ -324,7 +319,7 @@ fun SettingsScreen(
                         onClick = onReconnectNow,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Переподключить VPN", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Переподключить VPN")
                     }
                 }
             }
@@ -387,7 +382,7 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Разрешить работу в фоне", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Разрешить работу в фоне")
                     }
                 }
             }
@@ -639,7 +634,7 @@ fun SettingsScreen(
                         settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING
                     ) {
                         TextButton(onClick = onDnsResetToDefault) {
-                            Text("Вернуть стандартные", maxLines = 1)
+                            Text("Вернуть стандартные")
                         }
                     }
                 }
@@ -925,6 +920,7 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = "Каждый день в $timeFormatted",
+                                    modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -964,23 +960,23 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
                             onClick = { showBackupExportDialog = true },
                             enabled = !backupInProgress,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Сохранить в файл", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("Сохранить в файл")
                         }
                         OutlinedButton(
                             onClick = onImportBackup,
                             enabled = !backupInProgress,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Восстановить из файла", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("Восстановить из файла")
                         }
                     }
                 }
@@ -1675,8 +1671,6 @@ private fun AppPickerDialog(
                                             Text(
                                                 text = pkg,
                                                 style = MaterialTheme.typography.bodyMedium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
                                                 text = "Приложение не найдено",
@@ -1744,15 +1738,11 @@ private fun AppPickerDialog(
                                         Text(
                                             text = app.label,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
                                             text = app.packageName,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = NullSpacePalette.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         if (draft.targetEnabled) {
                                             Text(
