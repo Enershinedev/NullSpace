@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -34,7 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -79,8 +78,14 @@ internal fun PingProgressCard(
         visible = progress.isVisible,
         enter = fadeIn(tween(150)) + expandVertically(tween(180)),
         exit = fadeOut(tween(120)) + shrinkVertically(tween(150)),
-        modifier = modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.45f)
-            .verticalScroll(rememberScrollState()),
+        modifier = modifier.layout { measurable, constraints ->
+            // Reserve room for the list after Scaffold and IME insets have been applied.
+            val limit = if (constraints.hasBoundedHeight) {
+                (constraints.maxHeight * 0.45f).toInt().coerceAtLeast(constraints.minHeight)
+            } else constraints.maxHeight
+            val card = measurable.measure(constraints.copy(maxHeight = limit))
+            layout(card.width, card.height) { card.placeRelative(0, 0) }
+        }.verticalScroll(rememberScrollState()),
     ) {
         val animatedProgress by animateFloatAsState(
             targetValue = progress.progressFraction,

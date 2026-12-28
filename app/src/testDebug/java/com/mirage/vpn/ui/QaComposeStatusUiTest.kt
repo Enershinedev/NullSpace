@@ -9,17 +9,21 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Density
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import com.mirage.vpn.MainActivity
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
@@ -122,9 +126,10 @@ class QaComposeStatusUiTest {
         val ctrl = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             var cancelled = false
+            val compact = mutableStateOf(false)
             ctrl.get().setContent {
                 CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.8f)) {
-                    Column {
+                    Column(if (compact.value) Modifier.height(220.dp) else Modifier) {
                         PingProgressCard(
                             progress = PingProgressSnapshot(
                                 phase = PingUiPhase.RUNNING, totalCount = 500, completedCount = 115,
@@ -142,6 +147,13 @@ class QaComposeStatusUiTest {
             val list = node("Начало списка").boundsInRoot
             assertTrue(cancel.width > 0 && cancel.height > 0 && list.height > 0)
             assertTrue(cancel.bottom <= list.top)
+            // Insets and the keyboard can leave much less room than the screen height.
+            compact.value = true
+            settle()
+            val compactList = node("Начало списка").boundsInRoot
+            val compactCancel = node("Остановить проверку").boundsInRoot
+            assertTrue("List must still be visible in a short viewport", compactList.height > 0)
+            assertTrue(compactCancel.height > 0 && compactCancel.bottom <= compactList.top)
             click("Остановить проверку")
             assertTrue(cancelled)
         } finally {
