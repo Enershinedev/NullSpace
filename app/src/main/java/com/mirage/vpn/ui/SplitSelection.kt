@@ -144,11 +144,22 @@ internal class PackageManagerSplitAppCatalogLoader(
                 },
             )
         }
+        // Android filters this list by package visibility. Do not request broad visibility
+        // or infer that two packages share a route just because one launches the other.
+        @Suppress("DEPRECATION")
+        val visible = pm.getInstalledApplications(0)
         val ctx = currentCoroutineContext()
         SplitSelection.buildCatalogFromCandidates(
             selfPackage = selfPackage,
             ownUid = ownUid,
             launcherCandidates = candidates,
+            backgroundPackages = visible.asSequence()
+                .filter { it.uid % SplitAppEntry.PER_USER_RANGE >= Process.FIRST_APPLICATION_UID }
+                .map { it.packageName }
+                .asIterable(),
+            hasInternet = { pkg ->
+                pm.checkPermission(android.Manifest.permission.INTERNET, pkg) == PackageManager.PERMISSION_GRANTED
+            },
             initialSelected = initialSelected,
             resolvePackage = { pkg ->
                 ctx.ensureActive()
@@ -305,6 +316,8 @@ internal object SplitSelection {
         initialSelected: Set<String>,
         resolvePackage: (String) -> SplitAppEntry?,
         onCheckActive: () -> Unit = {},
+        backgroundPackages: Iterable<String> = emptyList(),
+        hasInternet: (String) -> Boolean = { false },
     ): SplitAppCatalog {
         val seenPackages = HashSet<String>(launcherCandidates.size)
         val byPackage = LinkedHashMap<String, SplitAppEntry>()
@@ -316,6 +329,13 @@ internal object SplitSelection {
             val entry = candidate.loadEntry() ?: continue
             if (isOwnPackage(pkg, entry.uid, selfPackage, ownUid)) continue
             byPackage[pkg] = entry.copy(packageName = pkg, hasLauncher = true)
+        }
+
+        for (pkg in backgroundPackages) {
+            onCheckActive()
+            if (pkg == selfPackage || !seenPackages.add(pkg) || !hasInternet(pkg)) continue
+            val entry = resolvePackage(pkg) ?: continue
+            if (entry.uid != ownUid) byPackage[pkg] = entry.copy(hasLauncher = false)
         }
 
         val unavailable = LinkedHashSet<String>()
@@ -362,6 +382,10 @@ internal object SplitSelection {
             catalog.byPackage[pkg.trim()]?.uid?.takeIf { it != catalog.ownUid }
         }
     }
+
+    // Preview the draft, never claim that a pending change is already installed in Android.
+    fun draftRoutesThroughVpn(draft: SplitPickerDraft, checked: Boolean): Boolean =
+        !draft.targetEnabled || checked == (draft.targetMode == SplitTunnelMode.INCLUDE)
 
     fun isAppChecked(app: SplitAppEntry, selected: Set<String>, catalog: SplitAppCatalog): Boolean {
         if (isOwnPackage(app.packageName, app.uid, catalog.selfPackage, catalog.ownUid)) return false

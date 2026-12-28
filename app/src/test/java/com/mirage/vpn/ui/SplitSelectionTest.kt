@@ -316,4 +316,50 @@ class SplitSelectionTest {
         assertEquals(confirmed, edits.value)
         assertEquals(confirmed, edits.confirmed)
     }
+
+    @Test fun visibleNetworkServicesAreSelectableWithoutImportOrLauncher() {
+        val catalog = SplitSelection.buildCatalogFromCandidates(
+            selfPackage = selfPkg, ownUid = ownUid,
+            launcherCandidates = listOf(RawLauncherCandidate(appA.packageName, appA.uid) { appA }),
+            initialSelected = emptySet(),
+            backgroundPackages = listOf(appA.packageName, noLauncher.packageName, selfAlias.packageName, "offline", "gone"),
+            hasInternet = { it != "offline" },
+            resolvePackage = {
+                when (it) {
+                    noLauncher.packageName -> noLauncher
+                    selfAlias.packageName -> selfAlias
+                    "gone" -> null
+                    else -> error("Unnecessary lookup")
+                }
+            },
+        )
+        assertEquals(setOf(appA, noLauncher), catalog.availableApps.toSet())
+        assertTrue(catalog.unavailablePackages.isEmpty())
+        assertEquals(setOf(noLauncher.packageName), SplitSelection.toggleApp(emptySet(), noLauncher, catalog))
+    }
+
+    @Test fun previewMatchesBuilderForIndependentAndSharedUids() {
+        val apps = listOf(appA, appB, shared1, shared2)
+        val catalog = SplitSelection.buildCatalog(selfPkg, ownUid, apps, emptySet()) { null }
+        val selected = setOf(appA.packageName, shared1.packageName)
+        for (enabled in listOf(false, true)) for (mode in SplitTunnelMode.entries) {
+            val settings = AppSettings(splitTunnelEnabled = enabled, splitTunnelMode = mode,
+                allowedApps = selected, excludedApps = selected)
+            val draft = SplitSelection.openCurrentListDraft(settings)
+            val policy = com.mirage.vpn.vpn.TunPolicy.resolve(settings, ownUid) { catalog.byPackage[it]?.uid }
+            val builder = com.mirage.vpn.vpn.RecordingTunBuilder()
+            policy.applyTo(builder, selfPkg, ownUid) { catalog.byPackage.getValue(it).uid }
+            for (app in apps) {
+                val expected = if (builder.allowedApps.isNotEmpty()) {
+                    builder.allowedApps.any { catalog.byPackage[it]?.uid == app.uid }
+                } else {
+                    builder.disallowedApps.none { catalog.byPackage[it]?.uid == app.uid }
+                }
+                val checked = SplitSelection.isAppChecked(app, selected, catalog)
+                assertEquals(expected, SplitSelection.draftRoutesThroughVpn(draft, checked))
+            }
+            assertFalse(appB.packageName in policy.apps)
+            assertFalse(shared2.packageName in policy.apps)
+        }
+    }
 }

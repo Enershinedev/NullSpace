@@ -1565,6 +1565,15 @@ private fun AppPickerDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(if (isIncludeMode) "Через VPN" else "Без VPN",
                                 style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                if (draft.targetEnabled) {
+                                    "Если приложение открывает другое, проверьте маршрут обоих. У каждого может быть свой доступ к VPN."
+                                } else {
+                                    "Список выключен. Отметки сохранятся на будущее."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NullSpacePalette.TextSecondary,
+                            )
                             if (loadedCatalog != null) {
                                 Text("Выбрано · $selectedCount. Недоступно · ${selectedUnavailable.size}.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
@@ -1745,6 +1754,17 @@ private fun AppPickerDialog(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        if (draft.targetEnabled) {
+                                            Text(
+                                                text = if (SplitSelection.draftRoutesThroughVpn(draft, isChecked)) {
+                                                    "По списку через VPN"
+                                                } else {
+                                                    "По списку напрямую"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NullSpacePalette.TextSecondary,
+                                            )
+                                        }
                                         if (!app.hasLauncher) {
                                             Text(
                                                 text = "Без ярлыка",
