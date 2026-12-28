@@ -1,5 +1,6 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.CoreValidationResult
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EngineKind
@@ -44,6 +45,12 @@ class FingerprintProjectionTest {
         )
         val before = eligible.configJson
         val inspection = ProfileCapabilities.inspect(eligible, AppSettings())
+        if (!BuildConfig.DEBUG) {
+            assertEquals(setOf(StrategyId.BASE), inspection.allowedStrategies)
+            assertTrue(StrategyProjector.project(eligible, StrategyId.TLS_FP_FIREFOX) is ProjectionResult.Rejected)
+            assertEquals(before, eligible.configJson)
+            return@runBlocking
+        }
         assertTrue(StrategyId.TLS_FP_FIREFOX in inspection.allowedStrategies)
 
         val accepted = StrategyProjector.project(eligible, StrategyId.TLS_FP_FIREFOX) as ProjectionResult.Accepted

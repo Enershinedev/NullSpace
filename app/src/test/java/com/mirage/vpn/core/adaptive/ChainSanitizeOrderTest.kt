@@ -1,5 +1,6 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.data.StrategyId
@@ -30,7 +31,7 @@ class ChainSanitizeOrderTest {
     fun chainLabFlagIsIsolatedAndSanitizerPreservesExitFirstOrdering() {
         assertFalse(AdaptiveRuntimeFeatures.isChainLabEnabled)
         AdaptiveRuntimeFeatures.setChainLabForTest(true)
-        assertTrue(AdaptiveRuntimeFeatures.isChainLabEnabled)
+        assertEquals(BuildConfig.DEBUG, AdaptiveRuntimeFeatures.isChainLabEnabled)
         assertFalse(StrategyId.CHAIN_LAB in AdaptiveRuntimeFeatures.activeExperimentalStrategies)
 
         val nodeA = requireNotNull(

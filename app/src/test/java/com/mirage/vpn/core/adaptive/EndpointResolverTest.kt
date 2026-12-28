@@ -1,5 +1,6 @@
 package com.mirage.vpn.core.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.CoreValidationResult
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.EngineKind
@@ -60,6 +61,16 @@ class EndpointResolverTest {
         val vless = parse(
             "vless://11111111-1111-1111-1111-111111111111@entry.example.com:443?encryption=none&security=tls&sni=sni.example.com&pcs=$pin&type=tcp#v",
         )
+        if (!BuildConfig.DEBUG) {
+            assertFalse(AdaptiveRuntimeFeatures.allowEndpointDns)
+            for (strategy in listOf(StrategyId.DNS_V4, StrategyId.DNS_V6)) {
+                assertEquals(
+                    ProjectionResult.Rejected("strategy_not_enabled:${strategy.name}"),
+                    StrategyProjector.project(vless, strategy),
+                )
+            }
+            return@runBlocking
+        }
         val vlessProj = StrategyProjector.project(vless, StrategyId.DNS_V4, "1.1.1.1") as ProjectionResult.Accepted
         assertEquals("entry.example.com", vlessProj.profile.address) // VpnProfile.address unchanged
         val vlessJson = JSONObject(vlessProj.profile.configJson)
@@ -123,6 +134,15 @@ class EndpointResolverTest {
     @Test
     fun resolverEnforcesGlobalFilterNat64Ttl30sNetworkChangePreAdoptAndControlDomains() = runBlocking {
         AdaptiveRuntimeFeatures.setAllowEndpointDnsForTest(true)
+        val policy = EndpointDnsPolicy(ipv6Enabled = true, hasExternalIpv6Route = true)
+        if (!BuildConfig.DEBUG) {
+            val guarded = EndpointResolver(object : EndpointDnsClient {
+                override suspend fun query(domain: String, timeoutMs: Long): List<InetAddress> =
+                    error("Release must not query the network for an entry hostname")
+            })
+            assertTrue(guarded.resolveCandidates("entry.example.com", 1L, policy).isEmpty())
+            assertTrue(guarded.getCachedValid("entry.example.com", 1L).isEmpty())
+        }
         var nowMs = 1_000L
         var answers: List<InetAddress> = listOf(
             InetAddress.getByName("192.168.1.1"),        // private -> skip
@@ -137,6 +157,8 @@ class EndpointResolverTest {
                 override suspend fun query(domain: String, timeoutMs: Long): List<InetAddress> = answers
             },
             clockElapsedMs = { nowMs },
+            // Exercise filtering and cache expiry on synthetic answers in both variants.
+            allowEndpointDns = { true },
         )
 
         // Control domains must NEVER be resolved directly.

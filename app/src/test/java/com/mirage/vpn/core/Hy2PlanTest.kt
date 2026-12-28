@@ -1,5 +1,6 @@
 package com.mirage.vpn.core
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.adaptive.AdaptivePlan
 import com.mirage.vpn.core.adaptive.AdaptivePlanResult
 import com.mirage.vpn.core.adaptive.ProfileCapabilities
@@ -237,6 +238,17 @@ class Hy2PlanTest {
         assertTrue(disabled is AdaptivePlanResult.Rejected)
 
         AdaptiveRuntimeFeatures.setGeckoXrayForTest(true)
+        if (!BuildConfig.DEBUG) {
+            assertFalse(AdaptiveRuntimeFeatures.isGeckoXrayEnabled)
+            for (settings in listOf(viaXray, nativeOnly)) {
+                assertEquals(setOf(StrategyId.BASE), ProfileCapabilities.inspect(gecko, settings).allowedStrategies)
+                val result = AdaptivePlan.build(gecko, settings, auth, StrategyId.GECKO_XRAY) {
+                    error("Disabled strategy reached validation")
+                }
+                assertEquals(AdaptivePlanResult.Rejected("strategy_disallowed:GECKO_XRAY"), result)
+            }
+            return@runBlocking
+        }
         assertEquals(
             setOf(StrategyId.BASE, StrategyId.GECKO_XRAY),
             ProfileCapabilities.inspect(gecko, viaXray).allowedStrategies,
@@ -278,6 +290,17 @@ class Hy2PlanTest {
         )
 
         AdaptiveRuntimeFeatures.setHy2NoParrotForTest(true)
+        if (!BuildConfig.DEBUG) {
+            assertFalse(AdaptiveRuntimeFeatures.isHy2NoParrotEnabled)
+            for (settings in listOf(viaXray, nativeOnly)) {
+                assertEquals(setOf(StrategyId.BASE), ProfileCapabilities.inspect(plain, settings).allowedStrategies)
+                val result = AdaptivePlan.build(plain, settings, auth, StrategyId.HY2_NO_PARROT) {
+                    error("Disabled strategy reached validation")
+                }
+                assertEquals(AdaptivePlanResult.Rejected("strategy_disallowed:HY2_NO_PARROT"), result)
+            }
+            return@runBlocking
+        }
         assertEquals(
             setOf(StrategyId.BASE, StrategyId.HY2_NO_PARROT),
             ProfileCapabilities.inspect(plain, viaXray).allowedStrategies,

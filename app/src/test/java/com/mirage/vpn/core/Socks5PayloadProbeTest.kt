@@ -1,5 +1,6 @@
 package com.mirage.vpn.core
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.SocksCredentials
 import com.mirage.vpn.vpn.adaptive.AdaptiveRuntimeFeatures
 import org.junit.After
@@ -85,7 +86,7 @@ class Socks5PayloadProbeTest {
     fun payloadProbeFlagIsOffByDefaultAndCoversAllSixE6Scenarios() {
         assertFalse(AdaptiveRuntimeFeatures.isPayloadProbeLabEnabled)
         AdaptiveRuntimeFeatures.setPayloadProbeLabForTest(true)
-        assertTrue(AdaptiveRuntimeFeatures.isPayloadProbeLabEnabled)
+        assertEquals(BuildConfig.DEBUG, AdaptiveRuntimeFeatures.isPayloadProbeLabEnabled)
 
         val redirectTargetHits = AtomicInteger(0)
         val socksAuthHits = AtomicInteger(0)
