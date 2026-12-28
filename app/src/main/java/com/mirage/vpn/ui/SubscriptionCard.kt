@@ -22,25 +22,9 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.R
 import com.mirage.vpn.data.*
-import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-internal class SubscriptionUsage(group: SubscriptionGroup) {
-    val sent = (group.uploadBytes ?: 0L).coerceAtLeast(0)
-    val received = (group.downloadBytes ?: 0L).coerceAtLeast(0)
-    val used = sent + received.coerceAtMost(Long.MAX_VALUE - sent)
-    val limit = group.totalBytes.takeIf { it > 0 }
-    val remaining = limit?.let { (it - used).coerceAtLeast(0) }
-    val fraction = limit?.let { (used.toDouble() / it).coerceAtMost(1.0).toFloat() }
-    val expires = group.expireEpochSec.takeIf { it in 1..253402300799L }?.let(Instant::ofEpochSecond)
-    val updated = group.lastUpdatedMs.takeIf { it in 1..253402300799999L }?.let(Instant::ofEpochMilli)
-}
-
-private fun bytes(value: Long) = TrafficStatsFormatter.formatBytes(value)
-    .replace(".00 ", " ").replace(".0 ", " ").replace('.', ',')
-
-private val shortDate = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 private val fullDate = DateTimeFormatter.ofPattern("dd.MM.yyyy · HH:mm")
 
 @Composable
@@ -69,7 +53,11 @@ internal fun SubscriptionCard(
             ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse, Modifier.weight(1f))
             menu()
         }
-        if (!group.isManual) SubscriptionInfoPanel(group)
+        if (!group.isManual) {
+            ProviderMessage(group.provider.announcement)
+            SubscriptionInfoPanel(group)
+            ProviderLinks(group.provider)
+        }
         if (tested > 0) {
             ProfileText("Доступно $passed из $tested проверенных", 13, ProfileStyle.dim,
                 modifier = Modifier.padding(start = 6.dp, bottom = 8.dp))
@@ -135,18 +123,18 @@ private fun PanelAction(modifier: Modifier, icon: Int, title: String, enabled: B
 
 @Composable
 private fun SubscriptionInfoPanel(group: SubscriptionGroup) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
     val usage = remember(group) { SubscriptionUsage(group) }
-    val zone = ZoneId.systemDefault()
-    val expiry = usage.expires?.atZone(zone)
-    val expired = usage.expires?.isBefore(Instant.now()) == true
+    val now = usage.expires?.let { subscriptionTime(it) }
+    val zone = now?.zone ?: ZoneId.systemDefault()
+    val details = usage.complete || usage.expires != null || group.updateIntervalHours > 0
+    if (!details && usage.updated == null && usage.limit == null && usage.sent == null && usage.received == null) return
+    var expanded by rememberSaveable(group.id) { mutableStateOf(false) }
     val accent = ProfileStyle.accent
-    Column(Modifier.fillMaxWidth().clip(ProfileStyle.rowShape)
-        .clickable(role = Role.Button) { expanded = !expanded }
+    val toggle = if (details) Modifier.clickable(role = Role.Button) { expanded = !expanded }
         .semantics { stateDescription = if (expanded) "Развёрнуто" else "Свёрнуто" }
-        .heightIn(min = 48.dp)
-        .padding(horizontal = 6.dp).padding(top = 3.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        .heightIn(min = 48.dp) else Modifier
+    Column(Modifier.fillMaxWidth().clip(ProfileStyle.rowShape).then(toggle)
+        .padding(horizontal = 6.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val fraction = usage.fraction
         if (fraction != null && usage.limit != null) {
             val color = when {
@@ -154,38 +142,46 @@ private fun SubscriptionInfoPanel(group: SubscriptionGroup) {
                 fraction >= .9f -> NullSpacePalette.Connecting
                 else -> accent
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ProfileText("${bytes(usage.used)} из ${bytes(usage.limit)}", 15, bold = true, modifier = Modifier.weight(1f))
-                ProfileText(if (usage.remaining == 0L) "Исчерпан" else "${(fraction * 100).toInt().coerceAtMost(99)}%",
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                ProfileText("${usage.usedLabel} из ${bytes(usage.limit)}", 15, bold = true,
+                    modifier = Modifier.padding(end = 8.dp))
+                ProfileText(if (usage.remaining == 0L) "Лимит исчерпан" else "${(fraction * 100).toInt().coerceAtMost(99)}%",
                     13, color, true)
             }
             Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(ProfileStyle.line)) {
                 Spacer(Modifier.fillMaxHeight().fillMaxWidth(fraction).clip(CircleShape)
                     .background(Brush.horizontalGradient(listOf(color.copy(.62f), color))))
             }
-        } else if (usage.used > 0) {
-            ProfileText("Использовано ${bytes(usage.used)}", 15, bold = true)
+        } else {
+            if (usage.complete) ProfileText("Использовано ${usage.usedLabel}", 15, bold = true)
+            else {
+                usage.received?.let { InfoLine("Получено", bytes(it)) }
+                usage.sent?.let { InfoLine("Отправлено", bytes(it)) }
+            }
+            usage.limit?.let { InfoLine("Лимит", bytes(it)) }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ProfileText(when {
-                expiry == null -> "Срок не указан"
-                expired -> "Истекла ${shortDate.format(expiry)}"
-                else -> "До ${shortDate.format(expiry)}"
-            }, 13, if (expired) NullSpacePalette.Error else ProfileStyle.dim, modifier = Modifier.weight(1f))
-            ProfileText(if (expanded) "Скрыть" else "Подробнее", 13, accent)
+        if (details) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                if (now != null) {
+                    val expired = !usage.expires.isAfter(now.toInstant())
+                    ProfileText(expiryLabel(usage.expires, now), 13,
+                        if (expired) NullSpacePalette.Error else ProfileStyle.dim, modifier = Modifier.padding(end = 8.dp))
+                }
+                ProfileText(if (expanded) "Скрыть" else "Подробнее", 13, accent)
+            }
         }
-        if (expanded) {
+        if (!details || expanded) {
+            usage.updated?.let { InfoLine("Обновлено", fullDate.format(it.atZone(zone))) }
+        }
+        if (expanded && details) {
             HorizontalDivider(color = ProfileStyle.line)
-            if (usage.limit != null || usage.used > 0) {
-                InfoLine("Получено", bytes(usage.received))
-                InfoLine("Отправлено", bytes(usage.sent))
+            usage.remaining?.let { InfoLine("Остаток", bytes(it)) }
+            if (usage.complete) {
+                usage.received?.let { InfoLine("Получено", bytes(it)) }
+                usage.sent?.let { InfoLine("Отправлено", bytes(it)) }
             }
-            InfoLine("Остаток", usage.remaining?.let(::bytes) ?: "Лимит не указан")
-            if (expiry != null) InfoLine("Окончание", fullDate.format(expiry))
-            InfoLine("Обновлено", usage.updated?.atZone(zone)?.let(fullDate::format) ?: "Нет данных")
-            if (group.updateIntervalHours > 0) {
-                InfoLine("Интервал провайдера", "${group.updateIntervalHours} ч")
-            }
+            usage.expires?.let { InfoLine("Окончание", fullDate.format(it.atZone(zone))) }
+            if (group.updateIntervalHours > 0) InfoLine("Интервал провайдера", "${group.updateIntervalHours} ч")
         }
     }
 }
