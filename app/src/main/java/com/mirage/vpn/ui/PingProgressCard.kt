@@ -8,12 +8,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.platform.LocalConfiguration
-import com.mirage.vpn.core.PingScope
-import com.mirage.vpn.core.PingScanMode
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,9 +17,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,11 +34,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mirage.vpn.R
+import com.mirage.vpn.core.PingScanMode
+import com.mirage.vpn.core.PingScope
 
 // Read the frequently changing snapshot here, outside HomeScreen's recomposition scope.
 @Composable
@@ -51,8 +55,6 @@ internal fun PinnedPingStatus(viewModel: MainViewModel) {
             onCancel = viewModel::cancelUrlTest,
             onRetryInconclusive = { viewModel.startPartialUrlTest(PingScope.InconclusiveOnly, PingScanMode.DEEP) },
             onDismiss = viewModel::dismissPingSummary,
-            modifier = Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.45f)
-                .verticalScroll(rememberScrollState()),
         )
     } else if (viewModel.isPinging) {
         TextButton(onClick = viewModel::cancelUrlTest) { Text("Остановить проверку") }
@@ -77,7 +79,8 @@ internal fun PingProgressCard(
         visible = progress.isVisible,
         enter = fadeIn(tween(150)) + expandVertically(tween(180)),
         exit = fadeOut(tween(120)) + shrinkVertically(tween(150)),
-        modifier = modifier,
+        modifier = modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.45f)
+            .verticalScroll(rememberScrollState()),
     ) {
         val animatedProgress by animateFloatAsState(
             targetValue = progress.progressFraction,
@@ -122,6 +125,11 @@ internal fun PingProgressCard(
                     color = accent,
                     maxLines = 1,
                 )
+                if (progress.isActive) {
+                    IconButton(onClick = onCancel) {
+                        Icon(painterResource(R.drawable.ic_close), "Остановить проверку", tint = NullSpacePalette.Error)
+                    }
+                }
             }
 
             Spacer(Modifier.height(6.dp))
@@ -177,14 +185,6 @@ internal fun PingProgressCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = NullSpacePalette.Connecting,
                         )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onCancel) {
-                        Text("Остановить проверку", color = NullSpacePalette.Error)
                     }
                 }
             } else {

@@ -6,6 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
@@ -107,6 +114,39 @@ class QaComposeStatusUiTest {
             Thread.sleep(10)
         }
         requireLabel(name)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h540dp-xhdpi")
+    fun narrowProgressKeepsCancelVisibleAboveListAtLargeFontScale() {
+        val ctrl = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            var cancelled = false
+            ctrl.get().setContent {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.8f)) {
+                    Column {
+                        PingProgressCard(
+                            progress = PingProgressSnapshot(
+                                phase = PingUiPhase.RUNNING, totalCount = 500, completedCount = 115,
+                                reachableCount = 90, unreachableCount = 10, inconclusiveCount = 15,
+                                percent = 23, scopeLabel = "Очень длинное название подписки", etaSeconds = 120,
+                            ),
+                            onCancel = { cancelled = true }, onRetryInconclusive = {}, onDismiss = {},
+                        )
+                        Text("Начало списка")
+                    }
+                }
+            }
+            settle()
+            val cancel = node("Остановить проверку").boundsInRoot
+            val list = node("Начало списка").boundsInRoot
+            assertTrue(cancel.width > 0 && cancel.height > 0 && list.height > 0)
+            assertTrue(cancel.bottom <= list.top)
+            click("Остановить проверку")
+            assertTrue(cancelled)
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
     }
 
     // Use a separate graphics sandbox so each Activity gets a fresh Compose frame clock.
