@@ -136,6 +136,7 @@ internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab) = when (this) {
 class MainViewModel(application: Application, private val savedState: SavedStateHandle) : AndroidViewModel(application) {
 
     private val appCtx = application.applicationContext
+    internal val releaseChecks = ReleaseChecks(appCtx, viewModelScope)
     private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
 
     var currentTab by mutableStateOf(restoredTab(savedState["screen"]))
@@ -610,6 +611,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     }
 
     fun onResumeSync() {
+        releaseChecks.check(manual = false)
         observingTraffic = true
         splitTunnelPolicyMonitor.onResume()
         refreshVpnState()

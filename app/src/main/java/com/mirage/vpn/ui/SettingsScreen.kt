@@ -82,6 +82,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -143,6 +144,7 @@ fun SettingsScreen(
     amoled: Boolean,
     onAppearance: (Int, Boolean) -> Unit,
     onLogs: () -> Unit,
+    updates: @Composable () -> Unit = {},
     settings: AppSettings,
     dnsDraft: String = settings.dnsServer,
     confirmedDns: String = settings.dnsServer,
@@ -1009,6 +1011,7 @@ fun SettingsScreen(
                 }
                 MotionPreference(settings.reduceMotion) { onUpdateSettings(settings.copy(reduceMotion = it)) }
             }
+            updates()
             SettingsItem("Журнал событий", "Подключения, предупреждения и ошибки VPN", R.drawable.ic_tab_logs, onLogs)
         }
         Column(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1307,6 +1310,36 @@ private fun DailyTimeDialog(
             }
         },
     )
+}
+
+@Composable
+internal fun ReleaseSettings(checks: ReleaseChecks) {
+    val cache = checks.cache
+    val newer = cache.release?.takeIf { it.newerThan(BuildConfig.VERSION_NAME) }
+    val version = "NullSpace ${BuildConfig.VERSION_NAME} · ${if (BuildConfig.DEBUG) "Debug" else "Release"}"
+    SettingsSection("Обновления приложения", newer?.let { "Вышла версия ${it.version}" } ?: version,
+        R.drawable.ic_refresh) {
+        Text(version)
+        Text("Xray-core · 676eaf66f8f0\nHysteria 2 · 2.14.1\nHEV · 2.21.0", style = MaterialTheme.typography.bodySmall)
+        if (cache.checked > 0) {
+            val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+            Text("Последняя проверка · " + date.format(java.util.Date(cache.checked)))
+            if (newer != null) {
+                Text("Стабильный выпуск · ${newer.version}")
+                if (newer.notes.isNotBlank()) Text(newer.notes, maxLines = 6, overflow = TextOverflow.Ellipsis)
+            } else Text("Новых стабильных версий нет")
+        }
+        Text(if (BuildConfig.DEBUG) "Сведения о Release. Для Debug обновление не предлагается."
+            else "Только сведения с GitHub. Файлы не скачиваются.",
+            style = MaterialTheme.typography.bodySmall)
+        SwitchRow("Проверять раз в сутки", "При открытии приложения запрашивать версию на GitHub.",
+            checks.automatic, enabled = checks.loaded, onCheckedChange = checks::setDaily)
+        checks.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        OutlinedButton(onClick = { if (checks.busy) checks.cancel() else checks.check(manual = true) },
+            enabled = checks.loaded, modifier = Modifier.fillMaxWidth()) {
+            Text(if (checks.busy) "Отменить проверку" else "Проверить на GitHub")
+        }
+    }
 }
 
 @Composable

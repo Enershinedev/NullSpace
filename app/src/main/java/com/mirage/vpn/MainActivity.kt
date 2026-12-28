@@ -701,6 +701,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             NullSpaceTab.SETTINGS -> SettingsScreen(
+                                updates = { com.mirage.vpn.ui.ReleaseSettings(viewModel.releaseChecks) },
                                 onLogs = openLogs,
                                 accent = settings.accent,
                                 amoled = settings.amoled,
