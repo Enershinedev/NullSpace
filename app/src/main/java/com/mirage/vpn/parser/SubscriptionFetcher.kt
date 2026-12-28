@@ -125,6 +125,7 @@ object SubscriptionFetcher {
         maxBytes: Int = MAX_SUBSCRIPTION_BYTES,
         label: String = "подписки",
         strictUtf8: Boolean = false,
+        expectedBytes: Long = -1,
         checkCancelled: () -> Unit = {},
     ): String {
         val out = ByteArrayOutputStream()
@@ -139,6 +140,9 @@ object SubscriptionFetcher {
                 throw SafeSubscriptionException("Размер $label превышает лимит (${maxBytes / (1024 * 1024)} МБ)")
             }
             out.write(buf, 0, read)
+        }
+        if (expectedBytes >= 0 && total.toLong() != expectedBytes) {
+            throw SafeSubscriptionException("Неполный ответ сервера подписки")
         }
         val bytes = out.toByteArray()
         return if (strictUtf8) StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
@@ -170,7 +174,7 @@ object SubscriptionFetcher {
             val code = conn.responseCode
             cancelHandle?.checkCancelled()
             checkCancelled()
-            if (code !in 200..299) {
+            if (code !in 200..299 || code == 206 || conn.getHeaderField("Content-Range") != null) {
                 throw SafeSubscriptionException("HTTP $code при загрузке подписки")
             }
             if (conn.contentLengthLong > MAX_SUBSCRIPTION_BYTES) {
@@ -179,7 +183,7 @@ object SubscriptionFetcher {
             val body = conn.inputStream.use { stream ->
                 val streamReg = cancelHandle?.register { stream.close() }
                 try {
-                    readBoundedUtf8(stream, MAX_SUBSCRIPTION_BYTES) {
+                    readBoundedUtf8(stream, expectedBytes = conn.contentLengthLong) {
                         cancelHandle?.checkCancelled()
                         checkCancelled()
                     }
@@ -235,7 +239,7 @@ object SubscriptionFetcher {
         }
         cancelHandle?.checkCancelled()
         checkCancelled()
-        if (resp.statusCode !in 200..299) {
+        if (resp.statusCode !in 200..299 || resp.statusCode == 206 || "content-range" in resp.headers) {
             throw SafeSubscriptionException("HTTP ${resp.statusCode} при загрузке подписки через туннель")
         }
         val body = String(resp.body, StandardCharsets.UTF_8)

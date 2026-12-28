@@ -241,7 +241,7 @@ object Socks5Client {
                 // A monitor checks this exact destination. Never follow a redirect or
                 // wait for the peer to close a bodyless 204 connection.
                 val response = readStatusResponse(inp)
-                if (statusOnly || response.statusCode == 204) return response
+                if (statusOnly || response.statusCode == 204 || response.statusCode == 304) return response
                 val (statusCode, respHeaders) = response
                 if (followRedirects && statusCode in listOf(301, 302, 303, 307, 308)) {
                     val location = respHeaders["location"]
@@ -316,7 +316,9 @@ object Socks5Client {
         if ("chunked" in transferEncoding) {
             return readChunkedBody(inp, maxBodyBytes)
         }
-        val contentLength = headers["content-length"]?.toLongOrNull()
+        val contentLength = headers["content-length"]?.let { value ->
+            value.toLongOrNull()?.takeIf { it >= 0 } ?: throw IllegalStateException("Некорректный Content-Length")
+        }
         if (contentLength != null) {
             if (contentLength > maxBodyBytes) {
                 throw IllegalStateException("Размер ответа превышает лимит (${maxBodyBytes / (1024 * 1024)} МБ)")
@@ -361,7 +363,7 @@ object Socks5Client {
                 }
                 return out.toByteArray()
             }
-            if (total + chunkSize > maxBodyBytes) {
+            if (chunkSize < 0 || chunkSize > maxBodyBytes - total) {
                 throw IllegalStateException("Размер ответа превышает лимит (${maxBodyBytes / (1024 * 1024)} МБ)")
             }
             val buf = ByteArray(chunkSize)
@@ -373,7 +375,7 @@ object Socks5Client {
             }
             out.write(buf)
             total += chunkSize
-            readAsciiLine(inp)
+            check(readAsciiLine(inp).isEmpty()) { "Некорректный разделитель HTTP chunk" }
         }
     }
 
