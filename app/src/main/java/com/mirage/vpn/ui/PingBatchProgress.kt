@@ -232,7 +232,7 @@ internal class PingBatchWriter(
             try {
                 while (true) {
                     val waitMs = synchronized(lock) {
-                        if (pending.isEmpty() || failed || timedOut) return
+                        if (!accepting || pending.isEmpty() || failed || timedOut) return
                         if (lastWriteAtMs == Long.MIN_VALUE) {
                             minFlushIntervalMs
                         } else {
@@ -240,7 +240,7 @@ internal class PingBatchWriter(
                         }
                     }
                     if (waitMs > 0L) delayFn(waitMs)
-                    if (!flushOnce()) return
+                    if (!flushOnce(scheduled = true)) return
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -253,8 +253,10 @@ internal class PingBatchWriter(
             }
         }
 
-        private suspend fun flushOnce(): Boolean = flushMutex.withLock {
+        private suspend fun flushOnce(scheduled: Boolean = false): Boolean = flushMutex.withLock {
             val snapshot = synchronized(lock) {
+                // A timer which lost ownership to finish/cancel must not dequeue the final batch.
+                if (scheduled && !accepting) return@withLock false
                 if (pending.isEmpty() || failed || timedOut) return@withLock false
                 inFlushOnce = true
                 val copy = LinkedHashMap(pending)
@@ -279,7 +281,6 @@ internal class PingBatchWriter(
             } catch (e: Exception) {
                 Result.failure(e)
             }
-            var notifyAfterCancel = false
             val outcome = result.fold(
                 onSuccess = { confirmedProfiles ->
                     synchronized(lock) {
@@ -294,14 +295,18 @@ internal class PingBatchWriter(
                     true
                 },
                 onFailure = { err ->
-                    synchronized(lock) {
-                        inFlushOnce = false
+                    val afterCancel = synchronized(lock) {
                         failed = true
                         pending.clear()
                         inFlight.clear()
-                        notifyAfterCancel = cancelled
+                        cancelled
                     }
-                    notifyFailure(err, afterCancel = notifyAfterCancel, isTimeout = false)
+                    // finishAndFlush must join this job until the UI has been notified.
+                    try {
+                        notifyFailure(err, afterCancel = afterCancel, isTimeout = false)
+                    } finally {
+                        synchronized(lock) { inFlushOnce = false }
+                    }
                     false
                 },
             )

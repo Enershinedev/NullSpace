@@ -16,6 +16,7 @@ import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +25,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -408,6 +410,37 @@ class PingBatchProgressTest {
                 assertEquals(33L, reloaded.getValue(p.id).latencyMs)
             }
         } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun finishWaitsForInFlightFailureNotification() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val notifying = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var notifications = 0
+        try {
+            val session = PingBatchWriter(
+                scope = scope,
+                minFlushIntervalMs = 0L,
+                persistBatch = { _, _ -> Result.failure(IOException("disk error")) },
+                onPersistError = {
+                    notifying.complete(Unit)
+                    release.await()
+                    notifications++
+                },
+            ).openSession(mapOf("p1" to profile("p1")))
+            assertTrue(session.accept(mapOf("p1" to PingProbeResult(20L))))
+            withTimeout(5_000) { notifying.await() }
+            val finish = async(start = CoroutineStart.UNDISPATCHED) { session.finishAndFlush(emptyMap()) }
+            assertFalse("The failure callback is part of the active flush", finish.isCompleted)
+            release.complete(Unit)
+            assertNull(withTimeout(5_000) { finish.await() })
+            assertEquals(1, notifications)
+            assertEquals(PingBatchStatus.FAILED, session.status)
+        } finally {
+            release.complete(Unit)
             scope.cancel()
         }
     }
