@@ -1,37 +1,27 @@
 package com.mirage.vpn.ui
 
-import android.app.Application
 import android.content.Intent
-import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
-import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import com.mirage.vpn.data.ProviderDetails
 import com.mirage.vpn.data.SubscriptionGroup
 import org.junit.Assert.*
-import org.junit.Test
-import org.junit.runner.RunWith
 import org.robolectric.Robolectric
-import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowChoreographer
-import java.time.Duration
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-class ProviderCardUiTest {
-    @Test fun providerActionsAcrossScreenSizes() {
+internal class ProviderCardChecks(
+    private val settle: () -> Unit,
+    private val nodes: () -> List<SemanticsNode>,
+    private val click: (String) -> Unit,
+) {
+    fun providerActionsAcrossScreenSizes() {
         RuntimeEnvironment.setQualifiers("w320dp-h540dp-xhdpi")
         verify(1.8f, true, "Строка 🔔\n".repeat(12))
         RuntimeEnvironment.setQualifiers("w420dp-h900dp-xhdpi")
@@ -41,28 +31,10 @@ class ProviderCardUiTest {
 
     private fun verify(scale: Float, amoled: Boolean, message: String) {
         RuntimeEnvironment.setFontScale(scale)
-        ShadowChoreographer.setPaused(true)
-        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-        val views = mutableListOf<ViewRootForTest>()
-        ViewRootForTest.onViewCreatedCallback = { views.add(it) }
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()
-        fun settle() {
-            repeat(12) {
-                Snapshot.sendApplyNotifications()
-                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(24))
-                views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
-            }
-        }
-        fun walk(n: SemanticsNode): List<SemanticsNode> = listOf(n) + n.children.flatMap(::walk)
-        fun nodes() = views.filter { it.view.isAttachedToWindow }.flatMap { walk(it.semanticsOwner.rootSemanticsNode) }
         fun find(text: String) = nodes().firstOrNull { n ->
             n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text }
-        }
-        fun click(text: String) {
-            val node = checkNotNull(find(text)) { text }
-            assertTrue(node.config[SemanticsActions.OnClick].action?.invoke() == true)
-            settle()
         }
         val empty = SubscriptionGroup("g", "Длинное название ".repeat(4))
         val link = "https://example.org/help"
@@ -104,7 +76,6 @@ class ProviderCardUiTest {
             assertNotNull(find("Обновить"))
         } finally {
             controller.pause().stop().destroy()
-            ViewRootForTest.onViewCreatedCallback = null
             RuntimeEnvironment.setFontScale(1f)
         }
     }

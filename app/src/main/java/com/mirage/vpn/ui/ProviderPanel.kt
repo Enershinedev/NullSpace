@@ -2,7 +2,6 @@ package com.mirage.vpn.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +15,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import com.mirage.vpn.data.ProviderDetails
 import com.mirage.vpn.parser.SubscriptionMetadata
 
@@ -67,7 +67,7 @@ internal fun ProviderLinks(provider: ProviderDetails) {
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for ((label, link) in links) {
             ProviderAction(label) {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE)
+                val intent = Intent(Intent.ACTION_VIEW, link.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
                 try {
                     context.startActivity(intent)
                 } catch (_: ActivityNotFoundException) {
