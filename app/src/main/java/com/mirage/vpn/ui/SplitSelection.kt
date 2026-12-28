@@ -146,8 +146,7 @@ internal class PackageManagerSplitAppCatalogLoader(
         }
         // Android filters this list by package visibility. Do not request broad visibility
         // or infer that two packages share a route just because one launches the other.
-        @Suppress("DEPRECATION")
-        val visible = pm.getInstalledApplications(0)
+        val visible = visibleApplications(pm)
         val ctx = currentCoroutineContext()
         SplitSelection.buildCatalogFromCandidates(
             selfPackage = selfPackage,
@@ -182,6 +181,19 @@ internal class PackageManagerSplitAppCatalogLoader(
             },
             onCheckActive = { ctx.ensureActive() },
         )
+    }
+
+    // Only the visible subset is wanted. A restricted device can still use the launcher list.
+    @android.annotation.SuppressLint("QueryPermissionsNeeded")
+    private fun visibleApplications(pm: PackageManager): List<ApplicationInfo> = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(0)
+        }
+    } catch (_: SecurityException) {
+        emptyList()
     }
 
     private fun getPackageUidOrNull(pm: PackageManager, packageName: String): Int? = try {
