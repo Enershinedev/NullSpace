@@ -17,13 +17,11 @@ internal class OrbitFrame(
     val press: Float,
     val breath: Float,
     val confirmation: Float,
-) {
-    val scale get() = 1f - .055f * press + .009f * confirmation
-}
+)
 
 internal fun DrawScope.drawOrbit(f: OrbitFrame, tint: Color, base: Color) {
     val u = size.height / 276
-    val radius = 89 * u * f.scale
+    val radius = 89 * u
     val x = minOf(size.width * .505f, 186 * u)
     val y = 68 * u
     val radians = f.angle * (PI / 180).toFloat()
@@ -62,7 +60,7 @@ private fun DrawScope.drawScale(u: Float, f: OrbitFrame, tint: Color) {
 }
 
 private fun DrawScope.drawFace(f: OrbitFrame, tint: Color, light: Offset, radius: Float, u: Float, base: Color) {
-    val shadow = center + Offset(0f, (6 - 4 * f.press) * u)
+    val shadow = center + Offset(0f, 6 * u)
     drawCircle(Brush.radialGradient(.72f to Color.Black.copy(.56f), 1f to Color.Transparent,
         center = shadow, radius = radius + 16 * u), radius + 16 * u, shadow)
     drawCircle(tint.copy(.085f + .055f * f.breath + .11f * f.confirmation),

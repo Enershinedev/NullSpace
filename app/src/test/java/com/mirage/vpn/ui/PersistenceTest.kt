@@ -22,6 +22,18 @@ import org.junit.Test
 import java.io.IOException
 
 class PersistenceTest {
+    @Test fun motionPreferenceSurvivesConcurrentSettingsAndReopen() {
+        val base = AppSettings()
+        val latest = base.copy(amoled = true)
+        val merged = SettingsMergePolicy.applyIntent(base, base.copy(reduceMotion = true), latest)
+        assertEquals(latest.copy(reduceMotion = true), merged)
+        assertEquals(merged, SettingsMergePolicy.applyIntent(base, latest, merged))
+        val encoded = com.mirage.vpn.data.LibraryJsonCodec.serializeSettings(merged, true)
+        val opened = com.mirage.vpn.data.LibraryJsonCodec.parseSettings(encoded, false, true).first
+        assertTrue(opened.reduceMotion)
+        assertFalse(SettingsMergePolicy.applyIntent(opened, opened.copy(reduceMotion = false), opened).reduceMotion)
+    }
+
     private val group = SubscriptionGroup(id = "subscription", name = "Subscription")
     private val active = profile("active", group.id)
     private val fallback = profile("fallback")

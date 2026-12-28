@@ -76,8 +76,8 @@ internal fun PingProgressCard(
 ) {
     AnimatedVisibility(
         visible = progress.isVisible,
-        enter = fadeIn(tween(150)) + expandVertically(tween(180)),
-        exit = fadeOut(tween(120)) + shrinkVertically(tween(150)),
+        enter = fadeIn(tween(motionDuration(150))) + expandVertically(tween(motionDuration(180))),
+        exit = fadeOut(tween(motionDuration(120))) + shrinkVertically(tween(motionDuration(150))),
         modifier = modifier.layout { measurable, constraints ->
             // Reserve room for the list after Scaffold and IME insets have been applied.
             val limit = if (constraints.hasBoundedHeight) {
@@ -89,7 +89,7 @@ internal fun PingProgressCard(
     ) {
         val animatedProgress by animateFloatAsState(
             targetValue = progress.progressFraction,
-            animationSpec = tween(220),
+            animationSpec = tween(motionDuration(220)),
             label = "pingProgress",
         )
         val accent = when (progress.phase) {

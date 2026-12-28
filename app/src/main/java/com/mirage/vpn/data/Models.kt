@@ -307,6 +307,7 @@ data class AppSettings(
     val nextAutoUpdateMs: Long = 0L,
     val accent: Int = 0,
     val amoled: Boolean = false,
+    val reduceMotion: Boolean = false,
 ) {
     internal fun effectiveMtu(): Int = mtu.coerceIn(if (ipv6Enabled) 1280 else 1200, 1500)
 
@@ -386,7 +387,7 @@ enum class ConnectionHealth(val title: String, val failed: Boolean = false) {
     PATH_UNAVAILABLE("Нет доступа к интернету через VPN", true),
     SERVER_DOWN("VPN-сервер перестал отвечать", true),
     OFFLINE("Нет физической сети", true),
-    RECONNECTING("Переподключение"),
+    RECONNECTING("Восстанавливаем соединение"),
     SWITCHING("Переключение на резервный сервер"),
     EXHAUSTED("Не удалось найти доступный сервер", true),
     RESTORED("Соединение восстановлено");

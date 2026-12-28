@@ -142,6 +142,7 @@ fun HomeScreen(
             group.id to ProfileSorter.sort(visible[group.id].orEmpty(), group.sortMode)
         }
     }
+    val reduced = LocalReduceMotion.current
     val focus = LocalFocusManager.current
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
@@ -153,7 +154,7 @@ fun HomeScreen(
             val state = role(profile)
             val gap = state.highlighted || (i > 0 && role(rows[i - 1]).highlighted)
             // Keep each subscription's rows attached to the header as its details expand.
-            val motion = if (home) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
+            val motion = if (reduced) Modifier else if (home) Modifier.animateItem(placementSpec = null) else Modifier.animateItem()
             ProfileSlice(i == 0, i == rows.lastIndex, gap, motion, joined = home) {
                 val select = {
                     focus.clearFocus()
@@ -190,8 +191,11 @@ fun HomeScreen(
     val listState = if (picking) pickerList else homeList
     val background = if (MaterialTheme.colorScheme.background == Color.Black)
         MaterialTheme.colorScheme.background else ProfileStyle.background
-    val entrance = remember(screen) { Animatable(.7f) }
-    LaunchedEffect(screen) { entrance.animateTo(1f, tween(ProfileStyle.motion)) }
+    val entrance = remember(screen) { Animatable(if (reduced) 1f else .7f) }
+    val duration = ProfileStyle.motion
+    LaunchedEffect(screen, reduced) {
+        if (reduced) entrance.snapTo(1f) else entrance.animateTo(1f, tween(duration))
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().background(background).graphicsLayer { alpha = entrance.value },
@@ -285,9 +289,9 @@ fun HomeScreen(
             firstGroup = false
             item("group_${group.id}") {
                 if (picking) {
-                    ProfileGroupTitle(group.name, matches.size, collapsed, toggle, Modifier.animateItem().padding(top = space))
+                    ProfileGroupTitle(group.name, matches.size, collapsed, toggle, (if (reduced) Modifier else Modifier.animateItem()).padding(top = space))
                 } else SubscriptionCard(
-                    modifier = Modifier.animateItem(placementSpec = null).padding(top = space),
+                    modifier = (if (reduced) Modifier else Modifier.animateItem(placementSpec = null)).padding(top = space),
                     count = matches.size,
                     group = group,
                     collapsed = collapsed,

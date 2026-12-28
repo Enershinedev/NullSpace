@@ -373,7 +373,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val settings = viewModel.settings
-            NullSpaceTheme(settings.accent, settings.amoled) {
+            NullSpaceTheme(settings.accent, settings.amoled, settings.reduceMotion) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val activityNotice by pendingUiNotice

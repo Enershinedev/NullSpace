@@ -5,6 +5,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
@@ -66,13 +70,21 @@ private val NullSpaceShapes = Shapes(
 
 internal val accents = listOf(NullSpacePalette.Primary, Color(0xFFBDE650), Color(0xFFBCA4FF), Color(0xFF65E6BC))
 
+internal val LocalReduceMotion = compositionLocalOf { false }
+
+@Composable
+internal fun motionDuration(milliseconds: Int): Int = if (LocalReduceMotion.current) 0 else milliseconds
+
 @Composable
 fun NullSpaceTheme(
     accent: Int = 0,
     amoled: Boolean = false,
+    reduceMotion: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val chosen = accents[accent.coerceIn(0, accents.lastIndex)]
+    val motion = rememberCoroutineScope().coroutineContext[MotionDurationScale]
+    val reduced = reduceMotion || (motion?.scaleFactor ?: 1f) <= 0f
     MaterialTheme(
         colorScheme = NullSpaceDarkColors.copy(
             primary = chosen,
@@ -82,6 +94,6 @@ fun NullSpaceTheme(
             onSecondaryContainer = chosen,
         ),
         shapes = NullSpaceShapes,
-        content = content,
+        content = { CompositionLocalProvider(LocalReduceMotion provides reduced, content = content) },
     )
 }

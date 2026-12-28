@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -37,7 +36,7 @@ internal fun Disclosure(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {
-    val angle by animateFloatAsState(if (expanded) 90f else 0f, tween(160), label = "disclosure")
+    val angle by animateFloatAsState(if (expanded) 90f else 0f, tween(motionDuration(160)), label = "disclosure")
     Row(
         modifier.fillMaxWidth().heightIn(min = 48.dp)
             .clickable(role = Role.Button, onClick = toggle)
@@ -114,11 +113,23 @@ internal fun ConnectionPanel(
         Tone.CONNECTED -> ProfileStyle.mint
     }
     val empty = stopped && selected == null
-    Column(Modifier.fillMaxWidth().animateContentSize(tween(160)),
+    Column(Modifier.fillMaxWidth().animateContentSize(tween(motionDuration(160))),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(9.dp))
-        val titleIn = remember(label) { Animatable(if (label.tone == Tone.FAILURE) 1f else .35f) }
-        LaunchedEffect(label) { titleIn.animateTo(1f, tween(190)) }
+        // Keep the button above the wrapping status text so large fonts cannot move it.
+        val height = orbitHeight(LocalConfiguration.current.screenHeightDp)
+        OrbitPower(
+            label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
+            height, if (empty) "Добавить сервер" else actionLabel,
+            vpnState.state != VpnConnectionState.STOPPING, includeOuterRing = empty,
+            onClick = if (empty) add else toggle,
+        )
+        Spacer(Modifier.height(10.dp))
+        val reduced = LocalReduceMotion.current
+        val titleIn = remember(label) { Animatable(if (reduced || label.tone == Tone.FAILURE) 1f else .35f) }
+        LaunchedEffect(label, reduced) {
+            if (reduced) titleIn.snapTo(1f) else titleIn.animateTo(1f, tween(190))
+        }
         Row(Modifier.heightIn(min = 31.dp).graphicsLayer {
             alpha = titleIn.value
             translationY = 5.dp.toPx() * (1 - titleIn.value)
@@ -133,17 +144,6 @@ internal fun ConnectionPanel(
             }
         }
         Spacer(Modifier.height(10.dp))
-        val screenHeight = LocalConfiguration.current.screenHeightDp
-        val height = if (empty || isConnected) (screenHeight - 212).coerceIn(144, 276).dp
-            else (screenHeight / 4).coerceIn(144, 240).dp
-        val timerInside = height == 276.dp && label.tone == Tone.CONNECTED && LocalDensity.current.fontScale <= 1.4f &&
-            (sessionDurationText?.length ?: 0) <= 8
-        OrbitPower(label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
-            sessionDurationText?.takeIf { timerInside }, height,
-            if (empty) "Добавить сервер" else actionLabel,
-            vpnState.state != VpnConnectionState.STOPPING, includeOuterRing = empty,
-            onClick = if (empty) add else toggle)
-        Spacer(Modifier.height(10.dp))
         Column(Modifier.heightIn(min = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
             when {
@@ -157,7 +157,7 @@ internal fun ConnectionPanel(
                     if (diagnostic == ConnectionDiagnosticState.PARTIAL || diagnostic == ConnectionDiagnosticState.DEGRADED) {
                         ProfileText(diagnostic.titleRu, 14, NullSpacePalette.Connecting)
                     }
-                    if (!timerInside && sessionDurationText != null) ProfileText(sessionDurationText, 17, ProfileStyle.dim)
+                    if (sessionDurationText != null) ProfileText(sessionDurationText, 17, ProfileStyle.dim)
                     TrafficRates(traffic, label.tone == Tone.CONNECTED)
                 }
             }

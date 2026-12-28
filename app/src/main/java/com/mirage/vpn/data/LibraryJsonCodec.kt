@@ -55,6 +55,7 @@ internal object LibraryJsonCodec {
             .put("autoUpdateDailyMinute", clamped.autoUpdateDailyMinute)
             .put("accent", clamped.accent)
             .put("amoled", clamped.amoled)
+            .put("reduceMotion", clamped.reduceMotion)
         if (includeRuntimeTimestamps) {
             json.put("lastAutoUpdateMs", clamped.lastAutoUpdateMs)
             json.put("nextAutoUpdateMs", clamped.nextAutoUpdateMs)
@@ -158,6 +159,7 @@ internal object LibraryJsonCodec {
             nextAutoUpdateMs = if (includeRuntimeTimestamps) obj.optLong("nextAutoUpdateMs", 0L) else 0L,
             accent = obj.optInt("accent", 0).coerceIn(0, 3),
             amoled = obj.optBoolean("amoled", false),
+            reduceMotion = obj.optBoolean("reduceMotion", false),
         )
         return settings to shouldMigrateDns
     }
@@ -703,6 +705,7 @@ internal object LibraryJsonCodec {
             nextAutoUpdateMs = if (includeRuntimeTimestamps) obj.optLong("nextAutoUpdateMs", 0L) else 0L,
             accent = backupIntInRange(obj, "accent", 0, 0..3),
             amoled = backupBoolean(obj, "amoled", false),
+            reduceMotion = backupBoolean(obj, "reduceMotion", false),
         )
     }
 

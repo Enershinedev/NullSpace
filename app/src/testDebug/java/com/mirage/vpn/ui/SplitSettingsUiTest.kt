@@ -354,6 +354,7 @@ class SplitSettingsUiTest {
         verifyLargeCatalogScroll()
         backupActionsUseSeparateRowsAndDoNotWriteOnOpen()
         // The API 35 native sandbox shares Compose's frame clock across activities.
+        OrbitMotionChecks(::settle, ::allNodes, ::click).checkTransitions()
         ProviderCardChecks(::settle, ::allNodes, ::click).providerActionsAcrossScreenSizes()
     }
 

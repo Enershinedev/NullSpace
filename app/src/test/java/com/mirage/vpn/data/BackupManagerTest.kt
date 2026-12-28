@@ -36,6 +36,7 @@ class BackupManagerTest {
     fun legacyBypassAndGeoKeysAreIgnoredAndNotExportedAgain() {
         val legacy = """{"backupVersion":1,"settings":{"bypassRu":true,"geoAutoUpdate":true,"geoLastUpdatedMs":123,"mtu":1280},"subscriptions":[],"profiles":[]}"""
         val restored = BackupManager.parseBackupJson(legacy).getOrThrow().settings
+        assertFalse(restored.reduceMotion)
         assertEquals(AppSettings(mtu = 1280), restored)
         val exported = BackupManager.exportToJson(restored, emptyList(), emptyList())
         assertTrue("bypassRu" !in exported)
@@ -61,6 +62,7 @@ class BackupManagerTest {
             selectedProfileId = "p1",
             accent = 2,
             amoled = true,
+            reduceMotion = true,
         )
         val subs = listOf(
             SubscriptionGroup(id = "sub_1", name = "MySub", url = "https://example.com/sub", isFavorite = true),
@@ -92,6 +94,7 @@ class BackupManagerTest {
         assertEquals(true, parsed.settings.autoFailoverEnabled)
         assertEquals(2, parsed.settings.accent)
         assertEquals(true, parsed.settings.amoled)
+        assertTrue(parsed.settings.reduceMotion)
         assertEquals("p1", parsed.settings.selectedProfileId)
         assertEquals(1, parsed.subscriptions.size)
         assertEquals("MySub", parsed.subscriptions[0].name)

@@ -6,7 +6,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -122,11 +122,12 @@ internal class OrbitClock {
 }
 
 @Composable
-private fun rememberOrbitClock(visible: Boolean, speed: State<Float>): OrbitClock {
+internal fun rememberOrbitClock(visible: Boolean, speed: State<Float>): OrbitClock {
     val clock = remember { OrbitClock() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, visible) {
-        if (!visible) return@LaunchedEffect
+    val animate = visible && !LocalReduceMotion.current
+    LaunchedEffect(lifecycle, animate) {
+        if (!animate) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val motion = coroutineContext[MotionDurationScale]
             snapshotFlow { motion?.scaleFactor ?: 1f }.collectLatest { scale ->
@@ -142,11 +143,12 @@ private fun rememberOrbitClock(visible: Boolean, speed: State<Float>): OrbitCloc
     return clock
 }
 
+internal fun orbitHeight(screenHeightDp: Int): Dp = (screenHeightDp / 4).coerceIn(144, 240).dp
+
 @Composable
 internal fun OrbitPower(
     label: ConnectionPresentation,
     color: Color,
-    duration: String?,
     height: Dp,
     action: String,
     enabled: Boolean,
@@ -154,34 +156,26 @@ internal fun OrbitPower(
     onClick: () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
-    val press = remember { Animatable(0f) }
-    // Visual feedback only. The clickable below dispatches immediately, even during an animation.
-    LaunchedEffect(interactions) {
-        interactions.interactions.collect { event ->
-            when (event) {
-                is PressInteraction.Press -> press.animateTo(1f, tween(110))
-                is PressInteraction.Release, is PressInteraction.Cancel -> press.animateTo(0f, tween(290))
-            }
-        }
-    }
+    val reduced = LocalReduceMotion.current
+    val pressed by interactions.collectIsPressedAsState()
+    val press by animateFloatAsState(if (pressed) 1f else 0f, tween(motionDuration(110)), label = "press")
     val live = label.tone == Tone.CONNECTED
     val waiting = label.tone == Tone.WAIT && label != ConnectionPresentation.STOPPING
     val confirmation = remember { Animatable(0f) }
     var wasLive by remember { mutableStateOf(live) }
-    LaunchedEffect(live) {
-        val entering = live && !wasLive
+    LaunchedEffect(live, reduced) {
+        val entering = live && !wasLive && !reduced
         wasLive = live
         if (entering) {
             confirmation.animateTo(1f, tween(180))
             confirmation.animateTo(0f, tween(700))
         } else confirmation.snapTo(0f)
     }
-    val speed = animateFloatAsState(label.orbitSpeed, tween(500, easing = LinearEasing), label = "orbital speed")
-    val activity by animateFloatAsState(if (live || waiting || !enabled) 1f else 0f, tween(400), label = "trail")
-    val sweep by animateFloatAsState(if (waiting) 1f else 0f, tween(300), label = "checking")
-    val glow by animateFloatAsState(if (live) 1f else 0f, tween(400), label = "light")
-    val timer by animateFloatAsState(if (duration != null) 1f else 0f, tween(360), label = "timer")
-    val tint by animateColorAsState(color, tween(if (label.tone == Tone.FAILURE) 0 else 350), label = "orbit")
+    val speed = animateFloatAsState(label.orbitSpeed, tween(motionDuration(500), easing = LinearEasing), label = "orbital speed")
+    val activity by animateFloatAsState(if (live || waiting || !enabled) 1f else 0f, tween(motionDuration(400)), label = "trail")
+    val sweep by animateFloatAsState(if (waiting) 1f else 0f, tween(motionDuration(300)), label = "checking")
+    val glow by animateFloatAsState(if (live) 1f else 0f, tween(motionDuration(400)), label = "light")
+    val tint by animateColorAsState(color, tween(if (label.tone == Tone.FAILURE) 0 else motionDuration(350)), label = "orbit")
     val base = if (MaterialTheme.colorScheme.background == Color.Black) Color.Black else ProfileStyle.background
     var visible by remember { mutableStateOf(false) }
     val clock = rememberOrbitClock(visible, speed)
@@ -190,24 +184,15 @@ internal fun OrbitPower(
         visible = !it.boundsInWindow().isEmpty
     }, contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize().graphicsLayer()) {
-            val breath = .5f - .5f * cos(clock.breathing * (2 * PI).toFloat())
-            drawOrbit(OrbitFrame(clock.angle, clock.sweep, activity, sweep, press.value, glow * breath,
+            val breath = if (reduced) .5f else .5f - .5f * cos(clock.breathing * (2 * PI).toFloat())
+            drawOrbit(OrbitFrame(clock.angle, clock.sweep, activity, sweep, press, glow * breath,
                 confirmation.value), tint, base)
         }
         val touchDiameter = if (includeOuterRing) 246.dp else 178.dp
         Box(Modifier.size(touchDiameter * ratio).clip(CircleShape)
             .clickable(interactionSource = interactions, indication = null, enabled = enabled,
                 role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
-            Icon(painterResource(R.drawable.ic_power), action, Modifier.size(72.dp * ratio).graphicsLayer {
-                val scale = 1f - .055f * press.value + .009f * confirmation.value
-                scaleX = scale
-                scaleY = scale
-                translationY = (2 * press.value - 14 * timer) * 1.dp.toPx()
-            }, tint)
-            if (duration != null) ProfileText(duration, 17, tint, modifier = Modifier.graphicsLayer {
-                alpha = timer
-                translationY = (46 - 7 * timer) * 1.dp.toPx()
-            })
+            Icon(painterResource(R.drawable.ic_power), action, Modifier.size(72.dp * ratio), tint)
         }
     }
 }

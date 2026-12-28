@@ -385,6 +385,7 @@ internal object SettingsMergePolicy {
             autoUpdateDailyHour = if (updated.autoUpdateDailyHour != base.autoUpdateDailyHour) updated.autoUpdateDailyHour else latest.autoUpdateDailyHour,
             autoUpdateDailyMinute = if (updated.autoUpdateDailyMinute != base.autoUpdateDailyMinute) updated.autoUpdateDailyMinute else latest.autoUpdateDailyMinute,
             accent = if (updated.accent != base.accent) updated.accent else latest.accent,
+            reduceMotion = if (updated.reduceMotion != base.reduceMotion) updated.reduceMotion else latest.reduceMotion,
             amoled = if (updated.amoled != base.amoled) updated.amoled else latest.amoled,
         )
     }

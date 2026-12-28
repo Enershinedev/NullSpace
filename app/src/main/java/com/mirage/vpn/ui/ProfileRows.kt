@@ -33,7 +33,8 @@ internal object ProfileStyle {
     val radius = 21.dp
     val inset = 5.dp
     val rowShape = RoundedCornerShape(radius - inset)
-    const val motion = 160
+    val motion: Int
+        @Composable get() = motionDuration(160)
 
     val accent: Color
         @Composable get() = MaterialTheme.colorScheme.primary.let {

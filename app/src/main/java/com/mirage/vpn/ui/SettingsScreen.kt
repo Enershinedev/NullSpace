@@ -1007,6 +1007,7 @@ fun SettingsScreen(
                 SwitchRow("Чёрный фон", "Использовать чёрный цвет вместо тёмно-серого.", amoled) {
                     onAppearance(accent, it)
                 }
+                MotionPreference(settings.reduceMotion) { onUpdateSettings(settings.copy(reduceMotion = it)) }
             }
             SettingsItem("Журнал событий", "Подключения, предупреждения и ошибки VPN", R.drawable.ic_tab_logs, onLogs)
         }
@@ -1305,6 +1306,16 @@ private fun DailyTimeDialog(
                 Text("Отмена")
             }
         },
+    )
+}
+
+@Composable
+internal fun MotionPreference(checked: Boolean, onChange: (Boolean) -> Unit) {
+    SwitchRow(
+        "Уменьшить анимацию",
+        "Отключает вращение орбиты и декоративные эффекты для экономии заряда.",
+        checked,
+        onCheckedChange = onChange,
     )
 }
 
