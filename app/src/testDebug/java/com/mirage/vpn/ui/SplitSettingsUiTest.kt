@@ -176,7 +176,7 @@ class SplitSettingsUiTest {
     private fun clickSplitSwitch() {
         val toggle = allNodes().first {
             it.config.getOrNull(SemanticsProperties.Role) == Role.Switch &&
-                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Использовать список" }
+                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text == "Применять выбранный список" }
         }
         assertTrue(toggle.config[SemanticsActions.OnClick].action?.invoke() == true)
         settle()
@@ -210,8 +210,8 @@ class SplitSettingsUiTest {
         val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
         try {
             settle()
-            click("VPN по приложениям")
-            click("VPN только для выбранных")
+            click("Раздельное туннелирование")
+            click("Только выбранные приложения")
             setQuery("does.not.exist")
             assertTrue(allTexts().toString(), "Ничего не найдено" in allTexts())
             setQuery("")
@@ -223,7 +223,7 @@ class SplitSettingsUiTest {
             settle()
             assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
             gate = kotlinx.coroutines.CompletableDeferred()
-            click("VPN только для выбранных")
+            click("Только выбранные приложения")
             click("Alpha")
             click("Сохранить")
             present = false
@@ -235,7 +235,7 @@ class SplitSettingsUiTest {
             click("Отмена")
             present = true
             gate = kotlinx.coroutines.CompletableDeferred()
-            click("VPN только для выбранных")
+            click("Только выбранные приложения")
             click("Alpha")
             click("Сохранить")
             gate.completeExceptionally(SecurityException("PackageManager failure"))
@@ -264,14 +264,31 @@ class SplitSettingsUiTest {
         val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
         try {
             settle()
-            click("Сеть и адреса сайтов")
-            assertFalse(allTexts().any { it.contains("Основные адреса") || it.contains("До переподключения") })
+            click("DNS и параметры сети")
+            assertFalse(allTexts().any { it.contains("Основные —") || it.contains("До переподключения") })
             assertTrue(allTexts().toString(), "Сохранено — 9.9.9.9." in allTexts())
-            click("Дополнительные настройки сети")
-            assertTrue("Размер пакета (MTU) · 1247 байт" in allTexts())
+            click("Hysteria 2, IPv6 и MTU")
+            assertTrue("MTU туннеля · 1247 байт" in allTexts())
             assertFalse(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
-            click("Другое значение")
+            click("Задать MTU вручную")
             assertTrue(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
+            assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
+        } finally {
+            ctrl.pause().stop().destroy()
+        }
+    }
+
+    private fun backupActionsUseSeparateRowsAndDoNotWriteOnOpen() {
+        SplitSettingsHostActivity.reset(AppSettings(autoUpdateEnabled = false))
+        val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
+        try {
+            settle()
+            click("Подписки и резервная копия")
+            click("Резервная копия")
+            val create = findClickable("Создать резервную копию").boundsInRoot
+            val restore = findClickable("Восстановить из копии").boundsInRoot
+            assertFalse(create.isEmpty || restore.isEmpty)
+            assertTrue(create.bottom <= restore.top)
             assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
         } finally {
             ctrl.pause().stop().destroy()
@@ -284,10 +301,10 @@ class SplitSettingsUiTest {
         val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
         try {
             settle()
-            click("VPN по приложениям")
-            click("VPN только для выбранных")
+            click("Раздельное туннелирование")
+            click("Только выбранные приложения")
             click("Alpha")
-            listOf("Показывать системные", "Снять все отметки", "Alpha", "Beta", "Отмена", "Сохранить").forEach {
+            listOf("Системные приложения", "Снять все отметки", "Alpha", "Beta", "Отмена", "Сохранить").forEach {
                 val node = findClickable(it)
                 assertTrue("$it has no visible bounds at $scale", !node.boundsInRoot.isEmpty)
                 assertTrue("$it is too narrow", node.boundsInRoot.width >= 80f)
@@ -310,8 +327,8 @@ class SplitSettingsUiTest {
         val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
         try {
             settle()
-            click("VPN по приложениям")
-            click("VPN только для выбранных")
+            click("Раздельное туннелирование")
+            click("Только выбранные приложения")
             assertTrue("App 0000" in allTexts())
             assertFalse("App 0999" in allTexts())
             val list = allNodes().last { it.config.getOrNull(SemanticsActions.ScrollToIndex) != null }
@@ -335,6 +352,7 @@ class SplitSettingsUiTest {
             verifyPickerBounds(scale)
         }
         verifyLargeCatalogScroll()
+        backupActionsUseSeparateRowsAndDoNotWriteOnOpen()
     }
 
     @Test
@@ -357,10 +375,10 @@ class SplitSettingsUiTest {
         try {
             settle()
             // Open Split Tunneling section.
-            click("VPN по приложениям")
+            click("Раздельное туннелирование")
 
             // 1. Switch from active EXCLUDE to empty INCLUDE -> opens draft without mutating settings (0 saves).
-            click("VPN только для выбранных")
+            click("Только выбранные приложения")
             assertEquals(0, SplitSettingsHostActivity.saveCalls.size)
             assertEquals(SplitTunnelMode.EXCLUDE, SplitSettingsHostActivity.currentSettings.splitTunnelMode)
             assertTrue("Save must be disabled for empty active INCLUDE", isButtonDisabled("Сохранить"))
@@ -372,7 +390,7 @@ class SplitSettingsUiTest {
             assertEquals(initial, SplitSettingsHostActivity.currentSettings)
 
             // 2. Open INCLUDE draft again, verify single Checkbox semantics and double-tap (off -> on -> off).
-            click("VPN только для выбранных")
+            click("Только выбранные приложения")
             val alphaRow = findClickable("Alpha")
             assertEquals(Role.Checkbox, alphaRow.config.getOrNull(SemanticsProperties.Role))
             assertEquals(ToggleableState.Off, alphaRow.config.getOrNull(SemanticsProperties.ToggleableState))
@@ -411,10 +429,10 @@ class SplitSettingsUiTest {
                 allowedApps = setOf(FakeSplitCatalogLoader.noLauncher.packageName, removedPkg),
             )
             settle()
-            assertTrue("Для всех приложений" in allTexts())
-            assertTrue("Изменить сохранённый список" in allTexts())
+            assertTrue("Все приложения, кроме NullSpace" in allTexts())
+            assertTrue("Изменить список заранее" in allTexts())
 
-            click("Изменить сохранённый список")
+            click("Изменить список заранее")
             assertTrue("Bg Daemon" in allTexts())
             assertTrue("Без ярлыка" in allTexts())
             assertTrue("Недоступные приложения (1)" in allTexts())
@@ -425,12 +443,12 @@ class SplitSettingsUiTest {
             setQuery("Shared One")
             assertTrue("Выбрано · 1. Недоступно · 1." in allTexts())
             click("Shared One")
-            assertTrue(allTexts().any { it.contains("Связанные приложения") && it.contains("Shared Two") })
+            assertTrue(allTexts().any { it.contains("Общее правило с") && it.contains("Shared Two") })
             assertTrue("Выбрано · 3. Недоступно · 1." in allTexts())
 
             // Clear filter, remove unavailable package one by one, uncheck non-launcher package, save while paused.
             setQuery("")
-            click("Удалить $removedPkg")
+            click("Снять отметку с $removedPkg")
             assertFalse(removedPkg in allTexts())
             click("Bg Daemon")
             assertEquals(ToggleableState.Off, findClickable("Bg Daemon").config.getOrNull(SemanticsProperties.ToggleableState))
@@ -479,7 +497,7 @@ class SplitSettingsUiTest {
             assertTrue(beforeRotate !== ctrl.get())
             ctrl.visible()
             settle()
-            assertTrue("Draft dialog must survive rotation", "Через VPN" in allTexts())
+            assertTrue("Draft dialog must survive rotation", "Выбранные через VPN" in allTexts())
             assertTrue("Draft selection count must survive rotation", "Выбрано · 1. Недоступно · 0." in allTexts())
             assertEquals(ToggleableState.On, findClickable("Alpha").config.getOrNull(SemanticsProperties.ToggleableState))
 

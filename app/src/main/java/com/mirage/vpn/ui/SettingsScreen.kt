@@ -217,9 +217,9 @@ fun SettingsScreen(
     if (showBackupExportDialog) {
         AlertDialog(
             onDismissRequest = { showBackupExportDialog = false },
-            title = { Text("Сохранить в файл") },
+            title = { Text("Создать резервную копию") },
             text = {
-                Text("В файле есть ссылки на подписки, ключи доступа и список отмеченных приложений. Храните его в безопасном месте и никому не отправляйте.")
+                Text("В файле есть ссылки на подписки, ключи доступа и список приложений. Храните его в безопасном месте и не передавайте другим.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -298,7 +298,7 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Новые настройки ещё не действуют. Переподключите VPN, чтобы применить их.",
+                        text = "Переподключите VPN, чтобы применить изменения. Пока действуют прежние настройки.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.Connecting,
                     )
@@ -306,9 +306,9 @@ fun SettingsScreen(
                         Text(
                             text = when (tunReplacement) {
                                 com.mirage.vpn.vpn.TunReplacementKind.APP_RULES ->
-                                    "Без системной блокировки Android при смене списка приложений возможен краткий прямой выход трафика во время пересоздания TUN. Включите «Блокировать подключения без VPN» в настройках Android для непрерывной защиты (исключённые приложения могут остаться без интернета)."
+                                    "При смене списка трафик может ненадолго пойти напрямую. Блокировка в Android предотвращает это, но может оставить исключённые приложения без сети."
                                 com.mirage.vpn.vpn.TunReplacementKind.LINK_PROPERTIES ->
-                                    "Без системной блокировки Android при изменении параметров сети (IPv6, DNS, LAN, MTU) возможен краткий прямой выход трафика во время замены TUN."
+                                    "При замене TUN возможен краткий выход напрямую, если Android разрешает подключения без VPN."
                                 com.mirage.vpn.vpn.TunReplacementKind.NONE -> ""
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -327,13 +327,13 @@ fun SettingsScreen(
 
         SettingsGroup("Подключение") {
             SettingsSection(
-                "Запуск и работа в фоне",
+                "Автозапуск и фоновая работа",
                 if (settings.autoConnectOnBoot) "Автозапуск включён" else "Автозапуск выключен",
                 R.drawable.ic_power,
             ) {
                 SwitchRow(
-                    title = "Подключаться после перезагрузки",
-                    subtitle = "Когда телефон включится, NullSpace попробует подключиться к выбранному серверу.",
+                    title = "VPN после перезагрузки",
+                    subtitle = "NullSpace попробует подключиться к выбранному серверу, если Android уже разрешил VPN.",
                     checked = settings.autoConnectOnBoot,
                     onCheckedChange = { onUpdateSettings(settings.copy(autoConnectOnBoot = it)) },
                 )
@@ -347,23 +347,23 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column {
-                        Text("Настроить постоянный VPN")
+                        Text("Настройки VPN в Android")
                         Text(
-                            "В настройках Android можно запретить выход в интернет без VPN.",
+                            "Здесь можно включить постоянный VPN и блокировку подключений без него.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
                 if (ignoringBattery) {
-                    Text("Работа в фоне разрешена", color = NullSpacePalette.TextSecondary)
+                    Text("Экономия заряда не ограничивает приложение", color = NullSpacePalette.TextSecondary)
                 } else {
                     Text(
-                        text = "Android ограничивает работу в фоне",
+                        text = "Android может ограничивать работу в фоне",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Из-за экономии заряда VPN может отключаться, а подписки — обновляться с задержкой.",
+                        text = "Экономия заряда может прервать VPN или задержать обновление подписок.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.Connecting,
                     )
@@ -382,7 +382,7 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Разрешить работу в фоне")
+                        Text("Снять ограничение в фоне")
                     }
                 }
             }
@@ -393,17 +393,17 @@ fun SettingsScreen(
                 needsReconnect = needsReconnect,
             )
             SettingsSection(
-                "Проверка связи",
+                "Проверка соединения",
                 connectionUi.sectionSummary,
                 R.drawable.ic_pulse,
             ) {
                 Text(
-                    text = "Проверять связь",
+                    text = "Режим проверки",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Выберите, как часто проверять доступ в интернет через VPN.",
+                    text = "NullSpace проверяет доступ в интернет через VPN.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
@@ -435,7 +435,7 @@ fun SettingsScreen(
                     )
                 }
                 SwitchRow(
-                    title = "Сменить сервер при сбое",
+                    title = "Автопереключение серверов",
                     subtitle = connectionUi.failoverSubtitle,
                     checked = settings.autoFailoverEnabled,
                     onCheckedChange = {
@@ -443,7 +443,7 @@ fun SettingsScreen(
                     },
                 )
                 Text(
-                    text = "Уведомления",
+                    text = "Уведомления о связи",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -473,14 +473,14 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
-                Advanced("Расширенные") {
+                Advanced("Интервал и диагностика") {
                     if (connectionUi.showCheckInterval) {
                         Text(
-                            "Как часто проверять",
+                            "Интервал проверок",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            "Частые проверки быстрее замечают сбой, но расходуют больше трафика.",
+                            "Короткий интервал помогает быстрее заметить сбой, но расходует больше трафика.",
                             style = MaterialTheme.typography.bodySmall,
                             color = NullSpacePalette.TextSecondary,
                         )
@@ -512,46 +512,46 @@ fun SettingsScreen(
                         }
                     }
                     SwitchRow(
-                        title = "Записывать качество связи",
-                        subtitle = "Сохранять результаты на телефоне. Помогает разобраться, почему связь прерывается.",
+                        title = "История качества серверов",
+                        subtitle = "Сохранять на устройстве результаты проверок и подключений для диагностики и выбора сервера.",
                         checked = settings.qualityDiagnosticsEnabled,
                         onCheckedChange = { onUpdateSettings(settings.copy(qualityDiagnosticsEnabled = it)) },
                     )
                 }
                 if (connectionUi.showAdaptiveSection) {
-                    Advanced(if (connectionUi.showDebugControls) "Тестовые функции" else "Восстановление связи") {
+                    Advanced(if (connectionUi.showDebugControls) "Экспериментальное восстановление" else "Восстановление VPN") {
                         SwitchRow(
-                            title = "Искать рабочее подключение",
+                            title = "Поиск при сбое",
                             subtitle = listOfNotNull(
-                                "При сбое проверять запасные варианты. Это расходует трафик и может занять ещё одно подключение по подписке.",
+                                "Проверять запасные варианты подключения. Это расходует трафик и может занять ещё одно подключение по подписке.",
                                 connectionUi.adaptiveStateNote,
                             ).joinToString(" "),
                             checked = settings.adaptiveRecovery,
                             onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRecovery = it)) },
                         )
                         SwitchRow(
-                            title = "Запоминать, что помогло",
-                            subtitle = "Если связь дважды подтвердилась, сохранить удачный вариант на телефоне и попробовать его раньше в следующий раз.",
+                            title = "Запоминать успешные подключения",
+                            subtitle = "После двух подтверждений сохранять вариант на устройстве и раньше пробовать его при следующем поиске.",
                             checked = settings.adaptiveRemember,
                             onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRemember = it)) },
                         )
                         SwitchRow(
-                            title = "Учитывать мобильного оператора",
+                            title = "Различать сети операторов",
                             subtitle = if (settings.adaptiveRemember) {
-                                "Различать сети по коду оператора, когда активна одна SIM-карта."
+                                "При одной активной SIM-карте учитывать код оператора в истории подключений."
                             } else {
-                                "Сначала включите запоминание."
+                                "Сначала включите «Запоминать успешные подключения»."
                             },
                             checked = settings.adaptiveRemember && settings.adaptiveCarrierHint,
                             enabled = settings.adaptiveRemember,
                             onCheckedChange = { onUpdateSettings(settings.copy(adaptiveCarrierHint = it)) },
                         )
                         SwitchRow(
-                            title = "Искать в других подписках",
+                            title = "Резерв из других подписок",
                             subtitle = if (settings.autoFailoverEnabled) {
-                                "Если подходящего сервера нет, разрешить поиск в других подписках."
+                                "Если в текущей подписке нет подходящего сервера, искать в остальных."
                             } else {
-                                "Сначала включите смену сервера при сбое."
+                                "Сначала включите автопереключение серверов."
                             },
                             checked = settings.autoFailoverEnabled && settings.adaptiveOtherGroups,
                             enabled = settings.autoFailoverEnabled,
@@ -559,35 +559,35 @@ fun SettingsScreen(
                         )
                         if (connectionUi.showDebugControls) {
                             SwitchRow(
-                                title = "Проверять два варианта одновременно",
+                                title = "Две одновременные проверки",
                                 subtitle = if (AdaptiveFeatures.maxProbeSlots >= 2) {
                                     "Доступно проверок одновременно — ${AdaptiveFeatures.maxProbeSlots}."
                                 } else {
-                                    "Сейчас доступна одна проверка за раз. Согласие сохранится на будущее."
+                                    "Сейчас проверки идут по одной. Разрешение сохранится на будущее."
                                 },
                                 checked = settings.hasDualSlotConsent(),
                                 onCheckedChange = { onUpdateSettings(settings.withDualSlotConsent(it)) },
                             )
                             SwitchRow(
-                                title = "Разрешить отдельную проверку Hysteria 2",
+                                title = "Отдельная проверка Hysteria 2",
                                 subtitle = if (AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) {
                                     "В этой сборке автоматическая проверка доступна."
                                 } else {
-                                    "В этой сборке автоматическая проверка недоступна. Согласие сохранится на будущее."
+                                    "Сейчас автоматическая проверка отдельным клиентом недоступна. Разрешение сохранится на будущее."
                                 },
                                 checked = settings.hasAutoNativeHy2Consent(),
                                 onCheckedChange = { onUpdateSettings(settings.withAutoNativeHy2Consent(it)) },
                             )
                             SwitchRow(
-                                title = "Пробовать тестовые способы подключения",
-                                subtitle = "Для совместимых серверов можно пробовать другие способы соединения. Они могут не сработать.",
+                                title = "Экспериментальные способы подключения",
+                                subtitle = "При восстановлении пробовать другие параметры совместимых серверов. Подключение может не удаться.",
                                 checked = settings.hasExperimentsConsent(),
                                 onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
                             )
                         } else if (connectionUi.showReleaseExperimentsSetting) {
                             SwitchRow(
-                                title = "Пробовать тестовые способы подключения",
-                                subtitle = "Для совместимых серверов можно пробовать другие способы соединения. Они могут не сработать.",
+                                title = "Экспериментальные способы подключения",
+                                subtitle = "При восстановлении пробовать другие параметры совместимых серверов. Подключение может не удаться.",
                                 checked = settings.hasExperimentsConsent(),
                                 onCheckedChange = { onUpdateSettings(settings.withExperimentsConsent(it)) },
                             )
@@ -596,15 +596,15 @@ fun SettingsScreen(
                             onClick = onResetAdaptiveHistory,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Забыть удачные варианты")
+                            Text("Сбросить историю восстановления")
                         }
                     }
                 }
             }
 
             SettingsSection(
-                "Сеть и адреса сайтов",
-                "Как открывать сайты и подключаться к устройствам рядом",
+                "DNS и параметры сети",
+                "DNS, локальная сеть, Hysteria 2, IPv6 и MTU",
                 R.drawable.ic_servers,
             ) {
                 val focusManager = LocalFocusManager.current
@@ -626,7 +626,7 @@ fun SettingsScreen(
                 if (needsReconnect && reconnectSections.network) ReconnectHint()
                 Column(Modifier.fillMaxWidth()) {
                     Text(
-                        text = "Поиск адресов сайтов (DNS)",
+                        text = "DNS-серверы VPN",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -634,12 +634,12 @@ fun SettingsScreen(
                         settings.dnsServer != NetworkValidators.DEFAULT_DNS_STRING
                     ) {
                         TextButton(onClick = onDnsResetToDefault) {
-                            Text("Вернуть стандартные")
+                            Text("Сбросить адреса DNS")
                         }
                     }
                 }
                 Text(
-                    text = "DNS помогает найти сайт по имени. Если сайты открываются, оставьте стандартный вариант.",
+                    text = "DNS определяет IP-адрес по имени сайта. Если сайты открываются, оставьте стандартные адреса.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
@@ -660,16 +660,16 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = dnsDraft,
                     onValueChange = onDnsDraftChange,
-                    label = { Text("Адреса через запятую") },
+                    label = { Text("Адреса IPv4 через запятую") },
                     placeholder = { Text("Например, 1.1.1.1, 8.8.8.8") },
                     isError = !dnsValid,
                     supportingText = {
                         Text(
                             when {
-                                !dnsValid -> "Используйте адреса IPv4 через запятую. Изменения не сохранены. Сохранено ранее — $confirmedDns."
-                                dnsDraft.trim() != confirmedDns.trim() -> "Используйте адреса IPv4. Сохранено ранее — $confirmedDns."
+                                !dnsValid -> "Нужны адреса IPv4 через запятую. Остались прежние адреса — $confirmedDns."
+                                dnsDraft.trim() != confirmedDns.trim() -> "Пока сохранены адреса $confirmedDns."
                                 confirmedDns.trim() == NetworkValidators.DEFAULT_DNS_STRING ->
-                                    "Основные адреса 1.1.1.1 и 8.8.8.8, запасные 1.0.0.1 и 8.8.4.4"
+                                    "Основные — 1.1.1.1 и 8.8.8.8, резервные — 1.0.0.1 и 8.8.4.4."
                                 else -> "Сохранено — $confirmedDns."
                             },
                         )
@@ -686,38 +686,38 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 SwitchRow(
-                    title = "Подключаться к устройствам напрямую",
-                    subtitle = "Принтеры, роутер и другие адреса локальной сети будут доступны в обход VPN. Некоторые внутренние адреса оператора тоже пойдут напрямую.",
+                    title = "Локальная сеть без VPN",
+                    subtitle = "Трафик к роутеру, принтерам и части внутренних адресов оператора пойдёт напрямую.",
                     checked = settings.bypassLan,
                     onCheckedChange = { onUpdateSettings(settings.copy(bypassLan = it)) },
                 )
-                Advanced("Дополнительные настройки сети") {
+                Advanced("Hysteria 2, IPv6 и MTU") {
                     Text(
-                        text = "Меняйте их, если есть проблемы с подключением.",
+                        text = "Меняйте эти параметры при проблемах с подключением.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
                     SwitchRow(
-                        title = "Использовать Xray для Hysteria 2",
-                        subtitle = "Если сервер несовместим, приложение попробует другой способ подключения.",
+                        title = "Hysteria 2 через Xray",
+                        subtitle = "Если подготовить настройки для Xray не удастся, NullSpace попробует отдельный клиент.",
                         checked = settings.hy2ViaXray,
                         onCheckedChange = { onUpdateSettings(settings.copy(hy2ViaXray = it)) },
                     )
                     Text(
-                        text = "Как находится VPN-сервер: Xray использует первый адрес DNS из списка. При отдельном запуске Hysteria 2 адрес сервера ищет Android.",
+                        text = "Для поиска адреса VPN-сервера Xray использует первый DNS из списка, отдельный клиент Hysteria 2 — системный DNS.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
                     SwitchRow(
-                        title = "Передавать IPv6 через VPN",
-                        subtitle = "Включите, если сайту нужен этот тип адреса. Когда опция выключена, Android блокирует IPv6 для приложений внутри VPN.",
+                        title = "IPv6 через VPN",
+                        subtitle = "Включите для доступа к адресам IPv6. Иначе Android блокирует IPv6 у приложений в VPN.",
                         checked = settings.ipv6Enabled,
                         onCheckedChange = { onUpdateSettings(settings.copy(ipv6Enabled = it)) },
                     )
                     var sliderMtu by remember(settings.mtu) { mutableFloatStateOf(settings.mtu.toFloat()) }
                     val displayedMtu = sliderMtu.roundToInt()
                     Text(
-                        text = "Размер пакета (MTU) · $displayedMtu байт",
+                        text = "MTU туннеля · $displayedMtu байт",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -740,7 +740,7 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Advanced("Другое значение") {
+                    Advanced("Задать MTU вручную") {
                         Slider(
                             value = sliderMtu,
                             onValueChange = { raw ->
@@ -755,11 +755,11 @@ fun SettingsScreen(
                             valueRange = 1200f..1500f,
                             steps = 29,
                         )
-                        Text("От 1200 до 1500 байт. С IPv6 используется не меньше 1280 байт.",
+                        Text("От 1200 до 1500 байт. При включённом IPv6 минимум составляет 1280 байт.",
                             style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
                     }
                     Text(
-                        text = "Если сайты загружаются не полностью, попробуйте другое значение. Обычно подходит 1240 байт.",
+                        text = "Если страницы загружаются не полностью, попробуйте уменьшить размер пакета.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
@@ -767,7 +767,7 @@ fun SettingsScreen(
             }
 
             SettingsSection(
-                "VPN по приложениям",
+                "Раздельное туннелирование",
                 SplitSelection.sectionSummary(settings),
                 R.drawable.ic_swap,
             ) {
@@ -776,8 +776,8 @@ fun SettingsScreen(
                 val allowedCount = com.mirage.vpn.data.TunnelConfigDigest.canonicalApps(settings.allowedApps).size
 
                 SwitchRow(
-                    title = "Использовать список",
-                    subtitle = "Выключите список, чтобы VPN работал для всех приложений. Отметки сохранятся.",
+                    title = "Применять выбранный список",
+                    subtitle = "Без правил все приложения, кроме NullSpace, используют VPN. Оба списка сохраняются.",
                     checked = settings.splitTunnelEnabled,
                     onCheckedChange = { requestSplitChange(enabled = it) },
                 )
@@ -788,24 +788,29 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SplitRadioRow(
-                        title = "VPN для всех, кроме выбранных",
-                        subtitle = "Отметьте приложения, которые должны работать без VPN. Сохранено отметок — $excludedCount.",
+                        title = "Все, кроме выбранных",
+                        subtitle = "Отмеченные приложения выходят напрямую, остальные через VPN. Отметок — $excludedCount.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.EXCLUDE,
                         onClick = { requestSplitChange(mode = SplitTunnelMode.EXCLUDE) },
                     )
                     SplitRadioRow(
-                        title = "VPN только для выбранных",
-                        subtitle = "Отметьте приложения для VPN. Остальные будут работать без него. Сохранено отметок — $allowedCount.",
+                        title = "Только выбранные приложения",
+                        subtitle = "Отмеченные приложения используют VPN, остальные выходят напрямую. Отметок — $allowedCount.",
                         selected = settings.splitTunnelMode == SplitTunnelMode.INCLUDE,
                         onClick = { requestSplitChange(mode = SplitTunnelMode.INCLUDE) },
                     )
                 }
-                Advanced("Почему нет NullSpace") {
-                    Text("NullSpace подключается к серверу вне своего VPN, чтобы соединение не замыкалось на себе.",
+                Text(
+                    text = "Если одно приложение запускает другое, проверьте оба. У них могут быть разные маршруты.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NullSpacePalette.TextSecondary,
+                )
+                Advanced("Почему NullSpace вне VPN") {
+                    Text("NullSpace подключается к серверу напрямую, чтобы трафик не возвращался в тот же туннель.",
                         style = MaterialTheme.typography.bodySmall)
                 }
                 Text(
-                    text = "Если Android блокирует интернет без VPN, приложения вне VPN могут остаться без интернета. Это можно изменить в настройках VPN в Android.",
+                    text = "Если Android блокирует подключения без VPN, приложения с прямым маршрутом могут потерять доступ к сети.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )
@@ -821,7 +826,7 @@ fun SettingsScreen(
                         text = if (settings.splitTunnelEnabled) {
                             "Выбрать приложения"
                         } else {
-                            "Изменить сохранённый список"
+                            "Изменить список заранее"
                         },
                     )
                 }
@@ -840,8 +845,8 @@ fun SettingsScreen(
                 R.drawable.ic_layers,
             ) {
                 SwitchRow(
-                    title = "Обновлять подписки автоматически",
-                    subtitle = "Загружать свежие списки серверов по ссылкам без отключения VPN.",
+                    title = "Автообновление подписок",
+                    subtitle = "Загружать списки серверов по расписанию. При активном VPN запросы идут через него, при выключенном — напрямую.",
                     checked = settings.autoUpdateEnabled,
                     onCheckedChange = { enabled ->
                         onUpdateSettings(settings.copy(autoUpdateEnabled = enabled))
@@ -858,12 +863,12 @@ fun SettingsScreen(
                         FilterChip(
                             selected = settings.autoUpdateMode == AutoUpdateMode.INTERVAL,
                             onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.INTERVAL)) },
-                            label = { Text("Через равные промежутки", maxLines = 1) },
+                            label = { Text("По интервалу", maxLines = 1) },
                         )
                         FilterChip(
                             selected = settings.autoUpdateMode == AutoUpdateMode.DAILY_TIME,
                             onClick = { onUpdateSettings(settings.copy(autoUpdateMode = AutoUpdateMode.DAILY_TIME)) },
-                            label = { Text("Каждый день", maxLines = 1) },
+                            label = { Text("Ежедневно", maxLines = 1) },
                         )
                     }
 
@@ -892,7 +897,7 @@ fun SettingsScreen(
                                         text = if (!isPreset) {
                                             formatIntervalLabel(settings.autoUpdateIntervalMinutes)
                                         } else {
-                                            "Свой интервал"
+                                            "Другой интервал"
                                         },
                                         maxLines = 1,
                                     )
@@ -956,7 +961,7 @@ fun SettingsScreen(
                 }
                 Advanced("Резервная копия") {
                     Text(
-                        text = "Сохраните подписки, серверы, избранное и настройки в одном файле. Разрешения на тестовые функции не переносятся.",
+                        text = "В файл входят подписки, серверы, избранное и настройки. Разрешения на эксперименты не переносятся.",
                         style = MaterialTheme.typography.bodySmall,
                         color = NullSpacePalette.TextSecondary,
                     )
@@ -969,14 +974,14 @@ fun SettingsScreen(
                             enabled = !backupInProgress,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Сохранить в файл")
+                            Text("Создать резервную копию")
                         }
                         OutlinedButton(
                             onClick = onImportBackup,
                             enabled = !backupInProgress,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Восстановить из файла")
+                            Text("Восстановить из копии")
                         }
                     }
                 }
@@ -984,7 +989,7 @@ fun SettingsScreen(
 
             val names = listOf("Голубой", "Лаймовый", "Сиреневый", "Мятный")
             SettingsSection(
-                "Цвет и фон",
+                "Оформление приложения",
                 names.getOrNull(accent).orEmpty() + if (amoled) " · Чёрный фон" else " · Тёмный фон",
                 R.drawable.ic_palette,
             ) {
@@ -999,15 +1004,15 @@ fun SettingsScreen(
                         }
                     }
                 }
-                SwitchRow("Чёрный фон", "Заменить тёмно-серый фон на полностью чёрный.", amoled) {
+                SwitchRow("Чёрный фон", "Использовать чёрный цвет вместо тёмно-серого.", amoled) {
                     onAppearance(accent, it)
                 }
             }
-            SettingsItem("Журнал работы", "Посмотрите, когда VPN подключался и что помешало подключению.", R.drawable.ic_tab_logs, onLogs)
+            SettingsItem("Журнал событий", "Подключения, предупреждения и ошибки VPN", R.drawable.ic_tab_logs, onLogs)
         }
         Column(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             ProfileText("NullSpace ${BuildConfig.VERSION_NAME} · Сборка ${BuildConfig.VERSION_CODE}", 13, ProfileStyle.dim)
-            ProfileText("Способы подключения · Xray и Hysteria 2", 12, ProfileStyle.subtle)
+            ProfileText("Клиенты · Xray и Hysteria 2", 12, ProfileStyle.subtle)
         }
     }
 
@@ -1085,13 +1090,13 @@ internal fun BackupRestoreDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Восстановить из файла") },
+        title = { Text("Восстановить из копии") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Заменить текущие данные?")
+                Text("Проверьте содержимое копии.")
                 Text("Сейчас серверов — $currentProfiles, групп — $currentGroups.")
                 Text("В копии серверов — ${preview.profileCount}, групп — ${preview.groupCount}.")
-                Text("Подписки, серверы и настройки будут заменены.")
+                Text("Данные из файла заменят текущие подписки, серверы и настройки.")
                 preview.warningText()?.let { Text(it) }
             }
         },
@@ -1199,7 +1204,7 @@ private fun CustomIntervalDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Как часто обновлять") },
+        title = { Text("Интервал обновлений") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1222,7 +1227,7 @@ private fun CustomIntervalDialog(
                 }
                 Text(
                     text = if (valid) {
-                        "Повторять через ${formatIntervalLabel(totalMinutes)}."
+                        "Интервал — ${formatIntervalLabel(totalMinutes)}."
                     } else {
                         "От 15 минут до 7 дней."
                     },
@@ -1260,7 +1265,7 @@ private fun DailyTimeDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Время обновления") },
+        title = { Text("Время обновления подписок") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1559,17 +1564,8 @@ private fun AppPickerDialog(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     item(key = "controls") {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(if (isIncludeMode) "Через VPN" else "Без VPN",
+                            Text(if (isIncludeMode) "Выбранные через VPN" else "Выбранные напрямую",
                                 style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                if (draft.targetEnabled) {
-                                    "Если приложение открывает другое, проверьте маршрут обоих. У каждого может быть свой доступ к VPN."
-                                } else {
-                                    "Список выключен. Отметки сохранятся на будущее."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = NullSpacePalette.TextSecondary,
-                            )
                             if (loadedCatalog != null) {
                                 Text("Выбрано · $selectedCount. Недоступно · ${selectedUnavailable.size}.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
@@ -1582,7 +1578,7 @@ private fun AppPickerDialog(
                             OutlinedTextField(
                                 value = draft.query,
                                 onValueChange = { change(draft.copy(query = it)) },
-                                placeholder = { Text("Поиск по названию или имени пакета") },
+                                placeholder = { Text("Название или пакет") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1594,22 +1590,22 @@ private fun AppPickerDialog(
                                 FilterChip(
                                     selected = draft.showSystemApps,
                                     onClick = { change(draft.copy(showSystemApps = !draft.showSystemApps)) },
-                                    label = { Text("Показывать системные") },
+                                    label = { Text("Системные приложения") },
                                 )
                             }
                             if (loadedCatalog != null && draft.targetEnabled && isIncludeMode && selectedUids.isEmpty()) {
-                                Text("Выберите хотя бы одно доступное приложение. Иначе VPN не сможет подключиться в этом режиме.",
+                                Text("Для подключения выберите хотя бы одно установленное приложение.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting)
                             }
                             if (sharedPeersWarning.isNotEmpty()) {
                                 Text(
-                                    "Связанные приложения · ${sharedPeersWarning.joinToString(", ", limit = 3) { it.label }}. " +
-                                        "Android применяет одно правило ко всем приложениям этой группы.",
+                                    "Общее правило с ${sharedPeersWarning.joinToString(", ", limit = 3) { it.label }}. " +
+                                        "Android направляет их трафик по одному маршруту.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting,
                                 )
                             }
                             if (running && draft.targetEnabled && draft.selectedPackages != draft.initialSelected) {
-                                Text("Новые правила начнут действовать после переподключения.",
+                                Text("Список начнёт действовать после переподключения VPN.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.Connecting)
                             }
                         }
@@ -1655,7 +1651,7 @@ private fun AppPickerDialog(
                                     )
                                 }
                                 item(key = "unavailable_hint") {
-                                    Text("Android не видит эти приложения. Можно снять отметки или оставить их на будущее.",
+                                    Text("Эти приложения недоступны для выбора. Отметки можно сохранить на будущее.",
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                                 items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
@@ -1690,10 +1686,10 @@ private fun AppPickerDialog(
                                                 )
                                             },
                                             modifier = Modifier.semantics {
-                                                contentDescription = "Удалить $pkg"
+                                                contentDescription = "Снять отметку с $pkg"
                                             },
                                         ) {
-                                            Text("Удалить")
+                                            Text("Снять отметку")
                                         }
                                     }
                                 }
@@ -1747,9 +1743,9 @@ private fun AppPickerDialog(
                                         if (draft.targetEnabled) {
                                             Text(
                                                 text = if (SplitSelection.draftRoutesThroughVpn(draft, isChecked)) {
-                                                    "По списку через VPN"
+                                                    "Через VPN по списку"
                                                 } else {
-                                                    "По списку напрямую"
+                                                    "Напрямую по списку"
                                                 },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = NullSpacePalette.TextSecondary,
@@ -1764,7 +1760,7 @@ private fun AppPickerDialog(
                                         }
                                         if (peers.isNotEmpty()) {
                                             Text(
-                                                text = "В одной группе с ${peers.joinToString(", ", limit = 3) { it.label }}",
+                                                text = "Общее правило с ${peers.joinToString(", ", limit = 3) { it.label }}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = NullSpacePalette.Connecting,
                                             )

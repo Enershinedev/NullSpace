@@ -277,9 +277,9 @@ internal object SplitSelection {
         TunnelConfigDigest.canonicalApps(activeList(settings)).size
 
     fun sectionSummary(settings: AppSettings): String {
-        if (!settings.splitTunnelEnabled) return "Для всех приложений"
-        val mode = if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) "Через VPN" else "Без VPN"
-        return "$mode · сохранено отметок — ${activeListCount(settings)}"
+        if (!settings.splitTunnelEnabled) return "Все приложения, кроме NullSpace"
+        val mode = if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE) "Только выбранные через VPN" else "Выбранные напрямую"
+        return "$mode · отметок — ${activeListCount(settings)}"
     }
 
     fun openCurrentListDraft(settings: AppSettings): SplitPickerDraft {

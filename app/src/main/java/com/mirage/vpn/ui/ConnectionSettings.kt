@@ -16,16 +16,16 @@ internal enum class ConnectionCheckMode(
     val subtitle: String,
 ) {
     OFF(
-        title = "Выкл.",
-        subtitle = "Обычные проверки и сообщения о сбоях приостановлены.",
+        title = "Без плановых проверок",
+        subtitle = "Уведомления о сбоях и восстановлении отключены. Для смены сервера или восстановления VPN проверки возможны.",
     ),
     REGULAR(
-        title = "Регулярно",
-        subtitle = "Проверять регулярно, даже когда вы не пользуетесь интернетом.",
+        title = "Через равные интервалы",
+        subtitle = "Проверять соединение даже без трафика.",
     ),
     ADAPTIVE(
         title = "Реже при стабильной связи",
-        subtitle = "При устойчивой связи или выключенном экране проверки могут идти реже.",
+        subtitle = "При активном обмене данными или выключенном экране интервал может увеличиться.",
     );
 
     companion object {
@@ -48,22 +48,22 @@ internal enum class ConnectionAlertMode(
     OFF(
         notifyLoss = false,
         notifyRecovery = false,
-        title = "Нет",
+        title = "Без уведомлений",
     ),
     LOSS_ONLY(
         notifyLoss = true,
         notifyRecovery = false,
-        title = "О сбое",
+        title = "Только о сбое",
     ),
     RECOVERY_ONLY(
         notifyLoss = false,
         notifyRecovery = true,
-        title = "О восстановлении",
+        title = "Только о восстановлении",
     ),
     LOSS_AND_RECOVERY(
         notifyLoss = true,
         notifyRecovery = true,
-        title = "Об обоих событиях",
+        title = "О сбое и восстановлении",
     );
 
     companion object {
@@ -243,23 +243,23 @@ internal object ConnectionSettingsLogic {
         )
 
         val intervalNote = if (savedAdaptiveAffectsSchedule) {
-            "Сохранённый экономный режим («Реже при стабильной связи») продолжает влиять на расписание этих проверок."
+            "При стабильной связи интервал всё ещё может увеличиваться."
         } else {
             null
         }
 
         val alertsEnabled = settings.monitorEnabled
         val alertsNote = if (alertsEnabled) {
-            "Системное уведомление Android о работе VPN остаётся видимым."
+            "Системное уведомление VPN настраивается отдельно в Android."
         } else {
-            "Включите проверку связи, чтобы получать уведомления."
+            "Включите проверку соединения, чтобы получать уведомления."
         }
 
         val adaptiveStateNote = when {
             startedAsAdaptive && settings.adaptiveRecovery -> when {
-                runtime.isHeld -> "Работает сейчас. Ожидание восстановления."
-                runtime.isWaitingNetwork -> "Работает сейчас. Ожидание сети."
-                else -> "Работает сейчас."
+                runtime.isHeld -> "Поиск включён. Ждём восстановления связи."
+                runtime.isWaitingNetwork -> "Поиск включён. Ждём подключения к сети."
+                else -> "Поиск включён."
             }
             startedAsAdaptive && !settings.adaptiveRecovery ->
                 "Поиск остановлен. Обычный режим вернётся после переподключения."
@@ -312,9 +312,9 @@ internal object ConnectionSettingsLogic {
         }
         return when (effectiveProbeSource) {
             EffectiveProbeSource.ADAPTIVE_RECOVERY ->
-                if (runsProbesNow) "Для восстановления VPN" else "Обычные проверки выключены"
+                if (runsProbesNow) "Для восстановления VPN" else "Плановые проверки выключены"
             EffectiveProbeSource.FAILOVER_REQUIRED -> "Для смены сервера"
-            EffectiveProbeSource.NONE -> "Обычные проверки выключены"
+            EffectiveProbeSource.NONE -> "Плановые проверки выключены"
             EffectiveProbeSource.REGULAR -> if (settings.adaptiveMonitoring) {
                 "Реже при стабильной связи"
             } else {
@@ -365,7 +365,7 @@ internal object ConnectionSettingsLogic {
         runtime: ConnectionRuntimeState,
         relation: FailoverSessionRelation,
     ): String {
-        val base = "Если повторная проверка подтвердит сбой, NullSpace попробует другой сервер."
+        val base = "Если повторная проверка подтвердит потерю связи, NullSpace попробует другой сервер."
         val stateNote = when (relation) {
             FailoverSessionRelation.NOT_RUNNING -> null
             FailoverSessionRelation.ACTIVE_MATCH -> null
@@ -373,7 +373,7 @@ internal object ConnectionSettingsLogic {
             FailoverSessionRelation.PENDING_ENABLE -> "Включится после переподключения."
             FailoverSessionRelation.ACTIVE_PENDING_DISABLE -> "Выключится после переподключения."
             FailoverSessionRelation.SUPPRESSED_BY_ADAPTIVE_SESSION ->
-                "В этой сессии управляется поиском рабочего подключения."
+                "До переподключения выбором сервера управляет поиск при сбое."
             FailoverSessionRelation.DISABLED_AFTER_BASE_STOP ->
                 if (settings.autoFailoverEnabled) "Включится после переподключения." else null
         }

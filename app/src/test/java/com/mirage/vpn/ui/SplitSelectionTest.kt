@@ -209,7 +209,7 @@ class SplitSelectionTest {
         assertEquals(SplitTunnelMode.INCLUDE, paused.splitTunnelMode)
         assertEquals(setOf(appA.packageName), paused.allowedApps)
         assertEquals(setOf(appB.packageName), paused.excludedApps)
-        assertEquals("Для всех приложений", SplitSelection.sectionSummary(paused))
+        assertEquals("Все приложения, кроме NullSpace", SplitSelection.sectionSummary(paused))
 
         // Edit saved list while paused, even clearing it to empty (allowed while OFF).
         val pausedDraft = SplitSelection.openCurrentListDraft(paused).copy(selectedPackages = emptySet())

@@ -121,7 +121,7 @@ internal data class TunPolicy(
 
     companion object {
         internal const val EMPTY_INCLUDE_ERROR =
-            "Для режима «Только выбранные» выберите хотя бы одно установленное приложение кроме NullSpace"
+            "Для VPN выберите хотя бы одно установленное приложение, кроме NullSpace."
 
         private const val GENERIC_POLICY_ERROR = "Не удалось проверить список приложений"
 

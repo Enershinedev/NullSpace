@@ -136,7 +136,7 @@ class ConnectionSettingsTest {
             val ui = ConnectionSettingsLogic.buildUiState(paused)
             assertEquals(mode, ui.alertMode)
             assertFalse(ui.alertsEnabled)
-            assertTrue(ui.alertsNote.contains("Включите проверку связи", ignoreCase = true))
+            assertTrue(ui.alertsNote.contains("Включите проверку соединения", ignoreCase = true))
         }
     }
 

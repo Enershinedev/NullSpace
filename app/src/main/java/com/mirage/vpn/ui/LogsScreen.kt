@@ -24,9 +24,9 @@ import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.R
 
 private enum class LogFilter(val label: String) {
-    ALL("Все"),
-    WARN_PLUS("WARN +"),
-    ERROR_ONLY("Ошибки"),
+    ALL("Все события"),
+    WARN_PLUS("Предупреждения и ошибки"),
+    ERROR_ONLY("Только ошибки"),
 }
 
 private val header = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
@@ -77,7 +77,7 @@ fun LogsScreen(
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Очистить весь журнал?") },
-        text = { Text("Будут удалены и записи, скрытые фильтром.") },
+        text = { Text("Удалятся все записи, включая скрытые фильтром.") },
         confirmButton = {
             TextButton({
                 confirmClear = false
@@ -88,10 +88,10 @@ fun LogsScreen(
     )
     if (export) AlertDialog(
         onDismissRequest = { export = false },
-        title = { Text("Сохранить логи в TXT") },
+        title = { Text("Сохранить журнал в TXT") },
         text = {
             Column {
-                Text("До 400 последних строк. Параметры скрыты. Проверьте текст перед отправкой другим людям.")
+                Text("До 400 последних строк без параметров. Проверьте текст перед отправкой.")
                 TextButton({
                     export = false
                     onExport(filtered)
@@ -106,7 +106,7 @@ fun LogsScreen(
     )
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Логи", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+            Text("Журнал событий", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold)
             Text("${filtered.size}", color = NullSpacePalette.TextSecondary)
             IconButton(onBack) { Icon(painterResource(R.drawable.ic_close), "Закрыть журнал") }
@@ -115,7 +115,7 @@ fun LogsScreen(
             FilledTonalButton({ export = true }, Modifier.weight(1f), enabled = logs.isNotEmpty()) {
                 Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Скачать TXT")
+                Text("Сохранить TXT")
             }
             IconButton(
                 onClick = {
@@ -124,7 +124,7 @@ fun LogsScreen(
                     onCopied()
                 },
                 enabled = filtered.isNotEmpty(),
-            ) { Icon(painterResource(R.drawable.ic_copy), "Копировать видимые записи") }
+            ) { Icon(painterResource(R.drawable.ic_copy), "Копировать записи по фильтру") }
             IconButton({ confirmClear = true }, enabled = logs.isNotEmpty()) {
                 Icon(painterResource(R.drawable.ic_delete), "Очистить весь журнал")
             }
