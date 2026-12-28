@@ -433,8 +433,8 @@ object NullSpaceStorage {
             SubscriptionInfo(
                 url = json.optString("url", ""),
                 title = json.optString("title", ""),
-                uploadBytes = json.optLong("uploadBytes", 0L),
-                downloadBytes = json.optLong("downloadBytes", 0L),
+                uploadBytes = LibraryJsonCodec.readCounter(json, "uploadBytes"),
+                downloadBytes = LibraryJsonCodec.readCounter(json, "downloadBytes"),
                 totalBytes = json.optLong("totalBytes", 0L),
                 expireEpochSec = json.optLong("expireEpochSec", 0L),
                 updateIntervalHours = json.optInt("updateIntervalHours", 0),

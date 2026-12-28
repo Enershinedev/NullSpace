@@ -107,6 +107,7 @@ object SubscriptionManager {
             name = resolvedName,
             url = normalizedUrl,
             isManual = false,
+            provider = fetched.info.provider,
             uploadBytes = fetched.info.uploadBytes,
             downloadBytes = fetched.info.downloadBytes,
             totalBytes = fetched.info.totalBytes,

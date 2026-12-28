@@ -3,6 +3,7 @@ package com.mirage.vpn.data
 import com.mirage.vpn.parser.NetworkValidators
 import com.mirage.vpn.parser.ProfileConfigValidator
 import com.mirage.vpn.parser.ShareLinkParsers
+import com.mirage.vpn.parser.SubscriptionMetadata
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -170,6 +171,11 @@ internal object LibraryJsonCodec {
                     .put("name", g.name)
                     .put("url", g.url)
                     .put("isManual", g.isManual)
+                    .put("explicitCounters", true)
+                    .put("announcement", g.provider.announcement.ifEmpty { null })
+                    .put("announcementUrl", g.provider.announcementUrl)
+                    .put("supportUrl", g.provider.supportUrl)
+                    .put("webPageUrl", g.provider.webPageUrl)
                     .put("uploadBytes", g.uploadBytes)
                     .put("downloadBytes", g.downloadBytes)
                     .put("totalBytes", g.totalBytes)
@@ -184,6 +190,21 @@ internal object LibraryJsonCodec {
         }
         return arr
     }
+
+    // Older builds wrote 0 even when the provider did not send a counter.
+    internal fun readCounter(obj: JSONObject, field: String): Long? =
+        obj.opt(field)?.toString()?.toLongOrNull()?.takeIf {
+            it > 0L || (it == 0L && obj.optBoolean("explicitCounters", false))
+        }
+
+    private fun readProvider(obj: JSONObject) = ProviderDetails(
+        announcement = SubscriptionMetadata.clean(
+            obj.opt("announcement") as? String ?: "", SubscriptionMetadata.MAX_ANNOUNCEMENT,
+        ),
+        announcementUrl = SubscriptionMetadata.safeLink(obj.opt("announcementUrl") as? String),
+        supportUrl = SubscriptionMetadata.safeLink(obj.opt("supportUrl") as? String),
+        webPageUrl = SubscriptionMetadata.safeLink(obj.opt("webPageUrl") as? String),
+    )
 
     fun parseSubscriptions(arr: JSONArray, fromBackup: Boolean = false): List<SubscriptionGroup> =
         buildList(arr.length()) {
@@ -203,8 +224,9 @@ internal object LibraryJsonCodec {
                         name = obj.optString("name", "Подписка").ifBlank { "Подписка" },
                         url = obj.optString("url", ""),
                         isManual = isManual,
-                        uploadBytes = obj.optLong("uploadBytes", 0L),
-                        downloadBytes = obj.optLong("downloadBytes", 0L),
+                        provider = if (isManual) ProviderDetails() else readProvider(obj),
+                        uploadBytes = readCounter(obj, "uploadBytes"),
+                        downloadBytes = readCounter(obj, "downloadBytes"),
                         totalBytes = obj.optLong("totalBytes", 0L),
                         expireEpochSec = obj.optLong("expireEpochSec", 0L),
                         updateIntervalHours = obj.optInt("updateIntervalHours", 0),
