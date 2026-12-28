@@ -1,5 +1,6 @@
 package com.mirage.vpn.ui
 
+import com.mirage.vpn.vpn.adaptive.assertSearchDenied
 import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAttemptOutcome
@@ -231,8 +232,13 @@ class AdaptiveUiStateTest {
             activeKey,
             now + 3_500L,
         )
-        assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
-        withTimeout(5_000L) { trialStarted.await() }
+        if (BuildConfig.DEBUG) {
+            assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+            withTimeout(5_000L) { trialStarted.await() }
+        } else {
+            runtime.assertSearchDenied()
+            assertFalse(trialStarted.isCompleted)
+        }
 
         // User turns adaptiveRecovery OFF mid-probe.
         runtime.syncEnvironment(
@@ -246,7 +252,8 @@ class AdaptiveUiStateTest {
             ),
             nowMs = now + 4_000L,
         )
-        withTimeout(5_000L) { trialCancelled.await() }
+        if (BuildConfig.DEBUG) withTimeout(5_000L) { trialCancelled.await() }
+        assertEquals(BuildConfig.DEBUG, trialCancelled.isCompleted)
         assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
         assertEquals(AdaptiveReason.POLICY_CHANGED, runtime.currentState.reason)
         // Session stays marked adaptive so legacy failover does NOT activate mid-incident (spec 5.2).

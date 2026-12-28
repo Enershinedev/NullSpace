@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.CoreValidationResult
 import com.mirage.vpn.core.adaptive.AdaptivePlan
 import com.mirage.vpn.core.adaptive.AdaptivePlanResult
@@ -118,15 +119,15 @@ class AdaptiveE1ToE3AdmissionTest {
     @Test
     fun labFlagsStayIsolatedPerStrategy() {
         AdaptiveRuntimeFeatures.setTlsRecordForTest(true)
-        assertEquals(setOf(StrategyId.TLS_RECORD_1), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
+        assertEquals(if (BuildConfig.DEBUG) setOf(StrategyId.TLS_RECORD_1) else emptySet(), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
         AdaptiveRuntimeFeatures.setTlsRecordForTest(false)
 
         AdaptiveRuntimeFeatures.setTcpWriteForTest(true)
-        assertEquals(setOf(StrategyId.TCP_WRITE_1), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
+        assertEquals(if (BuildConfig.DEBUG) setOf(StrategyId.TCP_WRITE_1) else emptySet(), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
         AdaptiveRuntimeFeatures.setTcpWriteForTest(false)
 
         AdaptiveRuntimeFeatures.setTlsFpFirefoxForTest(true)
-        assertEquals(setOf(StrategyId.TLS_FP_FIREFOX), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
+        assertEquals(if (BuildConfig.DEBUG) setOf(StrategyId.TLS_FP_FIREFOX) else emptySet(), AdaptiveRuntimeFeatures.activeExperimentalStrategies)
         AdaptiveRuntimeFeatures.setTlsFpFirefoxForTest(false)
     }
 
@@ -197,6 +198,14 @@ class AdaptiveE1ToE3AdmissionTest {
         val auth = SocksCredentials.generate(24301)
 
         val inspection = ProfileCapabilities.inspect(eligible, settings)
+        if (!BuildConfig.DEBUG) {
+            assertEquals(setOf(StrategyId.BASE), inspection.allowedStrategies)
+            for (strategy in AdaptiveRuntimeFeatures.debugFieldExperimentalStrategies) {
+                val result = AdaptivePlan.build(eligible, settings, auth, strategy) { error("Unexpected validation") }
+                assertEquals(AdaptivePlanResult.Rejected("strategy_disallowed:" + strategy.name), result)
+            }
+            return@runBlocking
+        }
         assertEquals(
             setOf(StrategyId.BASE, StrategyId.TLS_RECORD_1, StrategyId.TCP_WRITE_1, StrategyId.TLS_FP_FIREFOX),
             inspection.allowedStrategies,

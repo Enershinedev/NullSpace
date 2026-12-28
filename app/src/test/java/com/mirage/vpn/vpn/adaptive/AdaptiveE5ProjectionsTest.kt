@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.CoreValidationResult
 import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.core.adaptive.AdaptivePlan
@@ -205,6 +206,11 @@ class AdaptiveE5ProjectionsTest {
         // Base preferredEngine for Gecko is NATIVE_HY2, but GECKO_XRAY resolves to XRAY_HY2 when hy2ViaXray=true.
         val inspXray = ProfileCapabilities.inspect(gecko, viaXray)
         assertEquals(EngineKind.NATIVE_HY2, inspXray.preferredEngine)
+        if (!BuildConfig.DEBUG) {
+            assertEquals(setOf(StrategyId.BASE), inspXray.allowedStrategies)
+            assertTrue(AdaptivePlan.build(gecko, viaXray, auth, StrategyId.GECKO_XRAY) { error("Unexpected validation") } is AdaptivePlanResult.Rejected)
+            return@runBlocking
+        }
         assertTrue(StrategyId.GECKO_XRAY in inspXray.allowedStrategies)
         assertEquals(
             EngineKind.XRAY_HY2,
@@ -251,7 +257,7 @@ class AdaptiveE5ProjectionsTest {
             nativeHy2GateEnabled = true,
             nativeNonBaseGateEnabled = false,
         )
-        assertTrue(policyWithoutNonBase.isEngineAllowedForStrategy(EngineKind.NATIVE_HY2, StrategyId.BASE))
+        assertEquals(BuildConfig.DEBUG, policyWithoutNonBase.isEngineAllowedForStrategy(EngineKind.NATIVE_HY2, StrategyId.BASE))
         assertFalse(policyWithoutNonBase.isEngineAllowedForStrategy(EngineKind.NATIVE_HY2, StrategyId.HY2_NO_PARROT))
 
         // 1) Planner emits native BASE for backup, NEVER native HY2_NO_PARROT without separate gate.
@@ -271,6 +277,10 @@ class AdaptiveE5ProjectionsTest {
             ),
             SearchLedger(),
         )
+        if (!BuildConfig.DEBUG) {
+            wave.assertPlanningDenied()
+            return@runBlocking
+        }
         assertEquals(1, wave.candidates.size)
         assertEquals(backup.id, wave.candidates.single().profileId)
         assertEquals(StrategyId.BASE, wave.candidates.single().key.strategyId)
@@ -400,6 +410,10 @@ class AdaptiveE5ProjectionsTest {
             ),
             SearchLedger(),
         )
+        if (!BuildConfig.DEBUG) {
+            heldGeckoWave.assertPlanningDenied()
+            return
+        }
         assertEquals(1, heldGeckoWave.candidates.size)
         val geckoCand = heldGeckoWave.candidates.single()
         assertEquals(gecko.id, geckoCand.profileId)
@@ -536,6 +550,10 @@ class AdaptiveE5ProjectionsTest {
                 ),
                 ledger,
             )
+            if (!BuildConfig.DEBUG) {
+                wave.assertPlanningDenied()
+                continue
+            }
             val planned = wave.candidates.singleOrNull { it.key.strategyId == c.strategy && it.profileId == c.targetProfile.id }
                 ?: error("${c.label}: planner did not emit ${c.strategy} for ${c.targetProfile.id}, got ${wave.candidates}")
             assertEquals("${c.label}: planner engine", c.expectedEngine, planned.key.engineKind)

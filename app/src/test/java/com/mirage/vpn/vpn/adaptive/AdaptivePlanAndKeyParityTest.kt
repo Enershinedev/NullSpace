@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.CoreValidationResult
 import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.core.adaptive.AdaptivePlan
@@ -183,6 +184,11 @@ class AdaptivePlanAndKeyParityTest {
         val auth = SocksCredentials(port = 10808, username = "u", password = "p")
 
         // Verify StrategyProjector exposes typed Xray converter flags
+        if (!BuildConfig.DEBUG) {
+            assertTrue(StrategyProjector.project(gecko, StrategyId.GECKO_XRAY, settings = settings) is ProjectionResult.Rejected)
+            assertTrue(StrategyProjector.project(plainHy2, StrategyId.HY2_NO_PARROT, settings = settings) is ProjectionResult.Rejected)
+            return@runBlocking
+        }
         val geckoProj = StrategyProjector.project(gecko, StrategyId.GECKO_XRAY, settings = settings) as ProjectionResult.Accepted
         assertTrue(geckoProj.allowGeckoInXray)
         assertFalse(geckoProj.disableChromeParrotInXray)
@@ -262,6 +268,10 @@ class AdaptivePlanAndKeyParityTest {
             candidateEngine = EngineKind.XRAY_HY2,
             settings = settings,
         )
+        if (!BuildConfig.DEBUG) {
+            assertPreAdoptPolicy(engineDecision.validateBeforeNetworkLock(engineInput))
+            return@runBlocking
+        }
         val validEngine = engineDecision.validateBeforeNetworkLock(engineInput) as AdaptivePreAdoptResult.Valid
         val engineRejected = engineDecision.verifyPlanBeforeAdopt(validEngine) {
             CoreValidationResult(false, "xray test failed")

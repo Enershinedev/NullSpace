@@ -219,7 +219,7 @@ class AdaptiveAcceptanceUnitTest {
 
         // Allowed BASE passes pre-adopt validation.
         val valid = buildDecision(StrategyId.BASE).validateBeforeNetworkLock(preAdoptInput())
-        assertTrue(valid is AdaptivePreAdoptResult.Valid)
+        assertPreAdoptPolicy(valid)
     }
 
     @Test
@@ -338,6 +338,10 @@ class AdaptiveAcceptanceUnitTest {
             state = tr.state
 
             // Wave 1: probes B (fails TRANSPORT in 600ms) -> A is NOT stopped.
+            if (!BuildConfig.DEBUG) {
+                tr.assertSearchDenied()
+                continue
+            }
             val bLaunch = tr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().single()
             assertEquals(pB.id, bLaunch.candidate.profileId)
             val ctrl1 = state.controlProbeRequestId!!
@@ -370,13 +374,13 @@ class AdaptiveAcceptanceUnitTest {
         }
 
         assertEquals(0, legacySingleShotPicksOfC)
-        assertEquals(30, counters.modelDecisionAdmits)
+        assertEquals(if (BuildConfig.DEBUG) 30 else 0, counters.modelDecisionAdmits)
         // Pure controller decision model never executes admission, core start, main 204, or Android TUN recovery.
         assertEquals(0, counters.admissionChecksPassed)
         assertEquals(0, counters.coreStartAttempts)
         assertEquals(0, counters.mainSocks204Verifications)
         assertEquals(0, counters.realAndroidRecoveries)
-        assertTrue(virtualDecisionLatenciesMs.max() < 15_000L)
+        if (BuildConfig.DEBUG) assertTrue(virtualDecisionLatenciesMs.max() < 15_000L)
     }
 
     @Test
@@ -432,6 +436,10 @@ class AdaptiveAcceptanceUnitTest {
         state = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(1L, 12_000L), activeKeyA), 12_000L).state
         var tr = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(2L, 15_500L), activeKeyA), 15_500L)
         state = tr.state
+        if (!BuildConfig.DEBUG) {
+            tr.assertSearchDenied()
+            return
+        }
         val bLaunch = tr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().single()
         val ctrl = state.controlProbeRequestId!!
         state = controller.reduce(state, AdaptiveEvent.ControlProbeCompleted(ctrl, bothTransport(ctrl, 15_700L)), 15_700L).state
@@ -559,6 +567,10 @@ class AdaptiveAcceptanceUnitTest {
                     // Control probe succeeds after double failure (primary recovered).
                     state = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(1L, 12_000L), activeKey), 12_000L).state
                     val searchTr = controller.reduce(state, AdaptiveEvent.MainRoundCompleted(bothTransport(2L, 15_500L), activeKey), 15_500L)
+                    if (!BuildConfig.DEBUG) {
+                        searchTr.assertSearchDenied()
+                        continue
+                    }
                     val ctrl = searchTr.state.controlProbeRequestId!!
                     controller.reduce(searchTr.state, AdaptiveEvent.ControlProbeCompleted(ctrl, successRound(ctrl, 15_800L)), 15_800L)
                 }

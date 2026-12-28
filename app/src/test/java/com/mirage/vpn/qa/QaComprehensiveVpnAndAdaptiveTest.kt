@@ -1,5 +1,7 @@
 package com.mirage.vpn.qa
 
+import com.mirage.vpn.BuildConfig
+import com.mirage.vpn.vpn.adaptive.assertSearchDenied
 import android.service.quicksettings.Tile
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAttemptOutcome
@@ -533,6 +535,13 @@ class QaComprehensiveVpnAndAdaptiveTest {
             runtime.onMainRoundCompleted(failRound(3L, 1L, 1L, 18_000L, now), key1, now)
             delay(50L)
             runtime.drainEvents(now + 150L)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                assertEquals(0, trialLaunches.get())
+                assertTrue(admitted.isEmpty())
+                runtime.closeOwner()
+                return@runBlocking
+            }
             assertEquals(AdaptivePhase.SWITCH, runtime.currentState.phase)
             assertEquals(1, trialLaunches.get())
             assertEquals(listOf(key2), admitted)

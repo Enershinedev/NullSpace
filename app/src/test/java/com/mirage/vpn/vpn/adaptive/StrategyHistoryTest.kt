@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.data.AdaptiveHmac
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.CandidateKey
@@ -497,6 +498,10 @@ class StrategyHistoryTest {
             ),
             ledger = SearchLedger(),
         )
+        if (!BuildConfig.DEBUG) {
+            wave.assertPlanningDenied()
+            return
+        }
         assertEquals(1, wave.candidates.size)
         assertEquals("pC", wave.candidates.single().profileId)
         assertNotEquals("pB", wave.candidates.single().profileId)

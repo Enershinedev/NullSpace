@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAdmission
 import com.mirage.vpn.core.ProbeAttemptOutcome
@@ -222,6 +223,11 @@ class DualXrayAcceptanceTest {
                 )
 
                 startDoubleFailureSearch(runtime, activeKey, now)
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    runtime.closeOwner()
+                    return@runBlocking
+                }
                 assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
                 assertEquals(2, runtime.currentState.inFlight.size)
                 withTimeout(2_000L) { slot0Entered.await() }
@@ -296,6 +302,11 @@ class DualXrayAcceptanceTest {
             )
 
             startDoubleFailureSearch(runtime, activeKey, now)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                runtime.closeOwner()
+                return@runBlocking
+            }
             withTimeout(2_000L) { slot0Done.await() }
 
             // Slot 0 verifies at 13_600ms while control is still running -> slot 1 is cancelled in stagger
@@ -365,6 +376,10 @@ class DualXrayAcceptanceTest {
         st = controller.reduce(st, AdaptiveEvent.MainRoundCompleted(transportEvidence(1L, 10_000L), activeKey), 10_000L).state
         val searchTr = controller.reduce(st, AdaptiveEvent.MainRoundCompleted(transportEvidence(2L, 13_500L), activeKey), 13_500L)
         val launches = searchTr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
+        if (!BuildConfig.DEBUG) {
+            searchTr.assertSearchDenied()
+            return
+        }
         assertEquals(2, launches.size)
         val ctrlId = searchTr.state.controlProbeRequestId!!
         val req0 = launches[0].requestId
@@ -461,6 +476,11 @@ class DualXrayAcceptanceTest {
             pool.addOnSlotReleasedListener { runtime.onProbePoolStateChanged() }
 
             startDoubleFailureSearch(runtime, activeKey, now)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                runtime.closeOwner()
+                return@runBlocking
+            }
             withTimeout(3_000L) { bothEntered.await() }
 
             val slot0ProfileId = runtime.currentState.inFlight.values.first { it.candidate.ordinal == 0 }.candidate.profileId
@@ -514,6 +534,10 @@ class DualXrayAcceptanceTest {
             ),
             SearchLedger(),
         )
+        if (!BuildConfig.DEBUG) {
+            wave1.assertPlanningDenied()
+            return
+        }
         assertEquals("Same credential (case-insensitive UUID) must cap wave to 1", 1, wave1.candidates.size)
 
         val ledgerAfterWave1 = SearchLedger().recordProbeLaunch(wave1.candidates.single().key, 10_000L)
@@ -722,6 +746,11 @@ class DualXrayAcceptanceTest {
                 pool.addOnSlotReleasedListener { runtime.onProbePoolStateChanged() }
 
                 startDoubleFailureSearch(runtime, activeKey, now)
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    runtime.closeOwner()
+                    return@runBlocking
+                }
                 withTimeout(3_000L) { slot1Dispatched.await() }
                 now.set(14_000L)
                 controlGate.complete(Unit)
@@ -864,6 +893,10 @@ class DualXrayAcceptanceTest {
         val now2m = 200_000L
         val fiveIn2m = SearchLedger(probeStarts = List(5) { now2m - 60_000L + it * 1_000L })
         val tr5 = runWaveWithLedger(fiveIn2m, now2m)
+        if (!BuildConfig.DEBUG) {
+            tr5.assertSearchDenied(fiveIn2m.probeStarts)
+            return
+        }
         assertEquals(1, tr5.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().size)
 
         val sixIn2m = SearchLedger(probeStarts = List(6) { now2m - 60_000L + it * 1_000L })
@@ -919,6 +952,11 @@ class DualXrayAcceptanceTest {
                     dryRunSwitch = false,
                 )
                 startDoubleFailureSearch(runtime, activeKey, now)
+                if (!BuildConfig.DEBUG) {
+                    runtime.assertSearchDenied()
+                    runtime.closeOwner()
+                    return@runBlocking
+                }
                 assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
                 assertEquals("Live screen-off must cap wave size to 1", 1, runtime.currentState.inFlight.size)
                 runtime.stopSession(now.get())
@@ -1059,6 +1097,11 @@ class DualXrayAcceptanceTest {
             )
 
             startDoubleFailureSearch(runtime, activeKey, now)
+            if (!BuildConfig.DEBUG) {
+                runtime.assertSearchDenied()
+                runtime.closeOwner()
+                return@runBlocking
+            }
             withTimeout(3_000L) { bothEntered.await() }
             assertEquals(2, pool.activeSlotCount())
             assertNull("Admission must be held while both Xray slots run", admission.tryAcquire())

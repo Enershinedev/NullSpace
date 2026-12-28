@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAttemptOutcome
 import com.mirage.vpn.core.ProbeDestination
@@ -45,7 +46,7 @@ class AdaptiveDecisionTest {
         fun rejected(live: AdaptivePreAdoptInput) =
             (f.decision.recheckAfterPlan(initial, live) as AdaptivePreAdoptResult.Rejected).rejection
 
-        assertTrue(f.decision.recheckAfterPlan(initial, initial) is AdaptivePreAdoptResult.Valid)
+        assertPreAdoptPolicy(f.decision.recheckAfterPlan(initial, initial))
         assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, rejected(initial.copy(pendingStopId = 11L)))
         assertEquals(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING, rejected(initial.copy(hasPendingStart = true)))
         assertEquals(AdaptiveSwitchRejection.LIBRARY_STAMP_CHANGED, rejected(initial.copy(
@@ -299,6 +300,12 @@ class AdaptiveDecisionTest {
         assertTrue(commands.isCurrent(1L))
 
         val pre = f.decision.validateBeforeNetworkLock(f.preAdoptInput)
+        if (!BuildConfig.DEBUG) {
+            assertPreAdoptPolicy(pre)
+            assertTrue(commands.isCurrent(1L))
+            commands.close()
+            return@runBlocking
+        }
         assertTrue("Expected valid pre-adopt, got $pre", pre is AdaptivePreAdoptResult.Valid)
 
         val switchJob = Job()
@@ -429,11 +436,7 @@ class AdaptiveDecisionTest {
         // 10b. Dormant split-tunnel list edit (allowedApps while active mode is EXCLUDE) does NOT reject pre-adopt.
         val dormantChangedSettings = f.settings.copy(allowedApps = setOf("com.dormant.browser"))
         val libDormantChanged = f.preAdoptInput.library.copy(settings = dormantChangedSettings)
-        assertTrue(
-            f.decision.validateBeforeNetworkLock(
-                f.preAdoptInput.copy(library = libDormantChanged),
-            ) is AdaptivePreAdoptResult.Valid,
-        )
+        assertPreAdoptPolicy(f.decision.validateBeforeNetworkLock(f.preAdoptInput.copy(library = libDormantChanged)))
 
         // 11. Trial result older than 8 s -> stale.
         assertEquals(
@@ -516,7 +519,7 @@ class AdaptiveDecisionTest {
             f.networkInput,
             AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
         )
-        assertEquals(AdaptiveSwitchRejection.SCOPE_VIOLATION, (sameKeyResult as AdaptiveAdoptResult.Rejected).rejection)
+        assertEquals(if (BuildConfig.DEBUG) AdaptiveSwitchRejection.SCOPE_VIOLATION else AdaptiveSwitchRejection.STRATEGY_DISALLOWED, (sameKeyResult as AdaptiveAdoptResult.Rejected).rejection)
 
         // Same profile A with distinct projection key (TLS_RECORD_1/XRAY) is distinct and allowed to adopt
         // when TLS_RECORD_1 is enabled by the effective policy.
@@ -530,6 +533,12 @@ class AdaptiveDecisionTest {
                 f.networkInput,
                 AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
             )
+            if (!BuildConfig.DEBUG) {
+                assertEquals(AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED), distinctResult)
+                assertTrue(commands.isCurrent(1L))
+                commands.close()
+                return@runBlocking
+            }
             assertTrue("Expected distinct projection key to adopt, got $distinctResult", distinctResult is AdaptiveAdoptResult.Adopted)
         } finally {
             AdaptiveRuntimeFeatures.setTlsRecordForTest(false)
@@ -549,6 +558,13 @@ class AdaptiveDecisionTest {
             f.networkInput,
             AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
         )
+        if (!BuildConfig.DEBUG) {
+            assertEquals(AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED), adopted)
+            assertEquals(oldOwner, f.session.ownerEpoch)
+            assertTrue(commands.isCurrent(1L))
+            commands.close()
+            return@runBlocking
+        }
         assertTrue(adopted is AdaptiveAdoptResult.Adopted)
 
         // Late callback from old consumer (e.g. delayed active 204 or stale AdmitRejected) must be dropped.
@@ -582,6 +598,12 @@ class AdaptiveDecisionTest {
         AdaptiveRuntimeFeatures.setDryRunSearchForTest(false)
         AdaptiveRuntimeFeatures.setTestSwitchForTest(true)
         try {
+            if (!BuildConfig.DEBUG) {
+                assertTrue(AdaptiveRuntimeFeatures.isDryRunSwitch)
+                assertFalse(AdaptiveRuntimeFeatures.isTestSwitchEnabled)
+                assertFalse(AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled)
+                return@runBlocking
+            }
             assertFalse(AdaptiveRuntimeFeatures.isDryRunSwitch)
             val session = AdaptiveSession()
             session.startManualSession(
@@ -714,9 +736,7 @@ class AdaptiveDecisionTest {
             settings = settingsA.copy(selectedProfileId = "B"),
             stamp = f.preAdoptInput.library!!.stamp,
         )
-        assertTrue(
-            decisionBC.validateBeforeNetworkLock(f.preAdoptInput.copy(library = snapAfterPromote)) is AdaptivePreAdoptResult.Valid,
-        )
+        assertPreAdoptPolicy(decisionBC.validateBeforeNetworkLock(f.preAdoptInput.copy(library = snapAfterPromote)))
 
         // If user manually selected D instead, decision B -> C is rejected with USER_SELECTION_CHANGED.
         val snapManualD = snapAfterPromote.copy(settings = settingsA.copy(selectedProfileId = "D"))
@@ -874,7 +894,7 @@ class AdaptiveDecisionTest {
             val f = createFixture(nowElapsedMs = 18_500L + 7_900L)
             val commands = TunnelCommands(this)
             commands.submit(startId = 1) {}
-            assertTrue(f.decision.validateBeforeNetworkLock(f.preAdoptInput) is AdaptivePreAdoptResult.Valid)
+            assertPreAdoptPolicy(f.decision.validateBeforeNetworkLock(f.preAdoptInput))
 
             var acceptedCalled = false
             val staleAdopt = f.decision.commitIfCurrentLocked(
@@ -960,6 +980,12 @@ class AdaptiveDecisionTest {
             val f = createFixture(nowElapsedMs = 18_500L + 8_000L)
             val commands = TunnelCommands(this)
             commands.submit(startId = 1) {}
+            if (!BuildConfig.DEBUG) {
+                assertPreAdoptPolicy(f.decision.validateBeforeNetworkLock(f.preAdoptInput))
+                assertTrue(commands.isCurrent(1L))
+                commands.close()
+                return@run
+            }
             assertTrue(f.decision.validateBeforeNetworkLock(f.preAdoptInput) is AdaptivePreAdoptResult.Valid)
 
             val adoptOk = f.decision.commitIfCurrentLocked(

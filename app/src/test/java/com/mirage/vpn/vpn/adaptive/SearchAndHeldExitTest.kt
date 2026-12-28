@@ -1,5 +1,6 @@
 package com.mirage.vpn.vpn.adaptive
 
+import com.mirage.vpn.BuildConfig
 import com.mirage.vpn.core.ActiveProbe
 import com.mirage.vpn.core.ProbeAttemptOutcome
 import com.mirage.vpn.core.ProbeDestination
@@ -162,11 +163,16 @@ class SearchAndHeldExitTest {
         runtime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         runtime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
+        if (!BuildConfig.DEBUG) {
+            runtime.assertSearchDenied()
+            runtime.closeOwner()
+            return@runBlocking
+        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         assertTrue(runtime.isSearchInFlight())
 
-        controlStarted.await()
-        trialStarted.await()
+        runtime.awaitSignal(controlStarted, "controlStarted")
+        runtime.awaitSignal(trialStarted, "trialStarted")
 
         // Doze enters (cancels active jobs) and exits BEFORE next syncEnvironment.
         runtime.invalidateAndWake(doze = true)
@@ -258,8 +264,13 @@ class SearchAndHeldExitTest {
 
         runtime.syncEnvironment(envSnapshot(settings, dozing = false), now)
         runtime.triggerTimerWake(now)
+        if (!BuildConfig.DEBUG) {
+            runtime.assertSearchDenied()
+            runtime.closeOwner()
+            return@runBlocking
+        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
-        firstTrialStarted.await()
+        runtime.awaitSignal(firstTrialStarted, "firstTrialStarted")
 
         // Doze enters and exits between sync passes.
         runtime.invalidateAndWake(doze = true)
@@ -268,7 +279,7 @@ class SearchAndHeldExitTest {
 
         now += 500L
         runtime.syncEnvironment(envSnapshot(settings, dozing = false), now)
-        secondTrialStarted.await()
+        runtime.awaitSignal(secondTrialStarted, "secondTrialStarted")
         pumpCoroutines()
         now += 100L
         runtime.drainEvents(now)
@@ -341,11 +352,16 @@ class SearchAndHeldExitTest {
         oldRuntime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         oldRuntime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
+        if (!BuildConfig.DEBUG) {
+            oldRuntime.assertSearchDenied()
+            oldRuntime.closeOwner()
+            return@runBlocking
+        }
         assertEquals(AdaptivePhase.SEARCH, session.state.phase)
         assertTrue(session.state.inFlight.isNotEmpty())
         assertTrue(session.state.controlProbeRequestId != null)
-        controlStarted.await()
-        trialStarted.await()
+        oldRuntime.awaitSignal(controlStarted, "controlStarted")
+        oldRuntime.awaitSignal(trialStarted, "trialStarted")
 
         // Transfer ownership to a new consumer.
         oldRuntime.closeOwner()
@@ -437,8 +453,13 @@ class SearchAndHeldExitTest {
         runtime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         runtime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
+        if (!BuildConfig.DEBUG) {
+            runtime.assertSearchDenied()
+            runtime.closeOwner()
+            return@runBlocking
+        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
-        trialStarted.await()
+        runtime.awaitSignal(trialStarted, "trialStarted")
 
         // Control probe fails with LOCAL while no external ticket.local arrived.
         controlDeferred.complete(localEvidence(10L, now, now + 5L))
@@ -561,15 +582,24 @@ class SearchAndHeldExitTest {
         )
 
         val job = heldSearch.start(this)
-        withTimeout(5_000L) {
-            trialRan.await()
+        try {
+            withTimeout(5_000L) {
+                if (BuildConfig.DEBUG) {
+                    trialRan.await()
+                } else {
+                    while (session.state.reason != AdaptiveReason.POLICY_CHANGED) kotlinx.coroutines.yield()
+                    runtime.assertSearchDenied()
+                    assertTrue(session.state.trafficHeld)
+                    assertFalse(trialRan.isCompleted)
+                }
+            }
+            assertEquals(2, errorCount.get())
+            assertTrue(readAttempts.get() >= 3)
+        } finally {
+            operationCurrent.set(false)
+            job.cancel()
+            withTimeout(5_000L) { job.join() }
         }
-        assertEquals(2, errorCount.get())
-        assertTrue(readAttempts.get() >= 3)
-
-        operationCurrent.set(false)
-        job.cancel()
-        job.join()
     }
 
     @Test
