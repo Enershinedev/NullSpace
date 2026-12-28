@@ -34,7 +34,6 @@ object SubscriptionManager {
         expectedResetGeneration: Long? = null,
         currentResetGeneration: Long? = null,
     ): LibraryState? {
-        if (profiles.isEmpty() || profiles.any { !ProfileConfigValidator.isUsable(it) }) return null
         if (expectedResetGeneration != null && currentResetGeneration != null &&
             expectedResetGeneration != currentResetGeneration
         ) return null
@@ -42,7 +41,9 @@ object SubscriptionManager {
         if (existing.isManual || existing.url != original.url || existing.lastUpdatedMs != original.lastUpdatedMs ||
             SubscriptionGroup.normalizeUrl(fetched.info.url) != SubscriptionGroup.normalizeUrl(existing.url)
         ) return null
-        return upsertUrlSubscription(state, fetched, profiles).first
+        // Upsert validates every profile. An invalid batch returns the original state without an update.
+        val (updated, replaced) = upsertUrlSubscription(state, fetched, profiles)
+        return updated.takeIf { replaced }
     }
 
     fun upsertUrlSubscription(

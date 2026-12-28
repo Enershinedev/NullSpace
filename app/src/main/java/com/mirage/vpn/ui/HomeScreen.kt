@@ -115,7 +115,9 @@ fun HomeScreen(
     val homeSearch = rememberProfileSearch()
     val search = if (picking) pickerSearch else homeSearch
     val filtering = search.filtering
-    val selected = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+    val selected = remember(profiles, selectedProfileId) {
+        profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+    }
     val running = vpnState.state == VpnConnectionState.RUNNING
     var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle

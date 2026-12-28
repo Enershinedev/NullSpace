@@ -45,8 +45,15 @@ internal fun SubscriptionCard(
 ) {
     val bottom = if (collapsed || count == 0) ProfileStyle.radius else 0.dp
     val shape = RoundedCornerShape(ProfileStyle.radius, ProfileStyle.radius, bottom, bottom)
-    val tested = remember(allProfiles) { allProfiles.count { it.pingStatus != PingStatus.UNTESTED } }
-    val passed = remember(allProfiles) { allProfiles.count { it.pingStatus == PingStatus.REACHABLE } }
+    val (tested, passed) = remember(allProfiles) {
+        var checked = 0
+        var reachable = 0
+        for (profile in allProfiles) {
+            if (profile.pingStatus != PingStatus.UNTESTED) checked++
+            if (profile.pingStatus == PingStatus.REACHABLE) reachable++
+        }
+        checked to reachable
+    }
     Column(modifier.fillMaxWidth().clip(shape).background(ProfileStyle.surface)
         .padding(horizontal = 10.dp).padding(top = 4.dp, bottom = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {

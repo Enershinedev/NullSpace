@@ -54,7 +54,7 @@ object ShareLinkParsers {
     internal fun stableId(seed: String, index: Int): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("$seed#$index".toByteArray(StandardCharsets.UTF_8))
-        return digest.take(8).joinToString("") { "%02x".format(it) }
+        return digest.toHexString(0, 8)
     }
 
     fun canonicalDedupKey(rawUri: String, configJson: String): String {
@@ -88,13 +88,13 @@ object ShareLinkParsers {
         }
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(normalizedSeed.toByteArray(StandardCharsets.UTF_8))
-        return digest.take(8).joinToString("") { "%02x".format(it) }
+        return digest.toHexString(0, 8)
     }
 
     fun scopedProfileId(subscriptionId: String, dedupKey: String, occurrence: Int = 0): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("$subscriptionId|$dedupKey|$occurrence".toByteArray(StandardCharsets.UTF_8))
-        return digest.take(8).joinToString("") { "%02x".format(it) }
+        return digest.toHexString(0, 8)
     }
 
     private fun parseQueryEntries(rawQuery: String?): List<Pair<String, String>> {

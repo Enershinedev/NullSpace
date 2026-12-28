@@ -86,11 +86,42 @@ interface SplitAppCatalogLoader {
     suspend fun loadCatalog(initialSelected: Set<String>): SplitAppCatalog
 }
 
+// Cache only strings for the lifetime of the settings screen. Always resolve live UIDs,
+// permissions and package versions. Holding ResolveInfo/Resources here would pin APK mappings.
+internal class SplitLabelCache {
+    private data class Key(
+        val packageName: String,
+        val uid: Int,
+        val activity: String?,
+        val version: Long,
+        val updated: Long,
+        val locales: String,
+    )
+
+    private val cache = LinkedHashMap<Key, String>(64, 0.75f, true)
+
+    fun label(
+        packageName: String, uid: Int, activity: String?, version: Long, updated: Long, locales: String,
+        load: () -> String,
+    ): String {
+        val key = Key(packageName, uid, activity, version, updated, locales)
+        if (updated > 0) synchronized(cache) { cache[key]?.let { return it } }
+        val value = runCatching(load).getOrNull()?.takeIf { it.isNotBlank() } ?: return packageName
+        if (updated > 0 && value.length <= 512) synchronized(cache) {
+            cache[key] = value
+            if (cache.size > 1024) cache.remove(cache.keys.first())
+        }
+        return value
+    }
+}
+
 internal class PackageManagerSplitAppCatalogLoader(
     private val context: Context,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val ownUidProvider: () -> Int = { Process.myUid() },
 ) : SplitAppCatalogLoader {
+
+    private val labels = SplitLabelCache()
 
     override suspend fun hasAvailableExternalUid(packages: Set<String>): Boolean = withContext(ioDispatcher) {
         val pm = context.packageManager
@@ -111,6 +142,7 @@ internal class PackageManagerSplitAppCatalogLoader(
         val pm = context.packageManager
         val ownUid = ownUidProvider()
         val selfPackage = context.packageName
+        val locales = context.resources.configuration.locales.toLanguageTags()
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
@@ -128,8 +160,9 @@ internal class PackageManagerSplitAppCatalogLoader(
                 uid = appInfo?.uid,
                 loadEntry = {
                     val uid = appInfo?.uid ?: getPackageUidOrNull(pm, pkg) ?: return@RawLauncherCandidate null
-                    val label = runCatching { info.loadLabel(pm).toString() }.getOrNull()?.ifBlank { pkg } ?: pkg
                     val pkgInfo = getPackageInfoOrNull(pm, pkg)
+                    val label = labels.label(pkg, uid, activityInfo.name, pkgInfo?.longVersionCode ?: 0L,
+                        pkgInfo?.lastUpdateTime ?: 0L, locales) { info.loadLabel(pm).toString() }
                     val resolvedAppInfo = appInfo ?: pkgInfo?.applicationInfo
                     val isSystem = resolvedAppInfo != null && isSystemApplicationFlags(resolvedAppInfo.flags)
                     SplitAppEntry(
@@ -165,9 +198,9 @@ internal class PackageManagerSplitAppCatalogLoader(
                 val uid = getPackageUidOrNull(pm, pkg) ?: return@buildCatalogFromCandidates null
                 val pkgInfo = getPackageInfoOrNull(pm, pkg)
                 val appInfo = pkgInfo?.applicationInfo ?: getApplicationInfoOrNull(pm, pkg)
-                val label = runCatching {
-                    if (appInfo != null) pm.getApplicationLabel(appInfo).toString().ifBlank { pkg } else pkg
-                }.getOrDefault(pkg)
+                val label = if (appInfo == null) pkg else labels.label(
+                    pkg, uid, null, pkgInfo?.longVersionCode ?: 0L, pkgInfo?.lastUpdateTime ?: 0L, locales,
+                ) { pm.getApplicationLabel(appInfo).toString() }
                 val isSystem = appInfo != null && isSystemApplicationFlags(appInfo.flags)
                 SplitAppEntry(
                     packageName = pkg,
