@@ -1407,7 +1407,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun autoSelectFastest() {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
-        val currentProfiles = profiles
+        val currentProfiles = com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
         if (currentProfiles.isEmpty()) {
             showMessage("Нет серверов для автовыбора")
             return

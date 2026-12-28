@@ -309,6 +309,19 @@ class CoreVpnService : VpnService() {
         ConnectionAlerts(this) { stateWriteGate.isServiceCurrent(statePublisher.serviceGeneration) }
     }
     private val outage = Outage()
+    @Volatile private var sessionReserve: SessionReserve? = null
+
+    private fun nextBackup(
+        profiles: List<VpnProfile>, active: String, tried: Set<String>,
+        context: FailoverPingContext, settings: AppSettings,
+    ): VpnProfile? {
+        val reserve = sessionReserve
+        if (reserve != null) return reserve.next(profiles, active, tried, context)
+        return Outage.next(
+            FailoverSelector.inSelectedGroup(profiles, active), active, tried, context,
+            if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+        )
+    }
     private val partialDetector = PartialConnectivityDetector()
     @Volatile private var lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
     private var heldRetryJob: Job? = null
@@ -998,6 +1011,7 @@ class CoreVpnService : VpnService() {
             cancelReloads()
             alerts.clear()
             outage.recovered()
+            sessionReserve = null
             partialDetector.reset()
             lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
             activeHeldTunRecovery?.cancelByManualStop()
@@ -1020,6 +1034,7 @@ class CoreVpnService : VpnService() {
         cancelReloads()
         alerts.clear()
         outage.recovered()
+        sessionReserve = null
         partialDetector.reset()
         lastDiagnosticState = ConnectionDiagnosticState.UNKNOWN
         activeHeldTunRecovery?.cancelByManualStop()
@@ -1305,9 +1320,8 @@ class CoreVpnService : VpnService() {
                             rawSettings.hy2ViaXray,
                         )
                         profile = when {
-                            failover != null -> Outage.next(
-                                profiles, failover.profileId, failover.tried, localPingContext,
-                                if (rawSettings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+                            failover != null -> nextBackup(
+                                profiles, failover.profileId, failover.tried, localPingContext, rawSettings,
                             )
                             else -> when (
                                 val checked = ServiceStartTargetCheck.verifyTarget(
@@ -1377,6 +1391,17 @@ class CoreVpnService : VpnService() {
                     }
                     checkNotNull(profile)
                     checkNotNull(policy)
+                    if (failover == null && !isInternalReconnect && triedIds.isNotEmpty()) {
+                        // A queued configuration fallback may outlive a subscription refresh.
+                        val reserve = sessionReserve
+                        if (reserve != null) {
+                            check(reserve.accepts(profile, pingContext)) { "Резервный профиль изменился" }
+                        } else {
+                            check(profiles.any { it.id in triedIds && it.subscriptionId == profile.subscriptionId }) {
+                                "Подписка резервного профиля изменилась"
+                            }
+                        }
+                    }
                     VpnTiming.mark(opId, TimingStage.START_QUEUED, atNs = queuedNs,
                         previousOp = if (failover != null) expected else previousOp)
                     VpnTiming.mark(opId, TimingStage.TUNNEL_LOCKED, atNs = lockedNs)
@@ -1419,10 +1444,14 @@ class CoreVpnService : VpnService() {
                         isAdaptiveSwitchDecision = false,
                     )
                     if (settings.autoFailoverEnabled && !isInternalReconnect && !adaptiveColdStartWithoutTun) {
-                        next = Outage.next(
-                            profiles, profile.id, failoverTriedIds, pingContext,
-                            if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,
-                        )
+                        if (effectiveOrigin == StartOrigin.USER_AUTO_SELECT) {
+                            val planned = SessionReserve.plan(
+                                profiles, profile, pingContext,
+                                if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+                            )
+                            if (!commands.commit(opId) { sessionReserve = planned }) return@withLock
+                        }
+                        next = nextBackup(profiles, profile.id, failoverTriedIds, pingContext, settings)
                     }
                     connectLocked(
                         profile = profile,
@@ -3146,7 +3175,7 @@ class CoreVpnService : VpnService() {
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
                 }
-                if (promoteSelectedProfile && commands.isCurrent(id)) {
+                if (promoteSelectedProfile && sessionReserve != null && commands.isCurrent(id)) {
                     val promoted = runCatching {
                         NullSpaceStorage.updateSettings(applicationContext) {
                             if (commands.isCurrent(id) && it.selectedProfileId == initial.selectedProfileId) {

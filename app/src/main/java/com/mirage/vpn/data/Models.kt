@@ -90,7 +90,7 @@ data class VpnProfile(
         feed(port.toString())
         feed(canonicalConnectionConfigJson())
         feed(if (hy2ViaXray) "1" else "0")
-        return md.digest().joinToString("") { "%02x".format(it) }
+        return md.digest().toHexString()
     }
 }
 

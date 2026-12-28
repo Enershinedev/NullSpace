@@ -16,6 +16,19 @@ internal data class FailoverPingContext(
 object FailoverSelector {
     internal const val PING_FRESH_MS = 30L * 60L * 1000L
 
+    // An explicit choice of group is also the boundary for automatic selection.
+    internal fun inSelectedGroup(profiles: List<VpnProfile>, selectedId: String?): List<VpnProfile> {
+        if (selectedId == null) return profiles
+        val group = profiles.firstOrNull { it.id == selectedId }?.subscriptionId ?: return emptyList()
+        return profiles.filter { it.subscriptionId == group }
+    }
+
+    internal fun isFreshOnRoute(profile: VpnProfile, context: FailoverPingContext): Boolean =
+        context.routeStability != PingRouteStability.ROUTE_CHANGED &&
+            rank(profile, context) == Rank.CURRENT_NETWORK &&
+            (profile.protocol != ProfileProtocol.HYSTERIA2 ||
+                (context.hy2ViaXray != null && profile.pingMeasurement?.hy2ViaXray == context.hy2ViaXray))
+
     internal fun pickFastestReachable(
         profiles: List<VpnProfile>,
         context: FailoverPingContext,
