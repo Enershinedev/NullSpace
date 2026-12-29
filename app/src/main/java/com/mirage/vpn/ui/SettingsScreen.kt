@@ -224,7 +224,10 @@ fun SettingsScreen(
             onDismissRequest = { showBackupExportDialog = false },
             title = { Text("Создать резервную копию") },
             text = {
-                Text("В файле есть ссылки на подписки, ключи доступа и список приложений. Храните его в безопасном месте и не передавайте другим.")
+                Text(
+                    "В файле есть ссылки на подписки, ключи доступа и список приложений. Храните его в безопасном месте и не передавайте другим.",
+                    Modifier.verticalScroll(rememberScrollState()),
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -1108,7 +1111,7 @@ internal fun BackupRestoreDialog(
         onDismissRequest = onDismiss,
         title = { Text("Восстановить из копии") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Проверьте содержимое копии.")
                 Text("Сейчас серверов — $currentProfiles, групп — $currentGroups.")
                 Text("В копии серверов — ${preview.profileCount}, групп — ${preview.groupCount}.")

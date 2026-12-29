@@ -1,7 +1,10 @@
 package com.mirage.vpn.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -637,7 +640,13 @@ internal fun QrShareDialog(
                 enabled = payload.isNotBlank(),
                 onClick = {
                     val cm = context.getSystemService(ClipboardManager::class.java) ?: return@Button
-                    cm.setPrimaryClip(ClipData.newPlainText(title, payload))
+                    val clip = ClipData.newPlainText("NullSpace", payload)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    cm.setPrimaryClip(clip)
                     onCopied()
                     onDismiss()
                 },
