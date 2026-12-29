@@ -29,6 +29,14 @@ class ReleaseChecksTest {
         assertTrue(reasons.none { "private" in it })
     }
 
+    @Test fun bothRoutesUseOnlyStaticHeadersAndASafeValidator() {
+        val headers = releaseHeaders(null)
+        assertEquals(setOf("Accept", "User-Agent"), headers.keys)
+        assertEquals(headers, releaseHeaders("etag\r\nExtra: invalid"))
+        assertEquals(headers, releaseHeaders("x".repeat(161)))
+        assertEquals("W/\"sample\"", releaseHeaders("W/\"sample\"")["If-None-Match"])
+    }
+
     @Test fun comparesStableNumericTagsAndLimitsNotes() {
         val release = accepted().release!!
         assertTrue(release.newerThan("1.9.9"))

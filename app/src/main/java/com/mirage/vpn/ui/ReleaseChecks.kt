@@ -5,6 +5,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
+import com.mirage.vpn.core.Socks5Client
+import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.parser.SubscriptionRoute
+import com.mirage.vpn.vpn.VpnStateSync
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -68,7 +73,7 @@ internal data class ReleaseReply(
             is java.net.UnknownHostException -> "Не удалось получить адрес GitHub. Проверьте DNS."
             is javax.net.ssl.SSLException -> "Не удалось подтвердить защищённое соединение с GitHub."
             is java.net.SocketTimeoutException -> "GitHub не ответил вовремя. Повторите позже."
-            is java.net.ConnectException -> "Не удалось подключиться к GitHub."
+            is java.net.ConnectException -> "Не удалось подключиться к GitHub. Повторите после подключения VPN."
             is IllegalArgumentException -> "Некорректный ответ GitHub."
             else -> null
         })
@@ -102,24 +107,56 @@ internal data class ReleaseCache(
     }
 }
 
-private suspend fun fetchRelease(etag: String?): ReleaseReply {
+internal fun releaseHeaders(etag: String?): Map<String, String> = buildMap {
+    put("Accept", "application/vnd.github+json")
+    put("User-Agent", "NullSpace-Android")
+    if (etag != null && etag.length in 1..160 && etag.all { it in ' '..'~' }) put("If-None-Match", etag)
+}
+
+private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply {
+    val snapshot = NullSpaceStorage.readSubscriptionVpnState(context)
+    val pid = VpnStateSync.findVpnProcessPid(context)
+    val auth = NullSpaceStorage.readActiveSocksAuth(context)
+    val pending = VpnIpc.subscriptionStartPending(context, snapshot, pid)
+    val headers = releaseHeaders(etag)
+    val request = currentCoroutineContext()
+    request.ensureActive()
+    // Like a subscription refresh, never retry outside an active or held tunnel.
+    return SubscriptionRoute().fetch(snapshot, pid, auth, pending,
+        direct = { fetchDirect(headers, request) },
+        viaTunnel = { credentials ->
+            val response = Socks5Client.httpGet(
+                rawUrl = "$API/latest",
+                creds = credentials,
+                headers = headers,
+                maxBodyBytes = MAX_BYTES,
+                timeoutMs = 5_000,
+                followRedirects = false,
+                onStage = { request.ensureActive() },
+            )
+            request.ensureActive()
+            require("content-range" !in response.headers)
+            ReleaseReply(response.statusCode, response.body.toString(Charsets.UTF_8), response.headers["etag"])
+        },
+    )
+}
+
+private fun fetchDirect(headers: Map<String, String>, request: kotlin.coroutines.CoroutineContext): ReleaseReply {
     val connection = URL("$API/latest").openConnection() as HttpsURLConnection
     try {
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.connectTimeout = 5_000
         connection.readTimeout = 5_000
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        connection.setRequestProperty("User-Agent", "NullSpace-Android")
-        if (etag != null) connection.setRequestProperty("If-None-Match", etag)
+        headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
         val code = connection.responseCode
         if (code != 200) return ReleaseReply(code)
-        require(connection.contentLengthLong <= MAX_BYTES)
+        require(connection.contentLengthLong <= MAX_BYTES && connection.getHeaderField("Content-Range") == null)
         val out = ByteArrayOutputStream()
         connection.inputStream.use { input ->
             val buffer = ByteArray(4096)
             while (true) {
-                currentCoroutineContext().ensureActive()
+                request.ensureActive()
                 val count = input.read(buffer)
                 if (count < 0) break
                 require(out.size() + count <= MAX_BYTES)
@@ -187,7 +224,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
             try {
                 val (next, messageAfterCheck) = withContext(Dispatchers.IO) {
                     val reply = try {
-                        withTimeoutOrNull(12_000) { fetchRelease(cache.etag) } ?: ReleaseReply(0)
+                        withTimeoutOrNull(12_000) { fetchRelease(context, cache.etag) } ?: ReleaseReply(0)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
