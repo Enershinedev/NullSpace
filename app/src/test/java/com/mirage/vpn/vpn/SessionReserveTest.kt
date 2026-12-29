@@ -86,4 +86,29 @@ class SessionReserveTest {
         assertFalse(plan.accepts(pool[1].copy(pingStatus = PingStatus.INCONCLUSIVE), context))
         assertFalse(plan.accepts(pool[1].copy(subscriptionId = "another"), context))
     }
+
+    @Test fun networkSwitchRefillsFromFreshCandidateOnNewNetworkMeasuredBeforePlan() {
+        val lteCandidate = node("lte", 25).copy(
+            pingMeasurement = PingMeasurement(9_500L, PingNetworkType.CELLULAR),
+        )
+        val all = listOf(root, node("wifiOnly", 15), lteCandidate)
+        val reserve = SessionReserve.plan(all, root, context, null)
+        val lteCtx = context.copy(networkType = PingNetworkType.CELLULAR, nowMs = context.nowMs + 5_000L)
+        assertEquals(lteCandidate.id, reserve.next(all, root.id, emptySet(), lteCtx)?.id)
+    }
+
+    @Test fun deletedFailedSlotEndpointCannotBeReusedUnderANewId() {
+        val b1 = node("b1", 20)
+        val reserve = SessionReserve.plan(listOf(root, b1), root, context, null)
+        val later = context.copy(nowMs = context.nowMs + 10_000L)
+        val b1Reborn = node("b1_reborn", 10).copy(
+            address = b1.address.uppercase(),
+            port = b1.port,
+            pingMeasurement = PingMeasurement(later.nowMs - 1, PingNetworkType.WIFI),
+        )
+        val b2 = node("b2", 50).copy(
+            pingMeasurement = PingMeasurement(later.nowMs - 1, PingNetworkType.WIFI),
+        )
+        assertEquals("b2", reserve.next(listOf(root, b1Reborn, b2), root.id, setOf("b1"), later)?.id)
+    }
 }

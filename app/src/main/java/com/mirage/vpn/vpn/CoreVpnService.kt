@@ -812,6 +812,10 @@ class CoreVpnService : VpnService() {
                     mapOf("action" to action, "code" to code),
                 )
             },
+            currentOutageTriedIds = { outage.tried },
+            loadQualityScorer = { settings ->
+                if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null
+            },
         )
     }
 

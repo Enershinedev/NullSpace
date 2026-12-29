@@ -52,6 +52,8 @@ internal class AlertCommandAdmission(
     private val onCommandReadError: (action: String, error: Throwable) -> Unit = { _, _ -> },
     private val onEmptyLibrary: () -> Unit = {},
     private val onTargetRejected: (action: String, outcome: ServiceStartVerificationOutcome) -> Unit = { _, _ -> },
+    private val currentOutageTriedIds: () -> Set<String> = { emptySet() },
+    private val loadQualityScorer: (AppSettings) -> ServerQualityScorer? = { null },
 ) {
 
     fun onAlertReconnect(session: String?): Boolean {
@@ -91,6 +93,7 @@ internal class AlertCommandAdmission(
         if (expectedPid <= 0 || initialSnapshot.servicePid != expectedPid) return false
         if (!commands.isCurrent(expectedOpId) || commands.hasPendingStart()) return false
         val baselineCommandId = initialSnapshot.commandId
+        val tried = currentOutageTriedIds() + failedProfileId
 
         scope.launch {
             executeAlertAction(
@@ -99,7 +102,8 @@ internal class AlertCommandAdmission(
                 expectedOpId = expectedOpId,
                 expectedPid = expectedPid,
                 baselineCommandId = baselineCommandId,
-                failoverTriedIds = setOf(failedProfileId),
+                failoverTriedIds = tried,
+                switchSourceProfileId = failedProfileId,
             )
         }
         return true
@@ -118,6 +122,7 @@ internal class AlertCommandAdmission(
         expectedPid: Int,
         baselineCommandId: Long,
         failoverTriedIds: Set<String>,
+        switchSourceProfileId: String? = null,
     ) {
         if (!isRequestStillEligible(action, session, expectedOpId, expectedPid)) return
 
@@ -139,6 +144,7 @@ internal class AlertCommandAdmission(
             expectedOpId = expectedOpId,
             expectedPid = expectedPid,
             failoverTriedIds = failoverTriedIds,
+            switchSourceProfileId = switchSourceProfileId,
         )
         val initialTarget = when (initialResolution) {
             is TargetResolution.Ready -> initialResolution.target
@@ -193,6 +199,7 @@ internal class AlertCommandAdmission(
                         expectedOpId = expectedOpId,
                         expectedPid = expectedPid,
                         failoverTriedIds = failoverTriedIds,
+                        switchSourceProfileId = switchSourceProfileId,
                     )
                 ) {
                     is TargetResolution.Ready -> refreshed.target
@@ -240,6 +247,7 @@ internal class AlertCommandAdmission(
         expectedOpId: Long,
         expectedPid: Int,
         failoverTriedIds: Set<String>,
+        switchSourceProfileId: String? = null,
     ): TargetResolution {
         val libraryResult = withContext(ioDispatcher) { readLibraryWithStamp() }
         if (libraryResult.isFailure) {
@@ -275,9 +283,15 @@ internal class AlertCommandAdmission(
 
             ConnectionAlerts.SWITCH -> {
                 val context = FailoverPingContext(currentPingNetworkType(), library.settings.hy2ViaXray)
-                val source = failoverTriedIds.singleOrNull() ?: return TargetResolution.StopProcessing
+                val source = switchSourceProfileId ?: failoverTriedIds.singleOrNull()
+                    ?: return TargetResolution.StopProcessing
                 val group = FailoverSelector.inSelectedGroup(library.profiles, source)
-                val next = FailoverSelector.pickNextFailoverCandidate(group, failoverTriedIds, context)
+                val excludedEndpoints = library.profiles
+                    .filter { it.id == source || it.id in failoverTriedIds }
+                    .mapTo(HashSet()) { it.address.lowercase() to it.port }
+                val candidates = group.filterNot { (it.address.lowercase() to it.port) in excludedEndpoints }
+                val scorer = loadQualityScorer(library.settings)
+                val next = FailoverSelector.pickNextFailoverCandidate(candidates, failoverTriedIds, context, scorer)
                     ?: return TargetResolution.SwitchExhausted(library.settings)
                 next.id
             }

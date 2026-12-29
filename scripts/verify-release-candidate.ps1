@@ -25,10 +25,23 @@ function Test-ReleaseCandidate {
         (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $ExpectedSha256) { return 'hash' }
     if ($TrustedSignerSha256 -notmatch '^[a-f0-9]{64}\z') { return 'pin' }
     $jar = Join-Path $BuildTools 'lib/apksigner.jar'
-    $signatures = & java -jar $jar verify --verbose --print-certs $file.FullName 2>&1
-    if ($LASTEXITCODE -ne 0) { return 'signature' }
-    $badging = & (Join-Path $BuildTools 'aapt.exe') dump badging $file.FullName 2>&1
-    if ($LASTEXITCODE -ne 0) { return 'format' }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $signatures = @(& java -jar $jar verify --verbose --print-certs $file.FullName 2>&1 | ForEach-Object { "$_" })
+        $sigExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($sigExit -ne 0) { return 'signature' }
+    $ErrorActionPreference = 'Continue'
+    try {
+        $badging = @(& (Join-Path $BuildTools 'aapt.exe') dump badging $file.FullName 2>&1 | ForEach-Object { "$_" })
+        $badgingExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($badgingExit -ne 0) { return 'format' }
     $verdict = Test-ReleaseEvidence $badging $signatures $version $InstalledCode $TrustedSignerSha256
     if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $ExpectedSha256) { return 'changed' }
     return $verdict

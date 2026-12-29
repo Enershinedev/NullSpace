@@ -103,6 +103,8 @@ class AlertReconnectAdmissionTest {
             )
         }
         @Volatile var connectHook: (suspend (Long, VerifiedStartTarget) -> Unit)? = null
+        @Volatile var outageTriedIds: Set<String> = emptySet()
+        @Volatile var qualityScorerOverride: ServerQualityScorer? = null
         val startedPolicies = mutableListOf<TunPolicy>()
 
         val acceptedCount = AtomicInteger(0)
@@ -294,6 +296,8 @@ class AlertReconnectAdmissionTest {
                 onTargetRejected = { action, outcome ->
                     synchronized(rejectedTargets) { rejectedTargets += action to outcome }
                 },
+                currentOutageTriedIds = { outageTriedIds },
+                loadQualityScorer = { qualityScorerOverride },
             )
     }
 
@@ -1035,6 +1039,67 @@ class AlertReconnectAdmissionTest {
             assertEquals("OFF fast-path must resolve only once (initial) and skip post-lock reverify", 1, offResolveCalls.get())
             assertFalse(offHarness.startedPolicies.single().includeOnly)
             assertTrue(offHarness.startedPolicies.single().apps.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun alertSwitchSkipsDuplicateEndpointRespectsQualityAndNeverBouncesBackToTriedNodes() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val now = System.currentTimeMillis()
+            val pA = validProfile("A", "dead.example.org").copy(
+                latencyMs = 10L,
+                pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+                pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, PingNetworkType.WIFI),
+            )
+            val pADup = validProfile("A_dup", "DEAD.example.org").copy(
+                latencyMs = 12L,
+                pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+                pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, PingNetworkType.WIFI),
+            )
+            val pFlaky = validProfile("B_flaky", "flaky.example.org").copy(
+                latencyMs = 15L,
+                pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+                pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, PingNetworkType.WIFI),
+            )
+            val pHealthy = validProfile("C_ok", "alive.example.org").copy(
+                latencyMs = 30L,
+                pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+                pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, PingNetworkType.WIFI),
+            )
+            val scorer = ServerQualityScorer().apply {
+                recordDrop(pFlaky, true, PingNetworkType.WIFI, com.mirage.vpn.data.PingEngine.XRAY, now)
+            }
+            val settings = AppSettings(
+                selectedProfileId = "A",
+                adaptiveRecovery = true,
+                autoFailoverEnabled = true,
+                qualityDiagnosticsEnabled = true,
+            )
+            val harness = Harness(scope, listOf(pA, pADup, pFlaky, pHealthy), settings)
+            harness.qualityScorerOverride = scorer
+            harness.enterHeldOnProfile(pA)
+            harness.currentSnapshot = harness.currentSnapshot.copy(health = ConnectionHealth.PATH_UNAVAILABLE)
+
+            val first = CompletableDeferred<VpnStatusSnapshot>()
+            val admission = harness.createAdmission(first)
+            assertTrue(admission.onAlertSwitch("sid-a"))
+            val snap1 = withTimeout(5_000L) { first.await() }
+            // Skips A_dup (same host:port) and B_flaky (recent drop cooldown) -> picks C_ok.
+            assertEquals("C_ok", snap1.profileId)
+
+            // Carry outageTriedIds forward (mirrors CoreVpnService.connectLocked outage.switched):
+            harness.outageTriedIds = harness.startedTargets.last().third
+            harness.currentSnapshot = snap1.copy(health = ConnectionHealth.PATH_UNAVAILABLE)
+            val second = CompletableDeferred<VpnStatusSnapshot>()
+            val admission2 = harness.createAdmission(second)
+            assertTrue(admission2.onAlertSwitch(harness.activeSessionId))
+            val snap2 = withTimeout(5_000L) { second.await() }
+            // Never bounces back to A or A_dup -> moves to remaining B_flaky.
+            assertEquals("B_flaky", snap2.profileId)
+            assertEquals(setOf("A", "C_ok"), harness.startedTargets.last().third)
         } finally {
             scope.cancel()
         }

@@ -604,6 +604,30 @@ class ServiceCommandAdmissionTest {
             ),
         )
         assertEquals(null, fileText)
+
+        // 4-field command preserves bootCount and elapsedNs so subsequent STOP is never superseded.
+        var fourFieldDisk: String? = "start:500501:2:500000"
+        val vpnGate = com.mirage.vpn.data.VpnCommandGate { 500_000L }
+        assertTrue(
+            vpnGate.reconcileRejectedStart(
+                rejectedCommandId = 500_501L,
+                activeCommandId = 500_500L,
+                readCommand = { fourFieldDisk },
+                writeCommand = { fourFieldDisk = it },
+                deleteCommand = { fourFieldDisk = null },
+                bootCount = 2,
+            ),
+        )
+        assertEquals("start:500500:2:500000", fourFieldDisk)
+        val appGate = com.mirage.vpn.data.VpnCommandGate { 500_100L }
+        val stopTick = appGate.registerStopInMemory()
+        val outcome = appGate.persistStopIfLatest(
+            id = stopTick,
+            readCommand = { fourFieldDisk },
+            writeCommand = { fourFieldDisk = it },
+            bootCount = 2,
+        )
+        assertEquals(com.mirage.vpn.data.VpnCommandGate.StopPersistOutcome.WRITTEN, outcome)
     }
 
     @Test

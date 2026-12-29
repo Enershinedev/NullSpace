@@ -12,6 +12,8 @@ internal class SessionReserve private constructor(
     private val group: String,
     private var entries: Map<String, String>,
     private var plannedAtMs: Long,
+    private var plannedNetwork: com.mirage.vpn.data.PingNetworkType?,
+    private val knownEndpoints: MutableMap<String, Pair<String, Int>>,
 ) {
     fun accepts(profile: VpnProfile, context: FailoverPingContext): Boolean {
         val hy2 = context.hy2ViaXray ?: return false
@@ -31,28 +33,38 @@ internal class SessionReserve private constructor(
         val hy2 = context.hy2ViaXray ?: return null
         val expected = if (active == root) rootDigest else entries[active] ?: return null
         if (current.subscriptionId != group || current.connectionConfigDigest(hy2) != expected) return null
+        knownEndpoints[current.id] = current.endpoint()
+        profiles.forEach { if (it.id in tried || it.id in entries) knownEndpoints[it.id] = it.endpoint() }
         // Never bounce back to a previously failed slot, even after Outage.recovered().
         val consumed = entries.keys.indexOf(active) + 1
-        fun available(): VpnProfile? = entries.keys.drop(consumed).filterNot { it in tried }.firstNotNullOfOrNull { id ->
-            val p = profiles.singleOrNull { it.id == id } ?: return@firstNotNullOfOrNull null
-            p.takeIf { accepts(it, context) }
-        }
-        available()?.let { return it }
-        if (consumed == LIMIT || context.nowMs <= plannedAtMs) return null
-
-        // The user may have rechecked the subscription while the tunnel was up.
-        // Never start a scan here or reuse a failed endpoint under a different id.
         val past = entries.keys.take(consumed).toSet()
         val used = past + root + tried
-        val endpoints = profiles.filter { it.id in used }.mapTo(mutableSetOf()) { it.endpoint() }
+        val usedEndpoints = HashSet<Pair<String, Int>>().apply {
+            used.forEach { id -> knownEndpoints[id]?.let(::add) }
+            profiles.forEach { if (it.id in used) add(it.endpoint()) }
+        }
+        fun available(): VpnProfile? = entries.keys.drop(consumed).filterNot { it in tried }.firstNotNullOfOrNull { id ->
+            val p = profiles.singleOrNull { it.id == id } ?: return@firstNotNullOfOrNull null
+            p.takeIf { accepts(it, context) && it.endpoint() !in usedEndpoints }
+        }
+        available()?.let { return it }
+        val networkSwitched = context.networkType != plannedNetwork
+        if (consumed == LIMIT || (!networkSwitched && context.nowMs <= plannedAtMs)) return null
+
+        // The user may have rechecked the subscription while the tunnel was up,
+        // or switched to another network that already had fresh measurements.
+        // Never start a scan here or reuse a failed endpoint under a different id.
         val fresh = profiles.filter {
-            it.id !in used && it.subscriptionId == group && it.endpoint() !in endpoints &&
-                (it.pingMeasurement?.measuredAtMs ?: 0L) > plannedAtMs &&
+            it.id !in used && it.subscriptionId == group && it.endpoint() !in usedEndpoints &&
+                (networkSwitched || (it.pingMeasurement?.measuredAtMs ?: 0L) > plannedAtMs) &&
                 FailoverSelector.isFreshOnRoute(it, context)
         }
         if (fresh.isEmpty()) return null
-        entries = entries.filterKeys { it in past } + slots(fresh, context, quality(), LIMIT - consumed)
+        val added = slots(fresh, context, quality(), LIMIT - consumed)
+        fresh.forEach { if (it.id in added) knownEndpoints[it.id] = it.endpoint() }
+        entries = entries.filterKeys { it in past } + added
         plannedAtMs = context.nowMs
+        plannedNetwork = context.networkType
         return available()
     }
 
@@ -78,8 +90,20 @@ internal class SessionReserve private constructor(
                     !(it.address.equals(active.address, ignoreCase = true) && it.port == active.port) &&
                     FailoverSelector.isFreshOnRoute(it, context)
             }
-            return SessionReserve(active.id, active.connectionConfigDigest(context.hy2ViaXray ?: true),
-                group, slots(candidates, context, quality, LIMIT), context.nowMs)
+            val plannedEntries = slots(candidates, context, quality, LIMIT)
+            val endpoints = LinkedHashMap<String, Pair<String, Int>>().apply {
+                put(active.id, active.endpoint())
+                candidates.forEach { if (it.id in plannedEntries) put(it.id, it.endpoint()) }
+            }
+            return SessionReserve(
+                root = active.id,
+                rootDigest = active.connectionConfigDigest(context.hy2ViaXray ?: true),
+                group = group,
+                entries = plannedEntries,
+                plannedAtMs = context.nowMs,
+                plannedNetwork = context.networkType,
+                knownEndpoints = endpoints,
+            )
         }
     }
 }

@@ -58,4 +58,50 @@ class ReleaseLifecycleTest {
         assertFalse(requested.isCompleted)
         assertEquals(0L, checks.cache.attempted)
     }
+
+    @Test fun cancelledAutomaticCheckDoesNotBlockImmediateResumeOrManualCheck() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("release-check", Context.MODE_PRIVATE).edit().clear().apply()
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val secondCalled = CompletableDeferred<Unit>()
+        var calls = 0
+        val checks = ReleaseChecks(app, this) { _, _ ->
+            calls++
+            if (calls == 1) {
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                }
+            }
+            secondCalled.complete(Unit)
+            ReleaseReply(503)
+        }
+        checks.setForeground(true)
+        withTimeout(5_000) { while (!checks.loaded) delay(5) }
+        checks.setDaily(true)
+        withTimeout(5_000) { started.await() }
+        checks.setForeground(false)
+        withTimeout(5_000) {
+            cancelled.await()
+            while (checks.busy) delay(5)
+        }
+        assertEquals(0L, checks.cache.attempted)
+        checks.setForeground(true)
+        withTimeout(5_000) { secondCalled.await() }
+        withTimeout(5_000) { while (checks.busy) delay(5) }
+        assertEquals(2, calls)
+    }
+
+    @Test fun idleCancelDoesNotOverwriteMessage() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("release-check", Context.MODE_PRIVATE).edit().clear().apply()
+        val checks = ReleaseChecks(app, this) { _, _ -> ReleaseReply(503) }
+        withTimeout(5_000) { while (!checks.loaded) delay(5) }
+        assertNull(checks.message)
+        checks.cancel()
+        assertNull(checks.message)
+    }
 }

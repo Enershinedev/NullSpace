@@ -320,12 +320,20 @@ internal class VpnCommandGate(
         writeCommand: (String) -> Unit,
         deleteCommand: () -> Unit,
         withStorageLock: ((() -> Unit) -> Unit)? = null,
+        bootCount: Int? = null,
     ): Boolean = withStorageSection(withStorageLock) {
         if (rejectedCommandId <= 0L) return@withStorageSection false
         val current = runCatching { readCommand() }.getOrNull() ?: return@withStorageSection false
-        if (VpnIpc.startId(current) != rejectedCommandId) return@withStorageSection false
+        val parsed = VpnIpc.parseCommandRecord(current) ?: return@withStorageSection false
+        if (parsed.isStop || parsed.id != rejectedCommandId) return@withStorageSection false
         if (activeCommandId != null && activeCommandId > 0L) {
-            writeCommand("start:$activeCommandId")
+            val effectiveBoot = bootCount ?: parsed.bootCount
+            val effectiveElapsed = if (effectiveBoot != null) {
+                minOf(parsed.elapsedNs, clockNs())
+            } else {
+                activeCommandId
+            }
+            writeCommand(encode("start", activeCommandId, effectiveBoot, effectiveElapsed))
         } else {
             deleteCommand()
         }
@@ -499,6 +507,7 @@ object VpnIpc {
             writeCommand = { rememberUnlocked(context, it) },
             deleteCommand = { commandFile(context).delete() },
             withStorageLock = { block -> withCommandFileLock(context, block) },
+            bootCount = bootCount(context),
         )
     }.getOrDefault(false)
 

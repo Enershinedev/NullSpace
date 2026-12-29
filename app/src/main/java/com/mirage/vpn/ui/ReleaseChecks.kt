@@ -215,6 +215,7 @@ internal class ReleaseChecks(
     private var request: Job? = null
     private var foreground = false
     private var automaticRequest = false
+    private var dailyOverridden = false
 
     init {
         scope.launch {
@@ -223,7 +224,7 @@ internal class ReleaseChecks(
                 prefs.getBoolean("daily", false) to ReleaseCache(release, prefs.getString("etag", null),
                     prefs.getLong("checked", 0), prefs.getLong("attempted", 0), prefs.getBoolean("limited", false))
             }
-            automatic = enabled
+            if (!dailyOverridden) automatic = enabled
             cache = saved
             loaded = true
             check(manual = false)
@@ -236,12 +237,14 @@ internal class ReleaseChecks(
     }
 
     fun setDaily(value: Boolean) {
+        dailyOverridden = true
         automatic = value
         prefs.edit { putBoolean("daily", value) }
         if (value) check(manual = false) else if (automaticRequest) request?.cancel()
     }
 
     fun cancel() {
+        if (!busy) return
         request?.cancel()
         message = "Проверка отменена"
     }
@@ -256,6 +259,7 @@ internal class ReleaseChecks(
         busy = true
         message = null
         automaticRequest = !manual
+        val previousCache = cache
         val attempt = cache.copy(attempted = now, limited = false)
         cache = attempt
         prefs.edit {
@@ -288,6 +292,15 @@ internal class ReleaseChecks(
                     putString("etag", next.etag)
                 }
                 message = messageAfterCheck
+            } catch (cancelled: CancellationException) {
+                if (!manual) {
+                    cache = previousCache
+                    prefs.edit {
+                        putLong("attempted", previousCache.attempted)
+                        putBoolean("limited", previousCache.limited)
+                    }
+                }
+                throw cancelled
             } finally {
                 automaticRequest = false
                 busy = false
