@@ -5,6 +5,7 @@ import com.mirage.vpn.data.VpnStartDispatchResult
 import com.mirage.vpn.data.VpnStartStamp
 import com.mirage.vpn.vpn.CandidateRejectionReason
 import com.mirage.vpn.vpn.CandidateVerificationResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -305,7 +306,16 @@ internal class VpnStartCoordinator(
             return requestPermission(intent, PermissionKind.NOTIFICATION, launchNotificationPermission)
         }
 
-        if (needsVpnPrepare()) {
+        val needsPermission = try {
+            needsVpnPrepare()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            invalidateIntent(intent)
+            onMessage("Не удалось проверить разрешение VPN. Повторите попытку.")
+            return false
+        }
+        if (needsPermission) {
             if (!canShowPermissionPrompt()) {
                 invalidateIntent(intent)
                 return false

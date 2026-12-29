@@ -35,6 +35,32 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.asCoroutineDispatcher
 
 class NullSpaceTileAndIpcTest {
+    @Test fun permissionQueryFailureOpensUiWithoutStartingFromTile() = runBlocking {
+        val gate = VpnCommandGate { 1000L }
+        var opened = 0
+        val tile = NullSpaceTileController(
+            scope = this,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            reconcile = { VpnStatusSnapshot(state = VpnConnectionState.STOPPED) },
+            readStartProfileId = { error("permission unknown") },
+            needsVpnPrepare = { throw SecurityException("private") },
+            captureStartStamp = gate::captureStartStamp,
+            isStartStampCurrent = gate::isStampCurrentInMemory,
+            startVpnIfCurrent = { _, _, _ -> error("permission unknown") },
+            stopVpn = {}, requestStateSync = {}, renderTile = {},
+            openMainActivity = { opened++ },
+        )
+        tile.onClick()
+        kotlinx.coroutines.yield()
+        assertEquals(1, opened)
+        tile.onStartListening()
+        kotlinx.coroutines.yield()
+        tile.onClick()
+        kotlinx.coroutines.yield()
+        assertEquals(2, opened)
+        tile.onDestroy()
+    }
+
 
     @Test
     fun sharedBlockingRuleAndTilePresentationCoverBothHeldModesAndLiveBridge() {

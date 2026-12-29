@@ -26,7 +26,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
                         val (_, profiles, settings) = NullSpaceStorage.readLibrary(appCtx)
                         profiles to settings
                     },
-                    hasVpnPermission = { runCatching { VpnService.prepare(appCtx) }.getOrNull() == null },
+                    hasVpnPermission = { VpnService.prepare(appCtx) == null },
                     dispatchStart = { profileId -> VpnIpc.startVpnIfCurrent(appCtx, profileId, stamp = stamp) },
                     logInfo = { msg, params -> NullSpaceLogger.i(appCtx, "Boot", msg, params) },
                     logWarn = { msg, params -> NullSpaceLogger.w(appCtx, "Boot", msg, params) },
@@ -59,7 +59,16 @@ class BootCompletedReceiver : BroadcastReceiver() {
             }
             if (!settings.autoConnectOnBoot) return
 
-            if (!hasVpnPermission()) {
+            val permissionGranted = try {
+                hasVpnPermission()
+            } catch (err: Exception) {
+                logError(
+                    "Не удалось проверить разрешение VPN после загрузки системы",
+                    mapOf("stage" to "BOOT_PERMISSION", "code" to LogSanitizer.classifyFailureCode(err)),
+                )
+                return
+            }
+            if (!permissionGranted) {
                 logWarn(
                     "Автозапуск после перезагрузки пропущен: нет системного разрешения VPN",
                     mapOf("stage" to "BOOT_PERMISSION"),

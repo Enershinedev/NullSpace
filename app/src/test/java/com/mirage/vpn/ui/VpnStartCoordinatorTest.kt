@@ -93,6 +93,7 @@ class VpnStartCoordinatorTest {
         val messages = mutableListOf<String>()
         val failures = mutableListOf<Pair<String, Throwable>>()
         var failPrompt = false
+        var failPrepare = false
         var notificationPromptCount = 0
         var vpnPromptCount = 0
 
@@ -111,7 +112,7 @@ class VpnStartCoordinatorTest {
             awaitSaved = { awaitSavedGate?.await() ?: true },
             validateTunPolicy = { tunPolicyGate?.await() ?: Result.success(Unit) },
             hasNotificationPermission = { hasNotificationPermission },
-            needsVpnPrepare = { needsVpnPrepare },
+            needsVpnPrepare = { if (failPrepare) throw SecurityException("private") else needsVpnPrepare },
             launchNotificationPermission = { notificationPromptCount++; check(!failPrompt) },
             launchVpnPermission = { vpnPromptCount++; check(!failPrompt) },
             canShowPermissionPrompt = { canShowPermissionPrompt },
@@ -304,6 +305,37 @@ class VpnStartCoordinatorTest {
 
             assertEquals(emptyList<String>(), h.startedProfiles)
             assertEquals(stopId, VpnIpc.stopId(h.commandFile.readText()))
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test fun bootCannotDispatchWhenSystemPermissionQueryFails() {
+        val stages = mutableListOf<String>()
+        val p = VpnProfile("A", "A", ProfileProtocol.VLESS, "a.example.org", 443, "", "{}")
+        BootCompletedReceiver.handleBoot(
+            readLibrary = { listOf(p) to AppSettings(autoConnectOnBoot = true, selectedProfileId = p.id) },
+            hasVpnPermission = { throw SecurityException("private") },
+            dispatchStart = { error("must not dispatch without confirmed permission") },
+            logInfo = { _, _ -> },
+            logWarn = { _, _ -> },
+            logError = { _, params -> stages += params["stage"].toString() },
+        )
+        assertEquals(listOf("BOOT_PERMISSION"), stages)
+    }
+
+    @Test fun permissionQueryFailureReleasesStartAndAllowsRetry() {
+        val h = Harness(initialState = VpnConnectionState.STOPPED)
+        try {
+            h.failPrepare = true
+            h.coordinator.start("A")
+            h.drainAll()
+            assertTrue(h.startedProfiles.isEmpty())
+            assertTrue(h.messages.single().contains("разрешение VPN"))
+            h.failPrepare = false
+            h.coordinator.start("B")
+            h.drainAll()
+            assertEquals(listOf("B"), h.startedProfiles)
         } finally {
             h.close()
         }

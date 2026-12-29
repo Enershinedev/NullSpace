@@ -159,7 +159,7 @@ internal class NullSpaceTileController(
                 }
                 if (status.state == VpnConnectionState.STOPPING) return@launch
                 if (generation != startGeneration || !isStartStampCurrent(stamp)) return@launch
-                if (needsVpnPrepare()) {
+                if (requiresPermissionUi()) {
                     openMainActivity()
                     return@launch
                 }
@@ -172,6 +172,15 @@ internal class NullSpaceTileController(
                 }
             }
         }
+    }
+
+    private fun requiresPermissionUi(): Boolean = try {
+        needsVpnPrepare()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Unknown permission state must never authorize a background start.
+        true
     }
 
     private fun handleClickWithSnapshot(status: VpnStatusSnapshot) {
@@ -193,7 +202,7 @@ internal class NullSpaceTileController(
         val stamp = captureStartStamp()
         val generation = ++startGeneration
         actionJob?.cancel()
-        if (needsVpnPrepare()) {
+        if (requiresPermissionUi()) {
             activeActionIsStart = false
             openMainActivity()
             return
@@ -333,7 +342,14 @@ class NullSpaceTileService : TileService() {
             stopVpn = { VpnIpc.stopVpn(applicationContext) },
             dispatchStopDetached = { VpnIpc.stopVpnAsync(applicationContext) },
             requestStateSync = { VpnIpc.requestStateSync(applicationContext) },
-            openMainActivity = { openMainActivity() },
+            openMainActivity = {
+                try {
+                    openMainActivity()
+                } catch (err: RuntimeException) {
+                    NullSpaceLogger.w(applicationContext, "Tile", "Не удалось открыть приложение",
+                        mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+                }
+            },
             renderTile = { presentation -> applyTilePresentation(presentation) },
             onStartReadError = { err ->
                 NullSpaceLogger.e(applicationContext, "Tile", "Ошибка чтения библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
