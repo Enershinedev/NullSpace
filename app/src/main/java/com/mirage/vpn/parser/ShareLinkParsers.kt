@@ -1,5 +1,6 @@
 package com.mirage.vpn.parser
 
+import com.mirage.vpn.data.LibraryJsonCodec
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 import org.json.JSONArray
@@ -164,14 +165,16 @@ object ShareLinkParsers {
             return ParsedUri(scheme, userInfo, endpoint.host, endpoint.port, query, fragment, endpoint.server)
         }
         val (host, port) = splitHostPort(hostPortClean) ?: return null
-        if (host.isBlank() || host.any { it.isWhitespace() } || port !in 1..65535) return null
         return ParsedUri(scheme, userInfo, host, port, query, fragment)
     }
+
+    private fun validEndpoint(host: String, port: Int): Boolean =
+        host.isNotBlank() && host.none { it.isWhitespace() } && port in 1..65535
 
     private fun splitHostPort(hostPort: String): Pair<String, Int>? {
         val trimmed = hostPort.trim()
         if (trimmed.isEmpty()) return null
-        return if (trimmed.startsWith("[")) {
+        val endpoint = if (trimmed.startsWith("[")) {
             val closeIdx = trimmed.indexOf(']')
             if (closeIdx <= 1 || trimmed.getOrNull(closeIdx + 1) != ':') return null
             val host = trimmed.substring(1, closeIdx)
@@ -185,9 +188,10 @@ object ShareLinkParsers {
             val port = trimmed.substring(colonIdx + 1).toIntOrNull() ?: return null
             host to port
         }
+        return endpoint.takeIf { validEndpoint(it.first, it.second) }
     }
 
-    private fun buildStreamSettings(query: Map<String, String>): JSONObject {
+    private fun buildStreamSettings(query: Map<String, String>): JSONObject? {
         val network = query["type"]?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
         val security = query["security"]?.lowercase()?.ifBlank { "none" } ?: "none"
 
@@ -308,9 +312,8 @@ object ShareLinkParsers {
                 if (!mode.isNullOrBlank()) xhttp.put("mode", mode)
                 val extraRaw = query["extra"]
                 if (!extraRaw.isNullOrBlank()) {
-                    runCatching { JSONObject(extraRaw) }.getOrNull()?.let {
-                        xhttp.put("extra", it)
-                    }
+                    val extra = runCatching { LibraryJsonCodec.readJsonObject(extraRaw) }.getOrNull() ?: return null
+                    xhttp.put("extra", extra)
                 }
                 stream.put("xhttpSettings", xhttp)
             }
@@ -345,7 +348,7 @@ object ShareLinkParsers {
             .put("tag", "proxy")
             .put("protocol", "vless")
             .put("settings", JSONObject().put("vnext", JSONArray().put(vnext)))
-            .put("streamSettings", buildStreamSettings(parts.query))
+            .put("streamSettings", buildStreamSettings(parts.query) ?: return null)
 
         val name = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
         return VpnProfile(
@@ -367,7 +370,7 @@ object ShareLinkParsers {
         val host = json.optString("add")
         val port = json.opt("port")?.toString()?.toIntOrNull() ?: return null
         val uuid = json.optString("id")
-        if (host.isBlank() || uuid.isBlank()) return null
+        if (!validEndpoint(host, port) || uuid.isBlank()) return null
 
         val net = json.optString("net", "tcp").lowercase().ifBlank { "tcp" }
         val rawType = json.optString("type")
@@ -405,7 +408,7 @@ object ShareLinkParsers {
             .put("tag", "proxy")
             .put("protocol", "vmess")
             .put("settings", JSONObject().put("vnext", JSONArray().put(vnext)))
-            .put("streamSettings", buildStreamSettings(query))
+            .put("streamSettings", buildStreamSettings(query) ?: return null)
 
         val name = json.optString("ps").ifBlank { "$host:$port" }
         return VpnProfile(
@@ -424,7 +427,7 @@ object ShareLinkParsers {
         if (parts.userInfo.isBlank()) return null
 
         val query = parts.query.toMutableMap()
-        if (!query.containsKey("security")) {
+        if (query["security"].isNullOrBlank()) {
             query["security"] = "tls"
         }
 
@@ -437,7 +440,7 @@ object ShareLinkParsers {
             .put("tag", "proxy")
             .put("protocol", "trojan")
             .put("settings", JSONObject().put("servers", JSONArray().put(server)))
-            .put("streamSettings", buildStreamSettings(query))
+            .put("streamSettings", buildStreamSettings(query) ?: return null)
 
         val name = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
         return VpnProfile(
@@ -452,6 +455,10 @@ object ShareLinkParsers {
     }
 
     private fun parseShadowsocks(rawUri: String, index: Int, onError: (String) -> Unit = {}): VpnProfile? {
+        if (invalidEscape.containsMatchIn(rawUri)) {
+            onError("Некорректные параметры ссылки Shadowsocks")
+            return null
+        }
         var body = rawUri.substringAfter("://")
         val fragmentIdx = body.indexOf('#')
         val nameRaw = if (fragmentIdx >= 0) {
@@ -464,10 +471,6 @@ object ShareLinkParsers {
         val queryIdx = body.indexOf('?')
         if (queryIdx >= 0) {
             val rawQuery = body.substring(queryIdx + 1)
-            if (invalidEscape.containsMatchIn(rawQuery)) {
-                onError("Некорректные параметры ссылки Shadowsocks")
-                return null
-            }
             val hasPlugin = parseQueryEntries(rawQuery).any { (key, value) ->
                 key.equals("plugin", ignoreCase = true) && value.trim().isNotEmpty()
             }

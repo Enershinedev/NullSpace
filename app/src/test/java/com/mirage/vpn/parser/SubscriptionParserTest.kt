@@ -14,6 +14,47 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 class SubscriptionParserTest {
+    @Test
+    fun blankTrojanSecurityKeepsTlsUnlessExplicitlyDisabled() {
+        for ((query, expected) in listOf("" to "tls", "security=" to "tls", "security=%20" to "tls",
+            "security=none" to "none", "security=reality&security=" to "reality")) {
+            val profile = SubscriptionParser.parse("trojan://demo@example.invalid:443?$query").single()
+            val stream = JSONObject(profile.configJson).getJSONArray("outbounds").getJSONObject(0)
+                .getJSONObject("streamSettings")
+            assertEquals(expected, stream.getString("security"))
+            assertEquals(expected == "tls", stream.has("tlsSettings"))
+        }
+    }
+
+    @Test
+    fun rejectInvalidShadowsocksEndpointsAndEscapes() {
+        val legacy = Base64.getEncoder().encodeToString("aes-128-gcm:demo@example.invalid:0".toByteArray())
+        for (uri in listOf("ss://$legacy", "ss://aes-128-gcm:demo@example.invalid:70000",
+            "ss://aes-128-gcm:demo@bad host:443", "ss://aes-128-gcm:bad%ZZ@example.invalid:443")) {
+            assertEquals(null, ShareLinkParsers.parseUri(uri, 0))
+            assertTrue(SubscriptionParser.parse("hy2://demo@example.invalid:443\n$uri").isEmpty())
+        }
+    }
+
+    @Test
+    fun rejectInvalidVmessEndpoints() {
+        for ((host, port) in listOf("example.invalid" to 0, "example.invalid" to 65536, "bad host" to 443)) {
+            val json = """{"add":"$host","port":$port,"id":"demo"}"""
+            val uri = "vmess://" + Base64.getEncoder().encodeToString(json.toByteArray())
+            assertEquals(null, ShareLinkParsers.parseUri(uri, 0))
+        }
+    }
+
+    @Test
+    fun rejectBrokenXhttpExtraInsteadOfDroppingItsSettings() {
+        for (scheme in listOf("vless", "trojan")) {
+            for (extra in listOf("%7Bbroken", "%5B%5D", "%7B%7Dtrailing")) {
+                val uri = "$scheme://demo@example.invalid:443?type=xhttp&extra=$extra"
+                assertEquals(null, ShareLinkParsers.parseUri(uri, 0))
+            }
+        }
+    }
+
 
     @Test
     fun malformedEndpointsAndPartialResponsesAreRejected() {
