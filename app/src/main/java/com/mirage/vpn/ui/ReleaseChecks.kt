@@ -5,14 +5,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
+import com.mirage.vpn.core.HttpBodyFraming
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.VpnIpc
+import com.mirage.vpn.parser.RequestCancelHandle
+import com.mirage.vpn.parser.SubscriptionFetcher
 import com.mirage.vpn.parser.SubscriptionRoute
 import com.mirage.vpn.vpn.VpnStateSync
 import kotlinx.coroutines.*
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -113,7 +115,26 @@ internal fun releaseHeaders(etag: String?): Map<String, String> = buildMap {
     if (etag != null && etag.length in 1..160 && etag.all { it in ' '..'~' }) put("If-None-Match", etag)
 }
 
-private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply {
+// A coroutine timeout alone cannot interrupt a blocking socket read. Close on IO,
+// including when the UI cancels while a connection is still being established.
+internal suspend fun <T> withReleaseTransport(block: suspend (RequestCancelHandle) -> T): T = coroutineScope {
+    val handle = RequestCancelHandle()
+    val watcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            handle.cancel()
+        }
+    }
+    try {
+        ensureActive()
+        block(handle)
+    } finally {
+        watcher.cancel()
+    }
+}
+
+private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply = withReleaseTransport { handle ->
     val snapshot = NullSpaceStorage.readSubscriptionVpnState(context)
     val pid = VpnStateSync.findVpnProcessPid(context)
     val auth = NullSpaceStorage.readActiveSocksAuth(context)
@@ -122,8 +143,8 @@ private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply 
     val request = currentCoroutineContext()
     request.ensureActive()
     // Like a subscription refresh, never retry outside an active or held tunnel.
-    return SubscriptionRoute().fetch(snapshot, pid, auth, pending,
-        direct = { fetchDirect(headers, request) },
+    SubscriptionRoute().fetch(snapshot, pid, auth, pending,
+        direct = { fetchDirect(headers, request, handle) },
         viaTunnel = { credentials ->
             val response = Socks5Client.httpGet(
                 rawUrl = "$API/latest",
@@ -132,6 +153,7 @@ private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply 
                 maxBodyBytes = MAX_BYTES,
                 timeoutMs = 5_000,
                 followRedirects = false,
+                onSocket = { socket -> handle.register { socket.close() } },
                 onStage = { request.ensureActive() },
             )
             request.ensureActive()
@@ -141,9 +163,15 @@ private suspend fun fetchRelease(context: Context, etag: String?): ReleaseReply 
     )
 }
 
-private fun fetchDirect(headers: Map<String, String>, request: kotlin.coroutines.CoroutineContext): ReleaseReply {
+private fun fetchDirect(
+    headers: Map<String, String>,
+    request: kotlin.coroutines.CoroutineContext,
+    handle: RequestCancelHandle,
+): ReleaseReply {
     val connection = URL("$API/latest").openConnection() as HttpsURLConnection
+    val registration = handle.register { connection.disconnect() }
     try {
+        request.ensureActive()
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.connectTimeout = 5_000
@@ -151,26 +179,28 @@ private fun fetchDirect(headers: Map<String, String>, request: kotlin.coroutines
         headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
         val code = connection.responseCode
         if (code != 200) return ReleaseReply(code)
-        require(connection.contentLengthLong <= MAX_BYTES && connection.getHeaderField("Content-Range") == null)
-        val out = ByteArrayOutputStream()
-        connection.inputStream.use { input ->
-            val buffer = ByteArray(4096)
-            while (true) {
-                request.ensureActive()
-                val count = input.read(buffer)
-                if (count < 0) break
-                require(out.size() + count <= MAX_BYTES)
-                out.write(buffer, 0, count)
+        val expected = HttpBodyFraming.expectedBytes(connection)
+        require(expected <= MAX_BYTES && connection.getHeaderField("Content-Range") == null)
+        val body = connection.inputStream.use { input ->
+            handle.register { input.close() }.use {
+                SubscriptionFetcher.readBoundedUtf8(input, MAX_BYTES, "ответа", strictUtf8 = true, expectedBytes = expected) {
+                    request.ensureActive()
+                }
             }
         }
-        return ReleaseReply(code, out.toString("UTF-8"), connection.getHeaderField("ETag"))
+        return ReleaseReply(code, body, connection.getHeaderField("ETag"))
     } finally {
+        registration.close()
         connection.disconnect()
     }
 }
 
 // Foreground only. The opt-in is local to this installation, outside subscription backups.
-internal class ReleaseChecks(private val context: Context, private val scope: CoroutineScope) {
+internal class ReleaseChecks(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val fetch: suspend (Context, String?) -> ReleaseReply = ::fetchRelease,
+) {
     private val prefs by lazy { context.getSharedPreferences("release-check", Context.MODE_PRIVATE) }
     var cache by mutableStateOf(ReleaseCache())
         private set
@@ -183,6 +213,8 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
     var message by mutableStateOf<String?>(null)
         private set
     private var request: Job? = null
+    private var foreground = false
+    private var automaticRequest = false
 
     init {
         scope.launch {
@@ -198,10 +230,15 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
         }
     }
 
+    fun setForeground(value: Boolean) {
+        foreground = value
+        if (value) check(manual = false) else if (automaticRequest) request?.cancel()
+    }
+
     fun setDaily(value: Boolean) {
         automatic = value
         prefs.edit { putBoolean("daily", value) }
-        if (value) check(manual = false)
+        if (value) check(manual = false) else if (automaticRequest) request?.cancel()
     }
 
     fun cancel() {
@@ -210,7 +247,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
     }
 
     fun check(manual: Boolean) {
-        if (!loaded || busy || (!manual && !automatic)) return
+        if (!loaded || busy || !foreground || (!manual && !automatic)) return
         val now = System.currentTimeMillis()
         if (!cache.due(now, manual)) {
             if (manual) message = if (cache.limited) "Лимит GitHub. Повторите через час." else "Повторите через минуту."
@@ -218,24 +255,32 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
         }
         busy = true
         message = null
-        cache = cache.copy(attempted = now)
-        prefs.edit { putLong("attempted", now) }
-        request = scope.launch {
+        automaticRequest = !manual
+        val attempt = cache.copy(attempted = now, limited = false)
+        cache = attempt
+        prefs.edit {
+            putLong("attempted", now)
+            putBoolean("limited", false)
+        }
+        request = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val (next, messageAfterCheck) = withContext(Dispatchers.IO) {
                     val reply = try {
-                        withTimeoutOrNull(12_000) { fetchRelease(context, cache.etag) } ?: ReleaseReply(0)
+                        withTimeoutOrNull(12_000) { fetch(context, attempt.etag) }
+                            ?: ReleaseReply.failed(java.net.SocketTimeoutException())
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         ReleaseReply.failed(e)
                     }
-                    val result = cache.accept(reply, now)
-                    result to if (result.checked == now) null else reply.problem()
+                    val completedAt = System.currentTimeMillis()
+                    val result = attempt.accept(reply, completedAt)
+                    result to if (result.checked == completedAt) null else reply.problem()
                 }
                 ensureActive()
                 cache = next
                 prefs.edit {
+                    putLong("attempted", next.attempted)
                     putLong("checked", next.checked)
                     putBoolean("limited", next.limited)
                     putString("version", next.release?.version)
@@ -244,6 +289,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
                 }
                 message = messageAfterCheck
             } finally {
+                automaticRequest = false
                 busy = false
             }
         }

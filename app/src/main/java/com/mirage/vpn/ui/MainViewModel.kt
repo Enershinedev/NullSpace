@@ -611,7 +611,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     }
 
     fun onResumeSync() {
-        releaseChecks.check(manual = false)
+        releaseChecks.setForeground(true)
         observingTraffic = true
         splitTunnelPolicyMonitor.onResume()
         refreshVpnState()
@@ -645,6 +645,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     }
 
     fun onPauseSync() {
+        releaseChecks.setForeground(false)
         observingTraffic = false
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
     }

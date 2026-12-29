@@ -1,5 +1,6 @@
 package com.mirage.vpn.ui
 
+import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -19,6 +20,22 @@ class ReleaseChecksTest {
 
     private fun accepted(json: JSONObject = fixture()) =
         ReleaseCache().accept(ReleaseReply(200, json.toString(), "etag"), now)
+
+    @Test fun cancellationClosesBlockedTransportBeforeReadCompletes() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val job = launch(Dispatchers.IO) {
+            withReleaseTransport { handle ->
+                handle.register { closed.countDown() }
+                started.complete(Unit)
+                closed.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        withTimeout(5_000) { started.await() }
+        job.cancel()
+        assertTrue(closed.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        job.join()
+    }
 
     @Test fun failureMessagesDistinguishTransportAndMetadataWithoutEchoingNetworkDetails() {
         val failures = listOf(java.net.UnknownHostException("private"), java.net.SocketTimeoutException("private"),
