@@ -18,6 +18,22 @@ class SessionReserveTest {
         node("alias", 21).copy(address = "A.example.org"))
     private val plan = SessionReserve.plan(pool, root, context, null)
 
+    @Test fun serviceRejectsMovedCandidateEvenAfterSelectionWasCommitted() {
+        val candidate = AutomaticCandidate(root, false, NetworkMeasurementBoundary(context))
+        val digest = root.connectionConfigDigest(true)
+        val fields = VpnIpc.toAutomaticStartFields(
+            automaticExpectation = AutomaticStartExpectation.fromCandidate(candidate, digest),
+        )!!
+        val decoded = VpnIpc.parseAutomaticExpectationFields(fields)!!
+        fun verify(p: VpnProfile) = AutomaticStartVerification.verifyForServiceStart(
+            listOf(p), AppSettings(selectedProfileId = p.id, hy2ViaXray = true), p.id, digest,
+            expectation = decoded, currentNetworkType = context.networkType, checkCurrentNetwork = true,
+            nowMs = context.nowMs,
+        )
+        assertTrue(verify(root) is CandidateVerificationResult.Valid)
+        assertTrue(verify(root.copy(subscriptionId = "other")) is CandidateVerificationResult.Rejected)
+    }
+
     @Test fun automaticCommitRejectsChangedGroupEvenWithIdenticalConfig() {
         val boundary = NetworkMeasurementBoundary(context)
         val candidate = AutomaticCandidate(root, false, boundary)

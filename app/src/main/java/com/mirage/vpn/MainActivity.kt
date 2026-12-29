@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
                             expectedConfigDigest = req.expectedConfigDigest.orEmpty(),
                             hasNetworkExpectation = true,
                             selectionGeneration = req.generation,
+                            expectedSubscriptionId = req.candidate?.profile?.subscriptionId,
                             expectedNetworkRevision = req.candidate?.boundary?.routeSnapshot?.revision,
                             expectedNetworkHandle = req.candidate?.boundary?.routeSnapshot?.networkHandle,
                         )
@@ -172,6 +173,7 @@ class MainActivity : ComponentActivity() {
                             expectedConfigDigest = req.expectedConfigDigest.orEmpty(),
                             hasNetworkExpectation = true,
                             selectionGeneration = req.generation,
+                            expectedSubscriptionId = req.candidate?.profile?.subscriptionId,
                             expectedNetworkRevision = req.candidate?.boundary?.routeSnapshot?.revision,
                             expectedNetworkHandle = req.candidate?.boundary?.routeSnapshot?.networkHandle,
                         )

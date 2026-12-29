@@ -71,6 +71,7 @@ internal data class AutomaticStartExpectation(
     val selectionGeneration: Long = 0L,
     val expectedNetworkRevision: Long? = null,
     val expectedNetworkHandle: Long? = null,
+    val expectedSubscriptionId: String? = null,
 ) {
     companion object {
         fun fromCandidate(
@@ -80,6 +81,7 @@ internal data class AutomaticStartExpectation(
         ): AutomaticStartExpectation =
             AutomaticStartExpectation(
                 expectedConfigDigest = configDigest,
+                expectedSubscriptionId = candidate.profile.subscriptionId,
                 expectedNetworkType = candidate.boundary.pingContext.networkType,
                 fromCurrentRun = candidate.fromCurrentRun,
                 expectedMeasuredAtMs = candidate.profile.pingMeasurement?.measuredAtMs,
@@ -191,6 +193,9 @@ internal object AutomaticStartVerification {
         }
         if (current.pingStatus == PingStatus.CONFIG_ERROR) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_ERROR)
+        }
+        if (expectation?.expectedSubscriptionId != null && current.subscriptionId != expectation.expectedSubscriptionId) {
+            return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
         }
         if (current.connectionConfigDigest(settings.hy2ViaXray) != expectedConfigDigest) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)

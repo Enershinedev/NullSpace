@@ -376,6 +376,7 @@ object VpnIpc {
     internal const val EXTRA_AUTO_PING_METHOD = "extra_auto_ping_method"
     internal const val EXTRA_AUTO_SELECTION_GENERATION = "extra_auto_selection_generation"
     internal const val EXTRA_AUTO_NETWORK_REVISION = "extra_auto_network_revision"
+    private const val EXTRA_AUTO_SUBSCRIPTION = "extra_auto_subscription"
     internal const val EXTRA_AUTO_NETWORK_HANDLE = "extra_auto_network_handle"
     private const val EXTRA_ALWAYS_ON = "extra_always_on"
     private const val EXTRA_LOCKDOWN = "extra_lockdown"
@@ -512,6 +513,7 @@ object VpnIpc {
         val selectionGeneration: Long = 0L,
         val expectedNetworkRevision: Long? = null,
         val expectedNetworkHandle: Long? = null,
+        val expectedSubscriptionId: String? = null,
     )
 
     internal fun toAutomaticStartFields(
@@ -534,6 +536,7 @@ object VpnIpc {
             selectionGeneration = automaticExpectation?.selectionGeneration ?: 0L,
             expectedNetworkRevision = automaticExpectation?.expectedNetworkRevision,
             expectedNetworkHandle = automaticExpectation?.expectedNetworkHandle,
+            expectedSubscriptionId = automaticExpectation?.expectedSubscriptionId,
         )
     }
 
@@ -546,6 +549,7 @@ object VpnIpc {
             fields.hasNetworkExpectation ||
             fields.selectionGeneration > 0L ||
             fields.expectedNetworkRevision != null ||
+            fields.expectedSubscriptionId != null ||
             fields.expectedNetworkHandle != null
         if (!hasAnyAutoMarker) return null
         val networkType = fields.expectedNetworkTypeName?.let { raw ->
@@ -564,6 +568,7 @@ object VpnIpc {
             selectionGeneration = fields.selectionGeneration.coerceAtLeast(0L),
             expectedNetworkRevision = fields.expectedNetworkRevision,
             expectedNetworkHandle = fields.expectedNetworkHandle,
+            expectedSubscriptionId = fields.expectedSubscriptionId,
         )
     }
 
@@ -607,6 +612,7 @@ object VpnIpc {
                         putExtra(EXTRA_AUTO_SELECTION_GENERATION, autoFields.selectionGeneration)
                     }
                     autoFields.expectedNetworkRevision?.let { putExtra(EXTRA_AUTO_NETWORK_REVISION, it) }
+                    autoFields.expectedSubscriptionId?.let { putExtra(EXTRA_AUTO_SUBSCRIPTION, it) }
                     autoFields.expectedNetworkHandle?.let { putExtra(EXTRA_AUTO_NETWORK_HANDLE, it) }
                 }
             }
@@ -631,6 +637,7 @@ object VpnIpc {
                 } else {
                     null
                 },
+                expectedSubscriptionId = intent.getStringExtra(EXTRA_AUTO_SUBSCRIPTION),
                 expectedNetworkHandle = if (intent.hasExtra(EXTRA_AUTO_NETWORK_HANDLE)) {
                     intent.getLongExtra(EXTRA_AUTO_NETWORK_HANDLE, 0L)
                 } else {
