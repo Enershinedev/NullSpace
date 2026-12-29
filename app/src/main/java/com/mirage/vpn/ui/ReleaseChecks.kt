@@ -48,7 +48,32 @@ internal data class ReleaseInfo(val version: String, val notes: String) {
     }
 }
 
-internal data class ReleaseReply(val status: Int, val json: String = "", val etag: String? = null)
+internal data class ReleaseReply(
+    val status: Int,
+    val json: String = "",
+    val etag: String? = null,
+    val failure: String? = null,
+) {
+    fun problem(): String = failure ?: when (status) {
+        200 -> "GitHub вернул неполные или неподходящие сведения о выпуске."
+        304 -> "Нет сохранённой версии для сравнения."
+        403, 429 -> "GitHub ограничил доступ. Повторите через час."
+        in 300..399 -> "GitHub перенаправил запрос. Проверьте источник выпуска."
+        in 400..599 -> "GitHub недоступен (HTTP $status). Повторите позже."
+        else -> "Нет ответа от GitHub. Проверьте подключение."
+    }
+
+    companion object {
+        fun failed(error: Exception): ReleaseReply = ReleaseReply(0, failure = when (error) {
+            is java.net.UnknownHostException -> "Не удалось получить адрес GitHub. Проверьте DNS."
+            is javax.net.ssl.SSLException -> "Не удалось подтвердить защищённое соединение с GitHub."
+            is java.net.SocketTimeoutException -> "GitHub не ответил вовремя. Повторите позже."
+            is java.net.ConnectException -> "Не удалось подключиться к GitHub."
+            is IllegalArgumentException -> "Некорректный ответ GitHub."
+            else -> null
+        })
+    }
+}
 
 internal data class ReleaseCache(
     val release: ReleaseInfo? = null,
@@ -160,15 +185,16 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
         prefs.edit { putLong("attempted", now) }
         request = scope.launch {
             try {
-                val next = withContext(Dispatchers.IO) {
+                val (next, messageAfterCheck) = withContext(Dispatchers.IO) {
                     val reply = try {
                         withTimeoutOrNull(12_000) { fetchRelease(cache.etag) } ?: ReleaseReply(0)
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
-                        ReleaseReply(0)
+                    } catch (e: Exception) {
+                        ReleaseReply.failed(e)
                     }
-                    cache.accept(reply, now)
+                    val result = cache.accept(reply, now)
+                    result to if (result.checked == now) null else reply.problem()
                 }
                 ensureActive()
                 cache = next
@@ -179,11 +205,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
                     putString("notes", next.release?.notes)
                     putString("etag", next.etag)
                 }
-                message = when {
-                    next.limited -> "Лимит GitHub. Повторите через час."
-                    next.checked != now -> "Не удалось проверить версию. Сохранены предыдущие сведения."
-                    else -> null
-                }
+                message = messageAfterCheck
             } finally {
                 busy = false
             }

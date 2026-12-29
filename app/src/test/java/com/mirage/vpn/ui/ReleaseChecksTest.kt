@@ -20,6 +20,15 @@ class ReleaseChecksTest {
     private fun accepted(json: JSONObject = fixture()) =
         ReleaseCache().accept(ReleaseReply(200, json.toString(), "etag"), now)
 
+    @Test fun failureMessagesDistinguishTransportAndMetadataWithoutEchoingNetworkDetails() {
+        val failures = listOf(java.net.UnknownHostException("private"), java.net.SocketTimeoutException("private"),
+            javax.net.ssl.SSLException("private"), java.net.ConnectException("private"))
+        val reasons = failures.map { ReleaseReply.failed(it).problem() } +
+            listOf(200, 304, 302, 403, 503).map { ReleaseReply(it).problem() }
+        assertEquals(9, reasons.distinct().size)
+        assertTrue(reasons.none { "private" in it })
+    }
+
     @Test fun comparesStableNumericTagsAndLimitsNotes() {
         val release = accepted().release!!
         assertTrue(release.newerThan("1.9.9"))
