@@ -63,6 +63,9 @@ object SubscriptionManager {
         val previousOfSub = state.profiles.filter { it.subscriptionId == subId }
         val prevById = previousOfSub.associateBy { it.id }
         val prevByDedup = previousOfSub.groupBy { it.dedupKey }
+        val prevByEndpoint = previousOfSub.groupBy { endpointKey(it) }
+        val newByEndpointCount = parsedRawProfiles.groupingBy { endpointKey(it) }.eachCount()
+        val matchedPrevIds = HashSet<String>()
 
         val counts = HashMap<String, Int>()
         val scopedProfiles = parsedRawProfiles.mapIndexed { idx, raw ->
@@ -72,7 +75,19 @@ object SubscriptionManager {
             val occ = counts.getOrDefault(key, 0)
             counts[key] = occ + 1
             val newId = ShareLinkParsers.scopedProfileId(subId, key, occ)
-            val prev = prevById[newId] ?: prevByDedup[key]?.getOrNull(occ)
+            val directPrev = prevById[newId] ?: prevByDedup[key]?.getOrNull(occ)
+            val prev = directPrev ?: run {
+                // Unique (protocol, address, port) fallback preserves user favorites/customName
+                // when a provider rotates credentials on the same server (SEC-06).
+                val ep = endpointKey(raw)
+                val prevCandidates = prevByEndpoint[ep]
+                if (prevCandidates != null && prevCandidates.size == 1 && newByEndpointCount[ep] == 1) {
+                    prevCandidates[0].takeIf { it.id !in matchedPrevIds }
+                } else {
+                    null
+                }
+            }
+            if (prev != null) matchedPrevIds.add(prev.id)
             val previousPing = prev?.takeIf(raw::hasSameConnectionConfig)
             val keepCustomName = prev != null && prev.customName && prev.name.isNotBlank()
             raw.copy(
@@ -319,6 +334,9 @@ object SubscriptionManager {
     fun orderedSubscriptions(subscriptions: List<SubscriptionGroup>): List<SubscriptionGroup> =
         subscriptions.filter { it.isFavorite } + subscriptions.filterNot { it.isFavorite }
 
+    private fun endpointKey(profile: VpnProfile): Triple<ProfileProtocol, String, Int> =
+        Triple(profile.protocol, profile.address.trim().removeSuffix(".").lowercase(), profile.port)
+
     private fun resolveSelectedProfileId(
         previousSelectedId: String?,
         previousSubProfiles: List<VpnProfile>,
@@ -332,6 +350,12 @@ object SubscriptionManager {
         if (prevSelected != null) {
             val matched = newSubProfiles.firstOrNull { it.dedupKey == prevSelected.dedupKey }
             if (matched != null) return matched.id
+            val ep = endpointKey(prevSelected)
+            if (previousSubProfiles.count { endpointKey(it) == ep } == 1) {
+                val epMatches = newSubProfiles.filter { endpointKey(it) == ep }
+                if (epMatches.size == 1) return epMatches[0].id
+            }
+            return newSubProfiles.firstOrNull()?.id ?: allProfiles.firstOrNull()?.id
         }
         return allProfiles.firstOrNull()?.id
     }

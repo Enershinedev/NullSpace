@@ -242,6 +242,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
         private set
     internal var backupRestorePreview by mutableStateOf<BackupRestorePreview?>(null)
         private set
+    internal var pendingDeepLinkImport by mutableStateOf<com.mirage.vpn.parser.DeepLinkPreview?>(null)
+        private set
     internal var backupInProgress by mutableStateOf(false)
         private set
 
@@ -260,7 +262,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private var observingTraffic = false
     private var lastStateRequestMs = 0L
     private val errors = CoroutineExceptionHandler { _, error ->
-        viewModelScope.launch { showMessage(error.message ?: "Не удалось выполнить операцию") }
+        viewModelScope.launch {
+            showMessage(LogSanitizer.safeUiErrorMessage(error, "Не удалось выполнить операцию"))
+        }
     }
     private val libraryEdits = LibraryEdits(
         write = { transform -> editLibrary(pendingStopSession = null, transform = transform) },
@@ -853,9 +857,12 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    fun migrateLegacyAppearance(accent: Int, amoled: Boolean) {
+    fun migrateLegacyAppearance(accent: Int, amoled: Boolean, onPersisted: () -> Unit = {}) {
         val safeAccent = accent.coerceIn(0, 3)
-        saveChange(settings.copy(accent = safeAccent, amoled = amoled)) {
+        saveChange(
+            settings.copy(accent = safeAccent, amoled = amoled),
+            onSaved = { _, _ -> onPersisted() },
+        ) {
             NullSpaceStorage.updateSettings(appCtx) { it.copy(accent = safeAccent, amoled = amoled) }
         }
     }
@@ -1241,14 +1248,15 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 throw error
             } catch (t: Throwable) {
                 batchSession.stopAcceptingAndFlushAsync()
-                pingProgressTracker.fail(runId, t.message ?: "Ошибка URL-теста")
+                val safeMsg = LogSanitizer.safeUiErrorMessage(t, "Ошибка URL-теста")
+                pingProgressTracker.fail(runId, safeMsg)
                 NullSpaceLogger.e(
                     appCtx,
                     "Ping",
                     "Ошибка URL-теста",
                     mapOf("count" to targets.size, "code" to LogSanitizer.classifyFailureCode(t)),
                 )
-                showMessage(t.message ?: "Ошибка URL-теста")
+                showMessage(safeMsg)
             } finally {
                 if (activeManualPingSession === batchSession) {
                     activeManualPingSession = null
@@ -1291,7 +1299,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 showMessage("Результат проверки записан, но применение не завершено. Повторите попытку или перезапустите приложение.")
                 onLibraryBroadcastReceived()
             } catch (error: Exception) {
-                showMessage(error.message ?: "Не удалось выполнить глубокую проверку")
+                showMessage(LogSanitizer.safeUiErrorMessage(error, "Не удалось выполнить глубокую проверку"))
             } finally {
                 manualPingTracker.finish(runId)
                 if (pingJob === coroutineContext[Job]) {
@@ -1557,7 +1565,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showMessage(e.message ?: "Ошибка экспорта резервной копии")
+                showMessage(LogSanitizer.safeUiErrorMessage(e, "Ошибка экспорта резервной копии"))
             } finally {
                 backupInProgress = false
             }
@@ -1577,7 +1585,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showMessage(e.message ?: "Не удалось прочитать резервную копию")
+                showMessage(LogSanitizer.safeUiErrorMessage(e, "Не удалось прочитать резервную копию"))
             } finally {
                 backupInProgress = false
             }
@@ -1703,12 +1711,25 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    fun handleDeepLink(rawUri: String?) {
-        val payload = DeepLinkParser.extractImportPayload(rawUri) ?: return
+    fun requestDeepLinkImport(rawUri: String?) {
+        val preview = DeepLinkParser.parseForConfirmation(rawUri) ?: return
         selectTab(NullSpaceTab.HOME)
-        val safeScheme = rawUri?.takeIf { "://" in it }?.substringBefore("://")?.take(16)?.lowercase() ?: "none"
-        NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to safeScheme))
-        importBatch(payload)
+        pendingDeepLinkImport = preview
+    }
+
+    internal fun confirmDeepLinkImport(preview: com.mirage.vpn.parser.DeepLinkPreview) {
+        if (pendingDeepLinkImport !== preview) return
+        pendingDeepLinkImport = null
+        NullSpaceLogger.i(appCtx, "UI", "Импорт по Deep Link", mapOf("scheme" to preview.scheme))
+        importBatch(preview.payload)
+    }
+
+    fun dismissDeepLinkImport() {
+        pendingDeepLinkImport = null
+    }
+
+    fun handleDeepLink(rawUri: String?) {
+        requestDeepLinkImport(rawUri)
     }
 
     override fun onCleared() {

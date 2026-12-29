@@ -32,6 +32,8 @@ import com.mirage.vpn.core.PingScope
 import com.mirage.vpn.core.PingScanMode
 import com.mirage.vpn.ui.PinnedPingStatus
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -45,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
@@ -192,7 +195,7 @@ class MainActivity : ComponentActivity() {
             isAutomaticCurrentForCommit = viewModel::isAutomaticRequestCurrentForCommitOnIo,
             onMessage = { msg -> pendingUiNotice.value = msg },
             onDispatchFailure = { profileId, err ->
-                val msg = err.message ?: "Не удалось запустить VPN-сервис"
+                val msg = com.mirage.vpn.data.LogSanitizer.safeUiErrorMessage(err, "Не удалось запустить VPN-сервис")
                 NullSpaceLogger.e(applicationContext, "UI", "Сбой запуска CoreVpnService", mapOf("profileId" to profileId, "code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
                 viewModel.showMessage(msg)
                 viewModel.refreshVpnState()
@@ -351,10 +354,20 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun handleIncomingDeepLink(incoming: Intent?) {
+        if (incoming == null) return
+        if ((incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val uri = incoming.dataString
+        incoming.data = null
+        if (!uri.isNullOrBlank()) {
+            viewModel.requestDeepLinkImport(uri)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.dataString?.let(viewModel::handleDeepLink)
+        handleIncomingDeepLink(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -364,14 +377,15 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         if (savedInstanceState == null) {
-            intent?.dataString?.let(viewModel::handleDeepLink)
+            handleIncomingDeepLink(intent)
         }
         val appearance = getSharedPreferences("appearance", MODE_PRIVATE)
         if (appearance.contains("accent") || appearance.contains("amoled")) {
             val legacyAccent = appearance.getInt("accent", 0).coerceIn(0, 3)
             val legacyAmoled = appearance.getBoolean("amoled", false)
-            viewModel.migrateLegacyAppearance(legacyAccent, legacyAmoled)
-            appearance.edit().clear().apply()
+            viewModel.migrateLegacyAppearance(legacyAccent, legacyAmoled) {
+                appearance.edit { clear() }
+            }
         }
         setContent {
             val settings = viewModel.settings
@@ -543,6 +557,29 @@ class MainActivity : ComponentActivity() {
                             viewModel.finishBackupRestore(preview, confirmed = true)
                         },
                         onDismiss = { viewModel.finishBackupRestore(preview, confirmed = false) },
+                    )
+                }
+
+                viewModel.pendingDeepLinkImport?.let { preview ->
+                    AlertDialog(
+                        onDismissRequest = viewModel::dismissDeepLinkImport,
+                        title = { Text("Импортировать по ссылке?") },
+                        text = {
+                            Text(
+                                text = "Внешнее приложение передало: ${preview.targetSummary}. Добавить в библиотеку?",
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { viewModel.confirmDeepLinkImport(preview) }) {
+                                Text("Импортировать")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = viewModel::dismissDeepLinkImport) {
+                                Text("Отмена")
+                            }
+                        },
                     )
                 }
 

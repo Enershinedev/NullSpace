@@ -416,7 +416,12 @@ class NullSpaceTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        controller.onClick()
+        // Require device unlock before toggling VPN from lock-screen Quick Settings (SEC-02).
+        if (isLocked) {
+            unlockAndRun { controller.onClick() }
+        } else {
+            controller.onClick()
+        }
     }
 
     private fun applyTilePresentation(presentation: QuickSettingsPresentation) {

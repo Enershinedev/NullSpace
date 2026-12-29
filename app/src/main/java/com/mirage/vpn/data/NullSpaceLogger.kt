@@ -926,13 +926,15 @@ object LogSanitizer {
     }
 
     private fun classifySingleThrowable(throwable: Throwable): String {
-        val className = throwable.javaClass.simpleName
-        val classLower = className.lowercase(Locale.US)
         val msg = throwable.message.orEmpty().lowercase(Locale.US)
         return when {
-            className == "ProfileConfigException" || "json" in classLower -> "CONFIG_INVALID"
+            // Match real exception types so R8 obfuscation of simpleName never degrades classification (BUILD-01).
+            throwable is com.mirage.vpn.core.ProfileConfigException || throwable is org.json.JSONException -> "CONFIG_INVALID"
             "eaddrinuse" in msg || "address already in use" in msg || "bind" in msg -> "BIND_CONFLICT"
-            "timeout" in classLower || "timed out" in msg -> "TIMEOUT"
+            throwable is kotlinx.coroutines.TimeoutCancellationException ||
+                throwable is java.net.SocketTimeoutException ||
+                throwable is java.util.concurrent.TimeoutException ||
+                "timed out" in msg -> "TIMEOUT"
             throwable is java.net.UnknownHostException -> "DNS_ERROR"
             throwable is javax.net.ssl.SSLException -> "TLS_ERROR"
             throwable is IllegalArgumentException -> "INVALID_ARGUMENT"
@@ -941,6 +943,20 @@ object LogSanitizer {
             throwable is IllegalStateException -> "ILLEGAL_STATE"
             else -> "INTERNAL_ERROR"
         }
+    }
+
+    /**
+     * Returns a user-safe message for UI snackbars/dialogs without leaking raw JSON,
+     * URIs, passwords, or tokens from unchecked exceptions like [org.json.JSONException] (SEC-04).
+     */
+    fun safeUiErrorMessage(throwable: Throwable?, fallback: String): String {
+        if (throwable == null) return fallback
+        if (throwable is org.json.JSONException) return "Ошибка формата данных"
+        if (throwable is java.io.IOException || throwable is SecurityException) return fallback
+        val msg = throwable.message?.trim().orEmpty()
+        if (msg.isEmpty() || msg.length > 180) return fallback
+        if ('{' in msg || '}' in msg || "://" in msg || hasSuspiciousResidualSecret(msg)) return fallback
+        return msg
     }
 
     fun safeVpnUserErrorMessage(throwable: Throwable?): String = when (classifyFailureCode(throwable)) {

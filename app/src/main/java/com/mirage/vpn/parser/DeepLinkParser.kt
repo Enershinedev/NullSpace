@@ -2,6 +2,13 @@ package com.mirage.vpn.parser
 
 import java.net.URI
 
+internal data class DeepLinkPreview(
+    val rawUri: String,
+    val payload: String,
+    val scheme: String,
+    val targetSummary: String,
+)
+
 object DeepLinkParser {
 
     private val directSchemes = ShareLinkParsers.SUPPORTED_SCHEMES
@@ -29,5 +36,44 @@ object DeepLinkParser {
             }
         }
         return null
+    }
+
+    internal fun parseForConfirmation(rawUri: String?): DeepLinkPreview? {
+        val trimmed = rawUri?.trim().orEmpty()
+        val payload = extractImportPayload(trimmed) ?: return null
+        val scheme = trimmed.substringBefore("://", missingDelimiterValue = "link").take(16).lowercase()
+        val payloadScheme = payload.substringBefore("://", missingDelimiterValue = "").take(16).lowercase()
+        val targetSummary = when {
+            payloadScheme == "https" || payloadScheme == "http" -> {
+                val host = runCatching { URI(payload).host }.getOrNull()?.takeIf { it.isNotBlank() }
+                if (host != null) "Подписка ($payloadScheme://$host)" else "Подписка ($payloadScheme)"
+            }
+            payloadScheme == "vmess" -> "Профиль VMESS"
+            payloadScheme.isNotEmpty() -> {
+                val afterScheme = payload.substringAfter("://")
+                if ('@' !in afterScheme) {
+                    "Профиль ${payloadScheme.uppercase()}"
+                } else {
+                    val hostPart = afterScheme.substringAfterLast('@')
+                        .substringBefore('/')
+                        .substringBefore('?')
+                        .substringBefore('#')
+                        .trim()
+                    val safeHost = when {
+                        hostPart.startsWith('[') -> hostPart.substringBefore(']') + "]"
+                        ':' in hostPart -> hostPart.substringBeforeLast(':')
+                        else -> hostPart
+                    }.takeIf { it.isNotBlank() && it.length <= 80 }
+                    if (safeHost != null) "Профиль ${payloadScheme.uppercase()} ($safeHost)" else "Профиль ${payloadScheme.uppercase()}"
+                }
+            }
+            else -> "Конфигурация"
+        }
+        return DeepLinkPreview(
+            rawUri = trimmed,
+            payload = payload,
+            scheme = scheme,
+            targetSummary = targetSummary,
+        )
     }
 }

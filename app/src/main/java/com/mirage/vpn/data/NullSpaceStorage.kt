@@ -192,7 +192,10 @@ object NullSpaceStorage {
     private fun writeAtomic(target: File, content: String, staged: Boolean = false) {
         val dest = if (staged) File(target.parentFile, target.name + ".pending") else target
         val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(content, Charsets.UTF_8)
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(content.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
         replaceFile(tmp, dest)
     }
 

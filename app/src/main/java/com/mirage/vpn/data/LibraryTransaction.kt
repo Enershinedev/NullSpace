@@ -24,7 +24,10 @@ internal object RealLibraryFileOps : LibraryFileOps {
     override fun readText(file: File): String = file.readText(Charsets.UTF_8)
 
     override fun writeText(file: File, content: String) {
-        file.writeText(content, Charsets.UTF_8)
+        java.io.FileOutputStream(file).use { out ->
+            out.write(content.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
     }
 
     override fun moveAtomic(from: File, to: File) {

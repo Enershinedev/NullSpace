@@ -469,10 +469,16 @@ object VpnIpc {
     internal fun subscriptionStartPending(context: Context, snapshot: VpnStatusSnapshot?, livePid: Int?): Boolean {
         val boot = bootCount(context)
         return commandGate.synchronizedCommand {
-            val file = commandFile(context)
-            if (Files.notExists(file.toPath())) return@synchronizedCommand false
-            val record = checkNotNull(parseCommandRecord(file.readText()))
-            record.pendingForSubscription(snapshot, livePid, boot, SystemClock.elapsedRealtimeNanos())
+            withCommandFileLock(context) {
+                val file = commandFile(context)
+                if (Files.notExists(file.toPath())) return@withCommandFileLock false
+                val record = parseCommandRecord(file.readText())
+                if (record == null) {
+                    NullSpaceLogger.w(context, "IPC", "Повреждённый файл vpn.command при проверке подписки")
+                    return@withCommandFileLock false
+                }
+                record.pendingForSubscription(snapshot, livePid, boot, SystemClock.elapsedRealtimeNanos())
+            }
         }
     }
 
@@ -491,7 +497,10 @@ object VpnIpc {
     private fun rememberUnlocked(context: Context, command: String) {
         val file = commandFile(context)
         val temp = File(file.parentFile, "vpn.command.tmp.${android.os.Process.myPid()}")
-        temp.writeText(command)
+        java.io.FileOutputStream(temp).use { out ->
+            out.write(command.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
         Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 

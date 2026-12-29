@@ -31,7 +31,10 @@ internal object AdaptiveLibraryStamp {
             if (!noBackupDir.exists()) noBackupDir.mkdirs()
             val target = stampFile(noBackupDir)
             val tmp = File(noBackupDir, "$STAMP_FILE_NAME.tmp")
-            tmp.writeText(token, Charsets.UTF_8)
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(token.toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
             Files.move(
                 tmp.toPath(),
                 target.toPath(),
