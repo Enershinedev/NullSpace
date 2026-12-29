@@ -105,6 +105,7 @@ private fun ProfileMark(active: Boolean, color: Color) {
 private fun ProfileDetails(profile: VpnProfile?, name: String, role: ProfileRole, group: String?, failure: String?) {
     ProfileText(name, 17, bold = true)
     Spacer(Modifier.height(4.dp))
+    if (profile != null) ProtocolLabel(profile)
     val accent = ProfileStyle.accent
     FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         role.caption?.let { caption ->
@@ -121,15 +122,6 @@ private fun ProfileDetails(profile: VpnProfile?, name: String, role: ProfileRole
                 ProfileMark(false, accent)
                 Spacer(Modifier.width(5.dp))
                 ProfileText("Выбран", 13, accent, true)
-            }
-        }
-        if (profile != null) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (role.chosen || role.caption != null) {
-                    ProfileText("·", 14, ProfileStyle.subtle)
-                    Spacer(Modifier.width(7.dp))
-                }
-                ProfileText(profile.protocol.displayName, 13, ProfileStyle.dim)
             }
         }
     }

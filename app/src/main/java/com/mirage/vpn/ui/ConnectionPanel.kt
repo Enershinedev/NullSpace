@@ -172,7 +172,7 @@ internal fun ConnectionPanel(
         Spacer(Modifier.height(9.dp))
         val current = if (stopped) selected else active
         if (stopped && selected != null) {
-            HomeAction(R.drawable.ic_swap, selected.name, pickProfile)
+            HomeAction(R.drawable.ic_swap, selected.name, pickProfile, subtitle = { ProtocolLabel(selected) })
         } else if (!empty) {
             val alsoSelected = !stopped && selected != null && selected.id == vpnState.profileId
             ProfileChoice(

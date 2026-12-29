@@ -35,7 +35,7 @@ internal fun subscriptionSummary(profiles: Int, subscriptions: Int): String {
 
 @Composable
 internal fun HomeAction(icon: Int, title: String, onClick: () -> Unit,
-    subtitle: String? = null, expanded: Boolean? = null) {
+    subtitle: (@Composable () -> Unit)? = null, expanded: Boolean? = null) {
     val angle by animateFloatAsState(if (expanded == true) 90f else 0f, tween(ProfileStyle.motion), label = "details")
     Row(Modifier.fillMaxWidth().heightIn(min = if (subtitle == null) 58.dp else 72.dp)
         .clickable(role = Role.Button, onClick = onClick)
@@ -47,7 +47,7 @@ internal fun HomeAction(icon: Int, title: String, onClick: () -> Unit,
             ProfileText(title, 16, bold = true)
             if (subtitle != null) {
                 Spacer(Modifier.height(3.dp))
-                ProfileText(subtitle, 13, ProfileStyle.dim)
+                subtitle()
             }
         }
         Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(20.dp).rotate(angle),

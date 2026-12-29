@@ -319,6 +319,7 @@ class QaComposeStatusUiTest {
             settle()
             requireLabel("VPN подключён")
             requireLabel("В туннеле")
+            awaitProfile("VLESS\u00a0· TCP\u00a0· TLS")
             requireLabel("Поиск резерва ждёт подтверждения маршрута")
 
             // 3. Route resolves to WATCH -> subtitle clears, stays green across 2+ 15 s freshness windows (32 s wall-clock).
