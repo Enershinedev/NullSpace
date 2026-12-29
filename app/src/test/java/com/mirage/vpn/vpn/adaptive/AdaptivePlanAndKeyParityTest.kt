@@ -268,10 +268,6 @@ class AdaptivePlanAndKeyParityTest {
             candidateEngine = EngineKind.XRAY_HY2,
             settings = settings,
         )
-        if (!BuildConfig.DEBUG) {
-            assertPreAdoptPolicy(engineDecision.validateBeforeNetworkLock(engineInput))
-            return@runBlocking
-        }
         val validEngine = engineDecision.validateBeforeNetworkLock(engineInput) as AdaptivePreAdoptResult.Valid
         val engineRejected = engineDecision.verifyPlanBeforeAdopt(validEngine) {
             CoreValidationResult(false, "xray test failed")
@@ -321,6 +317,13 @@ class AdaptivePlanAndKeyParityTest {
             candidateEngine = EngineKind.XRAY_HY2,
             settings = settings,
         )
+        if (!BuildConfig.DEBUG) {
+            assertEquals(
+                AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED),
+                npDecision.validateBeforeNetworkLock(npInput),
+            )
+            return@runBlocking
+        }
         val validNp = npDecision.validateBeforeNetworkLock(npInput) as AdaptivePreAdoptResult.Valid
         val npRejected = npDecision.verifyPlanBeforeAdopt(validNp) {
             CoreValidationResult(false, "xray rejected quicParams")

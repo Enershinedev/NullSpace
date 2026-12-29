@@ -150,11 +150,7 @@ class AdaptiveCrossProcessRevocationTest {
             profiles = listOf(profile),
             settings = baseSettings,
         )
-        if (BuildConfig.DEBUG) {
-            assertTrue("Expected matching snapshot to be admitted, got $admitted", admitted is WorkerRunAdmission.Admitted)
-        } else {
-            assertEquals(WorkerRunAdmission.Rejected("adaptive_recovery_disabled"), admitted)
-        }
+        assertTrue("Expected matching snapshot to be admitted, got $admitted", admitted is WorkerRunAdmission.Admitted)
 
         for ((label, revokedSettings) in allFlagRevocations(baseSettings)) {
             val res = evaluateWorkerRunAdmission(
@@ -426,7 +422,7 @@ class AdaptiveCrossProcessRevocationTest {
             ),
             SearchLedger(),
         )
-        assertEquals(if (BuildConfig.DEBUG) 1 else 0, singleSlotWave.candidates.size)
+        assertEquals(1, singleSlotWave.candidates.size)
 
         // 3. Auto native Hy2 consent revoked -> Planner excludes NATIVE_HY2 even when build gate is open.
         val noNativeSettings = fullConsentedSettings().copy(adaptiveAutoNativeHy2Consent = false)
@@ -530,14 +526,9 @@ class AdaptiveCrossProcessRevocationTest {
             runtime.onMainRoundCompleted(bothTransportEvidence(2L, now, now + 50L), activeKey, now + 50L)
             now += 50L
 
-            if (BuildConfig.DEBUG) {
-                assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
-                withTimeout(5_000L) { trialStarted.await() }
-            } else {
-                runtime.assertSearchDenied()
-                assertFalse(trialStarted.isCompleted)
-            }
-            assertEquals(if (BuildConfig.DEBUG) 1 else 0, trialLaunches.get())
+            assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+            withTimeout(5_000L) { trialStarted.await() }
+            assertEquals(1, trialLaunches.get())
 
             // Revoke adaptiveRecovery mid-incident -> active trial cancelled, phase becomes OFF.
             currentSettings = offSettings
@@ -550,8 +541,8 @@ class AdaptiveCrossProcessRevocationTest {
             assertTrue(session.state.inFlight.isEmpty())
             assertFalse(session.isSearchAuthorized)
             assertTrue("Session must remain adaptive-origin to suppress legacy failover", session.isSessionAdaptive)
-            if (BuildConfig.DEBUG) withTimeout(5_000L) { trialCancelled.await() }
-            assertEquals(BuildConfig.DEBUG, trialCancelled.isCompleted)
+            withTimeout(5_000L) { trialCancelled.await() }
+            assertTrue(trialCancelled.isCompleted)
 
             // No new probes in OFF, and toggling OFF->ON mid-session must not resurrect search.
             runtime.onMainRoundCompleted(bothTransportEvidence(3L, now, now + 50L), activeKey, now + 50L)
@@ -563,7 +554,7 @@ class AdaptiveCrossProcessRevocationTest {
             runtime.drainEvents(now + 200L)
 
             assertEquals(AdaptivePhase.OFF, session.state.phase)
-            assertEquals("No new trials may launch in OFF", if (BuildConfig.DEBUG) 1 else 0, trialLaunches.get())
+            assertEquals("No new trials may launch in OFF", 1, trialLaunches.get())
             assertEquals("No switch may be admitted after OFF", 0, admits.get())
 
             // Legacy failover must stay suppressed in the same incident even with autoFailoverEnabled=true.

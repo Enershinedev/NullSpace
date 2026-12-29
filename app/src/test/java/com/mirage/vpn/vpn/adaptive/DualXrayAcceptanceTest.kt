@@ -224,7 +224,10 @@ class DualXrayAcceptanceTest {
 
                 startDoubleFailureSearch(runtime, activeKey, now)
                 if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
+                    // Dual-slot (:adaptive1) stays disabled in Release; single BASE slot runs instead.
+                    assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                    assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                    assertEquals(1, runtime.currentState.inFlight.size)
                     runtime.closeOwner()
                     return@runBlocking
                 }
@@ -303,7 +306,9 @@ class DualXrayAcceptanceTest {
 
             startDoubleFailureSearch(runtime, activeKey, now)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }
@@ -377,7 +382,8 @@ class DualXrayAcceptanceTest {
         val searchTr = controller.reduce(st, AdaptiveEvent.MainRoundCompleted(transportEvidence(2L, 13_500L), activeKey), 13_500L)
         val launches = searchTr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
         if (!BuildConfig.DEBUG) {
-            searchTr.assertSearchDenied()
+            assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+            assertEquals(1, launches.size)
             return
         }
         assertEquals(2, launches.size)
@@ -477,7 +483,9 @@ class DualXrayAcceptanceTest {
 
             startDoubleFailureSearch(runtime, activeKey, now)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }
@@ -534,10 +542,6 @@ class DualXrayAcceptanceTest {
             ),
             SearchLedger(),
         )
-        if (!BuildConfig.DEBUG) {
-            wave1.assertPlanningDenied()
-            return
-        }
         assertEquals("Same credential (case-insensitive UUID) must cap wave to 1", 1, wave1.candidates.size)
 
         val ledgerAfterWave1 = SearchLedger().recordProbeLaunch(wave1.candidates.single().key, 10_000L)
@@ -747,7 +751,10 @@ class DualXrayAcceptanceTest {
 
                 startDoubleFailureSearch(runtime, activeKey, now)
                 if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
+                    // Dual-slot (:adaptive1) stays disabled in Release; single BASE slot runs instead.
+                    assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                    assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                    assertEquals(1, runtime.currentState.inFlight.size)
                     runtime.closeOwner()
                     return@runBlocking
                 }
@@ -893,10 +900,6 @@ class DualXrayAcceptanceTest {
         val now2m = 200_000L
         val fiveIn2m = SearchLedger(probeStarts = List(5) { now2m - 60_000L + it * 1_000L })
         val tr5 = runWaveWithLedger(fiveIn2m, now2m)
-        if (!BuildConfig.DEBUG) {
-            tr5.assertSearchDenied(fiveIn2m.probeStarts)
-            return
-        }
         assertEquals(1, tr5.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>().size)
 
         val sixIn2m = SearchLedger(probeStarts = List(6) { now2m - 60_000L + it * 1_000L })
@@ -953,7 +956,10 @@ class DualXrayAcceptanceTest {
                 )
                 startDoubleFailureSearch(runtime, activeKey, now)
                 if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
+                    // Dual-slot (:adaptive1) stays disabled in Release; single BASE slot runs instead.
+                    assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                    assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                    assertEquals(1, runtime.currentState.inFlight.size)
                     runtime.closeOwner()
                     return@runBlocking
                 }
@@ -1098,7 +1104,9 @@ class DualXrayAcceptanceTest {
 
             startDoubleFailureSearch(runtime, activeKey, now)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }

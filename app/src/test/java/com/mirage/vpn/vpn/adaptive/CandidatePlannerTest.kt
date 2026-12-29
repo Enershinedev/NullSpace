@@ -111,7 +111,7 @@ class CandidatePlannerTest {
             ),
             SearchLedger(),
         )
-        assertEquals(if (BuildConfig.DEBUG) listOf("p0") else emptyList(), heldSingle.candidates.map { it.profileId })
+        assertEquals(listOf("p0"), heldSingle.candidates.map { it.profileId })
 
         // 500 profiles: must inspect lazily, far fewer than 500!
         val many = (0 until 500).map { i ->
@@ -139,12 +139,6 @@ class CandidatePlannerTest {
             ),
             SearchLedger(),
         )
-        if (!BuildConfig.DEBUG) {
-            heldSingle.assertPlanningDenied()
-            wave500.assertPlanningDenied()
-            assertEquals(0, inspectedCount)
-            return
-        }
         assertEquals(1, wave500.candidates.size)
         assertEquals("p1", wave500.candidates.single().profileId)
         assertTrue("Expected lazy inspection of <= 5 finalists, got $inspectedCount", inspectedCount <= 5)
@@ -189,7 +183,10 @@ class CandidatePlannerTest {
             SearchLedger(),
         )
         if (!BuildConfig.DEBUG) {
-            wave.assertPlanningDenied()
+            // In Release: BASE single-slot picks TCP alt, while dual-slot & auto-native Hy2 remain closed.
+            assertEquals(1, wave.candidates.size)
+            assertEquals("tcp_alt", wave.candidates[0].profileId)
+            assertEquals(OuterTransport.TCP, wave.candidates[0].outer)
             return
         }
         assertEquals(2, wave.candidates.size)
@@ -265,20 +262,12 @@ class CandidatePlannerTest {
                 ),
                 ledger,
             )
-            if (!BuildConfig.DEBUG) {
-                wave.assertPlanningDenied()
-                continue
-            }
             val c = wave.candidates.single()
             pickedGroups.add(c.groupId)
             ledger = ledger.recordProbeLaunch(c.key, 1_000L + waveIdx * 10_000L)
                 .copy(nextGroupIndex = wave.nextGroupIndex)
         }
         // Wave 0 -> sub_root, Wave 1 -> sub_1 (or sub_2), Wave 2 -> the remaining group. All 3 groups served!
-        if (!BuildConfig.DEBUG) {
-            assertTrue(pickedGroups.isEmpty())
-            return
-        }
         assertEquals("sub_root", pickedGroups[0])
         assertEquals(setOf("sub_root", "sub_1", "sub_2"), pickedGroups.toSet())
     }
@@ -315,12 +304,11 @@ class CandidatePlannerTest {
                 ),
                 ledger,
             )
-            if (!BuildConfig.DEBUG) wave.assertPlanningDenied()
             val candidate = wave.candidates.firstOrNull() ?: return@repeat
             pickedStrategies.add(candidate.key.strategyId)
             ledger = ledger.recordProbeLaunch(candidate.key, 1_000L + idx * 10_000L)
         }
-        assertEquals(BuildConfig.DEBUG, pickedStrategies.isNotEmpty())
+        assertTrue(pickedStrategies.isNotEmpty())
         assertTrue(
             "Planner emitted non-BASE strategies: $pickedStrategies",
             pickedStrategies.all { it == com.mirage.vpn.data.StrategyId.BASE },

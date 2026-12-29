@@ -163,11 +163,6 @@ class SearchAndHeldExitTest {
         runtime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         runtime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         assertTrue(runtime.isSearchInFlight())
 
@@ -264,11 +259,6 @@ class SearchAndHeldExitTest {
 
         runtime.syncEnvironment(envSnapshot(settings, dozing = false), now)
         runtime.triggerTimerWake(now)
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         runtime.awaitSignal(firstTrialStarted, "firstTrialStarted")
 
@@ -352,11 +342,6 @@ class SearchAndHeldExitTest {
         oldRuntime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         oldRuntime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
-        if (!BuildConfig.DEBUG) {
-            oldRuntime.assertSearchDenied()
-            oldRuntime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, session.state.phase)
         assertTrue(session.state.inFlight.isNotEmpty())
         assertTrue(session.state.controlProbeRequestId != null)
@@ -453,11 +438,6 @@ class SearchAndHeldExitTest {
         runtime.onMainRoundCompleted(bothTransportEvidence(1L, now - 100L, now), activeKey, now)
         now += 3_100L
         runtime.onMainRoundCompleted(bothTransportEvidence(2L, now - 100L, now), activeKey, now)
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         runtime.awaitSignal(trialStarted, "trialStarted")
 
@@ -584,14 +564,7 @@ class SearchAndHeldExitTest {
         val job = heldSearch.start(this)
         try {
             withTimeout(5_000L) {
-                if (BuildConfig.DEBUG) {
-                    trialRan.await()
-                } else {
-                    while (session.state.reason != AdaptiveReason.POLICY_CHANGED) kotlinx.coroutines.yield()
-                    runtime.assertSearchDenied()
-                    assertTrue(session.state.trafficHeld)
-                    assertFalse(trialRan.isCompleted)
-                }
+                trialRan.await()
             }
             assertEquals(2, errorCount.get())
             assertTrue(readAttempts.get() >= 3)

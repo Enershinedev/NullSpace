@@ -106,6 +106,8 @@ internal class AdaptiveRuntime(
     private var pendingInvalidation: Boolean = false
     private var pendingDozeInvalidation: Boolean = false
     private var waveStaggerWaveIndex: Int = -1
+    private var observedPolicyRevision: Long = session.policyRevision
+    private var observedResetRevision: Long = session.resetRevision
 
     @Volatile
     private var pendingLocalRepair: Boolean = false
@@ -203,9 +205,16 @@ internal class AdaptiveRuntime(
 
         // 1. Policy narrowing (spec 5.2): revoke authority synchronously through a single state event,
         // then cancel stale control/trial tasks and wake the monitor.
+        // Also observe any asynchronous narrowing already applied to session by another thread.
         val narrowed = session.narrowPolicy(env.settings)
+        val livePolicyRev = session.policyRevision
+        val liveResetRev = session.resetRevision
+        val asyncNarrowed = livePolicyRev != observedPolicyRevision
+        val asyncResetChanged = liveResetRev != observedResetRevision
+        observedPolicyRevision = livePolicyRev
+        observedResetRevision = liveResetRev
         if (narrowed != null &&
-            (narrowed.narrowed || (!narrowed.policy.adaptiveRecovery && session.state.phase != AdaptivePhase.OFF))
+            (narrowed.narrowed || asyncNarrowed || (!narrowed.policy.adaptiveRecovery && session.state.phase != AdaptivePhase.OFF))
         ) {
             if (narrowed.disabledNow || !narrowed.policy.adaptiveRecovery) {
                 dispatch(AdaptiveEvent.PolicyNarrowed(adaptiveAllowed = false), nowMs)
@@ -215,7 +224,7 @@ internal class AdaptiveRuntime(
             dispatch(
                 AdaptiveEvent.PolicyNarrowed(
                     adaptiveAllowed = true,
-                    resetHistory = narrowed.resetChanged,
+                    resetHistory = narrowed.resetChanged || asyncResetChanged,
                 ),
                 nowMs,
             )
@@ -1239,7 +1248,16 @@ internal class AdaptiveRuntime(
         }
         val allowNative = effectivePolicy.autoNativeHy2Allowed
         val historyRanks = if (effectiveSettings.adaptiveRemember) {
-            runCatching { computeHistoryRanks(lib.profiles, effectiveSettings) }.getOrDefault(emptyMap())
+            val scopedProfiles = if (effectivePolicy.adaptiveOtherGroups) {
+                lib.profiles
+            } else {
+                lib.profiles.filter {
+                    it.subscriptionId == state.rootGroupId ||
+                        it.id == state.activeProfileId ||
+                        it.id == state.rootProfileId
+                }
+            }
+            runCatching { computeHistoryRanks(scopedProfiles, effectiveSettings) }.getOrDefault(emptyMap())
         } else {
             emptyMap()
         }

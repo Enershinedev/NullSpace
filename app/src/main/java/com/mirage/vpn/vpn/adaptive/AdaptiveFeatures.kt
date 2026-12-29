@@ -172,7 +172,7 @@ internal object AdaptiveRuntimeFeatures {
         }
 
     fun isUserAdaptiveAllowed(isDebugBuild: Boolean, settings: AppSettings): Boolean =
-        isDebugBuild && settings.adaptiveRecovery
+        AdaptiveFeatures.enabled && settings.adaptiveRecovery
 
     fun isDualSlotAllowed(
         isDebugBuild: Boolean,
@@ -423,7 +423,9 @@ internal data class AdaptiveEffectivePolicy(
             val otherGroups = failover && settings.adaptiveOtherGroups
             val remember = settings.adaptiveRemember
             val carrierHint = remember && settings.adaptiveCarrierHint
-            val experiments = recoveryAllowed && settings.hasExperimentsConsent()
+            val experiments = recoveryAllowed &&
+                (isDebugBuild || AdaptiveFeatures.approvedExperiments.isNotEmpty()) &&
+                settings.hasExperimentsConsent()
             val dualSlot = AdaptiveRuntimeFeatures.isDualSlotAllowed(
                 isDebugBuild = isDebugBuild,
                 settings = settings,

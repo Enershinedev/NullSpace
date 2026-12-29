@@ -237,7 +237,8 @@ class AdaptiveNativeBaseTest {
 
             confirmDoubleFailure(runtime, activeKey, clock)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(AdaptivePhase.BACKOFF, runtime.currentState.phase)
+                assertEquals(AdaptiveReason.NO_CANDIDATES, runtime.currentState.reason)
                 assertEquals(0, nativeCalls)
                 assertTrue(pool.isAllSlotsClean())
                 runtime.closeOwner()
@@ -373,8 +374,13 @@ class AdaptiveNativeBaseTest {
 
             confirmDoubleFailure(runtime, activeKey, clock)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertTrue(xrayReqIds.isEmpty())
+                // BASE Xray probe may run in Release, but automatic native Hy2 fallback stays closed.
+                withTimeout(3_000L) {
+                    while (runtime.isSearchInFlight()) {
+                        runtime.drainEvents(clock.get())
+                        kotlinx.coroutines.delay(10L)
+                    }
+                }
                 assertTrue(nativeReqIds.isEmpty())
                 assertTrue(pool.isAllSlotsClean())
                 runtime.closeOwner()
@@ -511,8 +517,13 @@ class AdaptiveNativeBaseTest {
                 )
                 confirmDoubleFailure(runtime, activeKey, clock)
                 if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
-                    assertFalse(dirty.get())
+                    // Automatic native Hy2 stays disabled in Release.
+                    withTimeout(3_000L) {
+                        while (runtime.isSearchInFlight()) {
+                            runtime.drainEvents(clock.get())
+                            kotlinx.coroutines.delay(10L)
+                        }
+                    }
                     assertEquals(0, nativeCalls)
                     runtime.closeOwner()
                     return@run
@@ -589,14 +600,8 @@ class AdaptiveNativeBaseTest {
                     }
                 }
                 assertEquals(0, nativeCalls)
-                if (BuildConfig.DEBUG) {
-                    assertEquals(AdaptiveReason.BUDGET, session.state.reason)
-                    assertEquals(SearchLedger.MAX_PROBES_2M, session.state.ledger.probeStarts.size)
-                } else {
-                    assertEquals(AdaptiveReason.POLICY_CHANGED, session.state.reason)
-                    assertEquals(almostFullLedger.probeStarts, session.state.ledger.probeStarts)
-                    assertTrue(session.state.ledger.reservedLaunches.isEmpty())
-                }
+                assertEquals(AdaptiveReason.BUDGET, session.state.reason)
+                assertEquals(SearchLedger.MAX_PROBES_2M, session.state.ledger.probeStarts.size)
             } finally {
                 scope.finishTestJobs()
             }
@@ -1141,8 +1146,14 @@ class AdaptiveNativeBaseTest {
                 )
                 confirmDoubleFailure(runtime, activeKey, clock)
                 if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
-                    assertFalse(trialDone.isCompleted)
+                    // Automatic native Hy2 stays disabled in Release.
+                    controlHold.complete(Unit)
+                    withTimeout(3_000L) {
+                        while (runtime.isSearchInFlight()) {
+                            runtime.drainEvents(clock.get())
+                            kotlinx.coroutines.delay(10L)
+                        }
+                    }
                     assertEquals(0, nativeCalls)
                     runtime.closeOwner()
                     return@run

@@ -274,15 +274,24 @@ class ConnectionSettingsTest {
     @Test
     fun debugControlsUnavailableInReleaseBuild() {
         val settings = AppSettings(adaptiveRecovery = true)
-        val releaseUi = ConnectionSettingsLogic.buildUiState(
+        val releaseDefaultUi = ConnectionSettingsLogic.buildUiState(
+            settings = settings,
+            isDebugBuild = false,
+            showReleaseExperiments = false,
+        )
+        assertTrue(releaseDefaultUi.showAdaptiveSection)
+        assertFalse(releaseDefaultUi.showDebugControls)
+        assertFalse(releaseDefaultUi.showReleaseExperimentsSetting)
+
+        val releaseDisabledFeatureUi = ConnectionSettingsLogic.buildUiState(
             settings = settings,
             isDebugBuild = false,
             adaptiveFeatureEnabled = false,
             showReleaseExperiments = false,
         )
-        assertFalse(releaseUi.showAdaptiveSection)
-        assertFalse(releaseUi.showDebugControls)
-        assertFalse(releaseUi.showReleaseExperimentsSetting)
+        assertFalse(releaseDisabledFeatureUi.showAdaptiveSection)
+        assertFalse(releaseDisabledFeatureUi.showDebugControls)
+        assertFalse(releaseDisabledFeatureUi.showReleaseExperimentsSetting)
 
         val debugUi = ConnectionSettingsLogic.buildUiState(
             settings = settings,

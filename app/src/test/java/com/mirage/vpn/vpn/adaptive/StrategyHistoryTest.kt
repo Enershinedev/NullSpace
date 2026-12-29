@@ -498,10 +498,6 @@ class StrategyHistoryTest {
             ),
             ledger = SearchLedger(),
         )
-        if (!BuildConfig.DEBUG) {
-            wave.assertPlanningDenied()
-            return
-        }
         assertEquals(1, wave.candidates.size)
         assertEquals("pC", wave.candidates.single().profileId)
         assertNotEquals("pB", wave.candidates.single().profileId)

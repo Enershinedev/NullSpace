@@ -193,11 +193,6 @@ class AdaptiveRuntimeTest {
         now += 1_600L // total +3100 ms since first failure
         runtime.onMainRoundCompleted(bothTransportEvidence(3L, now, now + 100L), activeKey, now + 100L)
         now += 100L
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         assertTrue(runtime.isSearchInFlight())
 
@@ -273,11 +268,6 @@ class AdaptiveRuntimeTest {
         now += 3_100L
         runtime.onMainRoundCompleted(bothTransportEvidence(2L, now, now + 50L), activeKey, now + 50L)
         now += 50L
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
 
         // B returns 204, then control probe A recovers with 204 -> decision must be cancelled!
@@ -365,11 +355,6 @@ class AdaptiveRuntimeTest {
         runtime.onMainRoundCompleted(bothTransportEvidence(6L, now, now + 50L), activeKey, now + 50L)
         now += 50L
         pumpCoroutines()
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         assertEquals(1, trialLaunches)
 
@@ -501,7 +486,7 @@ class AdaptiveRuntimeTest {
         // Only backup is native Hy2 (gated off) -> NO_CANDIDATES, zero trial launches
         assertEquals(0, trialRuns)
         assertEquals(AdaptivePhase.BACKOFF, runtime.currentState.phase)
-        assertEquals(if (BuildConfig.DEBUG) AdaptiveReason.NO_CANDIDATES else AdaptiveReason.POLICY_CHANGED, runtime.currentState.reason)
+        assertEquals(AdaptiveReason.NO_CANDIDATES, runtime.currentState.reason)
         runtime.stopSession(now + 100L)
     }
 
@@ -563,7 +548,7 @@ class AdaptiveRuntimeTest {
         assertFalse(monitorOff.runsRegularProbes(failoverActive = false))
         assertTrue(monitorOff.runsRegularProbes(failoverActive = true))
         assertTrue(monitorOff.runsRegularProbes(failoverActive = false, adaptiveActive = true))
-        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
+        assertTrue(AdaptiveRuntimeFeatures.enabled)
         assertFalse(AppSettings().adaptiveRecovery)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
     }
@@ -629,11 +614,6 @@ class AdaptiveRuntimeTest {
         now += 50L
         pumpCoroutines()
 
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            runtime.closeOwner()
-            return@runBlocking
-        }
         assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
         assertTrue(runtime.isSearchInFlight())
         assertEquals(1, controlCalls)
@@ -721,11 +701,6 @@ class AdaptiveRuntimeTest {
             runtime.onMainRoundCompleted(bothTransportEvidence(2L, now, now + 50L), activeKey, now + 50L)
             now += 50L
             pumpCoroutines()
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                runtime.closeOwner()
-                return@runBlocking
-            }
             assertTrue(runtime.isSearchInFlight())
 
             runtime.syncEnvironment(unvalidatedEnv(initial.copy(adaptiveOtherGroups = false)), now + 50L)
@@ -1030,11 +1005,6 @@ class AdaptiveRuntimeTest {
             now += 50L
             pumpCoroutines()
 
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                runtime.closeOwner()
-                return@runBlocking
-            }
             trialDeferred.complete(TrialExecutionResult(AdaptiveOutcome.VERIFIED, now + 10L))
             pumpCoroutines()
             runtime.drainEvents(now + 10L)
@@ -1239,6 +1209,13 @@ class AdaptiveRuntimeTest {
             now += 3_100L
             runtime.onMainRoundCompleted(bothTransportEvidence(2L, now, now + 50L), activeKey, now + 50L)
             now += 50L
+            if (!BuildConfig.DEBUG) {
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, runtime.currentState.inFlight.size)
+                trialBCleanupGate.complete(Unit)
+                runtime.stopSession(now + 100L)
+                return@runBlocking
+            }
             // Wait until staggered slot 1 (C) has entered runTrial while slot 0 (B) is active
             runtime.awaitSignal(trialCStarted, "trialCStarted")
 

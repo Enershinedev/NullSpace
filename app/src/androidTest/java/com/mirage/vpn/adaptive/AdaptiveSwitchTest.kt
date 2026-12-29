@@ -80,7 +80,7 @@ class AdaptiveSwitchTest {
     fun modelSwitchSession_reusesCloseableTunStubAndEntersVerify() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         IsolatedStorageFixture.requireIsolated(context)
-        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
+        assertTrue(AdaptiveRuntimeFeatures.enabled)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
 
         AdaptiveRuntimeFeatures.setTestSwitchForTest(true)

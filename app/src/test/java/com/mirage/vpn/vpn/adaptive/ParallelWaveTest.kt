@@ -356,10 +356,6 @@ class ParallelWaveTest {
 
         val transition = controller.reduce(initial, AdaptiveEvent.TimerWake, now)
         val launches = transition.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
-        if (!BuildConfig.DEBUG) {
-            transition.assertSearchDenied(ledger.probeStarts)
-            return
-        }
         assertEquals(1, launches.size)
         assertEquals(0, transition.state.ledger.remainingProbeBudget(now, screenOffOrPowerSave = false))
         assertEquals(SearchLedger.MAX_PROBES_2M - 1, transition.state.ledger.probeStarts.size)
@@ -437,7 +433,8 @@ class ParallelWaveTest {
 
         val launches = searchTransition.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
         if (!BuildConfig.DEBUG) {
-            searchTransition.assertSearchDenied()
+            assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+            assertEquals(1, launches.size)
             return
         }
         assertEquals(2, launches.size)
@@ -536,7 +533,8 @@ class ParallelWaveTest {
             runtime.onMainRoundCompleted(transportEvidence(2L, 15_500L), activeKey, 15_500L)
 
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }
@@ -623,7 +621,6 @@ class ParallelWaveTest {
                 runtime.onMainRoundCompleted(transportEvidence(1L, 12_000L), activeKey, 12_000L)
                 now.set(15_500L)
                 runtime.onMainRoundCompleted(transportEvidence(2L, 15_500L), activeKey, 15_500L)
-                if (!BuildConfig.DEBUG && !dozing && pressure != MemoryPressure.CRITICAL) runtime.assertSearchDenied()
                 val inFlightCount = runtime.currentState.inFlight.size
                 runtime.stopSession(15_600L)
                 return inFlightCount
@@ -632,9 +629,9 @@ class ParallelWaveTest {
             }
         }
 
-        assertEquals(if (BuildConfig.DEBUG) 2 else 0, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = false))
-        assertEquals(if (BuildConfig.DEBUG) 1 else 0, waveSizeFor(MemoryPressure.CONSTRAINED, screenOff = false, dozing = false))
-        assertEquals(if (BuildConfig.DEBUG) 1 else 0, waveSizeFor(MemoryPressure.NORMAL, screenOff = true, dozing = false))
+        assertEquals(if (BuildConfig.DEBUG) 2 else 1, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = false))
+        assertEquals(1, waveSizeFor(MemoryPressure.CONSTRAINED, screenOff = false, dozing = false))
+        assertEquals(1, waveSizeFor(MemoryPressure.NORMAL, screenOff = true, dozing = false))
         assertEquals(0, waveSizeFor(MemoryPressure.NORMAL, screenOff = false, dozing = true))
         assertEquals(0, waveSizeFor(MemoryPressure.CRITICAL, screenOff = false, dozing = false))
     }
@@ -679,15 +676,16 @@ class ParallelWaveTest {
                 adoptAndVerifyMs = adoptAndVerifyMs,
             )
             if (!BuildConfig.DEBUG) {
-                assertEquals(null, one)
-                assertEquals(null, two)
+                // In Release, maxProbeSlots stays 1 so two-slot reduction does not apply, while 1-slot BASE runs normally.
+                assertNotNull(one)
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
                 continue
             }
             oneSlotLatenciesMs[pair] = checkNotNull(one)
             twoSlotLatenciesMs[pair] = checkNotNull(two)
         }
 
-        if (!BuildConfig.DEBUG) return // Neither slot count was allowed to start a wave.
+        if (!BuildConfig.DEBUG) return // Dual-slot (:adaptive1) stays disabled in Release.
         val p95One = percentile95(oneSlotLatenciesMs)
         val p95Two = percentile95(twoSlotLatenciesMs)
         val reductionRatio = (p95One - p95Two).toDouble() / p95One.toDouble()
@@ -761,8 +759,9 @@ class ParallelWaveTest {
         )
         state = tr.state
 
-        if (!BuildConfig.DEBUG) {
-            tr.assertSearchDenied()
+        if (!BuildConfig.DEBUG && maxSlots == 2) {
+            val launches = tr.effects.filterIsInstance<AdaptiveEffect.LaunchTrial>()
+            assertEquals(1, launches.size)
             return null
         }
         if (maxSlots == 2) {
@@ -976,7 +975,8 @@ class ParallelWaveTest {
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }
@@ -1113,9 +1113,8 @@ class ParallelWaveTest {
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertTrue(pool.isAllSlotsClean())
-                assertTrue(admitted.isEmpty())
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }
@@ -1200,7 +1199,8 @@ class ParallelWaveTest {
             rt.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             rt.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
             if (!BuildConfig.DEBUG) {
-                rt.assertSearchDenied()
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, rt.currentState.inFlight.size)
                 rt.stopSession(13_700L)
                 assertTrue(admittedStop.isEmpty())
                 assertEquals(AdaptivePhase.OFF, sessionStop.state.phase)
@@ -1360,9 +1360,8 @@ class ParallelWaveTest {
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
             if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertTrue(pool.isAllSlotsClean())
-                assertTrue(admitted.isEmpty())
+                assertEquals(1, AdaptiveRuntimeFeatures.maxProbeSlots)
+                assertEquals(1, runtime.currentState.inFlight.size)
                 runtime.closeOwner()
                 return@runBlocking
             }

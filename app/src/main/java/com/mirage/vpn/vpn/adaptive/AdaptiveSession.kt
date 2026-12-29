@@ -96,14 +96,16 @@ internal data class AdaptivePolicySnapshot(
         nativeHy2GateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeHy2Enabled,
         nativeNonBaseGateEnabled: Boolean = AdaptiveRuntimeFeatures.automaticNativeNonBaseEnabled,
     ): AdaptiveEffectivePolicy {
-        val recoveryAllowed = isDebugBuild && adaptiveRecovery
+        val recoveryAllowed = com.mirage.vpn.data.AdaptiveFeatures.enabled && adaptiveRecovery
         val failover = autoFailoverEnabled
         val otherGroups = failover && adaptiveOtherGroups
         val remember = adaptiveRemember
         val carrierHint = remember && adaptiveCarrierHint
-        val experiments = recoveryAllowed && adaptiveExperiments
-        val dualSlot = recoveryAllowed && configuredMaxSlots >= 2 && dualSlotConsent
-        val autoNativeHy2 = recoveryAllowed && nativeHy2GateEnabled && autoNativeHy2Consent
+        val experiments = recoveryAllowed &&
+            (isDebugBuild || com.mirage.vpn.data.AdaptiveFeatures.approvedExperiments.isNotEmpty()) &&
+            adaptiveExperiments
+        val dualSlot = isDebugBuild && recoveryAllowed && configuredMaxSlots >= 2 && dualSlotConsent
+        val autoNativeHy2 = isDebugBuild && recoveryAllowed && nativeHy2GateEnabled && autoNativeHy2Consent
         val autoNativeNonBase = autoNativeHy2 && isDebugBuild && nativeNonBaseGateEnabled
         val effectiveMaxSlots = if (dualSlot) configuredMaxSlots.coerceIn(1, 2) else 1
         return AdaptiveEffectivePolicy(
@@ -206,6 +208,12 @@ internal class AdaptiveSession {
     private var currentOwnerEpoch: Long = 0L
 
     @Volatile
+    private var currentPolicyRevision: Long = 0L
+
+    @Volatile
+    private var currentResetRevision: Long = 0L
+
+    @Volatile
     private var startedAsAdaptive: Boolean = false
 
     @Volatile
@@ -235,6 +243,12 @@ internal class AdaptiveSession {
 
     val ownerEpoch: Long
         get() = currentOwnerEpoch
+
+    val policyRevision: Long
+        get() = currentPolicyRevision
+
+    val resetRevision: Long
+        get() = currentResetRevision
 
     /**
      * True if the current VPN session was started in adaptive mode.
@@ -292,6 +306,8 @@ internal class AdaptiveSession {
     ): AdaptiveState = synchronized(lock) {
         currentSessionEpoch++
         currentOwnerEpoch++
+        currentPolicyRevision++
+        currentResetRevision = 0L
         val captured = AdaptivePolicySnapshot.capture(settings)
         startedAsAdaptive = captured.adaptiveRecovery
         policySnapshot = captured
@@ -479,6 +495,12 @@ internal class AdaptiveSession {
         if (narrowed || rememberNarrowed) {
             policySnapshot = next
         }
+        if (narrowed) {
+            currentPolicyRevision++
+            if (resetChanged) {
+                currentResetRevision++
+            }
+        }
         PolicyNarrowOutcome(
             policy = next,
             narrowed = narrowed,
@@ -529,6 +551,28 @@ internal class AdaptiveSession {
             preSwitchLedger = null,
         )
         currentOwnerEpoch
+    }
+
+    /**
+     * Transitions the session out of REPAIR into VERIFY after a full profile reconnect
+     * (`Repair.PROFILE` -> `isInternalReconnect = true`) succeeds on the existing session.
+     */
+    fun markRepairSucceeded(
+        expectedSessionEpoch: Long,
+        nowElapsedMs: Long,
+    ): AdaptiveState? = synchronized(lock) {
+        if (currentSessionEpoch != expectedSessionEpoch) return null
+        if (currentState.phase != AdaptivePhase.REPAIR) return currentState
+        val controller = AdaptiveController(planWave = { _, _ ->
+            PlannedWave(emptyList(), 0, false, null, false)
+        })
+        val transition = controller.reduce(
+            state = currentState,
+            event = AdaptiveEvent.RepairFinished(repaired = true),
+            nowElapsedMs = nowElapsedMs,
+        )
+        currentState = transition.state
+        transition.state
     }
 
     /**
@@ -752,6 +796,8 @@ internal class AdaptiveSession {
     fun terminate() = synchronized(lock) {
         currentSessionEpoch++
         currentOwnerEpoch++
+        currentPolicyRevision++
+        currentResetRevision = 0L
         startedAsAdaptive = false
         policySnapshot = null
         sessionCommittedLaunches.clear()

@@ -196,12 +196,6 @@ class SlotAndPauseAccountingTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertEquals(1L, trialEntered.count)
-                runtime.closeOwner()
-                return@runBlocking
-            }
             assertTrue(trialEntered.await(5, TimeUnit.SECONDS))
             val reqId = observedReqId.get()
             assertTrue(reqId > 0L)
@@ -397,12 +391,6 @@ class SlotAndPauseAccountingTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertEquals(1L, slot0Entered.count)
-                runtime.closeOwner()
-                return@runBlocking
-            }
             assertTrue(slot0Entered.await(5, TimeUnit.SECONDS))
 
             // Give staggered slot 1 time past 400ms stagger while slot 0 is still active.

@@ -533,6 +533,16 @@ fun SettingsScreen(
                             subtitle = listOfNotNull(
                                 "Проверять запасные варианты подключения. Это расходует трафик и может занять ещё одно подключение по подписке.",
                                 connectionUi.adaptiveStateNote,
+                                if (settings.adaptiveRecovery && !settings.autoFailoverEnabled) {
+                                    "Чтобы автоматически искать другой сервер, также включите «Автопереключение серверов»."
+                                } else {
+                                    null
+                                },
+                                if (settings.adaptiveRecovery && !settings.hy2ViaXray && !AdaptiveRuntimeFeatures.automaticNativeHy2Enabled) {
+                                    "Отдельный клиент Hysteria 2 в автоматическом поиске не используется — для Hysteria 2 включите «Hysteria 2 через Xray»."
+                                } else {
+                                    null
+                                },
                             ).joinToString(" "),
                             checked = settings.adaptiveRecovery,
                             onCheckedChange = { onUpdateSettings(settings.copy(adaptiveRecovery = it)) },

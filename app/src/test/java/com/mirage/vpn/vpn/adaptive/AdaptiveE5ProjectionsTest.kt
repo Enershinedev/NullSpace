@@ -278,7 +278,8 @@ class AdaptiveE5ProjectionsTest {
             SearchLedger(),
         )
         if (!BuildConfig.DEBUG) {
-            wave.assertPlanningDenied()
+            assertTrue("Release must not emit native Hy2 candidates", wave.candidates.isEmpty())
+            assertFalse(wave.anyEligibleInScope)
             return@runBlocking
         }
         assertEquals(1, wave.candidates.size)
@@ -411,7 +412,8 @@ class AdaptiveE5ProjectionsTest {
             SearchLedger(),
         )
         if (!BuildConfig.DEBUG) {
-            heldGeckoWave.assertPlanningDenied()
+            assertTrue("Release must not emit experimental GECKO_XRAY or native Hy2", heldGeckoWave.candidates.isEmpty())
+            assertFalse(heldGeckoWave.anyEligibleInScope)
             return
         }
         assertEquals(1, heldGeckoWave.candidates.size)
@@ -551,7 +553,10 @@ class AdaptiveE5ProjectionsTest {
                 ledger,
             )
             if (!BuildConfig.DEBUG) {
-                wave.assertPlanningDenied()
+                assertTrue(
+                    "Release must never emit experimental ${c.strategy}",
+                    wave.candidates.none { it.key.strategyId == c.strategy },
+                )
                 continue
             }
             val planned = wave.candidates.singleOrNull { it.key.strategyId == c.strategy && it.profileId == c.targetProfile.id }

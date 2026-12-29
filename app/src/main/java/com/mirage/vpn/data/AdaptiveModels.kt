@@ -8,11 +8,11 @@ import javax.crypto.spec.SecretKeySpec
 
 internal object AdaptiveFeatures {
     /**
-     * Card 10: user-facing access is gated to DEBUG builds until device (D) and stand/field (P)
-     * measurements are completed. Default setting `AppSettings.adaptiveRecovery` stays false.
+     * Stable BASE adaptive recovery (single `:adaptive0` slot, opt-in via
+     * `AppSettings.adaptiveRecovery`, default false) is enabled in both Debug and Release.
+     * Experimental strategies, dual-slot probing, and automatic native Hy2 remain Debug-only.
      */
-    val enabled: Boolean
-        get() = BuildConfig.DEBUG
+    const val enabled: Boolean = true
 
     /**
      * Card 11: second slot (`:adaptive1`) is implemented, but stays disabled (`maxProbeSlots = 1`)

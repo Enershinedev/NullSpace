@@ -54,7 +54,7 @@ class AdaptiveSearchTest {
     @Test
     fun dryRunSearchWithProbeAdmission_emitsSingleWouldSwitchAndRestoresFlags() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveRuntimeFeatures.enabled)
+        assertTrue(AdaptiveRuntimeFeatures.enabled)
         assertFalse(AdaptiveRuntimeFeatures.automaticNativeHy2Enabled)
 
         val am = context.getSystemService(ActivityManager::class.java)

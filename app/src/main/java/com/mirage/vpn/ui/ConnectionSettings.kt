@@ -175,7 +175,7 @@ internal object ConnectionSettingsLogic {
         runtime: ConnectionRuntimeState = ConnectionRuntimeState(),
         needsReconnect: Boolean = false,
         isDebugBuild: Boolean = BuildConfig.DEBUG,
-        adaptiveFeatureEnabled: Boolean = isDebugBuild && AdaptiveFeatures.enabled,
+        adaptiveFeatureEnabled: Boolean = AdaptiveFeatures.enabled,
         showReleaseExperiments: Boolean = AdaptiveFeatures.showExperimentsSetting,
     ): ConnectionSettingsUiState {
         val checkMode = ConnectionCheckMode.fromSettings(settings)

@@ -535,13 +535,6 @@ class QaComprehensiveVpnAndAdaptiveTest {
             runtime.onMainRoundCompleted(failRound(3L, 1L, 1L, 18_000L, now), key1, now)
             delay(50L)
             runtime.drainEvents(now + 150L)
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertEquals(0, trialLaunches.get())
-                assertTrue(admitted.isEmpty())
-                runtime.closeOwner()
-                return@runBlocking
-            }
             assertEquals(AdaptivePhase.SWITCH, runtime.currentState.phase)
             assertEquals(1, trialLaunches.get())
             assertEquals(listOf(key2), admitted)
@@ -712,7 +705,8 @@ class QaComprehensiveVpnAndAdaptiveTest {
 
     @Test
     fun d8_releasePolicyForbidsExperimentsDualSlotAndAutoNativeHy2AndMatchesPlanKey() = runBlocking {
-        // Release policy resolution (isDebugBuild = false) MUST hard-disable adaptive recovery, experiments, dual slot, auto native Hy2.
+        // Release policy resolution (isDebugBuild = false) MUST allow opt-in BASE (1 slot),
+        // while hard-disabling experiments, dual slot, auto native Hy2, and auto native non-BASE.
         val aggressiveSettings = AppSettings(
             adaptiveRecovery = true,
             autoFailoverEnabled = true,
@@ -731,7 +725,7 @@ class QaComprehensiveVpnAndAdaptiveTest {
             nativeHy2GateEnabled = true,
             nativeNonBaseGateEnabled = true,
         )
-        assertFalse(releasePolicy.adaptiveRecovery)
+        assertTrue(releasePolicy.adaptiveRecovery)
         assertFalse(releasePolicy.experimentsAllowed)
         assertFalse(releasePolicy.dualSlotAllowed)
         assertFalse(releasePolicy.autoNativeHy2Allowed)

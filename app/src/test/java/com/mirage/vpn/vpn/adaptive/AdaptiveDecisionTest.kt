@@ -300,12 +300,6 @@ class AdaptiveDecisionTest {
         assertTrue(commands.isCurrent(1L))
 
         val pre = f.decision.validateBeforeNetworkLock(f.preAdoptInput)
-        if (!BuildConfig.DEBUG) {
-            assertPreAdoptPolicy(pre)
-            assertTrue(commands.isCurrent(1L))
-            commands.close()
-            return@runBlocking
-        }
         assertTrue("Expected valid pre-adopt, got $pre", pre is AdaptivePreAdoptResult.Valid)
 
         val switchJob = Job()
@@ -519,7 +513,7 @@ class AdaptiveDecisionTest {
             f.networkInput,
             AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
         )
-        assertEquals(if (BuildConfig.DEBUG) AdaptiveSwitchRejection.SCOPE_VIOLATION else AdaptiveSwitchRejection.STRATEGY_DISALLOWED, (sameKeyResult as AdaptiveAdoptResult.Rejected).rejection)
+        assertEquals(AdaptiveSwitchRejection.SCOPE_VIOLATION, (sameKeyResult as AdaptiveAdoptResult.Rejected).rejection)
 
         // Same profile A with distinct projection key (TLS_RECORD_1/XRAY) is distinct and allowed to adopt
         // when TLS_RECORD_1 is enabled by the effective policy.
@@ -558,13 +552,6 @@ class AdaptiveDecisionTest {
             f.networkInput,
             AdaptiveCommitCheckInput(true, "A", f.session, 20_000L),
         )
-        if (!BuildConfig.DEBUG) {
-            assertEquals(AdaptiveAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED), adopted)
-            assertEquals(oldOwner, f.session.ownerEpoch)
-            assertTrue(commands.isCurrent(1L))
-            commands.close()
-            return@runBlocking
-        }
         assertTrue(adopted is AdaptiveAdoptResult.Adopted)
 
         // Late callback from old consumer (e.g. delayed active 204 or stale AdmitRejected) must be dropped.
@@ -599,9 +586,10 @@ class AdaptiveDecisionTest {
         AdaptiveRuntimeFeatures.setTestSwitchForTest(true)
         try {
             if (!BuildConfig.DEBUG) {
-                assertTrue(AdaptiveRuntimeFeatures.isDryRunSwitch)
+                assertFalse(AdaptiveRuntimeFeatures.isDryRunSwitch)
+                assertFalse(AdaptiveRuntimeFeatures.isDryRunSearchEnabled)
                 assertFalse(AdaptiveRuntimeFeatures.isTestSwitchEnabled)
-                assertFalse(AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled)
+                assertTrue(AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled)
                 return@runBlocking
             }
             assertFalse(AdaptiveRuntimeFeatures.isDryRunSwitch)
@@ -980,12 +968,6 @@ class AdaptiveDecisionTest {
             val f = createFixture(nowElapsedMs = 18_500L + 8_000L)
             val commands = TunnelCommands(this)
             commands.submit(startId = 1) {}
-            if (!BuildConfig.DEBUG) {
-                assertPreAdoptPolicy(f.decision.validateBeforeNetworkLock(f.preAdoptInput))
-                assertTrue(commands.isCurrent(1L))
-                commands.close()
-                return@run
-            }
             assertTrue(f.decision.validateBeforeNetworkLock(f.preAdoptInput) is AdaptivePreAdoptResult.Valid)
 
             val adoptOk = f.decision.commitIfCurrentLocked(

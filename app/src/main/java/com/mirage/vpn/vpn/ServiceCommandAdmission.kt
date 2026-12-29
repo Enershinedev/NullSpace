@@ -27,6 +27,7 @@ internal data class ServiceStartRequest(
     val verifiedTarget: VerifiedStartTarget? = null,
     val automaticExpectation: AutomaticStartExpectation? = null,
     val allowTunReplacement: Boolean = true,
+    val baselineStopId: Long = 0L,
 )
 
 internal sealed interface ServiceStartVerificationOutcome {
@@ -211,6 +212,7 @@ internal class ServiceCommandAdmission(
                     verifiedTarget = finalVerification.target,
                     automaticExpectation = automaticExpectation,
                     allowTunReplacement = allowTunReplacement,
+                    baselineStopId = baselineStopId,
                 )
                 val currentJob = checkNotNull(coroutineContext[Job])
                 val opId = commands.adoptPending(

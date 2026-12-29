@@ -211,9 +211,12 @@ internal class AdaptiveLinkState(
         // evaluateEligibility still requires the live UID network, capabilities
         // and recovery ticket to independently match the observed physical link.
         val caps = capabilities
+        val lp = linkProperties
+        val isOwnVpn = caps != null && caps.hasVpnTransport && (
+            caps.ownVpn || (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && lp != null && "198.18.0.1" in lp.addresses)
+            )
         val direct = physical?.takeIf {
-            caps != null && caps.ownVpn && caps.hasVpnTransport && !caps.captivePortal &&
-                linkProperties != null && uidBlocked == false
+            isOwnVpn && !caps!!.captivePortal && lp != null && uidBlocked == false
         }
         return AdaptiveLinkSnapshot(
             registrationEpoch = registrationEpoch,

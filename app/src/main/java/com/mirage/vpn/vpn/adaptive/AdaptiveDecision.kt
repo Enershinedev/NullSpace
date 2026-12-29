@@ -150,7 +150,18 @@ internal data class AdaptiveDecision(
     val acceptedCommandId: Long,
     val wasValidated: Boolean,
     val fromHeld: Boolean = false,
+    val baselineStopId: Long = 0L,
 ) {
+    private fun isPendingStopBlocking(pendingStopId: Long?): Boolean {
+        if (pendingStopId == null) return false
+        if (pendingStopId < 0L) return true
+        return if (acceptedCommandId > 0L) {
+            pendingStopId >= acceptedCommandId
+        } else {
+            pendingStopId > baselineStopId
+        }
+    }
+
     /**
      * Step 1 (under `stateMutex`, outside `networkLock` and `TunnelCommands`):
      * re-checks probe cleanliness, manual commands, strict library & stamp, profile fingerprint,
@@ -164,7 +175,7 @@ internal data class AdaptiveDecision(
         if (input.hasPendingStart) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
         }
-        if (input.pendingStopId != null) {
+        if (isPendingStopBlocking(input.pendingStopId)) {
             return AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING)
         }
         if (input.lastStartId != null && input.lastStartId > acceptedCommandId) {
@@ -522,7 +533,7 @@ internal data class AdaptiveDecision(
      */
     fun validatePostAdopt(input: AdaptivePostAdoptInput): AdaptiveSwitchRejection? {
         if (input.hasPendingStart ||
-            input.pendingStopId != null ||
+            isPendingStopBlocking(input.pendingStopId) ||
             (input.lastStartId != null && input.lastStartId > acceptedCommandId)
         ) {
             return AdaptiveSwitchRejection.MANUAL_COMMAND_PENDING
@@ -620,6 +631,7 @@ internal data class AdaptiveDecision(
             activeProfileId: String,
             acceptedCommandId: Long,
             fromHeld: Boolean,
+            baselineStopId: Long = 0L,
             currentSessionEpoch: Long,
             currentOwnerEpoch: Long,
             currentOpId: Long,
@@ -711,6 +723,7 @@ internal data class AdaptiveDecision(
                 acceptedCommandId = acceptedCommandId,
                 wasValidated = launchContext.wasValidated,
                 fromHeld = fromHeld,
+                baselineStopId = baselineStopId,
             )
         }
     }

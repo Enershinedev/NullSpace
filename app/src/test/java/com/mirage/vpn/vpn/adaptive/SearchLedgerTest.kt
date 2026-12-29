@@ -271,12 +271,6 @@ class SearchLedgerTest {
                 runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
                 now.set(13_500L)
                 runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-                if (!BuildConfig.DEBUG) {
-                    runtime.assertSearchDenied()
-                    assertEquals(13_500L + SearchLedger.EMPTY_LIBRARY_RECHECK_MS, runtime.currentState.nextRetryAtElapsedMs)
-                    runtime.closeOwner()
-                    return@runBlocking
-                }
                 var waited = 0
                 while (runtime.currentState.phase != AdaptivePhase.BACKOFF && waited < 100) {
                     runtime.drainEvents(now.get())
@@ -499,14 +493,6 @@ class SearchLedgerTest {
             runtime.onMainRoundCompleted(transportEvidence(1L, 10_000L), activeKey, 10_000L)
             now.set(13_500L)
             runtime.onMainRoundCompleted(transportEvidence(2L, 13_500L), activeKey, 13_500L)
-
-            if (!BuildConfig.DEBUG) {
-                runtime.assertSearchDenied()
-                assertEquals(0, pool.activeSlotCount())
-                assertEquals(0, backendEntries.get())
-                runtime.closeOwner()
-                return@runBlocking
-            }
             runtime.awaitSignal(entered, "entered")
             assertEquals("Physical slot must be active", 1, pool.activeSlotCount())
             assertEquals(1, backendEntries.get())
@@ -654,13 +640,6 @@ class SearchLedgerTest {
                 waited++
             }
             assertEquals(AdaptivePhase.BACKOFF, rt2.currentState.phase)
-            if (!BuildConfig.DEBUG) {
-                rt2.assertSearchDenied()
-                assertEquals(0, pool.activeSlotCount())
-                assertEquals(0, backendEntries.get())
-                rt2.closeOwner()
-                return@runBlocking
-            }
             assertEquals(1, backendEntries.get())
             assertEquals(listOf(23_500L), session2.state.ledger.probeStarts)
             assertTrue(session2.state.ledger.reservedLaunches.isEmpty())

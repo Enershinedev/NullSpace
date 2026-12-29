@@ -107,7 +107,7 @@ class HeldSearchTest {
 
     @Test
     fun userFacingFlagAndAutomaticNativeHy2RemainClosed() {
-        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertTrue(AdaptiveFeatures.enabled)
         assertFalse(AppSettings().adaptiveRecovery)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
     }
@@ -346,14 +346,6 @@ class HeldSearchTest {
         now = 15_000L
         val unvalidatedEnv = envSnapshot(settings, usable = true, validated = false, linkEpoch = 2L, stableAtMs = now)
         heldSearch.stepOnce(unvalidatedEnv, now)
-        if (!BuildConfig.DEBUG) {
-            runtime.assertSearchDenied()
-            assertTrue(session.state.trafficHeld)
-            assertTrue(admittedCandidates.isEmpty())
-            assertEquals(0, controlProbeCalls)
-            runtime.closeOwner()
-            return@runBlocking
-        }
         runtime.awaitSignal(trialFinished, "trialFinished")
         // Drain trial completion event.
         for (i in 0 until 20) {
@@ -548,13 +540,6 @@ class HeldSearchTest {
             }
         }
 
-        if (!BuildConfig.DEBUG) {
-            assertTrue(state.trafficHeld)
-            assertEquals(AdaptiveReason.POLICY_CHANGED, state.reason)
-            assertTrue(probeTimestamps.isEmpty())
-            assertNull(admitted)
-            return
-        }
         assertNotNull("Entry C must be recovered after opening at 30 min", admitted)
         assertEquals("C", admitted!!.profileId)
         assertTrue("First held attempt should try root BASE A", probeProfiles.first() == "A")
@@ -620,8 +605,7 @@ class HeldSearchTest {
             delay(5L)
         }
         assertEquals(AdaptivePhase.BACKOFF, session.state.phase)
-        if (!BuildConfig.DEBUG) runtime.assertSearchDenied()
-        assertEquals(if (BuildConfig.DEBUG) 1 else 0, trialCalls)
+        assertEquals(1, trialCalls)
 
         // Enter Doze during BACKOFF -> WAIT_LINK (IDLE), no probes launched.
         now += 1_000L
@@ -632,7 +616,7 @@ class HeldSearchTest {
         // Exit Doze -> returns to BACKOFF/HELD, no spurious probe before backoff deadline.
         now += 1_000L
         heldSearch.stepOnce(envSnapshot(settings, usable = true, validated = true, linkEpoch = 1L, stableAtMs = 0L, dozing = false), now)
-        assertEquals(if (BuildConfig.DEBUG) 1 else 0, trialCalls)
+        assertEquals(1, trialCalls)
 
         // STOP / revoke during backoff -> OFF, trafficHeld = false, zero subsequent publishes.
         stoppedFlag = true

@@ -74,7 +74,7 @@ class AdaptiveAcceptanceTest {
     fun offModeInitialPreconditionsStartNoAdaptiveProcessesAndCreateNoHistoryFile() {
         IsolatedStorageFixture.requireIsolated(context)
         assertFalse(AppSettings().adaptiveRecovery)
-        assertEquals(BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertTrue(AdaptiveFeatures.enabled)
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
         assertFalse(AdaptiveFeatures.showExperimentsSetting)

@@ -171,14 +171,20 @@ class CoreVpnService : VpnService() {
                 sharedProbePoolHolder?.let { return@synchronized it }
                 val ctx = appContext.applicationContext
                 ProbePoolHolder {
+                    val xrayBackends = buildList {
+                        add(MessengerProbeSlotBackend(ctx, AdaptiveProbeService0::class.java))
+                        if (BuildConfig.DEBUG || AdaptiveRuntimeFeatures.MAX_PROBE_SLOTS >= 2) {
+                            add(MessengerProbeSlotBackend(ctx, AdaptiveProbeService1::class.java))
+                        }
+                    }
                     CandidateProbePool(
                         admission = ProbeAdmission.forContext(ctx),
-                        xrayBackends = listOf(
-                            MessengerProbeSlotBackend(ctx, AdaptiveProbeService0::class.java),
-                            MessengerProbeSlotBackend(ctx, AdaptiveProbeService1::class.java),
-                        ),
+                        xrayBackends = xrayBackends,
                         nativeProbe = sharedNativeProbe,
-                        nativeHy2Allowed = { AdaptiveRuntimeFeatures.automaticNativeHy2Enabled },
+                        nativeHy2Allowed = {
+                            AdaptiveRuntimeFeatures.automaticNativeHy2Enabled &&
+                                activeProbePoolService?.adaptiveSession?.policy?.autoNativeHy2Consent == true
+                        },
                         maxConcurrentSlots = {
                             activeProbePoolService?.effectiveMaxProbeSlots()
                                 ?: AdaptiveRuntimeFeatures.maxProbeSlots.coerceIn(1, 2)
@@ -229,6 +235,8 @@ class CoreVpnService : VpnService() {
     )
 
     private var acceptedCommandId = 0L
+    @Volatile
+    private var sessionBaselineStopId = 0L
     private val statePublisher by lazy {
         VpnStatePublisher(
             gate = stateWriteGate,
@@ -862,6 +870,7 @@ class CoreVpnService : VpnService() {
             },
             onStartAccepted = { cmdId, _ -> onStartCommandAccepted(cmdId, resetExternalSession = true) },
             runStart = { opId, request ->
+                sessionBaselineStopId = if (request.dispatchedCommandId == 0L) request.baselineStopId else 0L
                 if (request.receivedNs != 0L) {
                     if (request.dispatchedElapsedNs != 0L) {
                         VpnTiming.mark(opId, TimingStage.COMMAND_SENT, atNs = request.dispatchedElapsedNs)
@@ -1884,7 +1893,15 @@ class CoreVpnService : VpnService() {
                 adaptiveSessionSourceFingerprint = ""
                 adaptiveSession.terminate()
             }
+        } else if (isInternalReconnect && adaptiveSession.isSessionAdaptive &&
+            adaptiveSession.state.phase == AdaptivePhase.REPAIR
+        ) {
+            adaptiveSession.markRepairSucceeded(
+                expectedSessionEpoch = adaptiveSession.sessionEpoch,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+            )
         } else if (AdaptiveRuntimeFeatures.isAdaptiveRuntimeEnabled && settings.adaptiveRecovery &&
+            origin != StartOrigin.INTERNAL_RECOVERY &&
             !isInternalReconnect && !adaptiveSession.isSessionAdaptive
         ) {
             adaptiveSessionSourceFingerprint = AdaptiveHmac.profileFingerprint(profile)
@@ -3699,6 +3716,7 @@ class CoreVpnService : VpnService() {
                 activeProfileId = activeProfileId,
                 acceptedCommandId = acceptedCommandId,
                 fromHeld = fromHeld,
+                baselineStopId = sessionBaselineStopId,
                 currentSessionEpoch = adaptiveSession.sessionEpoch,
                 currentOwnerEpoch = adaptiveSession.ownerEpoch,
                 currentOpId = id,

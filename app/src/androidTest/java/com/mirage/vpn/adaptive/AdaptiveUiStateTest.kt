@@ -20,7 +20,7 @@ class AdaptiveUiStateTest {
     @Test
     fun resetHistoryIncrementsGenerationAndFeatureFlagRespectsDebugGate() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals(BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertTrue(AdaptiveFeatures.enabled)
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
 

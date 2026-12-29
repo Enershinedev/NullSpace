@@ -25,7 +25,7 @@ class StrategyProjectorTest {
 
     @Test
     fun adaptiveFeatureFlagIsDisabledByDefaultAndOnlyBaseProjectionIsAllowed() {
-        assertEquals(com.mirage.vpn.BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertTrue(AdaptiveFeatures.enabled)
         assertFalse(com.mirage.vpn.data.AppSettings().adaptiveRecovery)
 
         val profile = parse(

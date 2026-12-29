@@ -65,9 +65,5 @@ internal suspend fun CoroutineScope.finishTestJobs() {
 }
 
 internal fun assertPreAdoptPolicy(result: AdaptivePreAdoptResult) {
-    if (BuildConfig.DEBUG) {
-        assertTrue("Expected valid pre-adopt, got $result", result is AdaptivePreAdoptResult.Valid)
-    } else {
-        assertEquals(AdaptivePreAdoptResult.Rejected(AdaptiveSwitchRejection.STRATEGY_DISALLOWED), result)
-    }
+    assertTrue("Expected valid pre-adopt, got $result", result is AdaptivePreAdoptResult.Valid)
 }

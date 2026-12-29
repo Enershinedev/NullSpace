@@ -53,7 +53,7 @@ class AdaptiveUiStateTest {
         assertFalse(legacy.adaptiveOtherGroups)
         assertFalse(legacy.adaptiveCarrierHint)
         assertFalse(legacy.adaptiveExperiments)
-        assertEquals(BuildConfig.DEBUG, AdaptiveFeatures.enabled)
+        assertTrue(AdaptiveFeatures.enabled)
         assertEquals(1, AdaptiveFeatures.maxProbeSlots)
         assertEquals(setOf(StrategyId.BASE), AdaptiveFeatures.allowedStrategies)
         assertFalse(AdaptiveFeatures.automaticNativeHy2Enabled)
@@ -232,13 +232,8 @@ class AdaptiveUiStateTest {
             activeKey,
             now + 3_500L,
         )
-        if (BuildConfig.DEBUG) {
-            assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
-            withTimeout(5_000L) { trialStarted.await() }
-        } else {
-            runtime.assertSearchDenied()
-            assertFalse(trialStarted.isCompleted)
-        }
+        assertEquals(AdaptivePhase.SEARCH, runtime.currentState.phase)
+        withTimeout(5_000L) { trialStarted.await() }
 
         // User turns adaptiveRecovery OFF mid-probe.
         runtime.syncEnvironment(
@@ -252,8 +247,8 @@ class AdaptiveUiStateTest {
             ),
             nowMs = now + 4_000L,
         )
-        if (BuildConfig.DEBUG) withTimeout(5_000L) { trialCancelled.await() }
-        assertEquals(BuildConfig.DEBUG, trialCancelled.isCompleted)
+        withTimeout(5_000L) { trialCancelled.await() }
+        assertTrue(trialCancelled.isCompleted)
         assertEquals(AdaptivePhase.OFF, runtime.currentState.phase)
         assertEquals(AdaptiveReason.POLICY_CHANGED, runtime.currentState.reason)
         // Session stays marked adaptive so legacy failover does NOT activate mid-incident (spec 5.2).

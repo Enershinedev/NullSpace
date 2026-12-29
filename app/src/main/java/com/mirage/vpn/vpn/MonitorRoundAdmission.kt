@@ -471,7 +471,7 @@ internal object MonitorRoundAdmission {
                 if (sessionAuthorized &&
                     currentPolicy.autoFailoverEnabled &&
                     effectiveLiveSettings.autoFailoverEnabled &&
-                    profileId != adaptiveSession.state.rootProfileId &&
+                    profileId != (adaptiveSession.expectedSelectedProfileId ?: adaptiveSession.state.rootProfileId) &&
                     !stableTracker.isPromoted(context.opId)
                 ) {
                     val promoteAuth: () -> Boolean = {
