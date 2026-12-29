@@ -1,0 +1,25 @@
+# Private files, local reports and generated artifacts
+/.local-codex/
+/.codex-attachments/
+/graphify-out/
+/build/
+/app/build/
+/keystore/
+*.jks
+*.keystore
+*.p12
+*.key
+*.pem
+*.log
+*.apk
+*.aab
+*.hprof
+*.dmp
+local.properties
+keystore.properties
+.env
+.env.*
+# Agent instructions and historical planning documents
+/AGENTS.md
+/docs/ADAPTIVE_CIRCUMVENTION_PROMPTS.md
+/docs/ADAPTIVE_CIRCUMVENTION_SPEC.md

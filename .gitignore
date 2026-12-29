@@ -31,3 +31,6 @@ keystore.properties
 /vpn_client_plan.md
 /docs/CONNECTION_MONITOR.md
 /docs/REDESIGN_PROMPT.md
+
+# Local Graphify index and reports
+/graphify-out/
