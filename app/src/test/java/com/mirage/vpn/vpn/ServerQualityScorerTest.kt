@@ -249,4 +249,19 @@ class ServerQualityScorerTest {
         }
         assertEquals(5, scorer.size())
     }
+
+    @Test fun freshSuccessDoesNotRenewOldFailuresAcrossReload() {
+        val p = profile("p")
+        val wifi = PingNetworkType.WIFI
+        val later = 1_000L + 7 * ServerQualityScorer.HALF_LIFE_MS
+        val original = ServerQualityScorer()
+        repeat(4) { original.recordProbe(p, true, wifi, PingEngine.XRAY, null, 1_000L) }
+        original.recordProbe(p, true, wifi, PingEngine.XRAY, 50, later)
+        val restored = ServerQualityScorer().apply { loadFromJson(original.encode(), later) }
+        restored.recordRecovery(p, true, wifi, PingEngine.XRAY, true, later + ServerQualityScorer.HALF_LIFE_MS)
+        val record = restored.snapshot().single()
+        assertEquals(4, record.failureCount)
+        assertEquals(4.0 / 256, record.failureWeight, 0.00001)
+        assertEquals(0.5, record.successWeight, 0.00001)
+    }
 }

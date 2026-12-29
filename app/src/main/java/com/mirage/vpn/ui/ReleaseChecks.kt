@@ -215,6 +215,7 @@ internal class ReleaseChecks(
     private var request: Job? = null
     private var foreground = false
     private var automaticRequest = false
+    private var resumePending = false
     private var dailyOverridden = false
 
     init {
@@ -233,17 +234,25 @@ internal class ReleaseChecks(
 
     fun setForeground(value: Boolean) {
         foreground = value
-        if (value) check(manual = false) else if (automaticRequest) request?.cancel()
+        if (value) check(manual = false) else pauseAutomaticCheck()
     }
 
     fun setDaily(value: Boolean) {
         dailyOverridden = true
         automatic = value
         prefs.edit { putBoolean("daily", value) }
-        if (value) check(manual = false) else if (automaticRequest) request?.cancel()
+        if (value) check(manual = false) else pauseAutomaticCheck()
+    }
+
+    private fun pauseAutomaticCheck() {
+        if (automaticRequest && request?.isActive == true) {
+            resumePending = true
+            request?.cancel()
+        }
     }
 
     fun cancel() {
+        resumePending = false
         if (!busy) return
         request?.cancel()
         message = "Проверка отменена"
@@ -304,6 +313,9 @@ internal class ReleaseChecks(
             } finally {
                 automaticRequest = false
                 busy = false
+                val retry = resumePending
+                resumePending = false
+                if (retry && scope.isActive) check(manual = false)
             }
         }
     }

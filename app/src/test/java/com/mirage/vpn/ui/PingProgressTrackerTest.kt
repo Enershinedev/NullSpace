@@ -198,4 +198,15 @@ class PingProgressTrackerTest {
         assertTrue(tracker.snapshot.summaryText().contains("Доступно 0 из 2 серверов."))
         assertFalse(tracker.snapshot.summaryText().contains("Лучший результат"))
     }
+
+    @Test fun excessIdsCannotInflateCountersOrChangeBestLatency() {
+        val tracker = PingProgressTracker()
+        tracker.begin(1, 2)
+        tracker.onBatchResult(1, mapOf("a" to PingProbeResult(12), "b" to PingProbeResult(null),
+            "extra" to PingProbeResult(1)))
+        assertEquals(1, tracker.snapshot.reachableCount)
+        tracker.complete(1, mapOf("b" to PingProbeResult(10), "extra2" to PingProbeResult(2)))
+        assertEquals(2, tracker.snapshot.reachableCount)
+        assertEquals(10L, tracker.snapshot.bestLatencyMs)
+    }
 }

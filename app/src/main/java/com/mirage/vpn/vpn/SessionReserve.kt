@@ -4,7 +4,7 @@ import com.mirage.vpn.data.VpnProfile
 
 /**
  * Owned by the tunnel mutex. No configurations, sockets or scan jobs survive
- * planning. Refill unused slots only from measurements newer than the plan.
+ * planning. A network change also admits fresh measurements predating the plan.
  */
 internal class SessionReserve private constructor(
     private val root: String,
@@ -33,8 +33,8 @@ internal class SessionReserve private constructor(
         val hy2 = context.hy2ViaXray ?: return null
         val expected = if (active == root) rootDigest else entries[active] ?: return null
         if (current.subscriptionId != group || current.connectionConfigDigest(hy2) != expected) return null
-        knownEndpoints[current.id] = current.endpoint()
-        profiles.forEach { if (it.id in tried || it.id in entries) knownEndpoints[it.id] = it.endpoint() }
+        // Preserve the planned address even if the same ID moves to another host.
+        profiles.forEach { if (it.id in tried) knownEndpoints.putIfAbsent(it.id, it.endpoint()) }
         // Never bounce back to a previously failed slot, even after Outage.recovered().
         val consumed = entries.keys.indexOf(active) + 1
         val past = entries.keys.take(consumed).toSet()

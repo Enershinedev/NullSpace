@@ -36,7 +36,7 @@ class ActiveProbeTest {
     }
 
     @Test fun anInvalidStatusLineCannotConfirmReachability() {
-        for (line in listOf("other 204 OK", "HTTP/1.1 +204 OK", "HTTP/1.1 0204 OK")) {
+        for (line in listOf("\r\nHTTP/1.1 204 OK", "other 204 OK", "HTTP/1.1 +204 OK", "HTTP/1.1 0204 OK")) {
             assertTrue(runCatching { Socks5Client.readStatusResponse((line + "\r\n\r\n").byteInputStream()) }.isFailure)
         }
     }
@@ -407,5 +407,15 @@ class ActiveProbeTest {
         assertNull(round.primary?.verdict)
         assertEquals(ProbeVerdict.SUCCESS, round.secondary?.verdict)
         assertEquals(33L, round.secondary?.latencyMs)
+    }
+
+    @Test fun chunksRequireCrlfAtEveryBoundary() {
+        val body = "1\r\nx\r\n0\r\nTrailer: ok\r\n\r\n"
+        assertArrayEquals(byteArrayOf(120), Socks5Client.readChunkedBody(body.byteInputStream(), 1))
+        for (i in body.indices.filter { body[it] == '\r' }) {
+            assertThrows(IllegalStateException::class.java) {
+                Socks5Client.readChunkedBody(body.removeRange(i, i + 1).byteInputStream(), 1)
+            }
+        }
     }
 }

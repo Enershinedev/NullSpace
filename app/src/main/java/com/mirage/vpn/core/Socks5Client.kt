@@ -288,7 +288,7 @@ object Socks5Client {
         }
 
         val rawHeaders = String(headerBuf.toByteArray(), StandardCharsets.ISO_8859_1)
-        val lines = rawHeaders.split("\r\n", "\n").filter { it.isNotEmpty() }
+        val lines = rawHeaders.split("\r\n", "\n")
         val statusLine = lines.firstOrNull() ?: throw IllegalStateException("Пустой HTTP-ответ")
         val parts = statusLine.split(' ', limit = 3)
         check(parts[0] in listOf("HTTP/1.0", "HTTP/1.1") && parts.getOrNull(1)?.length == 3 &&
@@ -355,7 +355,7 @@ object Socks5Client {
         return out.toByteArray()
     }
 
-    private fun readChunkedBody(inp: InputStream, maxBodyBytes: Int): ByteArray {
+    internal fun readChunkedBody(inp: InputStream, maxBodyBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
         var total = 0
         while (true) {
@@ -393,7 +393,7 @@ object Socks5Client {
         while (true) {
             val b = inp.read()
             if (b == -1) throw EOFException("Неожиданный EOF в HTTP chunked-потоке")
-            if (b == '\n'.code) break
+            check(b != '\n'.code) { "Ожидался CRLF в HTTP chunk" }
             if (b == '\r'.code) {
                 check(inp.read() == '\n'.code) { "Некорректное окончание строки HTTP chunk" }
                 break

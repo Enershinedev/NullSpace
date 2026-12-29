@@ -111,4 +111,13 @@ class SessionReserveTest {
         )
         assertEquals("b2", reserve.next(listOf(root, b1Reborn, b2), root.id, setOf("b1"), later)?.id)
     }
+
+    @Test fun changedFailedSlotShouldNotEraseItsOldAddress() {
+        val later = context.copy(nowMs = 20_000)
+        val moved = node("a", 20).copy(address = "moved.example.org")
+        val alias = node("new", 1).copy(address = "a.example.org", pingMeasurement = PingMeasurement(19_000, PingNetworkType.WIFI))
+        val safe = node("safe", 50).copy(pingMeasurement = PingMeasurement(19_000, PingNetworkType.WIFI))
+        assertEquals("a", plan.next(pool, root.id, emptySet(), context)?.id)
+        assertEquals("safe", plan.next(listOf(root, moved, alias, safe), root.id, setOf("a"), later)?.id)
+    }
 }

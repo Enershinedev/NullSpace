@@ -104,4 +104,28 @@ class ReleaseLifecycleTest {
         checks.cancel()
         assertNull(checks.message)
     }
+
+    @Test fun resumeBeforeCancelCompletes() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("release-check", Context.MODE_PRIVATE).edit().clear().apply()
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        var calls = 0
+        val checks = ReleaseChecks(app, this) { _, _ ->
+            if (++calls == 1) {
+                started.complete(Unit)
+                try { awaitCancellation() } finally { withContext(NonCancellable) { finish.await() } }
+            }
+            ReleaseReply(503)
+        }
+        checks.setForeground(true)
+        withTimeout(5_000) { while (!checks.loaded) delay(5) }
+        checks.setDaily(true)
+        withTimeout(5_000) { started.await() }
+        checks.setForeground(false)
+        checks.setForeground(true)
+        finish.complete(Unit)
+        withTimeout(5_000) { while (checks.busy) delay(5) }
+        assertEquals(2, calls)
+    }
 }

@@ -33,6 +33,8 @@ internal data class ServerQualityRecord(
     val latencyJitterMs: Double = 0.0,
     val successCount: Int = 0,
     val failureCount: Int = 0,
+    val successWeight: Double = successCount.toDouble(),
+    val failureWeight: Double = failureCount.toDouble(),
     val recentConnectMs: Double? = null,
     val recentDrops: Int = 0,
     // Sum of individually decayed drops, evaluated at updatedAtMs.
@@ -64,9 +66,18 @@ internal class ServerQualityScorer(
 ) {
     private val records = LinkedHashMap<String, ServerQualityRecord>()
 
+    private fun decaySince(atMs: Long, nowMs: Long): Double =
+        0.5.pow((nowMs - atMs).coerceAtLeast(0L).toDouble() / halfLifeMs)
+
+    private fun ServerQualityRecord?.successesAt(nowMs: Long): Double =
+        if (this == null) 0.0 else successWeight * decaySince(updatedAtMs, nowMs)
+
+    private fun ServerQualityRecord?.failuresAt(nowMs: Long): Double =
+        if (this == null) 0.0 else failureWeight * decaySince(updatedAtMs, nowMs)
+
     private fun ServerQualityRecord?.dropsAt(nowMs: Long): Double =
         if (this == null || dropWeight == 0.0) 0.0
-        else dropWeight * 0.5.pow((nowMs - updatedAtMs).coerceAtLeast(0L).toDouble() / halfLifeMs)
+        else dropWeight * decaySince(updatedAtMs, nowMs)
 
     private fun measuredLatency(profile: VpnProfile, context: FailoverPingContext, engine: PingEngine): Long? =
         profile.latencyMs?.takeIf {
@@ -121,6 +132,8 @@ internal class ServerQualityScorer(
                 failureCount = prev?.failureCount ?: 0,
                 recentConnectMs = connectEma,
                 recentDrops = prev?.recentDrops ?: 0,
+                successWeight = prev.successesAt(nowMs) + 1.0,
+                failureWeight = prev.failuresAt(nowMs),
                 dropWeight = prev.dropsAt(nowMs),
                 recoverySuccesses = prev?.recoverySuccesses ?: 0,
                 recoveryAttempts = prev?.recoveryAttempts ?: 0,
@@ -141,6 +154,8 @@ internal class ServerQualityScorer(
                 failureCount = (prev?.failureCount ?: 0) + 1,
                 recentConnectMs = prev?.recentConnectMs,
                 recentDrops = prev?.recentDrops ?: 0,
+                successWeight = prev.successesAt(nowMs),
+                failureWeight = prev.failuresAt(nowMs) + 1.0,
                 dropWeight = prev.dropsAt(nowMs),
                 recoverySuccesses = prev?.recoverySuccesses ?: 0,
                 recoveryAttempts = prev?.recoveryAttempts ?: 0,
@@ -168,6 +183,8 @@ internal class ServerQualityScorer(
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
             recentDrops = (prev?.recentDrops ?: 0) + 1,
+            successWeight = prev.successesAt(nowMs),
+            failureWeight = prev.failuresAt(nowMs),
             dropWeight = prev.dropsAt(nowMs) + 1.0,
             lastFailureAtMs = nowMs,
             cooldownUntilMs = nowMs + cooldownDurationMs,
@@ -191,6 +208,8 @@ internal class ServerQualityScorer(
         if ((records[mapKey]?.updatedAtMs ?: 0L) > nowMs) return
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
+            successWeight = prev.successesAt(nowMs),
+            failureWeight = prev.failuresAt(nowMs),
             dropWeight = prev.dropsAt(nowMs),
             recoveryAttempts = (prev?.recoveryAttempts ?: 0) + 1,
             recoverySuccesses = (prev?.recoverySuccesses ?: 0) + if (succeeded) 1 else 0,
@@ -237,14 +256,9 @@ internal class ServerQualityScorer(
         val jitterScore = 15.0 - jitterPenalty
 
         // 3. Доля успешных проверок (до 25 баллов; НЕ packet loss!).
-        val total = record.totalChecks
-        val checkReliability = if (total > 0) {
-            // Сглаживание Лапласа к 0.5 при малом числе наблюдений.
-            val smoothedRate = (record.successCount + 1.0) / (total + 2.0)
-            25.0 * smoothedRate
-        } else {
-            12.5
-        }
+        val successes = record.successesAt(nowMs)
+        val failures = record.failuresAt(nowMs)
+        val checkReliability = 25.0 * (successes + 1.0) / (successes + failures + 2.0)
 
         // 4. Успешность восстановлений (до 10 баллов) и скорость подключения (до 5 баллов).
         val recoveryScore = if (record.recoveryAttempts > 0) {
@@ -306,6 +320,8 @@ internal class ServerQualityScorer(
                     .put("jit", r.latencyJitterMs)
                     .put("ok", r.successCount)
                     .put("fail", r.failureCount)
+                    .put("okWeight", r.successWeight)
+                    .put("failWeight", r.failureWeight)
                     .put("conn", r.recentConnectMs ?: JSONObject.NULL)
                     .put("drops", r.recentDrops)
                     .put("dropWeight", r.dropWeight)
@@ -339,6 +355,12 @@ internal class ServerQualityScorer(
             // Older caches only know the last failure. Preserve their decayed penalty once.
             val weight = obj.optDouble("dropWeight").takeIf { it.isFinite() && it in 0.0..drops.toDouble() }
                 ?: if (lastFailure > 0) drops * 0.5.pow((upd - lastFailure).toDouble() / halfLifeMs) else 0.0
+            val lastSuccess = obj.optLong("lastOk", 0L).coerceIn(0L, upd)
+            val successes = obj.optInt("ok", 0).coerceIn(0, MAX_COUNTER)
+            val failures = obj.optInt("fail", 0).coerceIn(0, MAX_COUNTER)
+            fun probeWeight(field: String, count: Int, last: Long): Double =
+                obj.optDouble(field).takeIf { it.isFinite() && it in 0.0..count.toDouble() }
+                    ?: count * decaySince(last, upd)
             val attempts = obj.optInt("rAll", 0).coerceIn(0, MAX_COUNTER)
             val rec = ServerQualityRecord(
                 profileKeyHash = k,
@@ -347,14 +369,16 @@ internal class ServerQualityScorer(
                 engine = e,
                 emaLatencyMs = ema,
                 latencyJitterMs = obj.optDouble("jit", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
-                successCount = obj.optInt("ok", 0).coerceIn(0, MAX_COUNTER),
-                failureCount = obj.optInt("fail", 0).coerceIn(0, MAX_COUNTER),
+                successCount = successes,
+                failureCount = failures,
+                successWeight = probeWeight("okWeight", successes, lastSuccess),
+                failureWeight = probeWeight("failWeight", failures, lastFailure),
                 recentConnectMs = conn,
                 recentDrops = drops,
                 dropWeight = weight,
                 recoverySuccesses = obj.optInt("rOk", 0).coerceIn(0, attempts),
                 recoveryAttempts = attempts,
-                lastSuccessAtMs = obj.optLong("lastOk", 0L).coerceIn(0L, upd),
+                lastSuccessAtMs = lastSuccess,
                 lastFailureAtMs = lastFailure,
                 cooldownUntilMs = obj.optLong("cool", 0L).coerceIn(0L, upd + cooldownDurationMs),
                 updatedAtMs = upd,

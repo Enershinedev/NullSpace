@@ -155,25 +155,30 @@ internal class PingProgressTracker(
         }
     }
 
+    private fun mergeResultsLocked(batch: Map<String, PingProbeResult>) {
+        batch.forEach { (id, result) ->
+            val kind = result.resolvedOutcomeKind()
+            val previousKind = outcomes[id]
+            if (previousKind == null && outcomes.size >= lastSnapshot.totalCount) return@forEach
+            // При повторной попытке никогда не ухудшаем уже подтверждённый REACHABLE результат.
+            if (previousKind == PingOutcomeKind.REACHABLE && kind != PingOutcomeKind.REACHABLE) {
+                return@forEach
+            }
+            outcomes[id] = kind
+            val delay = result.delayMs
+            if (kind == PingOutcomeKind.REACHABLE && delay != null && delay >= 0L) {
+                latencies[id] = delay
+            } else if (kind != PingOutcomeKind.REACHABLE) {
+                latencies.remove(id)
+            }
+        }
+    }
+
     fun onBatchResult(runId: Long, batch: Map<String, PingProbeResult>) {
         if (batch.isEmpty()) return
         publish {
             if (runId != currentRunId || !lastSnapshot.isActive) return
-            batch.forEach { (id, result) ->
-                val kind = result.resolvedOutcomeKind()
-                val previousKind = outcomes[id]
-                // При повторной попытке никогда не ухудшаем уже подтверждённый REACHABLE результат.
-                if (previousKind == PingOutcomeKind.REACHABLE && kind != PingOutcomeKind.REACHABLE) {
-                    return@forEach
-                }
-                outcomes[id] = kind
-                val delay = result.delayMs
-                if (kind == PingOutcomeKind.REACHABLE && delay != null && delay >= 0L) {
-                    latencies[id] = delay
-                } else if (kind != PingOutcomeKind.REACHABLE) {
-                    latencies.remove(id)
-                }
-            }
+            mergeResultsLocked(batch)
             val nextPhase = if (lastSnapshot.phase == PingUiPhase.PREPARING) {
                 PingUiPhase.RUNNING
             } else {
@@ -187,20 +192,7 @@ internal class PingProgressTracker(
         publish {
             if (runId != currentRunId) return
             if (!lastSnapshot.isActive) return
-            if (finalResults.isNotEmpty() && lastSnapshot.isActive) {
-                finalResults.forEach { (id, result) ->
-                    val kind = result.resolvedOutcomeKind()
-                    val previousKind = outcomes[id]
-                    if (previousKind == PingOutcomeKind.REACHABLE && kind != PingOutcomeKind.REACHABLE) return@forEach
-                    outcomes[id] = kind
-                    val delay = result.delayMs
-                    if (kind == PingOutcomeKind.REACHABLE && delay != null && delay >= 0L) {
-                        latencies[id] = delay
-                    } else if (kind != PingOutcomeKind.REACHABLE) {
-                        latencies.remove(id)
-                    }
-                }
-            }
+            mergeResultsLocked(finalResults)
             buildCompletedLocked()
         }
     }
