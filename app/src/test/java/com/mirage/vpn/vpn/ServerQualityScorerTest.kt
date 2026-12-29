@@ -13,6 +13,53 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerQualityScorerTest {
+    @Test fun unrelatedProbeFailureDoesNotRestoreWeekOldDropPenaltyAfterReload() {
+        val wifi = PingNetworkType.WIFI
+        val p = profile("p")
+        val later = 1_000L + 7 * ServerQualityScorer.HALF_LIFE_MS
+        fun score(drops: Int): Double {
+            val original = ServerQualityScorer()
+            repeat(drops) { original.recordDrop(p, true, wifi, PingEngine.XRAY, 1_000L) }
+            original.recordProbe(p, true, wifi, PingEngine.XRAY, 100, later - 1)
+            val restored = ServerQualityScorer().apply { loadFromJson(original.encode(), later) }
+            restored.recordProbe(p, true, wifi, PingEngine.XRAY, null, later)
+            return restored.scoreFor(p, true, wifi, nowMs = later)!!
+        }
+        assertEquals(4 * 8.0 / 128, score(0) - score(4), 0.001)
+    }
+
+    @Test fun missingLatencyHistoryCannotBorrowFromAnotherNetworkOrExpiredTest() {
+        val now = 5_000_000L
+        val wifi = PingNetworkType.WIFI
+        val p = profile("p")
+        val scorer = ServerQualityScorer()
+        val context = FailoverPingContext(wifi, true, now)
+        val cellular = p.copy(latencyMs = 1, pingStatus = com.mirage.vpn.data.PingStatus.REACHABLE,
+            pingMeasurement = com.mirage.vpn.data.PingMeasurement(now, PingNetworkType.CELLULAR))
+        val stale = cellular.copy(pingMeasurement = com.mirage.vpn.data.PingMeasurement(1, wifi))
+        repeat(2) {
+            for (candidate in listOf(cellular, stale)) {
+                assertEquals(scorer.selectionScore(p, context), scorer.selectionScore(candidate, context), 0.001)
+            }
+            scorer.recordRecovery(p, true, wifi, PingEngine.XRAY, true, now)
+        }
+    }
+
+    @Test fun legacyDropPenaltySurvivesUpgradeWithoutResettingItsAge() {
+        val wifi = PingNetworkType.WIFI
+        val p = profile("legacy")
+        val later = 1_000L + ServerQualityScorer.HALF_LIFE_MS
+        val scorer = ServerQualityScorer()
+        scorer.recordDrop(p, true, wifi, PingEngine.XRAY, 1_000)
+        scorer.recordProbe(p, true, wifi, PingEngine.XRAY, 30, later)
+        val old = org.json.JSONArray(scorer.encode())
+        old.getJSONObject(0).remove("dropWeight")
+        val restored = ServerQualityScorer().apply { loadFromJson(old.toString(), later) }
+        assertEquals(0.5, restored.snapshot().single().dropWeight, 0.001)
+        restored.recordDrop(p, true, wifi, PingEngine.XRAY, later)
+        assertEquals(1.5, restored.snapshot().single().dropWeight, 0.001)
+    }
+
     @Test fun completedAttemptsPersistButNotAcrossNetworkOrEngine() {
         val p = profile("p")
         val scorer = ServerQualityScorer()

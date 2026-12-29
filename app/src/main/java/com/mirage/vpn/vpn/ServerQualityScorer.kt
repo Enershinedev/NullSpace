@@ -35,6 +35,8 @@ internal data class ServerQualityRecord(
     val failureCount: Int = 0,
     val recentConnectMs: Double? = null,
     val recentDrops: Int = 0,
+    // Sum of individually decayed drops, evaluated at updatedAtMs.
+    val dropWeight: Double = 0.0,
     val recoverySuccesses: Int = 0,
     val recoveryAttempts: Int = 0,
     val lastSuccessAtMs: Long = 0L,
@@ -61,6 +63,16 @@ internal class ServerQualityScorer(
     private val cooldownDurationMs: Long = COOLDOWN_DURATION_MS,
 ) {
     private val records = LinkedHashMap<String, ServerQualityRecord>()
+
+    private fun ServerQualityRecord?.dropsAt(nowMs: Long): Double =
+        if (this == null || dropWeight == 0.0) 0.0
+        else dropWeight * 0.5.pow((nowMs - updatedAtMs).coerceAtLeast(0L).toDouble() / halfLifeMs)
+
+    private fun measuredLatency(profile: VpnProfile, context: FailoverPingContext, engine: PingEngine): Long? =
+        profile.latencyMs?.takeIf {
+            FailoverSelector.isFreshOnRoute(profile, context) &&
+                (profile.pingMeasurement?.engine ?: engine) == engine
+        }
 
     private fun keyOf(profileKeyHash: String, network: PingNetworkType, engine: PingEngine): String =
         "$profileKeyHash|${network.name}|${engine.name}"
@@ -108,7 +120,8 @@ internal class ServerQualityScorer(
                 successCount = (prev?.successCount ?: 0) + 1,
                 failureCount = prev?.failureCount ?: 0,
                 recentConnectMs = connectEma,
-                recentDrops = (prev?.recentDrops ?: 0).coerceAtLeast(0),
+                recentDrops = prev?.recentDrops ?: 0,
+                dropWeight = prev.dropsAt(nowMs),
                 recoverySuccesses = prev?.recoverySuccesses ?: 0,
                 recoveryAttempts = prev?.recoveryAttempts ?: 0,
                 lastSuccessAtMs = nowMs,
@@ -128,6 +141,7 @@ internal class ServerQualityScorer(
                 failureCount = (prev?.failureCount ?: 0) + 1,
                 recentConnectMs = prev?.recentConnectMs,
                 recentDrops = prev?.recentDrops ?: 0,
+                dropWeight = prev.dropsAt(nowMs),
                 recoverySuccesses = prev?.recoverySuccesses ?: 0,
                 recoveryAttempts = prev?.recoveryAttempts ?: 0,
                 lastSuccessAtMs = prev?.lastSuccessAtMs ?: 0L,
@@ -154,6 +168,7 @@ internal class ServerQualityScorer(
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
             recentDrops = (prev?.recentDrops ?: 0) + 1,
+            dropWeight = prev.dropsAt(nowMs) + 1.0,
             lastFailureAtMs = nowMs,
             cooldownUntilMs = nowMs + cooldownDurationMs,
             updatedAtMs = nowMs,
@@ -176,6 +191,7 @@ internal class ServerQualityScorer(
         if ((records[mapKey]?.updatedAtMs ?: 0L) > nowMs) return
         val prev = records[mapKey]?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, nowMs) }
         val next = (prev ?: ServerQualityRecord(profileHash, digest, network, engine)).copy(
+            dropWeight = prev.dropsAt(nowMs),
             recoveryAttempts = (prev?.recoveryAttempts ?: 0) + 1,
             recoverySuccesses = (prev?.recoverySuccesses ?: 0) + if (succeeded) 1 else 0,
             lastFailureAtMs = if (succeeded) prev?.lastFailureAtMs ?: 0L else nowMs,
@@ -208,7 +224,8 @@ internal class ServerQualityScorer(
         val decay = 0.5.pow(ageMs.toDouble() / halfLifeMs.toDouble())
 
         // 1. Базовая оценка задержки (до 45 баллов).
-        val effectiveLatency = record.emaLatencyMs ?: profile.latencyMs?.toDouble()
+        val effectiveLatency = record.emaLatencyMs
+            ?: measuredLatency(profile, FailoverPingContext(network, hy2ViaXray, nowMs), engine)?.toDouble()
         val latencyScore = if (effectiveLatency != null) {
             (45.0 * (1.0 - (effectiveLatency / 2_000.0).coerceIn(0.0, 1.0)))
         } else {
@@ -240,9 +257,7 @@ internal class ServerQualityScorer(
         } ?: 2.5
 
         // 5. Затухающие штрафы за недавние обрывы и cooldown.
-        val dropAgeMs = (nowMs - record.lastFailureAtMs).coerceAtLeast(0L)
-        val dropDecay = if (record.lastFailureAtMs > 0L) 0.5.pow(dropAgeMs.toDouble() / halfLifeMs.toDouble()) else 0.0
-        val dropPenalty = (record.recentDrops * 8.0 * dropDecay).coerceAtMost(30.0)
+        val dropPenalty = (record.dropsAt(nowMs) * 8.0).coerceAtMost(30.0)
         val cooldownPenalty = if (record.cooldownUntilMs > nowMs) {
             val remainingRatio = ((record.cooldownUntilMs - nowMs).toDouble() / cooldownDurationMs.toDouble()).coerceIn(0.0, 1.0)
             20.0 * remainingRatio
@@ -261,10 +276,9 @@ internal class ServerQualityScorer(
     // larger than every possible cooldown. Only use latency on the same link.
     fun selectionScore(profile: VpnProfile, context: FailoverPingContext): Double {
         val hy2 = context.hy2ViaXray ?: true
-        val sample = profile.pingMeasurement
-        val engine = sample?.engine?.takeIf { sample.hy2ViaXray == hy2 } ?: defaultEngineFor(profile, hy2)
+        val engine = defaultEngineFor(profile, hy2)
         scoreFor(profile, hy2, context.networkType, engine, context.nowMs)?.let { return it }
-        val latency = profile.latencyMs?.takeIf { sample?.networkType == context.networkType }
+        val latency = measuredLatency(profile, context, engine)
         return 36.0 + (latency?.let { 45.0 * (1 - (it / 2000.0).coerceIn(0.0, 1.0)) } ?: 20.0)
     }
 
@@ -294,6 +308,7 @@ internal class ServerQualityScorer(
                     .put("fail", r.failureCount)
                     .put("conn", r.recentConnectMs ?: JSONObject.NULL)
                     .put("drops", r.recentDrops)
+                    .put("dropWeight", r.dropWeight)
                     .put("rOk", r.recoverySuccesses)
                     .put("rAll", r.recoveryAttempts)
                     .put("lastOk", r.lastSuccessAtMs)
@@ -319,22 +334,29 @@ internal class ServerQualityScorer(
             if (!isRecent(upd, nowMs)) continue
             val ema = if (obj.isNull("ema")) null else obj.optDouble("ema").takeIf { it >= 0.0 && it.isFinite() }
             val conn = if (obj.isNull("conn")) null else obj.optDouble("conn").takeIf { it >= 0.0 && it.isFinite() }
+            val drops = obj.optInt("drops", 0).coerceIn(0, MAX_COUNTER)
+            val lastFailure = obj.optLong("lastFail", 0L).coerceIn(0L, upd)
+            // Older caches only know the last failure. Preserve their decayed penalty once.
+            val weight = obj.optDouble("dropWeight").takeIf { it.isFinite() && it in 0.0..drops.toDouble() }
+                ?: if (lastFailure > 0) drops * 0.5.pow((upd - lastFailure).toDouble() / halfLifeMs) else 0.0
+            val attempts = obj.optInt("rAll", 0).coerceIn(0, MAX_COUNTER)
             val rec = ServerQualityRecord(
                 profileKeyHash = k,
                 configDigest = d,
                 networkType = n,
                 engine = e,
                 emaLatencyMs = ema,
-                latencyJitterMs = obj.optDouble("jit", 0.0).coerceAtLeast(0.0),
-                successCount = obj.optInt("ok", 0).coerceAtLeast(0),
-                failureCount = obj.optInt("fail", 0).coerceAtLeast(0),
+                latencyJitterMs = obj.optDouble("jit", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                successCount = obj.optInt("ok", 0).coerceIn(0, MAX_COUNTER),
+                failureCount = obj.optInt("fail", 0).coerceIn(0, MAX_COUNTER),
                 recentConnectMs = conn,
-                recentDrops = obj.optInt("drops", 0).coerceAtLeast(0),
-                recoverySuccesses = obj.optInt("rOk", 0).coerceAtLeast(0),
-                recoveryAttempts = obj.optInt("rAll", 0).coerceAtLeast(0),
-                lastSuccessAtMs = obj.optLong("lastOk", 0L).coerceAtLeast(0L),
-                lastFailureAtMs = obj.optLong("lastFail", 0L).coerceAtLeast(0L),
-                cooldownUntilMs = obj.optLong("cool", 0L).coerceAtLeast(0L),
+                recentDrops = drops,
+                dropWeight = weight,
+                recoverySuccesses = obj.optInt("rOk", 0).coerceIn(0, attempts),
+                recoveryAttempts = attempts,
+                lastSuccessAtMs = obj.optLong("lastOk", 0L).coerceIn(0L, upd),
+                lastFailureAtMs = lastFailure,
+                cooldownUntilMs = obj.optLong("cool", 0L).coerceIn(0L, upd + cooldownDurationMs),
                 updatedAtMs = upd,
             )
             records[keyOf(k, n, e)] = rec
@@ -355,6 +377,7 @@ internal class ServerQualityScorer(
         atMs in 1..nowMs && nowMs - atMs < ttlMs
 
     companion object {
+        private const val MAX_COUNTER = Int.MAX_VALUE / 4
         internal const val MAX_RECORDS = 256
         internal const val TTL_MS = 14L * 24L * 60L * 60L * 1_000L
         internal const val HALF_LIFE_MS = 24L * 60L * 60L * 1_000L
