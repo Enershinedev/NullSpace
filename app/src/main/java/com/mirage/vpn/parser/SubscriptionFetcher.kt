@@ -1,6 +1,7 @@
 package com.mirage.vpn.parser
 
 import android.content.Context
+import com.mirage.vpn.core.HttpBodyFraming
 import com.mirage.vpn.core.Socks5Client
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
@@ -177,13 +178,14 @@ object SubscriptionFetcher {
             if (code !in 200..299 || code == 206 || conn.getHeaderField("Content-Range") != null) {
                 throw SafeSubscriptionException("HTTP $code при загрузке подписки")
             }
-            if (conn.contentLengthLong > MAX_SUBSCRIPTION_BYTES) {
+            val expected = HttpBodyFraming.expectedBytes(conn)
+            if (expected > MAX_SUBSCRIPTION_BYTES) {
                 throw SafeSubscriptionException("Размер подписки превышает лимит (${MAX_SUBSCRIPTION_BYTES / (1024 * 1024)} МБ)")
             }
             val body = conn.inputStream.use { stream ->
                 val streamReg = cancelHandle?.register { stream.close() }
                 try {
-                    readBoundedUtf8(stream, expectedBytes = conn.contentLengthLong) {
+                    readBoundedUtf8(stream, expectedBytes = expected) {
                         cancelHandle?.checkCancelled()
                         checkCancelled()
                     }

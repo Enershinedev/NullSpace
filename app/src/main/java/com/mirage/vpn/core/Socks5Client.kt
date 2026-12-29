@@ -290,10 +290,14 @@ object Socks5Client {
         val rawHeaders = String(headerBuf.toByteArray(), StandardCharsets.ISO_8859_1)
         val lines = rawHeaders.split("\r\n", "\n").filter { it.isNotEmpty() }
         val statusLine = lines.firstOrNull() ?: throw IllegalStateException("Пустой HTTP-ответ")
-        val parts = statusLine.split(" ", limit = 3)
-        val code = parts.getOrNull(1)?.toIntOrNull()
-            ?: throw IllegalStateException("Некорректная строка статуса HTTP: $statusLine")
+        val parts = statusLine.split(' ', limit = 3)
+        check(parts[0] in listOf("HTTP/1.0", "HTTP/1.1") && parts.getOrNull(1)?.length == 3 &&
+            parts[1].all { it in '0'..'9' } && parts[1].first() in '1'..'5') {
+            "Некорректная строка статуса HTTP"
+        }
+        val code = parts[1].toInt()
 
+        val framing = HttpBodyFraming()
         val headerMap = LinkedHashMap<String, String>()
         for (i in 1 until lines.size) {
             val line = lines[i]
@@ -301,7 +305,8 @@ object Socks5Client {
             if (idx > 0) {
                 val key = line.substring(0, idx).trim().lowercase()
                 val value = line.substring(idx + 1).trim()
-                headerMap[key] = value
+                framing.add(key, value)
+                headerMap[key] = if (key == "content-length") framing.length.toString() else value
             }
         }
         return SocksHttpResponse(code, headerMap, ByteArray(0))
@@ -313,7 +318,7 @@ object Socks5Client {
         maxBodyBytes: Int,
     ): ByteArray {
         val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase()
-        if ("chunked" in transferEncoding) {
+        if (transferEncoding == "chunked") {
             return readChunkedBody(inp, maxBodyBytes)
         }
         val contentLength = headers["content-length"]?.let { value ->
@@ -356,10 +361,14 @@ object Socks5Client {
         while (true) {
             val sizeLine = readAsciiLine(inp).substringBefore(';').trim()
             val chunkSize = sizeLine.toIntOrNull(16)
-                ?: throw IllegalStateException("Некорректный размер chunk: '$sizeLine'")
+            check(chunkSize != null && sizeLine.first() !in "+-") { "Некорректный размер HTTP chunk" }
             if (chunkSize == 0) {
-                while (readAsciiLine(inp).isNotEmpty()) {
-                    // consume optional trailers
+                var trailerBytes = 0
+                while (true) {
+                    val line = readAsciiLine(inp)
+                    if (line.isEmpty()) break
+                    trailerBytes += line.length + 2
+                    check(trailerBytes <= MAX_HEADER_BYTES) { "Слишком большие завершающие HTTP-заголовки" }
                 }
                 return out.toByteArray()
             }
@@ -385,10 +394,12 @@ object Socks5Client {
             val b = inp.read()
             if (b == -1) throw EOFException("Неожиданный EOF в HTTP chunked-потоке")
             if (b == '\n'.code) break
-            if (b != '\r'.code) {
-                sb.append(b.toChar())
-                if (sb.length > 8192) throw IllegalStateException("Слишком длинная строка в HTTP chunked-потоке")
+            if (b == '\r'.code) {
+                check(inp.read() == '\n'.code) { "Некорректное окончание строки HTTP chunk" }
+                break
             }
+            sb.append(b.toChar())
+            if (sb.length > 8192) throw IllegalStateException("Слишком длинная строка в HTTP chunked-потоке")
         }
         return sb.toString()
     }

@@ -35,6 +35,12 @@ class ActiveProbeTest {
         }
     }
 
+    @Test fun anInvalidStatusLineCannotConfirmReachability() {
+        for (line in listOf("other 204 OK", "HTTP/1.1 +204 OK", "HTTP/1.1 0204 OK")) {
+            assertTrue(runCatching { Socks5Client.readStatusResponse((line + "\r\n\r\n").byteInputStream()) }.isFailure)
+        }
+    }
+
     @Test fun lateLocalTimeoutCannotDiscardAnAlreadyRunningSuccessfulSecondary() = runBlocking {
         val secondaryStarted = CompletableDeferred<Unit>()
         val primaryFailed = CompletableDeferred<Unit>()

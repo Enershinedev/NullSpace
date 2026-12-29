@@ -61,6 +61,26 @@ class SubscriptionResponseTest {
         }
     }
 
+    @Test fun conflictingLengthsMustNotCommitTheFirstValidServer() {
+        for (tunnel in listOf(false, true)) {
+            val result = runCatching {
+                response("200 OK\r\nContent-Length: 500\r\nContent-Length: " + body.length, tunnel)
+            }
+            assertTrue("tunnel=$tunnel", result.isFailure)
+        }
+    }
+
+    @Test fun onlyCompleteChunkedBodiesAreAccepted() {
+        val headers = "200 OK\r\nTransfer-Encoding: chunked"
+        val payload = body.length.toString(16) + "\r\n" + body + "\r\n0\r\n"
+        assertEquals(body, response(headers, true, payload + "Checksum: ok\r\n\r\n").body)
+        for (bad in listOf(headers + "\r\nContent-Length: 500", headers.replace("chunked", "unchunked"))) {
+            assertTrue(runCatching { response(bad, true, payload + "\r\n") }.isFailure)
+        }
+        val tooMany = ("X-Note: " + "x".repeat(4096) + "\r\n").repeat(17)
+        assertTrue(runCatching { response(headers, true, payload + tooMany + "\r\n") }.isFailure)
+    }
+
     @Test fun malformedSocksFramingIsRejected() {
         assertThrows(IllegalStateException::class.java) { response("200 OK\r\nContent-Length: -1", true) }
         for (tail in listOf("oops\r\n0\r\n\r\n", "\r\n7fffffff\r\n")) {
