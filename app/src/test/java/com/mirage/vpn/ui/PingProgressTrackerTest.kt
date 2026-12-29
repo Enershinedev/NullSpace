@@ -31,6 +31,43 @@ class PingProgressTrackerTest {
         assertTrue(tracker.snapshot.summaryText().contains("без сети"))
     }
 
+    @Test fun dismissReleasesRetryTargetsAndLateResultsDoNotReopenSummary() {
+        val tracker = PingProgressTracker()
+        tracker.begin(1, 1)
+        tracker.complete(1, mapOf("old" to PingProbeResult(null, outcomeKind = PingOutcomeKind.TIMEOUT)))
+        assertEquals(setOf("old"), tracker.retryIds())
+        tracker.dismiss()
+        tracker.onBatchResult(1, mapOf("old" to PingProbeResult(12)))
+        assertTrue(tracker.retryIds().isEmpty())
+        assertFalse(tracker.snapshot.isVisible)
+    }
+
+    @Test fun concurrentCancellationAndProgressAlwaysEndInTheSameState() {
+        val tracker = PingProgressTracker()
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            for (id in 1L..100L) {
+                val barrier = java.util.concurrent.CyclicBarrier(2)
+                tracker.begin(id, 1)
+                val result = workers.submit {
+                    barrier.await()
+                    tracker.onBatchResult(id, mapOf("one" to PingProbeResult(35)))
+                }
+                val cancel = workers.submit {
+                    barrier.await()
+                    tracker.cancel(id)
+                }
+                result.get()
+                cancel.get()
+                assertEquals(PingUiPhase.CANCELLED, tracker.snapshot.phase)
+                tracker.dismiss()
+                assertFalse(tracker.snapshot.isVisible)
+            }
+        } finally {
+            workers.shutdownNow()
+        }
+    }
+
     @Test fun lateCompletionCannotResurrectCancelledRun() {
         val tracker = PingProgressTracker()
         tracker.begin(1, 3)

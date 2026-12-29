@@ -101,13 +101,22 @@ internal class PingProgressTracker(
     var snapshot by mutableStateOf(PingProgressSnapshot())
         private set
 
+    // A worker must not publish an older snapshot after cancel, dismiss or a new run.
+    private inline fun publish(build: () -> PingProgressSnapshot) {
+        synchronized(lock) {
+            val next = build()
+            lastSnapshot = next
+            snapshot = next
+        }
+    }
+
     fun begin(
         runId: Long,
         totalCount: Int,
         mode: PingScanMode = PingScanMode.FAST,
         scope: PingScope = PingScope.All,
     ) {
-        val next = synchronized(lock) {
+        publish {
             currentRunId = runId
             startedAtMs = nowMs()
             lastEtaUpdateAtMs = 0L
@@ -121,9 +130,8 @@ internal class PingProgressTracker(
                 mode = mode,
                 scopeLabel = scope.displayLabel(),
                 totalCount = totalCount.coerceAtLeast(0),
-            ).also { lastSnapshot = it }
+            )
         }
-        snapshot = next
     }
 
     fun onPhaseChange(runId: Long, phase: PingBatchPhase) {
@@ -135,7 +143,7 @@ internal class PingProgressTracker(
             PingBatchPhase.COMPLETED -> PingUiPhase.COMPLETED
             PingBatchPhase.CANCELLED -> PingUiPhase.CANCELLED
         }
-        val next = synchronized(lock) {
+        publish {
             if (runId != currentRunId || !lastSnapshot.isActive) return
             if (uiPhase == PingUiPhase.COMPLETED) {
                 buildCompletedLocked()
@@ -143,14 +151,13 @@ internal class PingProgressTracker(
                 buildTerminalLocked(PingUiPhase.CANCELLED, errorMessage = null)
             } else {
                 buildActiveLocked(uiPhase)
-            }.also { lastSnapshot = it }
+            }
         }
-        snapshot = next
     }
 
     fun onBatchResult(runId: Long, batch: Map<String, PingProbeResult>) {
         if (batch.isEmpty()) return
-        val next = synchronized(lock) {
+        publish {
             if (runId != currentRunId || !lastSnapshot.isActive) return
             batch.forEach { (id, result) ->
                 val kind = result.resolvedOutcomeKind()
@@ -172,13 +179,12 @@ internal class PingProgressTracker(
             } else {
                 lastSnapshot.phase
             }
-            buildActiveLocked(nextPhase).also { lastSnapshot = it }
+            buildActiveLocked(nextPhase)
         }
-        snapshot = next
     }
 
     fun complete(runId: Long, finalResults: Map<String, PingProbeResult> = emptyMap()) {
-        val next = synchronized(lock) {
+        publish {
             if (runId != currentRunId) return
             if (!lastSnapshot.isActive) return
             if (finalResults.isNotEmpty() && lastSnapshot.isActive) {
@@ -195,26 +201,23 @@ internal class PingProgressTracker(
                     }
                 }
             }
-            buildCompletedLocked().also { lastSnapshot = it }
+            buildCompletedLocked()
         }
-        snapshot = next
     }
 
     fun cancel(runId: Long? = null) {
-        val next = synchronized(lock) {
+        publish {
             if (runId != null && runId != currentRunId) return
             if (!lastSnapshot.isActive) return
-            buildTerminalLocked(PingUiPhase.CANCELLED, errorMessage = null).also { lastSnapshot = it }
+            buildTerminalLocked(PingUiPhase.CANCELLED, errorMessage = null)
         }
-        snapshot = next
     }
 
     fun fail(runId: Long, message: String) {
-        val next = synchronized(lock) {
+        publish {
             if (runId != currentRunId || !lastSnapshot.isActive) return
-            buildTerminalLocked(PingUiPhase.ERROR, errorMessage = message).also { lastSnapshot = it }
+            buildTerminalLocked(PingUiPhase.ERROR, errorMessage = message)
         }
-        snapshot = next
     }
 
     fun retryIds(): Set<String> = synchronized(lock) {
@@ -225,11 +228,12 @@ internal class PingProgressTracker(
     }
 
     fun dismiss() {
-        val next = synchronized(lock) {
+        publish {
             if (lastSnapshot.isActive) return
-            PingProgressSnapshot().also { lastSnapshot = it }
+            outcomes.clear()
+            latencies.clear()
+            PingProgressSnapshot()
         }
-        snapshot = next
     }
 
     private fun countBreakdownLocked(): Triple<Int, Int, Int> {
