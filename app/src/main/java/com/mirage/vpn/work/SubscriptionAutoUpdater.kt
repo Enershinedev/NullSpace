@@ -139,8 +139,19 @@ object SubscriptionAutoUpdater {
         val fetchedResults = ArrayList<Triple<SubscriptionGroup, FetchedSubscription, List<VpnProfile>>>(urlSubs.size)
         var failedCount = 0
 
-        for (sub in urlSubs) {
+        for ((index, sub) in urlSubs.withIndex()) {
             ctx.ensureActive()
+            // The previous request may have taken long enough for the user to
+            // revoke consent, restore the library or replace a queued URL.
+            if (index > 0) {
+                val latest = readSettings()
+                if (!latest.autoUpdateEnabled || latest.adaptiveResetGeneration != expectedResetGeneration) {
+                    return AutoUpdateRunResult(urlSubs.size, 0, failedCount, skipped = true)
+                }
+                val current = readSubscriptions().singleOrNull { it.id == sub.id } ?: continue
+                if (current.isManual || current.url != sub.url || current.lastUpdatedMs != sub.lastUpdatedMs) continue
+                ctx.ensureActive()
+            }
             try {
                 val res = fetchSubscription(sub)
                 ctx.ensureActive()
@@ -218,7 +229,7 @@ object SubscriptionAutoUpdater {
             return AutoUpdateRunResult(urlSubs.size, 0, failedCount, skipped = true)
         }
 
-        val retry = allowRetry && failedCount > 0 && failedCount == urlSubs.size
+        val retry = allowRetry && failedCount > 0 && fetchedResults.isEmpty()
         if (retry) return AutoUpdateRunResult(urlSubs.size, updatedCount, failedCount, retry = true)
 
         val currentNowMs = nowMs()

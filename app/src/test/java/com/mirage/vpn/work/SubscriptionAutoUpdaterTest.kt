@@ -32,6 +32,42 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class SubscriptionAutoUpdaterTest {
 
+    @Test fun queuedUrlsAreRevalidatedAfterEveryNetworkWait() = runBlocking {
+        for (change in listOf("disable", "reset", "delete", "edit", "refresh", "rename")) {
+            var settings = AppSettings(autoUpdateEnabled = true)
+            val first = SubscriptionGroup("a", "first", "https://a.example.test/list")
+            val second = SubscriptionGroup("b", "second", "https://b.example.test/list")
+            var groups = listOf(first, second)
+            val requested = mutableListOf<String>()
+            val result = SubscriptionAutoUpdater.runAutoUpdateWithDependencies(
+                trigger = "test", allowRetry = true,
+                readSettings = { settings },
+                readSubscriptions = { groups },
+                fetchSubscription = { current ->
+                    requested += current.id
+                    if (current.id == first.id) {
+                        when (change) {
+                            "disable" -> settings = settings.copy(autoUpdateEnabled = false)
+                            "reset" -> settings = settings.copy(adaptiveResetGeneration = settings.adaptiveResetGeneration + 1)
+                            "delete" -> groups = listOf(first)
+                            "edit" -> groups = listOf(first, second.copy(url = second.url + "/new"))
+                            "refresh" -> groups = listOf(first, second.copy(lastUpdatedMs = 10))
+                            "rename" -> groups = listOf(first, second.copy(name = "new"))
+                        }
+                    }
+                    throw IOException("offline")
+                },
+                editLibrary = { _, _ -> error("no successful downloads") },
+                updateSettings = { error("no schedule write while retrying") },
+                syncDailySchedule = { _, _ -> error("no schedule write while retrying") },
+                notifyLibraryUpdated = { error("no library change") },
+            )
+            assertEquals(change, if (change == "rename") listOf("a", "b") else listOf("a"), requested)
+            assertEquals(change, change == "disable" || change == "reset", result.skipped)
+            assertEquals(change, !result.skipped, result.retry)
+        }
+    }
+
     private fun makeProfile(uri: String, index: Int = 0): VpnProfile =
         ShareLinkParsers.parseUri(uri, index)!!.let {
             it.copy(dedupKey = ShareLinkParsers.canonicalDedupKey(it.rawUri, it.configJson))
