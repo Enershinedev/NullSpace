@@ -122,11 +122,27 @@ fun HomeScreen(
     val selected = remember(profiles, selectedProfileId) {
         profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
     }
+    val activeProfile = remember(profiles, vpnState.profileId) {
+        profiles.firstOrNull { it.id == vpnState.profileId }
+    }
     val running = vpnState.state == VpnConnectionState.RUNNING
-    var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // One-shot freshness tick for profile rows: avoids recomposing the entire LazyColumn every second.
+    var freshnessNowMs by remember(vpnState.updatedAtMs, vpnState.state) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, running, vpnState.connectedSinceMs) {
-        if (!running) return@LaunchedEffect
+    LaunchedEffect(lifecycle, vpnState.updatedAtMs, vpnState.state) {
+        if (vpnState.state == VpnConnectionState.STOPPED || vpnState.updatedAtMs <= 0L) return@LaunchedEffect
+        val expiresAt = vpnState.updatedAtMs + LIVE_STATE_FRESH_MS
+        val remaining = expiresAt - System.currentTimeMillis()
+        if (remaining > 0L) {
+            delay(remaining + 50L)
+            freshnessNowMs = System.currentTimeMillis()
+        }
+    }
+    var sessionNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycle, home, running, vpnState.connectedSinceMs) {
+        if (!home || !running) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 sessionNowMs = System.currentTimeMillis()
@@ -157,7 +173,7 @@ fun HomeScreen(
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
-    fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, selected?.id, sessionNowMs)
+    fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, selected?.id, freshnessNowMs)
 
     fun LazyListScope.profileRows(rows: List<VpnProfile>) {
         itemsIndexed(rows, key = { _, profile -> "server_${profile.id}" }, contentType = { _, _ -> "profile" }) { i, profile ->
@@ -230,7 +246,7 @@ fun HomeScreen(
         }
         if (home) item("connection") {
             ConnectionPanel(
-                vpnState, sessionNowMs, selected, profiles.firstOrNull { it.id == vpnState.profileId },
+                vpnState, sessionNowMs, selected, activeProfile,
                 trafficStats, dns, needsReconnect, needsBaseReturn, tunReplacement, tunnelLatencyText,
                 onToggleConnect, onReconnectNow, onActiveTunnelTest, { showImportDialog = true },
                 onPick, names, onPingSingleProfile, testingProfileIds,

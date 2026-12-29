@@ -982,23 +982,35 @@ class RotatingFileLogWriter(
         if (!dir.exists()) {
             dir.mkdirs()
         }
-        return runCatching {
-            RandomAccessFile(lockFile, "rw").use { raf ->
-                raf.channel.lock().use {
-                    block()
-                }
+        val raf = runCatching { RandomAccessFile(lockFile, "rw") }.getOrNull()
+        if (raf == null) {
+            return block()
+        }
+        return raf.use { file ->
+            val channelLock = runCatching { file.channel.lock() }.getOrNull()
+            if (channelLock != null) {
+                channelLock.use { block() }
+            } else {
+                block()
             }
-        }.getOrElse {
-            block()
         }
     }
 
-    fun append(entry: String) = withFileLock {
-        val bytesToWrite = (entry + "\n").toByteArray(Charsets.UTF_8)
-        if (activeFile.exists() && activeFile.length() + bytesToWrite.size > maxFileBytes) {
-            rotateLocked()
+    fun append(entry: String) = appendBatch(listOf(entry))
+
+    fun appendBatch(entries: List<String>) {
+        if (entries.isEmpty()) return
+        withFileLock {
+            val sb = StringBuilder(entries.size * 96)
+            for (entry in entries) {
+                sb.append(entry).append('\n')
+            }
+            val bytesToWrite = sb.toString().toByteArray(Charsets.UTF_8)
+            if (activeFile.exists() && activeFile.length() + bytesToWrite.size > maxFileBytes) {
+                rotateLocked()
+            }
+            activeFile.appendBytes(bytesToWrite)
         }
-        activeFile.appendBytes(bytesToWrite)
     }
 
     private fun rotateLocked() {
@@ -1088,10 +1100,19 @@ object NullSpaceLogger {
 
     private const val MAX_FILE_BYTES = 512L * 1024L
     private const val MAX_ARCHIVES = 3
-    private const val NOTIFY_THROTTLE_MS = 150L
+    private const val NOTIFY_THROTTLE_MS = 500L
     private val safeSessionIdRegex = Regex("^[0-9a-f]{4,6}$")
 
     private val lastNotifyMs = AtomicLong(0L)
+    private val pendingEntries = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val flushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    private var uiLogBroadcastEnabled: Boolean = true
+
+    fun setUiLogBroadcastEnabled(enabled: Boolean) {
+        uiLogBroadcastEnabled = enabled
+    }
     private val timestampFormat = ThreadLocal.withInitial {
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     }
@@ -1185,17 +1206,49 @@ object NullSpaceLogger {
             }
         }
         val appCtx = context.applicationContext
-        runCatching {
-            ioExecutor.execute {
-                runCatching { writer(appCtx).append(entry) }
-                val now = System.currentTimeMillis()
-                val prev = lastNotifyMs.get()
-                if (now - prev >= NOTIFY_THROTTLE_MS && lastNotifyMs.compareAndSet(prev, now)) {
-                    runCatching { VpnIpc.notifyLogsUpdated(appCtx) }
+        pendingEntries.add(entry)
+        if (flushScheduled.compareAndSet(false, true)) {
+            runCatching {
+                ioExecutor.execute {
+                    try {
+                        while (true) {
+                            val batch = ArrayList<String>(16)
+                            while (batch.size < 64) {
+                                val next = pendingEntries.poll() ?: break
+                                batch.add(next)
+                            }
+                            if (batch.isNotEmpty()) {
+                                runCatching { writer(appCtx).appendBatch(batch) }
+                                if (uiLogBroadcastEnabled) {
+                                    val now = System.currentTimeMillis()
+                                    val prev = lastNotifyMs.get()
+                                    if (now - prev >= NOTIFY_THROTTLE_MS && lastNotifyMs.compareAndSet(prev, now)) {
+                                        runCatching { VpnIpc.notifyLogsUpdated(appCtx) }
+                                    }
+                                }
+                            }
+                            flushScheduled.set(false)
+                            if (pendingEntries.isEmpty() || !flushScheduled.compareAndSet(false, true)) {
+                                break
+                            }
+                        }
+                    } finally {
+                        if (pendingEntries.isEmpty()) {
+                            flushScheduled.set(false)
+                        }
+                    }
+                }
+            }.onFailure {
+                flushScheduled.set(false)
+                val fallback = ArrayList<String>()
+                while (true) {
+                    val next = pendingEntries.poll() ?: break
+                    fallback.add(next)
+                }
+                if (fallback.isNotEmpty()) {
+                    runCatching { writer(appCtx).appendBatch(fallback) }
                 }
             }
-        }.onFailure {
-            runCatching { writer(appCtx).append(entry) }
         }
     }
 

@@ -394,18 +394,94 @@ class MainActivity : ComponentActivity() {
                 }
 
                 DisposableEffect(lifecycleOwner) {
+                    val receiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            when (intent?.action) {
+                                VpnIpc.ACTION_STATE_CHANGED -> {
+                                    viewModel.onStateChangedBroadcast(VpnIpc.parseSnapshotWithMeta(intent))
+                                }
+
+                                VpnIpc.ACTION_TRAFFIC_STATS -> {
+                                    viewModel.onTrafficStatsBroadcast(VpnIpc.parseTrafficStatsFromIntent(intent))
+                                }
+
+                                VpnIpc.ACTION_LOGS_UPDATED -> {
+                                    viewModel.onLogsBroadcastReceived()
+                                }
+
+                                VpnIpc.ACTION_LIBRARY_UPDATED -> {
+                                    viewModel.onLibraryBroadcastReceived()
+                                }
+                            }
+                        }
+                    }
+                    val packageReceiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            val pkg = intent?.data?.schemeSpecificPart?.trim()?.ifBlank { null }
+                            viewModel.onPackageChanged(pkg)
+                        }
+                    }
+                    val packageFilter = IntentFilter().apply {
+                        addAction(Intent.ACTION_PACKAGE_ADDED)
+                        addAction(Intent.ACTION_PACKAGE_REMOVED)
+                        addAction(Intent.ACTION_PACKAGE_REPLACED)
+                        addAction(Intent.ACTION_PACKAGE_CHANGED)
+                        addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+                        addDataScheme("package")
+                    }
+                    var receiversRegistered = false
+                    fun registerForegroundReceivers() {
+                        if (receiversRegistered) return
+                        receiversRegistered = true
+                        VpnIpc.registerInternalReceiver(
+                            this@MainActivity,
+                            receiver,
+                            VpnIpc.ACTION_STATE_CHANGED,
+                            VpnIpc.ACTION_TRAFFIC_STATS,
+                            VpnIpc.ACTION_LOGS_UPDATED,
+                            VpnIpc.ACTION_LIBRARY_UPDATED,
+                        )
+                        VpnIpc.requestStateSync(this@MainActivity)
+                        runCatching {
+                            ContextCompat.registerReceiver(
+                                this@MainActivity,
+                                packageReceiver,
+                                packageFilter,
+                                ContextCompat.RECEIVER_NOT_EXPORTED,
+                            )
+                        }.onFailure { err ->
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка registerReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
+                        }
+                    }
+                    fun unregisterForegroundReceivers() {
+                        if (!receiversRegistered) return
+                        receiversRegistered = false
+                        runCatching { unregisterReceiver(receiver) }.onFailure { err ->
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
+                        }
+                        runCatching { unregisterReceiver(packageReceiver) }.onFailure { err ->
+                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
+                        }
+                    }
+                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        registerForegroundReceivers()
+                    }
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.onResumeSync()
-                        } else if (event == Lifecycle.Event.ON_PAUSE) {
-                            viewModel.onPauseSync()
-                        } else if (event == Lifecycle.Event.ON_STOP) {
-                            viewModel.cancelUnclaimedAutoSelection()
+                        when (event) {
+                            Lifecycle.Event.ON_START -> registerForegroundReceivers()
+                            Lifecycle.Event.ON_RESUME -> viewModel.onResumeSync()
+                            Lifecycle.Event.ON_PAUSE -> viewModel.onPauseSync()
+                            Lifecycle.Event.ON_STOP -> {
+                                unregisterForegroundReceivers()
+                                viewModel.cancelUnclaimedAutoSelection()
+                            }
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
                         lifecycleOwner.lifecycle.removeObserver(observer)
+                        unregisterForegroundReceivers()
                     }
                 }
 
@@ -433,71 +509,6 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         viewModel.finishAutomaticStart(request)
-                    }
-                }
-
-                DisposableEffect(Unit) {
-                    val receiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context?, intent: Intent?) {
-                            when (intent?.action) {
-                                VpnIpc.ACTION_STATE_CHANGED -> {
-                                    viewModel.onStateChangedBroadcast(VpnIpc.parseSnapshotWithMeta(intent))
-                                }
-
-                                VpnIpc.ACTION_TRAFFIC_STATS -> {
-                                    viewModel.onTrafficStatsBroadcast(VpnIpc.parseTrafficStatsFromIntent(intent))
-                                }
-
-                                VpnIpc.ACTION_LOGS_UPDATED -> {
-                                    viewModel.onLogsBroadcastReceived()
-                                }
-
-                                VpnIpc.ACTION_LIBRARY_UPDATED -> {
-                                    viewModel.onLibraryBroadcastReceived()
-                                }
-                            }
-                        }
-                    }
-                    VpnIpc.registerInternalReceiver(
-                        this@MainActivity,
-                        receiver,
-                        VpnIpc.ACTION_STATE_CHANGED,
-                        VpnIpc.ACTION_TRAFFIC_STATS,
-                        VpnIpc.ACTION_LOGS_UPDATED,
-                        VpnIpc.ACTION_LIBRARY_UPDATED,
-                    )
-                    VpnIpc.requestStateSync(this@MainActivity)
-                    val packageReceiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context?, intent: Intent?) {
-                            val pkg = intent?.data?.schemeSpecificPart?.trim()?.ifBlank { null }
-                            viewModel.onPackageChanged(pkg)
-                        }
-                    }
-                    val packageFilter = IntentFilter().apply {
-                        addAction(Intent.ACTION_PACKAGE_ADDED)
-                        addAction(Intent.ACTION_PACKAGE_REMOVED)
-                        addAction(Intent.ACTION_PACKAGE_REPLACED)
-                        addAction(Intent.ACTION_PACKAGE_CHANGED)
-                        addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
-                        addDataScheme("package")
-                    }
-                    runCatching {
-                        ContextCompat.registerReceiver(
-                            this@MainActivity,
-                            packageReceiver,
-                            packageFilter,
-                            ContextCompat.RECEIVER_NOT_EXPORTED,
-                        )
-                    }.onFailure { err ->
-                        NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка registerReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
-                    }
-                    onDispose {
-                        runCatching { unregisterReceiver(receiver) }.onFailure { err ->
-                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
-                        }
-                        runCatching { unregisterReceiver(packageReceiver) }.onFailure { err ->
-                            NullSpaceLogger.w(this@MainActivity, "UI", "Ошибка unregisterReceiver(packageReceiver)", mapOf("code" to com.mirage.vpn.data.LogSanitizer.classifyFailureCode(err)))
-                        }
                     }
                 }
 

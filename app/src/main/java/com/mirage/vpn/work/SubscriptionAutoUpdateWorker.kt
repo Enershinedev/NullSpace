@@ -17,7 +17,7 @@ class SubscriptionAutoUpdateWorker(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            return Result.retry()
+            return if (runAttemptCount < 2) Result.retry() else Result.failure()
         }
         return if (result.retry) Result.retry() else Result.success()
     }

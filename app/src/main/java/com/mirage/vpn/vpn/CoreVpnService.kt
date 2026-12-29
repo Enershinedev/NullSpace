@@ -367,6 +367,67 @@ class CoreVpnService : VpnService() {
     @Volatile private var trafficEvidence: HevActivityEvidence? = null
     @Volatile private var adaptiveMonitorOperation: Long? = null
     @Volatile private var dozeExits = 0L
+    @Volatile private var screenInteractive = true
+    @Volatile private var powerSaveMode = false
+    @Volatile private var screenOnCount = 0L
+    @Volatile private var lastLiveVerifyElapsedMs = 0L
+    private val statsWake = Channel<Unit>(Channel.CONFLATED)
+
+    private data class CachedSettingsEntry(
+        val lastModified: Long,
+        val length: Long,
+        val settings: AppSettings,
+    )
+    private val settingsCacheLock = Any()
+    @Volatile private var cachedSettings: CachedSettingsEntry? = null
+    @Volatile private var settingsCacheDirty = true
+
+    private fun invalidateSettingsCache() {
+        settingsCacheDirty = true
+    }
+
+    private fun readSettingsCached(): AppSettings {
+        val file = File(filesDir, "settings.json")
+        val commitFile = File(filesDir, ".library.commit")
+        if (!settingsCacheDirty && !commitFile.exists()) {
+            val cached = cachedSettings
+            if (cached != null && file.exists() &&
+                file.lastModified() == cached.lastModified &&
+                file.length() == cached.length
+            ) {
+                return cached.settings
+            }
+        }
+        val fresh = NullSpaceStorage.readSettings(applicationContext)
+        synchronized(settingsCacheLock) {
+            if (!commitFile.exists() && file.exists()) {
+                cachedSettings = CachedSettingsEntry(file.lastModified(), file.length(), fresh)
+                settingsCacheDirty = false
+            } else {
+                cachedSettings = null
+                settingsCacheDirty = true
+            }
+        }
+        return fresh
+    }
+
+    private val openNotificationIntent: PendingIntent by lazy {
+        PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private val stopNotificationIntent: PendingIntent by lazy {
+        PendingIntent.getBroadcast(
+            this,
+            1,
+            Intent(this, VpnStopReceiver::class.java).setAction(VpnIpc.ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 
     private fun signalLocalFailure(id: Long) = synchronized(networkLock) {
         if (commands.isCurrent(id) && recovery.localSignal()) {
@@ -399,12 +460,19 @@ class CoreVpnService : VpnService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 VpnIpc.ACTION_MONITOR_CHANGED -> {
+                    invalidateSettingsCache()
                     serviceScope.launch(Dispatchers.IO) {
                         runCatching { NullSpaceStorage.readSettings(applicationContext) }
                             .getOrNull()
                             ?.let { adaptiveSession.narrowPolicy(it) }
                     }
                     monitorWake.trySend(Unit)
+                }
+                VpnIpc.ACTION_LIBRARY_UPDATED -> {
+                    invalidateSettingsCache()
+                    if (adaptiveSession.isSessionAdaptive) {
+                        monitorWake.trySend(Unit)
+                    }
                 }
                 ConnectionAlerts.RECONNECT -> alertAdmission.onAlertReconnect(intent.identifier)
                 ConnectionAlerts.SWITCH -> alertAdmission.onAlertSwitch(intent.identifier)
@@ -415,7 +483,15 @@ class CoreVpnService : VpnService() {
                             intent.getLongExtra(VpnIpc.EXTRA_OBSERVER_TIME_NS, 0L),
                             active, SystemClock.elapsedRealtimeNanos(),
                         )
+                        NullSpaceLogger.setUiLogBroadcastEnabled(active)
+                        if (active) statsWake.trySend(Unit)
                         if (!active) return
+                        if (currentState == VpnConnectionState.RUNNING &&
+                            currentSnapshot.socksPort > 0 &&
+                            SystemClock.elapsedRealtime() - lastLiveVerifyElapsedMs < 25_000L
+                        ) {
+                            return
+                        }
                     }
                     verifyLiveStateAndPublish()
                 }
@@ -510,11 +586,10 @@ class CoreVpnService : VpnService() {
             if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
             val idle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode ?: false
             deviceIdle = idle
+            statsWake.trySend(Unit)
             if (!idle) {
                 dozeExits++
-                if (adaptiveMonitorOperation?.let(commands::isCurrent) == true || adaptiveSession.isSessionAdaptive) {
-                    monitorWake.trySend(Unit)
-                }
+                monitorWake.trySend(Unit)
             } else if (adaptiveSession.isSessionAdaptive) {
                 activeAdaptiveRuntime?.invalidateAndWake(doze = true)
             }
@@ -525,13 +600,43 @@ class CoreVpnService : VpnService() {
         }
     }
 
+    private val screenPowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive = false
+                    statsWake.trySend(Unit)
+                    if (adaptiveSession.isSessionAdaptive) {
+                        monitorWake.trySend(Unit)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    screenInteractive = true
+                    screenOnCount++
+                    statsWake.trySend(Unit)
+                    monitorWake.trySend(Unit)
+                }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    powerSaveMode = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+                    if (adaptiveSession.isSessionAdaptive) {
+                        monitorWake.trySend(Unit)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        NullSpaceLogger.setUiLogBroadcastEnabled(false)
         statePublisher.refreshAlwaysOnLockdownAsync()
         synchronized(probePoolLock) {
             activeProbePoolService = this
         }
-        deviceIdle = getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
+        val pm = getSystemService(PowerManager::class.java)
+        deviceIdle = pm?.isDeviceIdleMode == true
+        screenInteractive = pm?.isInteractive != false
+        powerSaveMode = pm?.isPowerSaveMode == true
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             stateMutex.withLock {
                 // Yield even if we acquired the process lock on the main thread.
@@ -552,6 +657,7 @@ class CoreVpnService : VpnService() {
             VpnIpc.ACTION_CMD_STOP,
             VpnIpc.ACTION_STOP_SESSION,
             VpnIpc.ACTION_MONITOR_CHANGED,
+            VpnIpc.ACTION_LIBRARY_UPDATED,
             ConnectionAlerts.RECONNECT,
             ConnectionAlerts.SWITCH,
         )
@@ -572,6 +678,21 @@ class CoreVpnService : VpnService() {
             )
         }.onFailure { err ->
             NullSpaceLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(dozeReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+        }
+        runCatching {
+            val powerFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                screenPowerReceiver,
+                powerFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure { err ->
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка registerReceiver(screenPowerReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
         NullSpaceLogger.i(applicationContext, TAG, "CoreVpnService создан", mapOf("pid" to Process.myPid()))
     }
@@ -624,6 +745,9 @@ class CoreVpnService : VpnService() {
         }
         runCatching { unregisterReceiver(dozeReceiver) }.onFailure { err ->
             NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(dozeReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
+        }
+        runCatching { unregisterReceiver(screenPowerReceiver) }.onFailure { err ->
+            NullSpaceLogger.w(applicationContext, "SYS", "Ошибка unregisterReceiver(screenPowerReceiver)", mapOf("code" to LogSanitizer.classifyFailureCode(err)))
         }
         recoveryOwner.release()
         heldSearchJob?.cancel()
@@ -708,6 +832,7 @@ class CoreVpnService : VpnService() {
                         signalLocalFailure(id)
                         return@withLock
                     }
+                    lastLiveVerifyElapsedMs = SystemClock.elapsedRealtime()
                 }
                 commands.commit(id) { publishState(currentSnapshot) }
             }
@@ -2311,7 +2436,17 @@ class CoreVpnService : VpnService() {
             val nm = getSystemService(NotificationManager::class.java)
 
             while (isActive && currentState == VpnConnectionState.RUNNING) {
-                delay(1_000L)
+                val preObserver = trafficObservation.tokenAt(SystemClock.elapsedRealtimeNanos())
+                if (preObserver == null) {
+                    NullSpaceLogger.setUiLogBroadcastEnabled(false)
+                }
+                val stepMs = statsPollIntervalMs(
+                    observing = preObserver != null,
+                    interactive = screenInteractive,
+                    dozing = deviceIdle,
+                    adaptiveMonitorActive = adaptiveMonitorOperation == id,
+                )
+                withTimeoutOrNull(stepMs) { statsWake.receive() }
                 if (!isActive || currentState != VpnConnectionState.RUNNING) break
                 // A restart owns stateMutex, so a stopped bridge here is unexpected.
                 if (!stateMutex.tryLock()) continue
@@ -2375,7 +2510,14 @@ class CoreVpnService : VpnService() {
                     publishedGeneration = sample.bridgeGeneration
                 }
                 if (nm != null) {
-                    val text = notificationUpdates.next(sample.atMs, observer != null, deviceIdle, idle) {
+                    val text = notificationUpdates.next(
+                        nowMs = sample.atMs,
+                        observing = observer != null,
+                        dozing = deviceIdle,
+                        idle = idle,
+                        interactive = screenInteractive,
+                        staticText = { profileName },
+                    ) {
                         val tx = TrafficStatsFormatter.formatRate(stats.txBytesPerSec)
                         val rx = TrafficStatsFormatter.formatRate(stats.rxBytesPerSec)
                         "$profileName • ↓ $rx ↑ $tx"
@@ -2388,10 +2530,12 @@ class CoreVpnService : VpnService() {
 
     private fun startHealthLoop(sessionId: String) {
         healthJob?.cancel()
+        if (!BuildConfig.DEBUG) return
         healthJob = serviceScope.launch {
             while (isActive && currentState == VpnConnectionState.RUNNING) {
                 delay(HEALTH_LOG_INTERVAL_MS)
                 if (!isActive || currentState != VpnConnectionState.RUNNING) break
+                if (deviceIdle || !screenInteractive) continue
                 NullSpaceLogger.logHealthSnapshot(applicationContext, "periodic", sessionId)
             }
         }
@@ -2689,6 +2833,9 @@ class CoreVpnService : VpnService() {
             var lastAdaptive = initial.adaptiveMonitoring
             var lastInterval = initial.checkIntervalSec
             var seenDozeExits = dozeExits
+            var seenScreenOns = screenOnCount
+            var consecutiveOutageRounds = 0
+            var lastOutageProbeStart: Long? = null
             val powerManager = getSystemService(PowerManager::class.java)
             val activeKey = if (adaptiveSessionActive) {
                 check(activeCandidateKey.engineKind == actualEngine) {
@@ -2737,6 +2884,8 @@ class CoreVpnService : VpnService() {
                         stableTracker.onFailure()
                         stall = false
                         lastVerifiedProbeStart = null
+                        consecutiveOutageRounds = 0
+                        lastOutageProbeStart = null
                     }
                     val (taken, nextWait) = initialDelayGate.resolveWakeLocked(recovery, SystemClock.elapsedRealtime())
                     wait = nextWait
@@ -2748,7 +2897,7 @@ class CoreVpnService : VpnService() {
                 }
                 if (!commands.isCurrent(id)) break
                 if (ticket == null && adaptiveRuntime == null) continue
-                val settingsResult = runCatching { NullSpaceStorage.readSettings(applicationContext) }
+                val settingsResult = runCatching { readSettingsCached() }
                     .onFailure { err ->
                         NullSpaceLogger.w(
                             applicationContext,
@@ -2889,15 +3038,33 @@ class CoreVpnService : VpnService() {
                 val currentDozeExits = dozeExits
                 val leftDoze = seenDozeExits != currentDozeExits
                 seenDozeExits = currentDozeExits
-                if (settings.adaptiveMonitoring && regular) {
-                    val power = when {
-                        powerManager?.isDeviceIdleMode == true -> MonitorPowerState.DOZE
-                        powerManager?.isInteractive == false -> MonitorPowerState.SCREEN_OFF
-                        else -> MonitorPowerState.INTERACTIVE
+                val currentScreenOns = screenOnCount
+                val wokeScreenOn = seenScreenOns != currentScreenOns
+                seenScreenOns = currentScreenOns
+                val urgent = ticket.roaming || stall || verify || leftDoze || wokeScreenOn
+                if (urgent) {
+                    consecutiveOutageRounds = 0
+                    lastOutageProbeStart = null
+                }
+                val power = when {
+                    deviceIdle || powerManager?.isDeviceIdleMode == true -> MonitorPowerState.DOZE
+                    !screenInteractive || powerManager?.isInteractive == false -> MonitorPowerState.SCREEN_OFF
+                    else -> MonitorPowerState.INTERACTIVE
+                }
+                if (outage.failure != null && !urgent && regular) {
+                    val lastOutage = lastOutageProbeStart
+                    if (lastOutage != null && consecutiveOutageRounds > 0) {
+                        val backoffMs = outageRetryBackoffMs(interval, consecutiveOutageRounds, power)
+                        val remaining = backoffMs - (started - lastOutage)
+                        if (remaining > 0L) {
+                            wait = remaining
+                            continue
+                        }
                     }
+                } else if ((settings.adaptiveMonitoring || power == MonitorPowerState.DOZE) && regular) {
                     val postpone = adaptiveProbeDelayMs(
                         interval, lastVerifiedProbeStart?.let { started - it },
-                        urgent = ticket.roaming || stall || verify || leftDoze || outage.failure != null,
+                        urgent = urgent,
                         power = power,
                         bidirectionalTraffic = trafficEvidence?.isBidirectional(started, ticket.revision, bridgeGeneration) == true,
                     )
@@ -3139,7 +3306,14 @@ class CoreVpnService : VpnService() {
                     MonitorRoundApplyResult.Skipped -> continue
                     is MonitorRoundApplyResult.Applied -> applyResult
                 }
-                if (applied.recordVerifiedProbeStart) lastVerifiedProbeStart = started
+                if (applied.recordVerifiedProbeStart) {
+                    lastVerifiedProbeStart = started
+                    consecutiveOutageRounds = 0
+                    lastOutageProbeStart = null
+                } else if (outage.failure != null) {
+                    consecutiveOutageRounds++
+                    lastOutageProbeStart = started
+                }
                 if (applied.resetAttempted) attempted = false
                 if (applied.markAttempted) attempted = true
                 if (applied.resetStall) stall = false
@@ -4341,27 +4515,14 @@ class CoreVpnService : VpnService() {
     }
 
     private fun buildNotification(statusText: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stopIntent = PendingIntent.getBroadcast(
-            this,
-            1,
-            Intent(this, VpnStopReceiver::class.java).setAction(VpnIpc.ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_tile)
             .setContentTitle("NullSpace VPN")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "Отключить", stopIntent)
+            .setContentIntent(openNotificationIntent)
+            .addAction(0, "Отключить", stopNotificationIntent)
             .build()
     }
 

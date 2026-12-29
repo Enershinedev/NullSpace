@@ -182,15 +182,42 @@ internal class TrafficNotificationUpdates {
     private var checkedAtMs: Long? = null
     private var lastText: String? = null
     private var lastIdle = false
+    private var lastStaticShown = false
 
-    fun next(nowMs: Long, observing: Boolean, dozing: Boolean, idle: Boolean, text: () -> String): String? {
+    fun next(nowMs: Long, observing: Boolean, dozing: Boolean, idle: Boolean, text: () -> String): String? =
+        next(nowMs, observing, dozing, idle, interactive = true, staticText = null, text = text)
+
+    fun next(
+        nowMs: Long,
+        observing: Boolean,
+        dozing: Boolean,
+        idle: Boolean,
+        interactive: Boolean,
+        staticText: (() -> String)?,
+        text: () -> String,
+    ): String? {
+        if ((!interactive || dozing) && staticText != null) {
+            if (lastStaticShown) return null
+            lastStaticShown = true
+            checkedAtMs = nowMs
+            lastIdle = idle
+            val next = staticText()
+            if (lastText == next) return null
+            lastText = next
+            return next
+        }
+        val returningFromStatic = lastStaticShown
+        if (returningFromStatic) {
+            lastStaticShown = false
+            checkedAtMs = null
+        }
         val intervalMs = when {
             dozing -> 30_000L
             observing -> 3_000L
             else -> 15_000L
         }
         // Each instance belongs to one profile and its zero-rate text is constant.
-        if (idle && lastIdle) return null
+        if (!returningFromStatic && idle && lastIdle) return null
         val lastCheck = checkedAtMs
         val becameIdleInForeground = observing && !dozing && idle && !lastIdle
         if (lastCheck != null && nowMs - lastCheck < intervalMs && !becameIdleInForeground) return null

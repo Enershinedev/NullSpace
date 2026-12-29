@@ -459,12 +459,14 @@ internal class AdaptiveRuntime(
         if (pendingLocalRepair && session.state.phase == AdaptivePhase.REPAIR) {
             return 0L
         }
-        // A live route may become readable without another default-network callback.
-        // Re-evaluate the environment, without creating a trial or bypassing Doze.
+        // A live route may become readable without another default-network callback when ROUTE_UNKNOWN.
+        // When NO_LINK (airplane mode / disconnected), rely on ConnectivityManager callbacks instead of polling.
         val state = session.state
         var result = if (regularWaitMs == Long.MAX_VALUE &&
-            state.phase == AdaptivePhase.WAIT_LINK && !state.dozing
-        ) 15_000L else regularWaitMs
+            state.phase == AdaptivePhase.WAIT_LINK &&
+            !state.dozing &&
+            state.reason != AdaptiveReason.NO_LINK
+        ) 30_000L else regularWaitMs
         val wakeAt = nextWakeAtElapsedMs
         if (wakeAt != Long.MAX_VALUE) {
             val delta = (wakeAt - nowMs).coerceAtLeast(0L)

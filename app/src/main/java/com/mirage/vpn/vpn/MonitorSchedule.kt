@@ -2,7 +2,11 @@ package com.mirage.vpn.vpn
 
 internal enum class MonitorPowerState { INTERACTIVE, SCREEN_OFF, DOZE }
 
-/** Reassess at the base interval so loss of passive evidence can shorten a deferral. */
+/**
+ * Reassess at the base interval when passive bidirectional traffic evidence is keeping the
+ * deferral active; in screen-off/Doze without traffic evidence, sleep the full remaining
+ * interval because screen-on and Doze-exit wake the monitor via BroadcastReceiver.
+ */
 internal fun adaptiveProbeDelayMs(
     baseMs: Long,
     elapsedSinceVerifiedProbeMs: Long?,
@@ -17,7 +21,47 @@ internal fun adaptiveProbeDelayMs(
         power == MonitorPowerState.SCREEN_OFF -> (baseMs * 2).coerceAtMost(120_000L)
         else -> baseMs
     }.coerceAtLeast(baseMs)
-    return (interval - elapsedSinceVerifiedProbeMs).coerceIn(0L, baseMs)
+    val remaining = (interval - elapsedSinceVerifiedProbeMs).coerceAtLeast(0L)
+    return if (bidirectionalTraffic) remaining.coerceAtMost(baseMs) else remaining
+}
+
+/**
+ * Exponential retry backoff applied only AFTER an outage has already been confirmed and
+ * published, preventing continuous 15s HTTPS retry storms during prolonged overnight outages.
+ * Returns 0 on the initial detection path (`consecutiveOutageRounds <= 0`).
+ */
+internal fun outageRetryBackoffMs(
+    baseMs: Long,
+    consecutiveOutageRounds: Int,
+    power: MonitorPowerState,
+): Long {
+    if (consecutiveOutageRounds <= 0) return 0L
+    val shift = (consecutiveOutageRounds - 1).coerceAtMost(3)
+    val cap = if (power == MonitorPowerState.INTERACTIVE) 120_000L else 300_000L
+    val safeBase = baseMs.coerceAtLeast(1_000L)
+    val scaled = safeBase shl shift
+    return scaled.coerceIn(safeBase, cap)
+}
+
+/**
+ * Adaptive polling cadence for `CoreVpnService.startTrafficStatsLoop()`:
+ * - 1s while UI observes live traffic;
+ * - 2.5s while interactive with adaptive bidirectional traffic tracking (within HevTrafficActivity's 3s window);
+ * - 5s while interactive without UI observer;
+ * - 15s while screen is off (matches `STALL_CHECK_INTERVAL_MS`);
+ * - 30s in Doze.
+ */
+internal fun statsPollIntervalMs(
+    observing: Boolean,
+    interactive: Boolean,
+    dozing: Boolean,
+    adaptiveMonitorActive: Boolean,
+): Long = when {
+    observing -> 1_000L
+    dozing -> 30_000L
+    !interactive -> 15_000L
+    adaptiveMonitorActive -> 2_500L
+    else -> 5_000L
 }
 
 internal data class HevActivityEvidence(

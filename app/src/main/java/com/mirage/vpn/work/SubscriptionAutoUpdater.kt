@@ -46,7 +46,7 @@ object SubscriptionAutoUpdater {
         val appCtx = context.applicationContext
         if (!runMutex.tryLock()) {
             NullSpaceLogger.d(appCtx, TAG, "Автообновление уже выполняется, пропуск", mapOf("trigger" to trigger))
-            return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = true)
+            return@withContext AutoUpdateRunResult(0, 0, 0, skipped = true, retry = allowRetry)
         }
         try {
             val committedOperationId = java.util.concurrent.atomic.AtomicReference<String?>(null)

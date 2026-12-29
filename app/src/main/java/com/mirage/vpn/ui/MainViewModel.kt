@@ -3,6 +3,7 @@ package com.mirage.vpn.ui
 import android.app.Application
 import android.os.SystemClock
 import androidx.annotation.DrawableRes
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -207,8 +208,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
         } else {
             null
         }
-    val needsVpnReconnect: Boolean
-        get() = VpnStateSync.needsVpnReconnect(
+    private val needsVpnReconnectState = derivedStateOf {
+        VpnStateSync.needsVpnReconnect(
             snapshot = vpnState,
             confirmedSettings = settingsEdits.confirmed,
             fallbackConfigChanged = legacySessionTracker.isTunnelConfigChanged(
@@ -225,8 +226,14 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 profiles = profiles,
             ),
         )
+    }
+    val needsVpnReconnect: Boolean
+        get() = needsVpnReconnectState.value
+    private val hasPendingReconnectOrFixState = derivedStateOf {
+        needsVpnReconnect || invalidSplitTunnelMessage != null
+    }
     val hasPendingReconnectOrFix: Boolean
-        get() = needsVpnReconnect || invalidSplitTunnelMessage != null
+        get() = hasPendingReconnectOrFixState.value
     val needsBaseReturn: Boolean
         get() = VpnStateSync.needsBaseReturnAction(vpnState, settingsEdits.confirmed)
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
@@ -249,6 +256,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     private val writes = Mutex()
     private val vpnStateConsumer = com.mirage.vpn.vpn.VpnStateConsumer()
+    private var foregroundActive = false
     private var observingTraffic = false
     private var lastStateRequestMs = 0L
     private val errors = CoroutineExceptionHandler { _, error ->
@@ -574,6 +582,14 @@ class MainViewModel(application: Application, private val savedState: SavedState
         return accepted
     }
 
+    private fun syncTrafficObservation() {
+        val shouldObserve = foregroundActive && currentTab == NullSpaceTab.HOME
+        if (shouldObserve != observingTraffic) {
+            observingTraffic = shouldObserve
+            VpnIpc.requestStateSync(appCtx, observeTraffic = shouldObserve)
+        }
+    }
+
     fun selectTab(destination: NullSpaceTab) {
         val tab = restoredTab(destination.name)
         if (currentTab == NullSpaceTab.SETTINGS && tab != NullSpaceTab.SETTINGS) {
@@ -581,6 +597,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
         savedState["screen"] = tab.name
         currentTab = tab
+        syncTrafficObservation()
         if (tab == NullSpaceTab.LOGS && (logsDirty || logs.isEmpty())) {
             scheduleLogReload(immediate = true)
         }
@@ -612,7 +629,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun onResumeSync() {
         releaseChecks.setForeground(true)
-        observingTraffic = true
+        foregroundActive = true
+        observingTraffic = currentTab == NullSpaceTab.HOME
+        logsDirty = true
         splitTunnelPolicyMonitor.onResume()
         refreshVpnState()
         onLibraryBroadcastReceived()
@@ -646,6 +665,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun onPauseSync() {
         releaseChecks.setForeground(false)
+        foregroundActive = false
         observingTraffic = false
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
     }

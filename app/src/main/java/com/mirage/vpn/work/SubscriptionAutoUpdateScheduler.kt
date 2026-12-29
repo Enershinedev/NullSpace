@@ -63,6 +63,7 @@ object SubscriptionAutoUpdateScheduler {
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
             .build()
         val nowMs = System.currentTimeMillis()
         val nextMs = AutoUpdateScheduleCalc.computeNextRunMs(settings, nowMs)

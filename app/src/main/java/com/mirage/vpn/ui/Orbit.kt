@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -190,11 +191,26 @@ internal fun OrbitPower(
     Box(Modifier.fillMaxWidth().height(height).onGloballyPositioned {
         visible = !it.boundsInWindow().isEmpty
     }, contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize().graphicsLayer()) {
-            val breath = if (reduced) .5f else .5f - .5f * cos(clock.breathing * (2 * PI).toFloat())
-            drawOrbit(OrbitFrame(clock.angle, clock.sweep, activity, sweep, press, glow * breath,
-                confirmation.value), tint, base)
-        }
+        Spacer(
+            Modifier.fillMaxSize().graphicsLayer().drawWithCache {
+                val cache = OrbitStaticCache(size, tint, base)
+                onDrawBehind {
+                    val breath = if (reduced) .5f else .5f - .5f * cos(clock.breathing * (2 * PI).toFloat())
+                    drawOrbitCached(
+                        OrbitFrame(
+                            clock.angle,
+                            clock.sweep,
+                            activity,
+                            sweep,
+                            press,
+                            glow * breath,
+                            confirmation.value,
+                        ),
+                        cache,
+                    )
+                }
+            },
+        )
         val touchDiameter = if (includeOuterRing) 246.dp else 178.dp
         Box(Modifier.size(touchDiameter * ratio).clip(CircleShape)
             .clickable(interactionSource = interactions, indication = null, enabled = enabled,
