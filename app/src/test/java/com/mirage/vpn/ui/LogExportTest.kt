@@ -13,6 +13,25 @@ import org.junit.rules.TemporaryFolder
 
 class LogExportTest {
 
+    @Test fun redactEncodedImportLinksBeforeDisplayAndExport() {
+        val raw = "[12:34] [INFO ] [UI] NULLSPACE://import?config=trojan%3A%2F%2FsampleMarker%40example.invalid"
+        val displayed = logDisplayLines(listOf(raw)).single()
+        assertTrue(displayed.contains("[UI]"))
+        assertFalse(displayed.contains("sampleMarker"))
+        assertFalse(logExportText(listOf(raw)).contains("sampleMarker"))
+    }
+
+    @Test fun redactWireGuardSecretsFromDiagnosticMessages() {
+        for (key in listOf("secretKey", "preSharedKey")) {
+            for (field in listOf("""{"$key":"sampleMarker"}""", "$key=sampleMarker")) {
+                val lines = listOf("[12:34] [WARN ] [Core] $field")
+                assertFalse(logExportText(lines).contains("sampleMarker"))
+                assertFalse(logDisplayLines(lines).single().contains("sampleMarker"))
+                assertTrue(key.lowercase() in LogSanitizer.sensitiveParamKeys)
+            }
+        }
+    }
+
     @get:Rule
     val tempFolder = TemporaryFolder()
 

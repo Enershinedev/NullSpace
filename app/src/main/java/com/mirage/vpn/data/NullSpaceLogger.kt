@@ -27,7 +27,7 @@ object LogSanitizer {
     const val REDACTED_FALLBACK_LINE = "[строка скрыта: чувствительные данные]"
 
     private val shareLinkRegex = Regex(
-        """\b(vless|vmess|trojan|ss|hy2|hysteria2)://[^\s"']+""",
+        """\b(vless|vmess|trojan|ss|hy2|hysteria2|nullspace)://[^\s"']+""",
         RegexOption.IGNORE_CASE,
     )
     private val httpUrlWithPathRegex = Regex(
@@ -45,11 +45,11 @@ object LogSanitizer {
     private val safeStackFrameRegex = Regex("""^[ \t]+(?:at\s+[A-Za-z0-9_$.<>]+\([^)\r\n]*\)|\.\.\.\s+\d+\s+more)$""")
     private val suppressedPrefixRegex = Regex("""^[ \t]*Suppressed:\s+""")
     private val unclosedJsonSecretRegex = Regex(
-        """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|pbk|sid|shortId|token|secret|authorization|proxy-authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|newName|groupName|profile|rawUri|configJson|description|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"(?!(?:\*\*\*"|$))[^"]*$""",
+        """(?i)"(?:password|pass|auth|obfs-password|privateKey|publicKey|secretKey|preSharedKey|pbk|sid|shortId|token|secret|authorization|proxy-authorization|salamander|seed|ech|echConfigList|pinSHA256|pcs|sni|serverName|username|user|server|address|host|profileName|newName|groupName|profile|rawUri|configJson|description|fingerprint|networkKey|profileKey|policyKey)"\s*:\s*"(?!(?:\*\*\*"|$))[^"]*$""",
     )
     private val residualAuthRegex = Regex("""(?i)\b(?:proxy-)?authorization\s*[=:]\s*(?!\*\*\*(?:\s|$|[,;}\]&|]))""")
     private val residualAuthSchemeRegex = Regex("""(?i)\b(?:bearer|basic)\s+(?!\*\*\*(?:\s|$|[,;}\]&|]))\S""")
-    private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2)://(?!<redacted>)""")
+    private val residualShareUriRegex = Regex("""(?i)\b(?:vless|vmess|trojan|ss|hy2|hysteria2|nullspace)://(?!<redacted>)""")
     private val residualDigestSchemeRegex = Regex(
         """(?i)\bdigest\s+(?:username|realm|nonce|uri|qop|nc|cnonce|response|opaque|algorithm)\s*=""",
     )
@@ -71,7 +71,7 @@ object LogSanitizer {
         "pinsha256", "pcs", "id", "sni", "servername", "username", "user",
         "server", "address", "host", "profilename", "newname", "groupname",
         "profile", "rawuri", "configjson", "description", "fingerprint",
-        "networkkey", "profilekey", "policykey",
+        "networkkey", "profilekey", "policykey", "secretkey", "presharedkey",
     )
 
     private val spaceAllowingKvKeys = setOf(
@@ -88,7 +88,7 @@ object LogSanitizer {
         "username", "user", "stdout", "stderr", "description", "obfs-password",
         "privatekey", "publickey", "pbk", "shortid", "salamander", "seed",
         "ech", "echconfiglist", "pinsha256", "pcs", "fingerprint",
-        "networkkey", "profilekey", "policykey",
+        "networkkey", "profilekey", "policykey", "secretkey", "presharedkey",
     )
 
     fun redact(input: String): String {
