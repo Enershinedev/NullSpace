@@ -51,6 +51,26 @@ internal class ReconnectBackoffPolicy(
     }
 
     /**
+     * Schedules an initial backoff window (e.g. when entering HELD on the same failed link)
+     * without debiting an attempt slot from [attemptTimestampsMs] (VPN-05).
+     */
+    fun armInitialDelay(nowMs: Long): Long? {
+        pruneWindow(nowMs)
+        if (attemptTimestampsMs.size >= maxAttemptsInWindow) return null
+        val exponent = consecutiveFailures
+        val base = (baseDelayMs * Math.pow(multiplier, exponent.toDouble()))
+            .toLong()
+            .coerceIn(baseDelayMs, maxDelayMs)
+        val jitterSpread = (base * jitterFraction).toLong()
+        val sample = random().coerceIn(0.0, 1.0)
+        val delta = ((sample * 2.0 - 1.0) * jitterSpread).toLong()
+        val delay = (base + delta).coerceIn(0L, maxDelayMs)
+        consecutiveFailures = maxOf(consecutiveFailures, 1)
+        nextAllowedAtMs = nowMs + delay
+        return delay
+    }
+
+    /**
      * Фиксирует попытку восстановления и возвращает следующую отсрочку в миллисекундах.
      * Возвращает `null`, если лимит попыток в скользящем окне исчерпан.
      */

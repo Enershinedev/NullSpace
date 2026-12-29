@@ -76,8 +76,12 @@ internal class ServiceCommandAdmission(
     private val reconcileRejectedStart: (rejectedCommandId: Long, activeCommandId: Long?) -> Unit = { _, _ -> },
     private val onVerificationRejected: (outcome: ServiceStartVerificationOutcome, hasActiveTunnel: Boolean) -> Unit = { _, _ -> },
     private val onStopSessionReadError: (Throwable) -> Unit = {},
+    private val isForeground: (() -> Boolean)? = null,
     private val withTunnelLock: (suspend (block: suspend () -> Unit) -> Unit)? = null,
 ) {
+
+    private fun needsForegroundPromotion(): Boolean =
+        isForeground?.let { !it() } ?: (currentSnapshot().state == VpnConnectionState.STOPPED)
 
     private sealed interface DiskCommandGate {
         data object Current : DiskCommandGate
@@ -98,26 +102,35 @@ internal class ServiceCommandAdmission(
         val latestCmd = readLatestCommand().getOrNull()
         if (commandId != 0L) {
             if (commands.isStaleCommandId(commandId)) {
+                val promotedNow = if (needsForegroundPromotion()) {
+                    promoteToForeground("Подключение...")
+                    true
+                } else {
+                    false
+                }
                 commands.recordIgnoredStartId(startId) { latestStartId ->
                     if (currentSnapshot().state == VpnConnectionState.STOPPED && !hasActiveTunnel()) {
-                        promoteToForeground("Подключение...")
                         stopForegroundRemove()
                         stopSelfResult(latestStartId)
+                    } else if (promotedNow && !hasActiveTunnel() && currentSnapshot().state == VpnConnectionState.STOPPED) {
+                        stopForegroundRemove()
                     }
                 }
                 return
             }
             if (latestCmd != null && latestCmd.isStop && latestCmd.id >= commandId) {
-                if (currentSnapshot().state == VpnConnectionState.STOPPED) {
+                if (needsForegroundPromotion()) {
                     promoteToForeground("Отключение...")
                 }
                 submitStop("STOP_BEFORE_START", startId = startId, commandId = latestCmd.id)
                 return
             }
             if (latestCmd != null && !latestCmd.isStop && latestCmd.id > commandId) {
+                if (needsForegroundPromotion()) {
+                    promoteToForeground("Подключение...")
+                }
                 commands.recordIgnoredStartId(startId) { latestStartId ->
                     if (currentSnapshot().state == VpnConnectionState.STOPPED && !hasActiveTunnel()) {
-                        promoteToForeground("Подключение...")
                         stopForegroundRemove()
                         stopSelfResult(latestStartId)
                     }
@@ -134,7 +147,7 @@ internal class ServiceCommandAdmission(
             startId = startId,
             dispatchedCommandId = commandId,
             onRegistered = {
-                if (currentSnapshot().state == VpnConnectionState.STOPPED) {
+                if (needsForegroundPromotion()) {
                     promoteToForeground("Подключение...")
                 }
             },

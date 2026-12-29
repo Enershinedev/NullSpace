@@ -47,7 +47,7 @@ internal class HeldTunRecovery(
         if (!initialDelayArmed && attemptsOnActiveNetwork == 0 &&
             !lostValidation && network == failedValidatedNetwork
         ) {
-            backoff.recordAttempt(now) ?: return null
+            backoff.armInitialDelay(now) ?: return null
             initialDelayArmed = true
         }
         return backoff.remainingDelayMs(now).takeUnless { it == Long.MAX_VALUE }

@@ -62,12 +62,11 @@ data class VpnProfile(
     val customName: Boolean = false,
 ) {
     internal fun canonicalConnectionConfigJson(): String {
-        if (protocol == ProfileProtocol.HYSTERIA2) return configJson
-        if (!configJson.contains("\"remarks\"")) return configJson
         val json = runCatching { org.json.JSONObject(configJson) }.getOrNull() ?: return configJson
-        if (!json.has("remarks")) return configJson
-        json.remove("remarks")
-        return json.toString()
+        if (protocol != ProfileProtocol.HYSTERIA2) {
+            json.remove("remarks")
+        }
+        return com.mirage.vpn.parser.ShareLinkParsers.canonicalizeJson(json)
     }
 
     internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =

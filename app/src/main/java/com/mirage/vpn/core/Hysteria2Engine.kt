@@ -155,24 +155,39 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
 
                     val reportExit = onUnexpectedExit
                     exitWatchJob = ioScope.launch {
-                        val code = runCatching { proc.waitFor() }.getOrElse { err ->
-                            NullSpaceLogger.w(
-                                appContext,
-                                "Hy2",
-                                "Ошибка ожидания процесса Hysteria 2",
-                                mapOf("code" to LogSanitizer.classifyFailureCode(err)),
-                            )
-                            -1
-                        }
-                        mutex.withLock watch@{
-                            if (stopping.get() || process !== proc) return@watch
-                            // waitFor can fail even while the child is still alive.
-                            if (!proc.isAlive) {
-                                closeProcessStreams(proc)
-                                process = null
-                                cfg.delete()
-                                configFile = null
+                        var code = -1
+                        while (!stopping.get()) {
+                            try {
+                                code = proc.waitFor()
+                                break
+                            } catch (ie: InterruptedException) {
+                                if (stopping.get() || !proc.isAlive) {
+                                    code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                                    break
+                                }
+                                // Spurious thread interruption while child is still alive: continue watching.
+                                Thread.interrupted()
+                            } catch (err: Throwable) {
+                                NullSpaceLogger.w(
+                                    appContext,
+                                    "Hy2",
+                                    "Ошибка ожидания процесса Hysteria 2",
+                                    mapOf("code" to LogSanitizer.classifyFailureCode(err)),
+                                )
+                                if (!proc.isAlive) {
+                                    code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                                    break
+                                }
+                                return@launch
                             }
+                        }
+                        if (stopping.get() || proc.isAlive) return@launch
+                        mutex.withLock watch@{
+                            if (stopping.get() || process !== proc || proc.isAlive) return@watch
+                            closeProcessStreams(proc)
+                            process = null
+                            cfg.delete()
+                            configFile = null
                             NullSpaceLogger.e(appContext, "Hy2", "Процесс Hysteria 2 завершился неожиданно", mapOf("exitCode" to code))
                             reportExit?.invoke(code)
                         }

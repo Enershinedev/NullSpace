@@ -43,10 +43,22 @@ private val transports = setOf(
 )
 
 internal fun protocolLabel(type: ProfileProtocol, config: String): AnnotatedString {
-    if (type == ProfileProtocol.HYSTERIA2) return label("Hysteria2", "HYSTERIA", "TLS")
+    if (type == ProfileProtocol.HYSTERIA2) {
+        val parsed = runCatching { LibraryJsonCodec.readJsonObject(config) }.getOrNull()
+        val hasServer = parsed != null && parsed.optString("server").isNotBlank()
+        return if (hasServer) label("Hysteria2", "HYSTERIA", "TLS") else label("Hysteria2")
+    }
     val fallback = if (type == ProfileProtocol.SHADOWSOCKS) "Shadowsocks" else type.displayName
+    val root = try {
+        LibraryJsonCodec.readJsonObject(config)
+    } catch (_: JSONException) {
+        return label(fallback)
+    }
+    if (type == ProfileProtocol.XRAY_JSON && !root.has("outbounds") && root.optString("server").isNotBlank()) {
+        return label("Hysteria2", "HYSTERIA", "TLS", json = true)
+    }
     val proxy = try {
-        XrayConfigSanitizer.inspectOutbounds(LibraryJsonCodec.readJsonObject(config)).primary
+        XrayConfigSanitizer.inspectOutbounds(root).primary
     } catch (_: JSONException) {
         return label(fallback)
     } catch (_: IllegalArgumentException) {
@@ -66,7 +78,7 @@ internal fun protocolLabel(type: ProfileProtocol, config: String): AnnotatedStri
     return label(
         name,
         network.takeIf { it in transports }?.uppercase(),
-        security.takeIf { it == "tls" || it == "reality" || it == "xtls" }?.uppercase(),
+        security.takeIf { it == "tls" || it == "reality" }?.uppercase(),
         json = type == ProfileProtocol.XRAY_JSON,
     )
 }

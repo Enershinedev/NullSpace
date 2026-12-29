@@ -88,6 +88,8 @@ internal object Hy2Config {
                     ?: error("Неверные единицы bandwidth.$key (пример 50 mbps)")
                 val (number, unit) = match.destructured
                 val prefix = unit.first()
+                // Shorthand units ("1G", "50M") mean bits/s; explicit byte units ("10MB", "500KB", "100B") convert x8 to bits/s.
+                val isBytes = unit.endsWith("b")
                 val scale = when (prefix) {
                     'k' -> 1000L
                     'm' -> 1_000_000L
@@ -96,10 +98,13 @@ internal object Hy2Config {
                     else -> 1L
                 }
                 val n = number.toLongOrNull()
-                require(n != null && n in 1..(Long.MAX_VALUE / scale) && n * scale >= 8) {
+                val bitMultiplier = if (isBytes) 8L else 1L
+                val maxN = Long.MAX_VALUE / (scale * bitMultiplier)
+                require(n != null && n in 1..maxN && n * scale * bitMultiplier >= 8L) {
                     "Неверное значение bandwidth.$key"
                 }
-                bw.put(key, "$n " + if (prefix == 'b') "bps" else "${prefix}bps")
+                val normalizedBits = n * bitMultiplier
+                bw.put(key, "$normalizedBits " + if (prefix == 'b') "bps" else "${prefix}bps")
             }
         }
         return endpoint

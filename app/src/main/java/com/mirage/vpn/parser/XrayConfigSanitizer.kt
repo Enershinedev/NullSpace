@@ -158,27 +158,42 @@ object XrayConfigSanitizer {
             while (tag in tags) tag = "proxy-${suffix++}"
             primary.put("tag", tag)
         }
-        val cleanedOutbounds = JSONArray().put(primary)
-        retained.filterNot { it === primary }.forEach { cleanedOutbounds.put(it) }
-
         val freedomStrategy = if (settings.ipv6Enabled) "UseIP" else "UseIPv4"
-        if ("direct" !in tags) {
-            cleanedOutbounds.put(
-                JSONObject()
-                    .put("tag", "direct")
-                    .put("protocol", "freedom")
-                    .put("streamSettings", JSONObject().put(
-                        "sockopt", JSONObject().put("domainStrategy", freedomStrategy),
-                    )),
+        val directOutbound = JSONObject()
+            .put("tag", "direct")
+            .put("protocol", "freedom")
+            .put(
+                "streamSettings",
+                JSONObject().put(
+                    "sockopt",
+                    JSONObject().put("domainStrategy", freedomStrategy),
+                ),
             )
+        val blockOutbound = JSONObject()
+            .put("tag", "block")
+            .put("protocol", "blackhole")
+
+        val cleanedOutbounds = JSONArray().put(primary)
+        var hasDirect = false
+        var hasBlock = false
+        // Replace any external "direct" / "block" in place so NullSpace controls freedom
+        // domainStrategy and strips external settings while preserving outbound ordering.
+        for (ob in retained) {
+            if (ob === primary) continue
+            when (ob.optString("tag").trim()) {
+                "direct" -> if (!hasDirect) {
+                    cleanedOutbounds.put(directOutbound)
+                    hasDirect = true
+                }
+                "block" -> if (!hasBlock) {
+                    cleanedOutbounds.put(blockOutbound)
+                    hasBlock = true
+                }
+                else -> cleanedOutbounds.put(ob)
+            }
         }
-        if ("block" !in tags) {
-            cleanedOutbounds.put(
-                JSONObject()
-                    .put("tag", "block")
-                    .put("protocol", "blackhole"),
-            )
-        }
+        if (!hasDirect) cleanedOutbounds.put(directOutbound)
+        if (!hasBlock) cleanedOutbounds.put(blockOutbound)
         cleanedOutbounds.put(
             JSONObject()
                 .put("tag", "dns-out")

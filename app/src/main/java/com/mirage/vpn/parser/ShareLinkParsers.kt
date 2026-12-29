@@ -58,6 +58,65 @@ object ShareLinkParsers {
         return digest.toHexString(0, 8)
     }
 
+    internal fun canonicalizeJson(node: Any?): String = when (node) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject -> {
+            val keys = node.keys().asSequence().toList().sorted()
+            buildString {
+                append('{')
+                keys.forEachIndexed { idx, key ->
+                    if (idx > 0) append(',')
+                    append(JSONObject.quote(key))
+                    append(':')
+                    append(canonicalizeJson(node.opt(key)))
+                }
+                append('}')
+            }
+        }
+        is JSONArray -> {
+            buildString {
+                append('[')
+                for (i in 0 until node.length()) {
+                    if (i > 0) append(',')
+                    append(canonicalizeJson(node.opt(i)))
+                }
+                append(']')
+            }
+        }
+        is String -> JSONObject.quote(node)
+        else -> node.toString()
+    }
+
+    private fun canonicalizeShareUri(rawWithoutFragment: String): String {
+        val schemeIdx = rawWithoutFragment.indexOf("://")
+        if (schemeIdx <= 0) return rawWithoutFragment
+        val scheme = rawWithoutFragment.substring(0, schemeIdx).lowercase()
+        val afterScheme = rawWithoutFragment.substring(schemeIdx + 3)
+        val queryIdx = afterScheme.indexOf('?')
+        val authorityAndPath = if (queryIdx >= 0) afterScheme.substring(0, queryIdx) else afterScheme
+        val rawQuery = if (queryIdx >= 0) afterScheme.substring(queryIdx + 1) else null
+
+        val atIdx = authorityAndPath.lastIndexOf('@')
+        val userPrefix = if (atIdx >= 0) authorityAndPath.substring(0, atIdx + 1) else ""
+        val hostAndPath = if (atIdx >= 0) authorityAndPath.substring(atIdx + 1) else authorityAndPath
+        val slashIdx = hostAndPath.indexOf('/')
+        val hostPort = (if (slashIdx >= 0) hostAndPath.substring(0, slashIdx) else hostAndPath).lowercase()
+        val pathPart = if (slashIdx >= 0) hostAndPath.substring(slashIdx) else ""
+
+        val sortedQuery = rawQuery?.let { q ->
+            q.split('&')
+                .filter { it.isNotEmpty() }
+                .sorted()
+                .joinToString("&")
+        }
+        return buildString {
+            append(scheme).append("://").append(userPrefix).append(hostPort).append(pathPart)
+            if (!sortedQuery.isNullOrEmpty()) {
+                append('?').append(sortedQuery)
+            }
+        }
+    }
+
     fun canonicalDedupKey(rawUri: String, configJson: String): String {
         val normalizedSeed = if (rawUri.isNotBlank()) {
             val trimmed = rawUri.trim()
@@ -66,23 +125,18 @@ object ShareLinkParsers {
                 val json = decoded?.let { runCatching { JSONObject(it) }.getOrNull() }
                 if (json != null) {
                     json.remove("ps")
-                    val sortedKeys = json.keys().asSequence().toList().sorted()
-                    val canonical = JSONObject()
-                    for (k in sortedKeys) {
-                        canonical.put(k, json.opt(k))
-                    }
-                    "vmess://${canonical}"
+                    "vmess://${canonicalizeJson(json)}"
                 } else {
                     trimmed.substringBefore('#')
                 }
             } else {
-                trimmed.substringBefore('#')
+                canonicalizeShareUri(trimmed.substringBefore('#'))
             }
         } else {
             val json = runCatching { JSONObject(configJson) }.getOrNull()
             if (json != null) {
                 json.remove("remarks")
-                json.toString()
+                canonicalizeJson(json)
             } else {
                 configJson.trim()
             }
@@ -131,7 +185,6 @@ object ShareLinkParsers {
     private val invalidEscape = Regex("%(?![0-9a-fA-F]{2})")
 
     private fun parseUriParts(rawUri: String): ParsedUri? {
-        if (invalidEscape.containsMatchIn(rawUri)) return null
         val schemeIdx = rawUri.indexOf("://")
         if (schemeIdx <= 0) return null
         val scheme = rawUri.substring(0, schemeIdx).lowercase()
@@ -145,6 +198,7 @@ object ShareLinkParsers {
         } else {
             ""
         }
+        if (invalidEscape.containsMatchIn(rest)) return null
 
         val queryIdx = rest.indexOf('?')
         val query = if (queryIdx >= 0) {
@@ -275,6 +329,8 @@ object ShareLinkParsers {
                 val grpc = JSONObject()
                 val serviceName = query["serviceName"]
                 if (!serviceName.isNullOrBlank()) grpc.put("serviceName", serviceName)
+                val authority = query["authority"]
+                if (!authority.isNullOrBlank()) grpc.put("authority", authority)
                 if (query["mode"].equals("multi", ignoreCase = true)) {
                     grpc.put("multiMode", true)
                 }
@@ -367,26 +423,58 @@ object ShareLinkParsers {
         val decoded = Base64Helper.decodeLenient(encoded) ?: return null
         val json = runCatching { JSONObject(decoded) }.getOrNull() ?: return null
 
-        val host = json.optString("add")
+        val rawAdd = json.optString("add").trim()
+        val host = if (rawAdd.startsWith("[") && rawAdd.endsWith("]") && rawAdd.length > 2) {
+            rawAdd.substring(1, rawAdd.length - 1)
+        } else {
+            rawAdd
+        }
         val port = json.opt("port")?.toString()?.toIntOrNull() ?: return null
         val uuid = json.optString("id")
         if (!validEndpoint(host, port) || uuid.isBlank()) return null
 
         val net = json.optString("net", "tcp").lowercase().ifBlank { "tcp" }
         val rawType = json.optString("type")
+        val rawHost = json.optString("host").trim()
+        val security = json.optString("tls", "none").ifBlank { "none" }
+        val rawSni = json.optString("sni").trim()
+        val effectiveSni = if (rawSni.isNotEmpty()) {
+            rawSni
+        } else if (security.equals("tls", ignoreCase = true) &&
+            rawHost.isNotEmpty() &&
+            !rawHost.contains(',') &&
+            rawHost.none { it.isWhitespace() } &&
+            !NetworkValidators.isValidIpv4(rawHost) &&
+            ':' !in rawHost
+        ) {
+            rawHost
+        } else {
+            ""
+        }
         val query = LinkedHashMap<String, String>()
         query["type"] = net
-        query["security"] = json.optString("tls", "none").ifBlank { "none" }
-        query["sni"] = json.optString("sni")
+        query["security"] = security
+        query["sni"] = effectiveSni
         query["fp"] = json.optString("fp")
         query["alpn"] = json.optString("alpn")
         query["path"] = json.optString("path")
-        query["host"] = json.optString("host")
+        query["host"] = rawHost
         query["headerType"] = rawType
         if (net == "grpc") {
             query["serviceName"] = json.optString("serviceName").ifBlank { json.optString("path") }
+            val authority = json.optString("authority").ifBlank { rawHost }
+            if (authority.isNotBlank()) query["authority"] = authority
             if (rawType.equals("multi", ignoreCase = true)) {
                 query["mode"] = "multi"
+            }
+        }
+        if (net == "xhttp" || net == "splithttp") {
+            val mode = json.optString("mode").ifBlank { rawType }
+            if (mode.isNotBlank()) query["mode"] = mode
+            val extraObj = json.opt("extra")
+            when (extraObj) {
+                is JSONObject -> query["extra"] = extraObj.toString()
+                is String -> if (extraObj.isNotBlank()) query["extra"] = extraObj
             }
         }
         val pcs = json.optString("pcs").ifBlank { json.optString("pinnedPeerCertSha256") }
@@ -455,10 +543,6 @@ object ShareLinkParsers {
     }
 
     private fun parseShadowsocks(rawUri: String, index: Int, onError: (String) -> Unit = {}): VpnProfile? {
-        if (invalidEscape.containsMatchIn(rawUri)) {
-            onError("Некорректные параметры ссылки Shadowsocks")
-            return null
-        }
         var body = rawUri.substringAfter("://")
         val fragmentIdx = body.indexOf('#')
         val nameRaw = if (fragmentIdx >= 0) {
@@ -467,6 +551,10 @@ object ShareLinkParsers {
             f
         } else {
             ""
+        }
+        if (invalidEscape.containsMatchIn(body)) {
+            onError("Некорректные параметры ссылки Shadowsocks")
+            return null
         }
         val queryIdx = body.indexOf('?')
         if (queryIdx >= 0) {
@@ -515,6 +603,11 @@ object ShareLinkParsers {
             password = creds.substring(colonIdx + 1)
             host = hp.first
             port = hp.second
+        }
+
+        if (method.isBlank() || (!method.equals("none", ignoreCase = true) && password.isBlank())) {
+            onError("Некорректные учётные данные Shadowsocks")
+            return null
         }
 
         val server = JSONObject()
@@ -566,9 +659,9 @@ object ShareLinkParsers {
         val insecure = parts.query["insecure"] == "1" ||
             parts.query["insecure"].equals("true", ignoreCase = true)
         tls.put("insecure", insecure)
-        parts.query["ech"]?.let { tls.put("ech", it) }
+        parts.query["ech"]?.takeIf { it.isNotBlank() }?.let { tls.put("ech", it) }
         val pinSha256 = parts.query["pinSHA256"]
-        if (pinSha256 != null) tls.put("pinSHA256", pinSha256)
+        if (!pinSha256.isNullOrBlank()) tls.put("pinSHA256", pinSha256)
         val alpn = parts.query["alpn"]
         if (!alpn.isNullOrBlank()) {
             val alpnArr = JSONArray(alpn.split(",").map { it.trim() }.filter { it.isNotEmpty() })

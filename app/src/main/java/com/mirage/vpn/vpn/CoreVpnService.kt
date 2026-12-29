@@ -237,6 +237,8 @@ class CoreVpnService : VpnService() {
     private var acceptedCommandId = 0L
     @Volatile
     private var sessionBaselineStopId = 0L
+    @Volatile
+    private var isForegroundService = false
     private val statePublisher by lazy {
         VpnStatePublisher(
             gate = stateWriteGate,
@@ -982,7 +984,7 @@ class CoreVpnService : VpnService() {
                 VpnIpc.reconcileRejectedStart(applicationContext, rejectedCommandId, activeCommandId)
             },
             promoteToForeground = { text -> promoteToForeground(text) },
-            stopForegroundRemove = { stopForeground(STOP_FOREGROUND_REMOVE) },
+            stopForegroundRemove = { stopForegroundCompat() },
             stopSelfResult = { sid -> stopSelfResult(sid) },
             publishIdleError = { opId, errorMessage ->
                 publishState(
@@ -1069,6 +1071,7 @@ class CoreVpnService : VpnService() {
             onStopSessionReadError = { error ->
                 NullSpaceLogger.w(applicationContext, TAG, "Не удалось проверить команду запуска", mapOf("code" to LogSanitizer.classifyFailureCode(error)))
             },
+            isForeground = { isForegroundService },
             withTunnelLock = { block -> stateMutex.withLock { block() } },
         )
     }
@@ -2045,6 +2048,14 @@ class CoreVpnService : VpnService() {
                 initialSourceFingerprint = adaptiveSessionSourceFingerprint,
             )
         }
+        val recoveryStart = origin == StartOrigin.INTERNAL_RECOVERY || failoverTriedIds.isNotEmpty()
+        // Capture repairRevision under networkLock BEFORE registerUnderlyingNetworkCallback and
+        // BEFORE entering commands.commit(opId) to maintain strict networkLock -> TunnelCommands lock order (VPN-01).
+        val repairRevision = if (recoveryStart) {
+            synchronized(networkLock) { recovery.revision.takeIf { recovery.link.ready } }
+        } else {
+            null
+        }
         registerUnderlyingNetworkCallback(keepAdaptiveTracker = adaptiveAdmission != null || adaptiveSession.isSessionAdaptive)
 
         val totalMs = SystemClock.elapsedRealtime() - connectStartMs
@@ -2098,7 +2109,7 @@ class CoreVpnService : VpnService() {
                 profile = profile,
                 initial = settings,
                 id = opId,
-                recoveryStart = origin == StartOrigin.INTERNAL_RECOVERY || failoverTriedIds.isNotEmpty(),
+                repairRevision = repairRevision,
                 qualityEngine = qualityEngine,
                 connectStartMs = connectStartMs,
                 actualEngine = actualEngineKind,
@@ -2789,7 +2800,7 @@ class CoreVpnService : VpnService() {
         profile: VpnProfile,
         initial: AppSettings,
         id: Long,
-        recoveryStart: Boolean,
+        repairRevision: Long?,
         qualityEngine: PingEngine,
         connectStartMs: Long,
         actualEngine: EngineKind,
@@ -2803,9 +2814,6 @@ class CoreVpnService : VpnService() {
         heldSearchJob?.cancel()
         heldSearchJob = null
         monitorJob?.cancel()
-        val repairRevision = if (recoveryStart) synchronized(networkLock) {
-            recovery.revision.takeIf { recovery.link.ready }
-        } else null
         val expectedSessionEpoch = if (adaptiveSessionActive) adaptiveSession.sessionEpoch else null
         recoveryOwner.claim(
             kind = RecoveryOwnerKind.MONITOR,
@@ -4160,10 +4168,19 @@ class CoreVpnService : VpnService() {
             private fun refreshLocked(): Boolean {
                 // Android can block the app UID while keeping the physical network validated.
                 // A blocked route must never authorize a probe, failover or held-TUN retry.
+                val preferredActive = if (!singleMatch) {
+                    runCatching { cm.activeNetwork }.getOrNull()?.takeIf { net ->
+                        val entry = links[net]
+                        entry != null && entry.blocked != true && isUsable(entry.caps)
+                    }
+                } else {
+                    null
+                }
                 val picked = links.entries.asSequence().filter { it.value.blocked != true }.maxWithOrNull(
                     compareBy<Map.Entry<Network, CandidateLink>>(
                         { isUsable(it.value.caps) && it.value.caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true },
                         { isUsable(it.value.caps) },
+                        { preferredActive != null && it.key == preferredActive },
                         { transportRank(it.value.caps) },
                     ),
                 )
@@ -4537,9 +4554,11 @@ class CoreVpnService : VpnService() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundService = true
     }
 
     private fun stopForegroundCompat() {
+        isForegroundService = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 }
