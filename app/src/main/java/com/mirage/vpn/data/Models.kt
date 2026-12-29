@@ -71,7 +71,7 @@ data class VpnProfile(
 
     internal fun hasSameConnectionConfig(other: VpnProfile): Boolean =
         protocol == other.protocol && address == other.address && port == other.port &&
-            canonicalConnectionConfigJson() == other.canonicalConnectionConfigJson()
+            (configJson == other.configJson || canonicalConnectionConfigJson() == other.canonicalConnectionConfigJson())
 
     internal fun connectionConfigDigest(hy2ViaXray: Boolean): String {
         val md = MessageDigest.getInstance("SHA-256")

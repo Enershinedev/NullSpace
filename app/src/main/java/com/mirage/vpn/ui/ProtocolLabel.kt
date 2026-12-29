@@ -44,9 +44,9 @@ private val transports = setOf(
 
 private data class ProtocolLabelCacheKey(val type: ProfileProtocol, val config: String)
 
-private const val PROTOCOL_LABEL_CACHE_MAX = 512
+private const val PROTOCOL_LABEL_CACHE_MAX = 2048
 
-private val protocolLabelCache = object : LinkedHashMap<ProtocolLabelCacheKey, AnnotatedString>(128, 0.75f, true) {
+private val protocolLabelCache = object : LinkedHashMap<ProtocolLabelCacheKey, AnnotatedString>(256, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProtocolLabelCacheKey, AnnotatedString>?): Boolean =
         size > PROTOCOL_LABEL_CACHE_MAX
 }
