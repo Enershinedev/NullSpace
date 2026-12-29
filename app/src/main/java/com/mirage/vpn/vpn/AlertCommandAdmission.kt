@@ -286,12 +286,8 @@ internal class AlertCommandAdmission(
                 val source = switchSourceProfileId ?: failoverTriedIds.singleOrNull()
                     ?: return TargetResolution.StopProcessing
                 val group = FailoverSelector.inSelectedGroup(library.profiles, source)
-                val excludedEndpoints = library.profiles
-                    .filter { it.id == source || it.id in failoverTriedIds }
-                    .mapTo(HashSet()) { it.address.lowercase() to it.port }
-                val candidates = group.filterNot { (it.address.lowercase() to it.port) in excludedEndpoints }
                 val scorer = loadQualityScorer(library.settings)
-                val next = FailoverSelector.pickNextFailoverCandidate(candidates, failoverTriedIds, context, scorer)
+                val next = FailoverSelector.pickDistinctBackup(group, failoverTriedIds + source, context, scorer)
                     ?: return TargetResolution.SwitchExhausted(library.settings)
                 next.id
             }

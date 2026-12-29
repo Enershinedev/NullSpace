@@ -80,4 +80,14 @@ class HevTrafficStatsTest {
         assertNull(TrafficCounters.fromHev(longArrayOf(0, 1, 0, -1)))
         assertEquals(TrafficCounters(10, 20), TrafficCounters.fromHev(longArrayOf(1, 10, 2, 20)))
     }
+
+    @Test fun repeatedIdleSamplesReuseSnapshotAndKeepFreshRateBaseline() {
+        val telemetry = TrafficTelemetry()
+        val first = telemetry.record(sample(0, 20, 10))
+        for (i in 1L..60L) assertSame(first, telemetry.record(sample(i * 1_000, 20, 10)))
+        val active = telemetry.record(sample(61_000, 120, 10))!!
+        assertEquals(100L, active.txBytesPerSec)
+        assertEquals(120L, active.txBytes)
+        assertEquals(0L, telemetry.record(sample(62_000, 120, 10))!!.txBytesPerSec)
+    }
 }

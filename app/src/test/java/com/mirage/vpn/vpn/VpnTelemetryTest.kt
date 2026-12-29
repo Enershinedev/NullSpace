@@ -103,4 +103,12 @@ class VpnTelemetryTest {
         assertFalse(update.matches(running.copy(socksPort = 0)))
         assertFalse(update.matches(running.copy(state = VpnConnectionState.STOPPED)))
     }
+
+    @Test fun idleDoesNotReformatTheSameRatesOrDelayTheFirstNewTraffic() {
+        val updates = TrafficNotificationUpdates()
+        var formats = 0
+        for (i in 0L..60L) updates.next(i * 1000, false, false, true) { formats++; "idle" }
+        assertEquals(1, formats)
+        assertEquals("active", updates.next(61_000, false, false, false) { "active" })
+    }
 }

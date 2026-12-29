@@ -134,6 +134,7 @@ class FailoverSelectorTest {
         val manual = profile("manual", PingStatus.REACHABLE, 110).copy(
             pingMeasurement = PingMeasurement(1_999_900, context.networkType, method = PingMethod.SOCKS_HTTPS))
         val other = profile("other", PingStatus.REACHABLE, 5).copy(
+            address = "other.example.org",
             pingMeasurement = PingMeasurement(1_999_900, PingNetworkType.WIFI, method = PingMethod.URL_TEST))
         val invalid = manual.copy(id = "invalid", latencyMs = 1, pingStatus = PingStatus.CONFIG_ERROR)
         fun next(candidate: VpnProfile, tried: Set<String> = emptySet()) =

@@ -2730,6 +2730,7 @@ class CoreVpnService : VpnService() {
                     }
                 }
                 if (!commands.isCurrent(id)) break
+                if (ticket == null && adaptiveRuntime == null) continue
                 val settingsResult = runCatching { NullSpaceStorage.readSettings(applicationContext) }
                     .onFailure { err ->
                         NullSpaceLogger.w(
@@ -4280,7 +4281,7 @@ class CoreVpnService : VpnService() {
                     error("Ядро ${engine.name} остановилось во время запуска")
                 }
             },
-            authenticate = { Socks5Client.checkReady(auth) },
+            authenticate = { Socks5Client.checkReady(auth, it) },
         )
     }
 

@@ -15,7 +15,7 @@ internal suspend fun awaitAuthenticatedSocks(
     timeoutMs: Long,
     nowMs: () -> Long,
     checkEngine: suspend () -> Unit,
-    authenticate: () -> Unit,
+    authenticate: (timeoutMs: Int) -> Unit,
     pause: suspend (Long) -> Unit = { delay(it) },
 ) {
     val startMs = nowMs()
@@ -23,9 +23,10 @@ internal suspend fun awaitAuthenticatedSocks(
         currentCoroutineContext().ensureActive()
         checkEngine()
         currentCoroutineContext().ensureActive()
-        if (nowMs() - startMs >= timeoutMs) break
+        val budgetMs = timeoutMs - (nowMs() - startMs)
+        if (budgetMs <= 0L) break
         val failure = try {
-            authenticate()
+            authenticate(minOf(budgetMs, 200L).toInt())
             null
         } catch (e: CancellationException) {
             throw e

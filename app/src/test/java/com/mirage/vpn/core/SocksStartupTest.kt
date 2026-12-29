@@ -77,4 +77,14 @@ class SocksStartupTest {
         }.exceptionOrNull()
         assertTrue(cancelled is CancellationException)
     }
+
+    @Test fun authenticationUsesOnlyBudgetLeftAfterEngineCheckAndRetry() = runBlocking {
+        var now = 0L
+        val budgets = mutableListOf<Int>()
+        awaitAuthenticatedSocks(240, { now }, checkEngine = { now += 15 }, authenticate = { remaining ->
+            budgets += remaining
+            if (budgets.size == 1) throw SocketTimeoutException()
+        }, pause = { now += it })
+        assertEquals(listOf(200, 110), budgets)
+    }
 }

@@ -120,4 +120,23 @@ class SessionReserveTest {
         assertEquals("a", plan.next(pool, root.id, emptySet(), context)?.id)
         assertEquals("safe", plan.next(listOf(root, moved, alias, safe), root.id, setOf("a"), later)?.id)
     }
+
+    @Test fun manualStartFailoverSkipsActiveAndTriedAliasesWithoutExcludingOtherPorts() {
+        val otherPort = node("otherPort", 80).copy(address = root.address, port = 8443)
+        val candidates = pool.take(2) + pool.takeLast(2) + node("dot", 1).copy(address = "A.example.org.") + otherPort
+        assertEquals("otherPort", Outage.next(candidates, "a", setOf(root.id), context)?.id)
+        assertNull(Outage.next(candidates.dropLast(1), "a", setOf(root.id), context))
+    }
+
+    @Test fun changedRouteCannotTriggerManualSessionFailover() {
+        val unstable = context.copy(routeStability = com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED)
+        assertNull(Outage.next(pool, root.id, emptySet(), unstable))
+    }
+
+    @Test fun networkChangeReranksEvenWhenAnOldSlotHasAlreadyBeenRetested() {
+        val cell = context.copy(networkType = PingNetworkType.CELLULAR, nowMs = 20_000)
+        val updated = node("a", 400).copy(pingMeasurement = PingMeasurement(19_000, cell.networkType))
+        val better = node("cell", 25).copy(pingMeasurement = PingMeasurement(9_000, cell.networkType))
+        assertEquals(better, plan.next(listOf(root, updated, better), root.id, emptySet(), cell))
+    }
 }

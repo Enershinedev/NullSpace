@@ -25,26 +25,31 @@ internal data class HevTrafficSample(
 /** Keeps the session totals across in-place repairs of HEV. */
 internal class TrafficTelemetry {
     private var previous: HevTrafficSample? = null
-    private var totals = TrafficCounters(0, 0)
+    private var totals = TrafficStatsSnapshot()
 
     fun record(sample: HevTrafficSample): TrafficStatsSnapshot? {
         val counters = sample.counters ?: return null
         val old = previous
         val oldCounters = old?.counters
         val sameBridge = old?.bridgeGeneration == sample.bridgeGeneration
+        if (sameBridge && oldCounters == counters && totals.txBytesPerSec == 0L && totals.rxBytesPerSec == 0L) {
+            previous = sample
+            return totals
+        }
         val oldTx = if (sameBridge && oldCounters != null && counters.tx >= oldCounters.tx) oldCounters.tx else 0
         val oldRx = if (sameBridge && oldCounters != null && counters.rx >= oldCounters.rx) oldCounters.rx else 0
-        val next = TrafficCounters(totals.tx + (counters.tx - oldTx), totals.rx + (counters.rx - oldRx))
+        val nextTx = totals.txBytes + (counters.tx - oldTx)
+        val nextRx = totals.rxBytes + (counters.rx - oldRx)
         val elapsed = if (old != null && sameBridge && oldCounters != null && !counters.fellSince(oldCounters)) {
             sample.atMs - old.atMs
         } else 0
         val snapshot = TrafficStatsSnapshot(
-            txBytes = next.tx,
-            rxBytes = next.rx,
-            txBytesPerSec = TrafficStatsFormatter.computeRateBytesPerSec(totals.tx, next.tx, elapsed),
-            rxBytesPerSec = TrafficStatsFormatter.computeRateBytesPerSec(totals.rx, next.rx, elapsed),
+            txBytes = nextTx,
+            rxBytes = nextRx,
+            txBytesPerSec = TrafficStatsFormatter.computeRateBytesPerSec(totals.txBytes, nextTx, elapsed),
+            rxBytesPerSec = TrafficStatsFormatter.computeRateBytesPerSec(totals.rxBytes, nextRx, elapsed),
         )
-        totals = next
+        totals = snapshot
         previous = sample
         return snapshot
     }

@@ -99,10 +99,8 @@ class DnsRouteTest {
     }
 
     @Test
-    fun localDnsPassesValidationAndLiesOutsideTunRoutesWhenBypassLanEnabled() {
-        // Hypothesis N1 static precondition check (on-device netd egress still requires live stand):
-        // Private/LAN IPv4 DNS passes isValidDnsList, is cut out of TUN routes under bypassLan=true,
-        // and matches Xray's lanCidrs -> direct rule.
+    fun privateDnsUsesHostRouteAndOverridesDirectLanOnPort53() {
+        // Static routing contract only. Actual netd egress needs an independent observer.
         val localAddresses = listOf("192.168.1.1", "10.0.0.53", "172.16.0.1", "100.64.0.1", "169.254.1.1")
         for (localDns in localAddresses) {
             assertTrue("Current validator accepts local DNS $localDns", NetworkValidators.isValidDnsList(localDns))
@@ -112,14 +110,16 @@ class DnsRouteTest {
             assertEquals(listOf(localDns), recordedBypass.dnsServers)
             assertEquals(listOf(localDns), xrayDnsServers(withBypassLan))
             assertEquals(localDns, NetworkValidators.sanitizeDns(localDns))
-            assertFalse(
-                "With bypassLan=true, $localDns is not covered by TUN routes",
-                cidrContains(recordedBypass.routes, localDns),
-            )
-            assertTrue(
-                "With bypassLan=true, $localDns also matches Xray lanCidrs direct rule",
-                cidrContains(xrayDirectCidrs(withBypassLan), localDns),
-            )
+            assertEquals(1, recordedBypass.routes.count { it == (localDns to 32) })
+            assertTrue(cidrContains(xrayDirectCidrs(withBypassLan), localDns))
+            val config = JSONObject(XrayConfigSanitizer.sanitize(sampleRawXray, 10808, withBypassLan))
+            val rules = config.getJSONObject("routing").getJSONArray("rules")
+            val firstMatch = (0 until rules.length()).map { rules.getJSONObject(it) }.first {
+                it.optString("outboundTag") == "direct" || it.optJSONArray("ip")?.optString(0) == "$localDns/32"
+            }
+            assertEquals("proxy", firstMatch.getString("outboundTag"))
+            assertEquals(53, firstMatch.getInt("port"))
+            assertFalse(firstMatch.has("network"))
 
             val withoutBypassLan = AppSettings(dnsServer = localDns, bypassLan = false)
             val recordedFull = resolveAndRecord(withoutBypassLan)
@@ -133,14 +133,14 @@ class DnsRouteTest {
     }
 
     @Test
-    fun mixedLocalAndPublicDnsListPreservesOrderAndSplitsRouteCoverageUnderBypassLan() {
+    fun mixedLocalAndPublicDnsListPreservesOrderAndCoversBothUnderBypassLan() {
         val localFirst = AppSettings(dnsServer = "192.168.1.1, 1.1.1.1", bypassLan = true)
         assertTrue(NetworkValidators.isValidDnsList(localFirst.dnsServer))
         val recordedLocalFirst = resolveAndRecord(localFirst)
         assertEquals(listOf("192.168.1.1", "1.1.1.1"), recordedLocalFirst.dnsServers)
         assertEquals(listOf("192.168.1.1", "1.1.1.1"), xrayDnsServers(localFirst))
         assertEquals("192.168.1.1", NetworkValidators.sanitizeDns(localFirst.dnsServer))
-        assertFalse(cidrContains(recordedLocalFirst.routes, "192.168.1.1"))
+        assertTrue(cidrContains(recordedLocalFirst.routes, "192.168.1.1"))
         assertTrue(cidrContains(recordedLocalFirst.routes, "1.1.1.1"))
 
         val publicFirst = AppSettings(dnsServer = "1.1.1.1, 192.168.1.1", bypassLan = true)
@@ -149,7 +149,7 @@ class DnsRouteTest {
         assertEquals(listOf("1.1.1.1", "192.168.1.1"), xrayDnsServers(publicFirst))
         assertEquals("1.1.1.1", NetworkValidators.sanitizeDns(publicFirst.dnsServer))
         assertTrue(cidrContains(recordedPublicFirst.routes, "1.1.1.1"))
-        assertFalse(cidrContains(recordedPublicFirst.routes, "192.168.1.1"))
+        assertTrue(cidrContains(recordedPublicFirst.routes, "192.168.1.1"))
 
         val fullTunnel = publicFirst.copy(bypassLan = false)
         val recordedFull = resolveAndRecord(fullTunnel)

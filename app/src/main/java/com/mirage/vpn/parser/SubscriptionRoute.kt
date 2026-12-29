@@ -21,7 +21,11 @@ internal class SubscriptionRoute {
             check(!requiresTunnel) { "Обновление подписки отложено до восстановления VPN" }
             return direct()
         }
-        if (snapshot.state != VpnConnectionState.STOPPED || snapshot.trafficHeld || startPending || auth != null) {
+        // A stopped snapshot from a previous service cannot vouch for a new VPN process.
+        val differentProcess = livePid != null && snapshot.servicePid != livePid
+        if (snapshot.state != VpnConnectionState.STOPPED || snapshot.trafficHeld || differentProcess ||
+            startPending || auth != null
+        ) {
             requiresTunnel = true
         }
         if (!requiresTunnel) return direct()

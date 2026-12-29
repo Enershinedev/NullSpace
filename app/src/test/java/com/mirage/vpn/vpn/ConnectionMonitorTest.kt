@@ -253,7 +253,7 @@ class ConnectionMonitorTest {
     @Test fun finiteSearchAndReuseAfterRecovery() {
         val profiles = (1..5).map { n ->
             VpnProfile(id = "$n", name = "test", protocol = ProfileProtocol.VLESS,
-                address = "example.org", port = 443, rawUri = "", configJson = "{}",
+                address = "$n.example.org", port = 443, rawUri = "", configJson = "{}",
                 pingStatus = PingStatus.REACHABLE, latencyMs = n.toLong())
         }
         val outage = Outage()

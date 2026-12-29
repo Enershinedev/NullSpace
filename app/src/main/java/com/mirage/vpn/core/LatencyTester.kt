@@ -470,7 +470,7 @@ object LatencyTester {
                                 timeoutMs = 4_000,
                                 nowMs = SystemClock::elapsedRealtime,
                                 checkEngine = { check(engine.isRunning()) { "Временный Xray остановился" } },
-                                authenticate = { Socks5Client.checkReady(auth) },
+                                authenticate = { Socks5Client.checkReady(auth, it) },
                             )
                         },
                         probe = { auth -> probeActive(auth, 4_500) },

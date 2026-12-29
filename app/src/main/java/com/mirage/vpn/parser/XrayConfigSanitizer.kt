@@ -223,6 +223,19 @@ object XrayConfigSanitizer {
                 .put("port", 53)
                 .put("outboundTag", "dns-out"),
         )
+        if (settings.bypassLan) {
+            // The DNS engine's upstream requests do not arrive on socks-in.
+            val lanResolvers = dnsServersList.filter(NetworkValidators::isLanDns)
+            if (lanResolvers.isNotEmpty()) {
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("ip", JSONArray(lanResolvers.map { "$it/32" }))
+                        .put("port", 53)
+                        .put("outboundTag", primary.getString("tag")),
+                )
+            }
+        }
         if (!settings.ipv6Enabled) {
             rules.put(
                 JSONObject()

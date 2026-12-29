@@ -697,4 +697,22 @@ class NetworkPolicyTest {
         assertNull(VpnIpc.stopId("start:103"))
         assertNull(VpnIpc.stopId("stop:"))
     }
+
+    @Test fun configuredPrivateResolversStayInTunWithoutCapturingTheirNeighbours() {
+        for (mode in SplitTunnelMode.entries) for (ipv6 in listOf(false, true)) {
+            val settings = AppSettings(
+                bypassLan = true, ipv6Enabled = ipv6, splitTunnelEnabled = true, splitTunnelMode = mode,
+                allowedApps = setOf("valid"), excludedApps = setOf("valid"),
+                dnsServer = "192.168.1.1, 100.64.0.53, 10.1.2.3, 9.9.9.9",
+            )
+            val builder = applyPolicy(policy(settings))
+            for (dns in builder.dnsServers) assertTrue(dns, cidrContains(builder.routes, dns))
+            assertFalse(cidrContains(builder.routes, "192.168.1.2"))
+            assertFalse(cidrContains(builder.routes, "100.64.0.54"))
+            assertFalse(cidrContains(builder.routes, "10.1.2.4"))
+            assertFalse(("9.9.9.9" to 32) in builder.routes)
+            assertEquals(ipv6, cidrContains(builder.routes, "2001:4860:4860::8888"))
+            assertTrue(builder.allowedFamilies.isEmpty())
+        }
+    }
 }

@@ -80,4 +80,16 @@ class SubscriptionRouteTest {
             route.fetch(VpnStatusSnapshot(), null, null, false, { fail("direct retry") }, { fail("proxy") })
         }
     }
+
+    @Test fun previousProcessesStoppedSnapshotCannotAuthorizeDirectFetchOrRetry() {
+        val stopped = VpnStatusSnapshot(state = STOPPED, servicePid = 7)
+        val route = SubscriptionRoute()
+        for (pid in listOf(8, null)) {
+            assertThrows(IllegalStateException::class.java) {
+                route.fetch(stopped, pid, null, false, { fail("direct") }, { fail("proxy") })
+            }
+        }
+        assertEquals("proxy", route.fetch(active.copy(servicePid = 8), 8, auth, false, { "direct" }, { "proxy" }))
+        assertEquals("direct", SubscriptionRoute().fetch(stopped, 7, null, false, { "direct" }, { "proxy" }))
+    }
 }

@@ -13,6 +13,8 @@ internal data class FailoverPingContext(
     val routeStability: PingRouteStability? = null,
 )
 
+internal fun VpnProfile.endpoint() = address.trim().removeSuffix(".").lowercase() to port
+
 object FailoverSelector {
     internal const val PING_FRESH_MS = 30L * 60L * 1000L
 
@@ -83,6 +85,18 @@ object FailoverSelector {
                     .thenBy { it.first.value.id },
             )
             .map { it.first.value }
+    }
+
+    internal fun pickDistinctBackup(
+        profiles: List<VpnProfile>,
+        excluded: Set<String>,
+        context: FailoverPingContext,
+        quality: ServerQualityScorer?,
+    ): VpnProfile? {
+        if (context.routeStability == PingRouteStability.ROUTE_CHANGED) return null
+        val endpoints = profiles.asSequence().filter { it.id in excluded }.mapTo(HashSet()) { it.endpoint() }
+        val candidates = profiles.filterNot { it.id in excluded || it.endpoint() in endpoints }
+        return pickNextFailoverCandidate(candidates, emptySet(), context, quality)
     }
 
     internal fun pickNextFailoverCandidate(

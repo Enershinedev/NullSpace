@@ -157,8 +157,9 @@ internal class Outage {
             tried: Set<String>,
             pingContext: FailoverPingContext = FailoverPingContext(),
             qualityScorer: ServerQualityScorer? = null,
-        ): VpnProfile? =
-            if (tried.size >= 3) null
-            else FailoverSelector.pickNextFailoverCandidate(profiles, tried + active, pingContext, qualityScorer)
+        ): VpnProfile? {
+            if (tried.size >= 3) return null
+            return FailoverSelector.pickDistinctBackup(profiles, tried + active, pingContext, qualityScorer)
+        }
     }
 }

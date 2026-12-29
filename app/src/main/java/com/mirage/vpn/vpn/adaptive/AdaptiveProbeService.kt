@@ -421,7 +421,7 @@ internal suspend fun runAdaptiveXrayProbe(
     engineKindForXray: EngineKind,
     watchdog: NativeWatchdog,
     preparePlan: suspend (SocksCredentials) -> AdaptivePlanResult,
-    authenticateSocks: (SocksCredentials) -> Unit,
+    authenticateSocks: (SocksCredentials, Int) -> Unit,
     probeRound: suspend (SocksCredentials, Long) -> ProbeRoundResult,
     requireDirectRoute: () -> Unit,
     nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
@@ -475,9 +475,10 @@ internal suspend fun runAdaptiveXrayProbe(
             }
         },
         awaitSocks = { auth, timeoutMs ->
-            val socksDeadlineMs = minOf(nowElapsedMs() + timeoutMs, probeDeadlineMs)
+            val now = nowElapsedMs()
+            val socksDeadlineMs = minOf(now + timeoutMs, probeDeadlineMs)
             awaitAuthenticatedSocks(
-                timeoutMs = timeoutMs,
+                timeoutMs = socksDeadlineMs - now,
                 nowMs = nowElapsedMs,
                 checkEngine = {
                     val running = try {
@@ -489,7 +490,7 @@ internal suspend fun runAdaptiveXrayProbe(
                     check(!deepProbe.isCleanupFailed && !watchdog.hasExpired) { "Истёк срок ожидания JNI Xray" }
                     check(running) { "Временный Xray остановился" }
                 },
-                authenticate = { authenticateSocks(auth) },
+                authenticate = { authenticateSocks(auth, it) },
             )
         },
         probeRound = probeRound,
@@ -745,7 +746,7 @@ open class AdaptiveProbeService : Service() {
                     validate = engine::validateConfig,
                 )
             },
-            authenticateSocks = { auth -> Socks5Client.checkReady(auth) },
+            authenticateSocks = Socks5Client::checkReady,
             probeRound = { auth, timeoutMs ->
                 LatencyTester.probeRound(
                     creds = auth,

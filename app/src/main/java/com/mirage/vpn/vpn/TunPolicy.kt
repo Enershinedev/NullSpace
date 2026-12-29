@@ -85,10 +85,13 @@ internal data class TunPolicy(
     )
 
     fun routes(): List<Pair<String, Int>> = buildList {
-        if (bypassLan) addAll(NetworkValidators.computeIpv4PublicRoutesExcludingLan())
-        else add("0.0.0.0" to 0)
+        if (bypassLan) {
+            addAll(publicV4)
+            // VPN DNS takes precedence over the LAN exemption for these hosts only.
+            dns.filter(NetworkValidators::isLanDns).forEach { add(it to 32) }
+        } else add("0.0.0.0" to 0)
         if (ipv6) {
-            if (bypassLan) addAll(NetworkValidators.publicRoutes(16, NetworkValidators.IPV6_LAN_PREFIXES))
+            if (bypassLan) addAll(publicV6)
             else add("::" to 0)
         }
     }
@@ -120,6 +123,9 @@ internal data class TunPolicy(
     }
 
     companion object {
+        private val publicV4 by lazy { NetworkValidators.computeIpv4PublicRoutesExcludingLan() }
+        private val publicV6 by lazy { NetworkValidators.publicRoutes(16, NetworkValidators.IPV6_LAN_PREFIXES) }
+
         internal const val EMPTY_INCLUDE_ERROR =
             "Для VPN выберите хотя бы одно установленное приложение, кроме NullSpace."
 

@@ -641,7 +641,12 @@ fun SettingsScreen(
                     }
                 }
                 Text(
-                    text = "DNS определяет IP-адрес по имени сайта. Если сайты открываются, оставьте стандартные адреса.",
+                    text = if (dnsValid && NetworkValidators.parseDnsList(dnsDraft).any(NetworkValidators::isLanDns)) {
+                        "Запросы к этому DNS пойдут через VPN даже при обходе локальной сети. " +
+                            "Если адрес доступен только в вашей сети, сайты могут не открыться."
+                    } else {
+                        "DNS определяет IP-адрес по имени сайта. Если сайты открываются, оставьте стандартные адреса."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = NullSpacePalette.TextSecondary,
                 )

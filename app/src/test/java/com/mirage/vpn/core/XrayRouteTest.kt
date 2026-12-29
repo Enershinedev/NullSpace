@@ -298,4 +298,18 @@ class XrayRouteTest {
             }
         }
     }
+
+    @Test fun privateResolverUpstreamPrecedesDirectLanForTcpAndUdp() {
+        val auth = SocksCredentials(10808, "u", "p")
+        val settings = AppSettings(bypassLan = true, dnsServer = "172.16.0.53, 1.1.1.1")
+        val config = JSONObject(XrayConfigSanitizer.sanitize(baseVless, auth.port, settings, auth))
+        val rules = config.getJSONObject("routing").getJSONArray("rules")
+        assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
+        val upstream = rules.getJSONObject(1)
+        assertEquals("vpn-main", upstream.getString("outboundTag"))
+        assertEquals(53, upstream.getInt("port"))
+        assertEquals("172.16.0.53/32", upstream.getJSONArray("ip").getString(0))
+        assertFalse(upstream.has("network"))
+        assertEquals("direct", rules.getJSONObject(rules.length() - 1).getString("outboundTag"))
+    }
 }

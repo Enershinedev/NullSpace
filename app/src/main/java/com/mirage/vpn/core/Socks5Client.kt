@@ -30,11 +30,14 @@ object Socks5Client {
 
     internal fun checkReady(creds: SocksCredentials, timeoutMs: Int = 200) {
         require(creds.username.isNotBlank() && creds.password.isNotBlank())
-        Socket().use { authenticate(it, "127.0.0.1", creds, timeoutMs, timeoutMs) }
+        require(timeoutMs > 0)
+        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+        Socket().use { authenticate(it, "127.0.0.1", creds, timeoutMs, timeoutMs, deadlineNs) }
     }
 
     private fun authenticate(
         sock: Socket, proxyHost: String, creds: SocksCredentials, connectTimeoutMs: Int, readTimeoutMs: Int,
+        deadlineNs: Long? = null,
     ) {
         sock.connect(InetSocketAddress(proxyHost, creds.port), connectTimeoutMs)
         sock.soTimeout = readTimeoutMs
@@ -42,6 +45,20 @@ object Socks5Client {
 
         val out = sock.getOutputStream()
         val input = DataInputStream(sock.getInputStream())
+
+        // Readiness shares a single budget across connect, greeting and password exchange.
+        fun readReply(bytes: ByteArray) {
+            if (deadlineNs == null) return input.readFully(bytes)
+            var offset = 0
+            while (offset < bytes.size) {
+                val remaining = deadlineNs - System.nanoTime()
+                if (remaining <= 0) throw java.net.SocketTimeoutException("SOCKS5 readiness timeout")
+                sock.soTimeout = ((remaining + 999_999L) / 1_000_000L).toInt()
+                val count = input.read(bytes, offset, bytes.size - offset)
+                if (count < 0) throw EOFException("Неполный ответ SOCKS5")
+                offset += count
+            }
+        }
 
         val usePassword = creds.username.isNotEmpty()
         if (usePassword) {
@@ -52,7 +69,7 @@ object Socks5Client {
         out.flush()
 
         val greeting = ByteArray(2)
-        input.readFully(greeting)
+        readReply(greeting)
         check(greeting[0] == 0x05.toByte()) { "Неверная версия SOCKS: ${greeting[0].toInt() and 0xFF}" }
         val chosenMethod = greeting[1].toInt() and 0xFF
         when (chosenMethod) {
@@ -72,7 +89,7 @@ object Socks5Client {
                 out.flush()
 
                 val authResp = ByteArray(2)
-                input.readFully(authResp)
+                readReply(authResp)
                 check(authResp[0] == 0x01.toByte() && authResp[1] == 0x00.toByte()) {
                     "Ошибка авторизации SOCKS5 (код ${authResp[1].toInt() and 0xFF})"
                 }

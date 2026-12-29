@@ -69,6 +69,20 @@ object NetworkValidators {
 
     fun sanitizeDns(raw: String): String = sanitizeDnsList(raw).first()
 
+    private fun ipv4Bits(address: String) =
+        address.split('.').fold(0) { bits, octet -> (bits shl 8) or octet.toInt() }
+
+    private val lanMasks = IPV4_LAN_PREFIXES.map { (base, prefix) ->
+        ipv4Bits(base) to (-1 shl (32 - prefix))
+    }
+
+    // Only numeric, validated DNS addresses. Never resolve a hostname while planning the TUN.
+    internal fun isLanDns(address: String): Boolean {
+        if (!isValidIpv4(address)) return false
+        val ip = ipv4Bits(address.trim())
+        return lanMasks.any { (base, mask) -> (ip and mask) == base }
+    }
+
     fun computeIpv4PublicRoutesExcludingLan(
         excludedCidrs: List<Pair<String, Int>> = IPV4_LAN_PREFIXES,
     ) = publicRoutes(4, excludedCidrs)

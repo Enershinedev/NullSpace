@@ -189,6 +189,8 @@ internal class TrafficNotificationUpdates {
             observing -> 3_000L
             else -> 15_000L
         }
+        // Each instance belongs to one profile and its zero-rate text is constant.
+        if (idle && lastIdle) return null
         val lastCheck = checkedAtMs
         val becameIdleInForeground = observing && !dozing && idle && !lastIdle
         if (lastCheck != null && nowMs - lastCheck < intervalMs && !becameIdleInForeground) return null
