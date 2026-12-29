@@ -26,11 +26,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -44,19 +46,24 @@ import kotlin.math.cos
 
 @Composable
 internal fun OrbitNavigation(tab: NullSpaceTab, needsReconnect: Boolean, select: (NullSpaceTab) -> Unit) {
-    val compact = LocalConfiguration.current.screenHeightDp < 500
+    val compact = LocalWindowInfo.current.containerDpSize.height < 500.dp
     val base = if (MaterialTheme.colorScheme.background == Color.Black) Color.Black else ProfileStyle.background
-    Column(Modifier.background(base)
+    BoxWithConstraints(Modifier.background(base)
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
         .padding(horizontal = 16.dp)) {
         HorizontalDivider(color = ProfileStyle.line)
-        val iconsOnly = LocalConfiguration.current.screenWidthDp - 32 < 160 * LocalDensity.current.fontScale
+        val iconsOnly = maxWidth < 160.dp * LocalDensity.current.fontScale
         Row(Modifier.selectableGroup()) {
             bottomTabs.forEach { page ->
                 val selected = tab == page
                 val color by animateColorAsState(if (selected) ProfileStyle.accent else ProfileStyle.dim,
                     tween(ProfileStyle.motion), label = "tab")
                 Column(Modifier.weight(1f).selectable(selected, role = Role.Tab) { select(page) }
+                    .semantics {
+                        if (page == NullSpaceTab.SETTINGS && needsReconnect) {
+                            stateDescription = "Есть неприменённые настройки VPN"
+                        }
+                    }
                     .heightIn(min = if (compact || iconsOnly) 58.dp else 76.dp).padding(bottom = 9.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Spacer(Modifier.width(40.dp).height(2.dp)
                         .background(if (selected) color else Color.Transparent, CircleShape))

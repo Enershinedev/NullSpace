@@ -272,6 +272,17 @@ class SplitSettingsUiTest {
             assertFalse(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
             click("Задать MTU вручную")
             assertTrue(allNodes().any { it.config.getOrNull(SemanticsActions.SetProgress) != null })
+            val original = SplitSettingsHostActivity.currentSettings
+            SplitSettingsHostActivity.currentSettings = original.copy(ipv6Enabled = true)
+            settle()
+            assertTrue("MTU туннеля · 1280 байт" in allTexts())
+            assertFalse("1220" in allTexts())
+            assertTrue(allNodes().any {
+                it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo)?.range == 1280f..1500f
+            })
+            SplitSettingsHostActivity.currentSettings = original
+            settle()
+            assertTrue("MTU туннеля · 1247 байт" in allTexts())
             assertTrue(SplitSettingsHostActivity.saveCalls.isEmpty())
         } finally {
             ctrl.pause().stop().destroy()

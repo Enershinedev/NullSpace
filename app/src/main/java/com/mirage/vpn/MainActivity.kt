@@ -598,6 +598,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.selectTab(currentTab.backTarget(previous))
                 }
                 val homeList = androidx.compose.foundation.lazy.rememberLazyListState()
+                val settingsScroll = androidx.compose.foundation.rememberScrollState()
                 BackHandler(currentTab != NullSpaceTab.HOME, onBack = goBack)
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -703,6 +704,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             NullSpaceTab.SETTINGS -> SettingsScreen(
+                                scrollState = settingsScroll,
                                 updates = { com.mirage.vpn.ui.ReleaseSettings(viewModel.releaseChecks) },
                                 onLogs = openLogs,
                                 accent = settings.accent,

@@ -22,6 +22,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
@@ -75,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -170,6 +172,7 @@ fun SettingsScreen(
     splitAppCatalogLoader: SplitAppCatalogLoader? = null,
     appIconLoader: AppIconLoader<LoadedAppIcon>? = null,
     filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -212,8 +215,8 @@ fun SettingsScreen(
     DisposableEffect(packageRevision, resumeCount, catalogLoader) {
         onDispose { splitCheckJob?.cancel() }
     }
-    var showCustomIntervalDialog by remember { mutableStateOf(false) }
-    var showDailyTimeDialog by remember { mutableStateOf(false) }
+    var showCustomIntervalDialog by rememberSaveable { mutableStateOf(false) }
+    var showDailyTimeDialog by rememberSaveable { mutableStateOf(false) }
     var showBackupExportDialog by rememberSaveable { mutableStateOf(false) }
 
     if (showBackupExportDialog) {
@@ -258,7 +261,7 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(if (amoled) Color.Black else ProfileStyle.background)
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 16.dp).padding(bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -721,7 +724,10 @@ fun SettingsScreen(
                         checked = settings.ipv6Enabled,
                         onCheckedChange = { onUpdateSettings(settings.copy(ipv6Enabled = it)) },
                     )
-                    var sliderMtu by remember(settings.mtu) { mutableFloatStateOf(settings.mtu.toFloat()) }
+                    val minMtu = if (settings.ipv6Enabled) 1280 else 1200
+                    var sliderMtu by remember(settings.mtu, minMtu) {
+                        mutableFloatStateOf(settings.mtu.coerceIn(minMtu, 1500).toFloat())
+                    }
                     val displayedMtu = sliderMtu.roundToInt()
                     Text(
                         text = "MTU туннеля · $displayedMtu байт",
@@ -734,9 +740,9 @@ fun SettingsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        mtuPresets.forEach { preset ->
+                        mtuPresets.filter { it >= minMtu }.forEach { preset ->
                             FilterChip(
-                                selected = settings.mtu == preset,
+                                selected = displayedMtu == preset,
                                 onClick = {
                                     sliderMtu = preset.toFloat()
                                     if (settings.mtu != preset) {
@@ -751,7 +757,7 @@ fun SettingsScreen(
                         Slider(
                             value = sliderMtu,
                             onValueChange = { raw ->
-                                sliderMtu = ((raw / 10f).roundToInt() * 10).coerceIn(1200, 1500).toFloat()
+                                sliderMtu = ((raw / 10f).roundToInt() * 10).coerceIn(minMtu, 1500).toFloat()
                             },
                             onValueChangeFinished = {
                                 val finalMtu = sliderMtu.roundToInt()
@@ -759,10 +765,11 @@ fun SettingsScreen(
                                     onUpdateSettings(settings.copy(mtu = finalMtu))
                                 }
                             },
-                            valueRange = 1200f..1500f,
-                            steps = 29,
+                            modifier = Modifier.semantics { contentDescription = "MTU туннеля в байтах" },
+                            valueRange = minMtu.toFloat()..1500f,
+                            steps = (1500 - minMtu) / 10 - 1,
                         )
-                        Text("От 1200 до 1500 байт. При включённом IPv6 минимум составляет 1280 байт.",
+                        Text("От $minMtu до 1500 байт. Для IPv6 нужно не менее 1280 байт.",
                             style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
                     }
                     Text(
@@ -1194,13 +1201,25 @@ internal fun formatIntervalLabel(minutes: Int): String {
 }
 
 @Composable
+private fun ScheduleFields(content: @Composable (Modifier) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = Arrangement.spacedBy(8.dp)
+        if (maxWidth < 264.dp * LocalDensity.current.fontScale) {
+            Column(verticalArrangement = gap) { content(Modifier.fillMaxWidth()) }
+        } else {
+            Row(horizontalArrangement = gap) { content(Modifier.weight(1f)) }
+        }
+    }
+}
+
+@Composable
 private fun CustomIntervalDialog(
     initialMinutes: Int,
     onDismiss: () -> Unit,
     onSave: (Int) -> Unit,
 ) {
-    var hoursText by remember { mutableStateOf((initialMinutes / 60).toString()) }
-    var minutesText by remember { mutableStateOf((initialMinutes % 60).toString()) }
+    var hoursText by rememberSaveable { mutableStateOf((initialMinutes / 60).toString()) }
+    var minutesText by rememberSaveable { mutableStateOf((initialMinutes % 60).toString()) }
 
     val hours = hoursText.toIntOrNull()
     val minutes = minutesText.toIntOrNull()
@@ -1215,15 +1234,15 @@ private fun CustomIntervalDialog(
         onDismissRequest = onDismiss,
         title = { Text("Интервал обновлений") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ScheduleFields { field ->
                     OutlinedTextField(
                         value = hoursText,
                         onValueChange = { if (it.length <= 3) hoursText = it.filter(Char::isDigit) },
                         label = { Text("Часы") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = field,
                     )
                     OutlinedTextField(
                         value = minutesText,
@@ -1231,7 +1250,7 @@ private fun CustomIntervalDialog(
                         label = { Text("Минуты") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = field,
                     )
                 }
                 Text(
@@ -1265,8 +1284,8 @@ private fun DailyTimeDialog(
     onDismiss: () -> Unit,
     onSave: (Int, Int) -> Unit,
 ) {
-    var hourText by remember { mutableStateOf(String.format(Locale.US, "%02d", initialHour)) }
-    var minuteText by remember { mutableStateOf(String.format(Locale.US, "%02d", initialMinute)) }
+    var hourText by rememberSaveable { mutableStateOf(String.format(Locale.US, "%02d", initialHour)) }
+    var minuteText by rememberSaveable { mutableStateOf(String.format(Locale.US, "%02d", initialMinute)) }
 
     val h = hourText.toIntOrNull()
     val m = minuteText.toIntOrNull()
@@ -1276,15 +1295,15 @@ private fun DailyTimeDialog(
         onDismissRequest = onDismiss,
         title = { Text("Время обновления подписок") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ScheduleFields { field ->
                     OutlinedTextField(
                         value = hourText,
                         onValueChange = { if (it.length <= 2) hourText = it.filter(Char::isDigit) },
                         label = { Text("Часы (0–23)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = field,
                     )
                     OutlinedTextField(
                         value = minuteText,
@@ -1292,7 +1311,7 @@ private fun DailyTimeDialog(
                         label = { Text("Минуты (0–59)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = field,
                     )
                 }
                 if (!valid) {
@@ -1552,7 +1571,7 @@ private fun AppPickerDialog(
     }
     val canSave = loadedCatalog != null && (!draft.targetEnabled || !isIncludeMode || selectedUids.isNotEmpty())
     val iconSizePx = with(LocalDensity.current) { 36.dp.roundToPx().coerceAtLeast(1) }
-    val densityDpi = LocalContext.current.resources.displayMetrics.densityDpi
+    val densityDpi = LocalConfiguration.current.densityDpi
 
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf<Job?>(null) }

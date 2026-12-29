@@ -212,6 +212,12 @@ class QaComposeStatusUiTest {
             click("По названию")
             click("Главная")
             requireLabel("Подключить")
+            click("Найти профиль")
+            requireLabel("Закрыть поиск")
+            ctrl.get().onBackPressedDispatcher.onBackPressed()
+            settle()
+            requireLabel("Найти профиль")
+            requireAbsent("Закрыть поиск")
             click("Настройки")
             click("Проверка соединения")
             val beforeSettings = NullSpaceStorage.readSettings(app)
@@ -242,6 +248,15 @@ class QaComposeStatusUiTest {
             )
         } finally {
             ctrl.pause().stop().destroy()
+        }
+        // Keep interactive checks in the same Robolectric sandbox with a live Compose frame clock.
+        RuntimeEnvironment.setQualifiers("w320dp-h540dp-xhdpi")
+        val narrow = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            checkLogFilters(narrow.get())
+            checkQrFailure(narrow.get())
+        } finally {
+            narrow.pause().stop().destroy()
         }
     }
 
@@ -383,5 +398,41 @@ class QaComposeStatusUiTest {
             ctrl.pause().stop().destroy()
             app.unregisterReceiver(receiver)
         }
+    }
+
+    private fun checkLogFilters(activity: ComponentActivity) {
+        activity.setContent {
+            NullSpaceTheme(reduceMotion = true) {
+                LogsScreen(listOf("[12:00] [INFO ] Проверка"), {}, {}, {}, {})
+            }
+        }
+        settle()
+        requireLabel("Сохранить журнал в TXT")
+        click("Все события")
+        click("Только ошибки")
+        requireLabel("Нет записей по этому фильтру")
+        click("Показать все")
+        requireLabel("Проверка")
+    }
+
+    private fun checkQrFailure(activity: ComponentActivity) {
+        var dismissed = false
+        activity.setContent {
+            NullSpaceTheme(reduceMotion = true) {
+                QrShareDialog("Профиль", "я".repeat(2000), {}, { dismissed = true })
+            }
+        }
+        settle()
+        val error = "Не удалось создать QR-код"
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (error !in allLabels() && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+            settle()
+        }
+        requireLabel(error)
+        requireAbsent("Генерация QR-кода…")
+        requireLabel("Копировать")
+        click("Закрыть")
+        assertTrue(dismissed)
     }
 }

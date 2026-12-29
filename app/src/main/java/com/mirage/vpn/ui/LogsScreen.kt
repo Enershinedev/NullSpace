@@ -3,8 +3,9 @@ package com.mirage.vpn.ui
 import android.content.ClipboardManager
 import android.content.ClipData
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -12,7 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -23,10 +25,16 @@ import androidx.compose.ui.unit.dp
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.R
 
-private enum class LogFilter(val label: String) {
+internal enum class LogFilter(val label: String) {
     ALL("Все события"),
     WARN_PLUS("Предупреждения и ошибки"),
-    ERROR_ONLY("Только ошибки"),
+    ERROR_ONLY("Только ошибки");
+
+    fun matches(line: String): Boolean {
+        if (this == ALL) return true
+        val level = header.find(line)?.groupValues?.get(2)
+        return level == "ERROR" || (this == WARN_PLUS && level == "WARN")
+    }
 }
 
 private val header = Regex("""^\[([^]]+)] \[(DEBUG|INFO|WARN|ERROR) *] """)
@@ -68,16 +76,12 @@ fun LogsScreen(
     var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val displayLogs = remember(logs) { logDisplayLines(logs) }
     val filtered = remember(displayLogs, filter) {
-        when (filter) {
-            LogFilter.ALL -> displayLogs
-            LogFilter.WARN_PLUS -> displayLogs.filter { it.contains("[WARN") || it.contains("[ERROR]") }
-            LogFilter.ERROR_ONLY -> displayLogs.filter { it.contains("[ERROR]") }
-        }
+        if (filter == LogFilter.ALL) displayLogs else displayLogs.filter(filter::matches)
     }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Очистить весь журнал?") },
-        text = { Text("Удалятся все записи, включая скрытые фильтром.") },
+        text = { Text("Удалятся все записи, включая скрытые фильтром.", Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = {
             TextButton({
                 confirmClear = false
@@ -90,7 +94,7 @@ fun LogsScreen(
         onDismissRequest = { export = false },
         title = { Text("Сохранить журнал в TXT") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("До 400 последних строк без параметров. Проверьте текст перед отправкой.")
                 TextButton({
                     export = false
@@ -99,68 +103,97 @@ fun LogsScreen(
                 TextButton({
                     export = false
                     onExport(displayLogs)
-                }) { Text("Все записи · ${displayLogs.size}") }
+                }, enabled = displayLogs.isNotEmpty()) { Text("Все записи · ${displayLogs.size}") }
             }
         },
         confirmButton = { TextButton({ export = false }) { Text("Отмена") } },
     )
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Журнал событий", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold)
-            Text("${filtered.size}", color = NullSpacePalette.TextSecondary)
-            IconButton(onBack) { Icon(painterResource(R.drawable.ic_close), "Закрыть журнал") }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            FilledTonalButton({ export = true }, Modifier.weight(1f), enabled = logs.isNotEmpty()) {
-                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Сохранить TXT")
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        val compact = maxWidth < 96.dp + 200.dp * LocalDensity.current.fontScale
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (compact) "Журнал" else "Журнал событий", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold)
+                Text("${filtered.size}", color = NullSpacePalette.TextSecondary)
+                IconButton(onBack) { Icon(painterResource(R.drawable.ic_close), "Закрыть журнал") }
             }
-            IconButton(
-                onClick = {
-                    val cm = context.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText("NullSpace Logs", logExportText(filtered)))
-                    onCopied()
-                },
-                enabled = filtered.isNotEmpty(),
-            ) { Icon(painterResource(R.drawable.ic_copy), "Копировать записи по фильтру") }
-            IconButton({ confirmClear = true }, enabled = logs.isNotEmpty()) {
-                Icon(painterResource(R.drawable.ic_delete), "Очистить весь журнал")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton({ export = true }, Modifier.weight(1f).semantics {
+                    if (compact) contentDescription = "Сохранить журнал в TXT"
+                }, enabled = displayLogs.isNotEmpty()) {
+                    Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (compact) "TXT" else "Сохранить TXT")
+                }
+                IconButton(
+                    onClick = {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        if (cm == null) return@IconButton
+                        cm.setPrimaryClip(ClipData.newPlainText("NullSpace Logs", logExportText(filtered)))
+                        onCopied()
+                    },
+                    enabled = filtered.isNotEmpty(),
+                ) { Icon(painterResource(R.drawable.ic_copy), "Копировать записи по фильтру") }
+                IconButton({ confirmClear = true }, enabled = displayLogs.isNotEmpty()) {
+                    Icon(painterResource(R.drawable.ic_delete), "Очистить весь журнал")
+                }
             }
-        }
-        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-            LogFilter.entries.forEach { item ->
-                FilterChip(filter == item, { filter = item }, { Text(item.label) })
-            }
-        }
-        if (filtered.isEmpty()) {
-            Text(if (logs.isEmpty()) "Журнал пуст. Подключитесь к VPN, чтобы увидеть события."
-                else "Нет записей по этому фильтру", Modifier.padding(vertical = 16.dp))
-            if (logs.isNotEmpty()) TextButton({ filter = LogFilter.ALL }) { Text("Показать все") }
-        } else {
-            LazyColumn(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-                .background(NullSpacePalette.CardSurface), contentPadding = PaddingValues(horizontal = 16.dp)) {
-                items(filtered.asReversed()) { line ->
-                    val match = remember(line) { header.find(line) }
-                    Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (match != null) {
-                            val (time, level) = match.destructured
-                            val tint = when (level) {
-                                "ERROR" -> NullSpacePalette.Error
-                                "WARN" -> NullSpacePalette.Connecting
-                                "INFO" -> MaterialTheme.colorScheme.primary
-                                else -> NullSpacePalette.TextSecondary
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text(level, color = tint, style = MaterialTheme.typography.labelMedium)
-                                Text(time, color = NullSpacePalette.TextSecondary, fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.bodySmall)
+            val listState = key(filter) { rememberLazyListState() }
+            LazyColumn(Modifier.fillMaxWidth(), state = listState) {
+                item {
+                    Box {
+                        var expanded by remember { mutableStateOf(false) }
+                        OutlinedButton({ expanded = true }, Modifier.fillMaxWidth()) {
+                            Text(filter.label, Modifier.weight(1f))
+                            Icon(painterResource(R.drawable.ic_chevron_right), null,
+                                Modifier.size(20.dp).rotate(if (expanded) -90f else 90f))
+                        }
+                        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                            LogFilter.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option.label) },
+                                    modifier = Modifier.semantics { selected = filter == option },
+                                    onClick = {
+                                        expanded = false
+                                        filter = option
+                                    },
+                                )
                             }
                         }
-                        Text(line.drop(match?.value?.length ?: 0), style = MaterialTheme.typography.bodyMedium)
                     }
-                    HorizontalDivider()
+                }
+                if (filtered.isEmpty()) {
+                    item {
+                        Text(if (displayLogs.isEmpty()) "Журнал пуст. Подключитесь к VPN, чтобы увидеть события."
+                            else "Нет записей по этому фильтру", Modifier.padding(vertical = 16.dp))
+                        if (displayLogs.isNotEmpty()) TextButton({ filter = LogFilter.ALL }) { Text("Показать все") }
+                    }
+                } else {
+                    items(filtered.asReversed()) { line ->
+                        val match = remember(line) { header.find(line) }
+                        Column(
+                            Modifier.fillMaxWidth().background(NullSpacePalette.CardSurface)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (match != null) {
+                                val (time, level) = match.destructured
+                                val tint = when (level) {
+                                    "ERROR" -> NullSpacePalette.Error
+                                    "WARN" -> NullSpacePalette.Connecting
+                                    "INFO" -> MaterialTheme.colorScheme.primary
+                                    else -> NullSpacePalette.TextSecondary
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text(level, color = tint, style = MaterialTheme.typography.labelMedium)
+                                    Text(time, color = NullSpacePalette.TextSecondary, fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            Text(line.drop(match?.value?.length ?: 0), style = MaterialTheme.typography.bodyMedium)
+                        }
+                        HorizontalDivider()
+                    }
                 }
             }
         }

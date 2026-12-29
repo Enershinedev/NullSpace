@@ -50,8 +50,8 @@ internal fun ProfileChoice(
     onPick: () -> Unit,
     onPing: (VpnProfile) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button,
-        onClickLabel = "Выбрать профиль", onClick = onPick).padding(horizontal = 5.dp),
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button,
+        onClickLabel = "Выбрать профиль", onClick = onPick).heightIn(min = 48.dp).padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically) {
         ProfileText("Профиль", 16, bold = true)
         Spacer(Modifier.weight(1f))

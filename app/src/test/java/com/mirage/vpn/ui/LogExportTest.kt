@@ -274,4 +274,15 @@ class LogExportTest {
         }
         assertTrue(freshOnly.contains("errorCode=ILLEGAL_STATE"))
     }
+
+    @Test
+    fun levelFilterReadsOnlyTheRecordHeader() {
+        val info = "[12:00] [INFO ] Received [ERROR] and [WARN ]"
+        assertFalse(LogFilter.WARN_PLUS.matches(info))
+        assertFalse(LogFilter.ERROR_ONLY.matches(info))
+        assertTrue(LogFilter.ALL.matches("legacy line"))
+        assertTrue(LogFilter.WARN_PLUS.matches("[12:00] [WARN ] Retry"))
+        assertFalse(LogFilter.ERROR_ONLY.matches("[12:00] [WARN ] Retry"))
+        assertTrue(LogFilter.ERROR_ONLY.matches("[12:00] [ERROR] Timeout"))
+    }
 }

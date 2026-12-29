@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -22,7 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -144,6 +145,12 @@ fun HomeScreen(
     }
     val reduced = LocalReduceMotion.current
     val focus = LocalFocusManager.current
+    fun closeSearch() {
+        focus.clearFocus()
+        homeSearch.clear()
+        showSearch = false
+    }
+    BackHandler(enabled = home && showSearch) { closeSearch() }
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
@@ -207,7 +214,7 @@ fun HomeScreen(
     ) {
         item("header") {
             if (home) {
-                val compact = LocalConfiguration.current.screenHeightDp < 500
+                val compact = LocalWindowInfo.current.containerDpSize.height < 500.dp
                 Row(Modifier.heightIn(min = if (compact) 48.dp else 68.dp), verticalAlignment = Alignment.CenterVertically) {
                     Image(painterResource(R.drawable.ic_brand), null, Modifier.padding(end = 9.dp).size(32.dp))
                     if (largeText) Spacer(Modifier.weight(1f)) else ScreenTitle(screen, Modifier.weight(1f))
@@ -240,9 +247,7 @@ fun HomeScreen(
                     ProfileText(subscriptionSummary(profiles.size, groups.count { !it.isManual }), 12, ProfileStyle.dim)
                 }
                 IconButton({
-                    focus.clearFocus()
-                    if (showSearch) search.clear()
-                    showSearch = !showSearch
+                    if (showSearch) closeSearch() else showSearch = true
                 }) {
                     Icon(painterResource(if (showSearch) R.drawable.ic_close else R.drawable.ic_search),
                         if (showSearch) "Закрыть поиск" else "Найти профиль", tint = ProfileStyle.dim)
@@ -398,6 +403,7 @@ fun HomeScreen(
                 OutlinedTextField(
                     value = renameInput,
                     onValueChange = { renameInput = it },
+                    isError = renameInput.isBlank(),
                     singleLine = true,
                     label = { Text("Название") },
                     modifier = Modifier.fillMaxWidth(),
@@ -405,6 +411,7 @@ fun HomeScreen(
             },
             confirmButton = {
                 Button(
+                    enabled = renameInput.isNotBlank(),
                     onClick = {
                         val newName = renameInput.trim()
                         if (newName.isNotEmpty()) {
@@ -474,7 +481,10 @@ private fun DeleteLibraryDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Text(message + if (disconnectsVpn) " После успешного удаления VPN отключится." else "")
+            Text(
+                (if (disconnectsVpn) "После успешного удаления VPN отключится. " else "") + message,
+                Modifier.verticalScroll(rememberScrollState()),
+            )
         },
         confirmButton = { Button(onClick = onConfirm) { Text("Удалить") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
@@ -551,7 +561,7 @@ private fun ProfileItem(
                 Text(profile.pingMeasurement.details(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Action("Проверить (URL-тест)", run = onPingSingle)
+            Action("Проверить (URL-тест)", enabled = !isTesting, run = onPingSingle)
             if (onDeepProbe != null) Action("Глубоко проверить", enabled = enableDeepProbe, run = onDeepProbe)
             Action("Показать QR / Копировать", run = onShareQr)
             Action("Переименовать", run = onRename)
@@ -560,20 +570,28 @@ private fun ProfileItem(
     }
 }
 
+private sealed interface QrPreview {
+    data object Loading : QrPreview
+    data object Failed : QrPreview
+    data class Ready(val bitmap: android.graphics.Bitmap) : QrPreview
+}
+
 @Composable
-private fun QrShareDialog(
+internal fun QrShareDialog(
     title: String,
     payload: String,
     onCopied: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val qrBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, payload) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            QrCodeHelper.generateQrBitmap(payload, sizePx = 640)
+    val preview by key(payload) {
+        produceState<QrPreview>(QrPreview.Loading) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                QrCodeHelper.generateQrBitmap(payload, sizePx = 640)?.let { QrPreview.Ready(it) }
+                    ?: QrPreview.Failed
+            }
         }
     }
-    val loading = qrBitmap == null && payload.isNotBlank() && payload.length <= 2950
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -590,7 +608,7 @@ private fun QrShareDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val bmp = qrBitmap
+                val bmp = (preview as? QrPreview.Ready)?.bitmap
                 if (bmp != null) {
                     Surface(
                         color = Color.White,
@@ -606,7 +624,8 @@ private fun QrShareDialog(
                     }
                 } else {
                     Text(
-                        text = if (loading) "Генерация QR-кода…" else "Слишком длинные данные для QR-кода",
+                        text = if (preview == QrPreview.Loading) "Генерация QR-кода…" else "Не удалось создать QR-код",
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -615,9 +634,10 @@ private fun QrShareDialog(
         },
         confirmButton = {
             Button(
+                enabled = payload.isNotBlank(),
                 onClick = {
-                    val cm = context.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText(title, payload))
+                    val cm = context.getSystemService(ClipboardManager::class.java) ?: return@Button
+                    cm.setPrimaryClip(ClipData.newPlainText(title, payload))
                     onCopied()
                     onDismiss()
                 },

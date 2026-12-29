@@ -47,7 +47,7 @@ internal fun ProfileGroupTitle(
     modifier: Modifier = Modifier,
 ) {
     val angle by animateFloatAsState(if (collapsed) 0f else 90f, tween(ProfileStyle.motion), label = "group")
-    Row(modifier.fillMaxWidth().heightIn(min = 46.dp).clickable(role = Role.Button, onClick = toggle)
+    Row(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp)
         .semantics {
             heading()
             stateDescription = if (collapsed) "Свёрнуто" else "Развёрнуто"

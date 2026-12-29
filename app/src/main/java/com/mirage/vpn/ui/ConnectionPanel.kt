@@ -7,7 +7,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.draw.clip
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -26,6 +26,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 
 @Composable
@@ -38,8 +41,8 @@ internal fun Disclosure(
 ) {
     val angle by animateFloatAsState(if (expanded) 90f else 0f, tween(motionDuration(160)), label = "disclosure")
     Row(
-        modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clickable(role = Role.Button, onClick = toggle)
+        modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle)
+            .heightIn(min = 48.dp)
             .semantics { stateDescription = if (expanded) "Развёрнуто" else "Свёрнуто" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -85,11 +88,15 @@ internal fun ConnectionPanel(
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
     var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(vpnState.nextRetryAtElapsedMs, isConnected) {
-        nowElapsedMs = SystemClock.elapsedRealtime()
-        while (isConnected && vpnState.nextRetryAtElapsedMs > nowElapsedMs) {
-            delay(1_000L)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, vpnState.nextRetryAtElapsedMs, isConnected) {
+        if (!isConnected || vpnState.nextRetryAtElapsedMs <= 0L) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             nowElapsedMs = SystemClock.elapsedRealtime()
+            while (vpnState.nextRetryAtElapsedMs > nowElapsedMs) {
+                delay(1_000L)
+                nowElapsedMs = SystemClock.elapsedRealtime()
+            }
         }
     }
     val adaptiveSubtitle = vpnState.adaptiveStatusSubtitle(nowElapsedMs)
@@ -117,7 +124,7 @@ internal fun ConnectionPanel(
         horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(9.dp))
         // Keep the button above the wrapping status text so large fonts cannot move it.
-        val height = orbitHeight(LocalConfiguration.current.screenHeightDp)
+        val height = orbitHeight(LocalWindowInfo.current.containerDpSize.height.value.toInt())
         OrbitPower(
             label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
             height, if (empty) "Добавить сервер" else actionLabel,
@@ -150,8 +157,8 @@ internal fun ConnectionPanel(
                 empty -> TextButton(onClick = add) {
                     ProfileText("Добавить подписку или ключ", 14, ProfileStyle.accent)
                 }
-                stopped -> ProfileText("Нажмите на круг, чтобы подключиться",
-                    14, ProfileStyle.dim)
+                stopped -> Text("Нажмите на круг, чтобы подключиться", color = ProfileStyle.dim,
+                    textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                 vpnState.state == VpnConnectionState.STARTING -> ProfileText("Нажмите, чтобы отменить", 14, ProfileStyle.dim)
                 isConnected -> {
                     if (diagnostic == ConnectionDiagnosticState.PARTIAL || diagnostic == ConnectionDiagnosticState.DEGRADED) {

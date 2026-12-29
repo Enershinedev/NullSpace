@@ -150,7 +150,7 @@ private fun Latency(profile: VpnProfile, role: ProfileRole, testing: Boolean, on
     }
     val action = if (onPing == null) Modifier else Modifier
         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-        .clickable(role = Role.Button, onClickLabel = "URL-тест профиля", onClick = onPing)
+        .clickable(enabled = !testing, role = Role.Button, onClickLabel = "URL-тест профиля", onClick = onPing)
         .semantics { contentDescription = "Проверить пинг, ${profile.name}" }
     Box(action, contentAlignment = Alignment.Center) {
         val panel = if (onPing == null) Modifier else Modifier
@@ -208,7 +208,7 @@ internal fun ProfileEntry(
             drawRoundRect(mint, Offset(0f, center.y - 14.dp.toPx()), Size(3.dp.toPx(), 28.dp.toPx()),
                 CornerRadius(3.dp.toPx()))
         }
-    if (onSelect != null) row = row.clickable(onClickLabel = "Выбрать профиль", onClick = onSelect)
+    if (onSelect != null) row = row.clickable(role = Role.Button, onClickLabel = "Выбрать профиль", onClick = onSelect)
         .semantics { selected = role.chosen }
     BoxWithConstraints(row.padding(start = 14.dp, end = if (actions == null) 14.dp else 2.dp)
         .padding(vertical = 11.dp), contentAlignment = Alignment.CenterStart) {

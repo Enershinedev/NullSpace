@@ -124,7 +124,7 @@ internal fun ProfileSearchField(search: ProfileSearch, profiles: List<VpnProfile
     Box(Modifier.fillMaxWidth()) {
         HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = ProfileStyle.line)
         FlowRow(Modifier.padding(horizontal = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(25.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Category("Все", !search.favorites && !search.reachable && search.protocol == null) {
                 search.clearFilters()
             }
@@ -146,7 +146,7 @@ internal fun ProfileSearchField(search: ProfileSearch, profiles: List<VpnProfile
 private fun Category(label: String, checked: Boolean, toggle: () -> Unit) {
     val color by animateColorAsState(if (checked) ProfileStyle.accent else ProfileStyle.dim,
         tween(ProfileStyle.motion), label = "category")
-    Box(Modifier.heightIn(min = 44.dp).widthIn(min = 28.dp).toggleable(checked, role = Role.Checkbox) { toggle() },
+    Box(Modifier.toggleable(checked, role = Role.Checkbox) { toggle() }.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
         contentAlignment = Alignment.Center) {
         ProfileText(label, 14, color, checked, Modifier.padding(vertical = 6.dp))
         if (checked) Spacer(Modifier.align(Alignment.BottomCenter).height(2.dp)
