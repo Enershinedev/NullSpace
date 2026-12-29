@@ -373,49 +373,51 @@ object LatencyTester {
                 val orderedProfiles = withContext(Dispatchers.Default) {
                     PingOrderPlanner.prioritize(profiles, network.observe().type, qualityScoreOf = qualityScoreOf)
                 }
-                runProfilePingBatchV2(
-                    profiles = orderedProfiles,
-                    scanConfig = effectiveConfig,
-                    isDirectNative = { it.protocol == ProfileProtocol.HYSTERIA2 && !settings.hy2ViaXray },
-                    prepare = { profile ->
-                        withContext(Dispatchers.IO) { planEngine(profile, settings, null, xrayEngine::validateConfig) }
-                    },
-                    probeNative = { profile ->
-                        measurePing(network, PingEngine.NATIVE_HY2, hy2Option(profile)) {
-                            testHysteria2Profile(context, profile, effectiveConfig.primaryTimeoutSec * 1000)
-                        }
-                    },
-                    probeXrayPrimary = { batch ->
-                        runXrayBatch(batch, TEST_URL, effectiveConfig.primaryTimeoutSec)
-                    },
-                    probeXrayRetry = if (effectiveConfig.retryOnAlternate) {
-                        { batch -> runXrayBatch(batch, SECONDARY_TEST_URL, effectiveConfig.retryTimeoutSec) }
-                    } else {
-                        null
-                    },
-                    failure = { profile, error ->
-                        val base = profilePingFailure(error)
-                        val snapshot = network.observe()
-                        val kind = classifyPingError(base.error, base.failure)
-                        base.copy(
-                            measurement = PingMeasurement(
-                                measuredAtMs = System.currentTimeMillis(),
-                                networkType = snapshot.type.takeIf { base.failure != PingFailure.CONFIG_ERROR && snapshot.validated },
-                                hy2ViaXray = hy2Option(profile),
-                                method = PingMethod.URL_TEST,
-                            ),
-                            routeStability = null,
-                            routeSnapshot = snapshot,
-                            outcomeKind = kind,
-                            timedOut = kind == PingOutcomeKind.TIMEOUT,
-                        )
-                    },
-                    onProfileStarting = onProfileStarting,
-                    onBatchResult = onBatchResult,
-                    onRetryBatchResult = onRetryBatchResult,
-                    onPhaseChange = onPhaseChange,
-                    routeObserver = network,
-                )
+                withContext(Dispatchers.Default) {
+                    runProfilePingBatchV2(
+                        profiles = orderedProfiles,
+                        scanConfig = effectiveConfig,
+                        isDirectNative = { it.protocol == ProfileProtocol.HYSTERIA2 && !settings.hy2ViaXray },
+                        prepare = { profile ->
+                            withContext(Dispatchers.IO) { planEngine(profile, settings, null, xrayEngine::validateConfig) }
+                        },
+                        probeNative = { profile ->
+                            measurePing(network, PingEngine.NATIVE_HY2, hy2Option(profile)) {
+                                testHysteria2Profile(context, profile, effectiveConfig.primaryTimeoutSec * 1000)
+                            }
+                        },
+                        probeXrayPrimary = { batch ->
+                            runXrayBatch(batch, TEST_URL, effectiveConfig.primaryTimeoutSec)
+                        },
+                        probeXrayRetry = if (effectiveConfig.retryOnAlternate) {
+                            { batch -> runXrayBatch(batch, SECONDARY_TEST_URL, effectiveConfig.retryTimeoutSec) }
+                        } else {
+                            null
+                        },
+                        failure = { profile, error ->
+                            val base = profilePingFailure(error)
+                            val snapshot = network.observe()
+                            val kind = classifyPingError(base.error, base.failure)
+                            base.copy(
+                                measurement = PingMeasurement(
+                                    measuredAtMs = System.currentTimeMillis(),
+                                    networkType = snapshot.type.takeIf { base.failure != PingFailure.CONFIG_ERROR && snapshot.validated },
+                                    hy2ViaXray = hy2Option(profile),
+                                    method = PingMethod.URL_TEST,
+                                ),
+                                routeStability = null,
+                                routeSnapshot = snapshot,
+                                outcomeKind = kind,
+                                timedOut = kind == PingOutcomeKind.TIMEOUT,
+                            )
+                        },
+                        onProfileStarting = onProfileStarting,
+                        onBatchResult = onBatchResult,
+                        onRetryBatchResult = onRetryBatchResult,
+                        onPhaseChange = onPhaseChange,
+                        routeObserver = network,
+                    )
+                }
             } finally {
                 ownedTracker?.close()
             }

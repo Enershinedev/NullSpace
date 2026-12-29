@@ -70,14 +70,59 @@ object BackupManager {
         nowMs: Long = System.currentTimeMillis(),
     ): String {
         val version = exportVersionFor(settings)
+        val settingsJson = LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = false)
+        // Validate export inputs directly without re-parsing every profile JSONObject twice (PERF-06).
+        validateExportInputs(settingsJson, version, subscriptions, profiles)
         val root = JSONObject()
             .put("backupVersion", version)
             .put("exportedAtMs", nowMs)
-            .put("settings", LibraryJsonCodec.serializeSettings(settings, includeRuntimeTimestamps = false))
+            .put("settings", settingsJson)
             .put("subscriptions", LibraryJsonCodec.serializeSubscriptions(subscriptions))
             .put("profiles", LibraryJsonCodec.serializeProfiles(profiles))
-        validateBackup(root, version)
-        return root.toString(2).also(::requireWithinSize)
+        val encoded = if (profiles.size > 200) root.toString() else root.toString(2)
+        return encoded.also(::requireWithinSize)
+    }
+
+    private fun validateExportInputs(
+        settingsJson: JSONObject,
+        backupVersion: Int,
+        subscriptions: List<SubscriptionGroup>,
+        profiles: List<VpnProfile>,
+    ) {
+        LibraryJsonCodec.parseSettings(
+            obj = settingsJson,
+            migrateLegacyDefaultDns = false,
+            includeRuntimeTimestamps = false,
+            fromBackup = true,
+            requireExplicitSplitTunnelEnabled = backupVersion == BACKUP_VERSION_V2,
+        )
+        val subscriptionIds = HashSet<String>(subscriptions.size * 2)
+        for ((index, group) in subscriptions.withIndex()) {
+            val label = "Группа №${index + 1}"
+            require(group.id.isNotBlank()) { "$label: пустой идентификатор" }
+            require(subscriptionIds.add(group.id)) { "$label: повторяющийся идентификатор" }
+            if (group.id == SubscriptionGroup.MANUAL_GROUP_ID) {
+                require(group.isManual) { "$label: служебная группа должна быть ручной" }
+            } else {
+                require(!group.isManual) { "$label: некорректная ручная группа" }
+                require(group.url.isNotBlank()) { "$label: отсутствует URL подписки" }
+            }
+        }
+        val profileIds = HashSet<String>(profiles.size * 2)
+        for ((index, profile) in profiles.withIndex()) {
+            val label = "Профиль №${index + 1}"
+            require(profile.id.isNotBlank()) { "$label: пустой идентификатор" }
+            require(profile.name.isNotBlank()) { "$label: пустое название" }
+            require(profile.configJson.isNotBlank()) { "$label: отсутствует конфигурация" }
+            require(profileIds.add(profile.id)) { "$label: повторяющийся идентификатор" }
+            require(
+                profile.subscriptionId == SubscriptionGroup.MANUAL_GROUP_ID ||
+                    profile.subscriptionId in subscriptionIds,
+            ) {
+                "$label: отсутствует его группа подписки"
+            }
+            com.mirage.vpn.parser.ProfileConfigValidator.validate(profile.protocol, profile.configJson, label = label)
+        }
     }
 
     fun parseBackupJson(rawJson: String): Result<BackupPayload> = runCatching {

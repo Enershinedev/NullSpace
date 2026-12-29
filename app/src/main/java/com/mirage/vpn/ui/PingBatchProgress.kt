@@ -19,6 +19,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Исключает очистку или изменение прогресса нового запуска из-за старого finally или поздних колбэков.
  */
 internal class ManualPingTracker {
+    private val lock = Any()
     private var generation = 0L
     private var active = false
 
@@ -27,35 +28,39 @@ internal class ManualPingTracker {
     var testingProfileIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
-    fun begin(initialTestingIds: Set<String> = emptySet()): Long {
+    fun begin(initialTestingIds: Set<String> = emptySet()): Long = synchronized(lock) {
         generation++
         active = true
         isPinging = true
         testingProfileIds = initialTestingIds
-        return generation
+        generation
     }
 
-    fun isCurrent(id: Long): Boolean = active && id == generation
+    fun isCurrent(id: Long): Boolean = synchronized(lock) { active && id == generation }
 
     fun updateTestingProfiles(id: Long, started: Set<String> = emptySet(), finished: Set<String> = emptySet()) {
-        if (!isCurrent(id)) return
-        testingProfileIds = (testingProfileIds + started) - finished
+        synchronized(lock) {
+            if (!active || id != generation) return
+            testingProfileIds = (testingProfileIds + started) - finished
+        }
     }
 
-    fun cancel(): Boolean {
+    fun cancel(): Boolean = synchronized(lock) {
         val wasActive = active
         generation++
         active = false
         isPinging = false
         testingProfileIds = emptySet()
-        return wasActive
+        wasActive
     }
 
     fun finish(id: Long) {
-        if (!isCurrent(id)) return
-        active = false
-        isPinging = false
-        testingProfileIds = emptySet()
+        synchronized(lock) {
+            if (!active || id != generation) return
+            active = false
+            isPinging = false
+            testingProfileIds = emptySet()
+        }
     }
 }
 
@@ -87,11 +92,25 @@ internal class PingBatchWriter(
 ) {
     private val flushMutex = Mutex()
 
+    companion object {
+        internal const val DEFAULT_FLUSH_INTERVAL_MS = 350L
+
+        internal fun adaptiveFlushIntervalMs(profileCount: Int, configuredMs: Long): Long {
+            if (configuredMs != DEFAULT_FLUSH_INTERVAL_MS) return configuredMs
+            return when {
+                profileCount > 500 -> 2_500L
+                profileCount > 100 -> 1_000L
+                else -> DEFAULT_FLUSH_INTERVAL_MS
+            }
+        }
+    }
+
     fun openSession(testedProfiles: Map<String, VpnProfile>): Session = Session(testedProfiles)
 
     inner class Session(
         private val testedProfiles: Map<String, VpnProfile>,
     ) {
+        private val effectiveFlushIntervalMs = adaptiveFlushIntervalMs(testedProfiles.size, minFlushIntervalMs)
         private val lock = Any()
         private var accepting = true
         private var cancelled = false
@@ -234,9 +253,9 @@ internal class PingBatchWriter(
                     val waitMs = synchronized(lock) {
                         if (!accepting || pending.isEmpty() || failed || timedOut) return
                         if (lastWriteAtMs == Long.MIN_VALUE) {
-                            minFlushIntervalMs
+                            effectiveFlushIntervalMs
                         } else {
-                            (minFlushIntervalMs - (nowMs() - lastWriteAtMs)).coerceAtLeast(0L)
+                            (effectiveFlushIntervalMs - (nowMs() - lastWriteAtMs)).coerceAtLeast(0L)
                         }
                     }
                     if (waitMs > 0L) delayFn(waitMs)

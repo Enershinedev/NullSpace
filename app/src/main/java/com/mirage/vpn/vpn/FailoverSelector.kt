@@ -64,13 +64,18 @@ object FailoverSelector {
         pingContext: FailoverPingContext = FailoverPingContext(),
         qualityScorer: ServerQualityScorer? = null,
     ): List<VpnProfile> {
+        val eligible = ArrayList<Pair<IndexedValue<VpnProfile>, Rank>>(profiles.size)
+        for (index in profiles.indices) {
+            val profile = profiles[index]
+            if (profile.id in excludeIds) continue
+            val r = rank(profile, pingContext) ?: continue
+            eligible.add(IndexedValue(index, profile) to r)
+        }
+        if (eligible.isEmpty()) return emptyList()
         val scores = if (qualityScorer != null && pingContext.networkType != null) {
-            profiles.associate { it.id to qualityScorer.selectionScore(it, pingContext) }
+            eligible.associate { it.first.value.id to qualityScorer.selectionScore(it.first.value, pingContext) }
         } else emptyMap()
-        return profiles
-            .withIndex()
-            .filter { it.value.id !in excludeIds }
-            .mapNotNull { indexed -> rank(indexed.value, pingContext)?.let { indexed to it } }
+        return eligible
             .sortedWith(
                 compareBy<Pair<IndexedValue<VpnProfile>, Rank>> { it.second }
                     .thenByDescending { scores[it.first.value.id] }
@@ -104,7 +109,59 @@ object FailoverSelector {
         excludeIds: Set<String>,
         pingContext: FailoverPingContext = FailoverPingContext(),
         qualityScorer: ServerQualityScorer? = null,
-    ): VpnProfile? = orderedForFailover(profiles, excludeIds, pingContext, qualityScorer).firstOrNull()
+    ): VpnProfile? {
+        // Single-pass O(N) minimum matching orderedForFailover's exact comparator (PERF-06).
+        val scorer = if (pingContext.networkType != null) qualityScorer else null
+        var bestProfile: VpnProfile? = null
+        var bestRank: Rank? = null
+        var bestScore: Double? = null
+        var bestMetric = Long.MAX_VALUE
+        var bestIndex = Int.MAX_VALUE
+
+        for (index in profiles.indices) {
+            val profile = profiles[index]
+            if (profile.id in excludeIds) continue
+            val r = rank(profile, pingContext) ?: continue
+            val score = scorer?.selectionScore(profile, pingContext)
+            val metric = if (r == Rank.UNTESTED || r == Rank.INCONCLUSIVE) {
+                if (profile.isFavorite) 0L else 1L
+            } else {
+                profile.latencyMs ?: Long.MAX_VALUE
+            }
+            val better = if (bestProfile == null) {
+                true
+            } else {
+                compareFailoverKey(
+                    r, score, metric, index, profile.id,
+                    bestRank!!, bestScore, bestMetric, bestIndex, bestProfile.id,
+                ) < 0
+            }
+            if (better) {
+                bestProfile = profile
+                bestRank = r
+                bestScore = score
+                bestMetric = metric
+                bestIndex = index
+            }
+        }
+        return bestProfile
+    }
+
+    private fun compareFailoverKey(
+        r1: Rank, s1: Double?, m1: Long, i1: Int, id1: String,
+        r2: Rank, s2: Double?, m2: Long, i2: Int, id2: String,
+    ): Int {
+        val rankCmp = r1.compareTo(r2)
+        if (rankCmp != 0) return rankCmp
+        // Higher score wins (compareValues(s2, s1) matches thenByDescending).
+        val scoreCmp = compareValues(s2, s1)
+        if (scoreCmp != 0) return scoreCmp
+        val metricCmp = m1.compareTo(m2)
+        if (metricCmp != 0) return metricCmp
+        val idxCmp = i1.compareTo(i2)
+        if (idxCmp != 0) return idxCmp
+        return id1.compareTo(id2)
+    }
 
     private enum class Rank { CURRENT_NETWORK, OTHER_NETWORK, UNKNOWN_NETWORK, OLD_SUCCESS, UNTESTED, INCONCLUSIVE }
 

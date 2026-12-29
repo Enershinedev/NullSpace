@@ -157,9 +157,12 @@ fun HomeScreen(
         search.favorites, search.reachable) {
         profiles.matchingProfiles(names, search.query, search.protocol, search.favorites, search.reachable)
     }
-    val sorted = remember(visible, groups) {
+    val sorted = remember(visible, groups, filtering, picking) {
+        val temporary = picking || filtering
         groups.associate { group ->
-            group.id to ProfileSorter.sort(visible[group.id].orEmpty(), group.sortMode)
+            val raw = visible[group.id].orEmpty()
+            // Skip sorting collapsed groups when not filtering/picking; their rows are not composed (PERF-04).
+            group.id to if (!temporary && group.isCollapsed) raw else ProfileSorter.sort(raw, group.sortMode)
         }
     }
     val reduced = LocalReduceMotion.current

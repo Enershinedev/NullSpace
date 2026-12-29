@@ -134,7 +134,7 @@ internal object ProfileConfigValidator {
         }
 
         try {
-            Hy2Config.normalize(JSONObject(root.toString()))
+            Hy2Config.normalize(root)
         } catch (e: Exception) {
             val msg = e.message.orEmpty().lowercase()
             if ("порт" in msg) fail(label, CAT_PORT)

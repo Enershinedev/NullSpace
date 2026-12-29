@@ -119,7 +119,7 @@ data class PingProbeResult(
  * Исключает повторные дорогостоящие JNI-вызовы валидации при массовых/повторных пингах.
  */
 internal class ConfigValidationCache(
-    private val maxEntries: Int = 512,
+    private val maxEntries: Int = 2048,
     private val ttlMs: Long = 15L * 60L * 1_000L,
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {

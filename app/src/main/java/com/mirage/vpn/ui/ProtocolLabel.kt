@@ -42,7 +42,28 @@ private val transports = setOf(
     "quic", "kcp", "mkcp", "hysteria",
 )
 
+private data class ProtocolLabelCacheKey(val type: ProfileProtocol, val config: String)
+
+private const val PROTOCOL_LABEL_CACHE_MAX = 512
+
+private val protocolLabelCache = object : LinkedHashMap<ProtocolLabelCacheKey, AnnotatedString>(128, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProtocolLabelCacheKey, AnnotatedString>?): Boolean =
+        size > PROTOCOL_LABEL_CACHE_MAX
+}
+
 internal fun protocolLabel(type: ProfileProtocol, config: String): AnnotatedString {
+    val key = ProtocolLabelCacheKey(type, config)
+    synchronized(protocolLabelCache) {
+        protocolLabelCache[key]?.let { return it }
+    }
+    val computed = computeProtocolLabel(type, config)
+    synchronized(protocolLabelCache) {
+        protocolLabelCache[key] = computed
+    }
+    return computed
+}
+
+private fun computeProtocolLabel(type: ProfileProtocol, config: String): AnnotatedString {
     if (type == ProfileProtocol.HYSTERIA2) {
         val parsed = runCatching { LibraryJsonCodec.readJsonObject(config) }.getOrNull()
         val hasServer = parsed != null && parsed.optString("server").isNotBlank()

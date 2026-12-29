@@ -261,6 +261,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private var foregroundActive = false
     private var observingTraffic = false
     private var lastStateRequestMs = 0L
+    private var lastLoadedLibrarySig: String? = null
     private val errors = CoroutineExceptionHandler { _, error ->
         viewModelScope.launch {
             showMessage(LogSanitizer.safeUiErrorMessage(error, "Не удалось выполнить операцию"))
@@ -532,6 +533,18 @@ class MainViewModel(application: Application, private val savedState: SavedState
         saved
     }
 
+    private fun computeLibraryDiskSignature(): String {
+        val dir = appCtx.filesDir
+        val noBackup = appCtx.noBackupFilesDir
+        val stamp = com.mirage.vpn.data.AdaptiveLibraryStamp.read(noBackup).orEmpty()
+        val p = java.io.File(dir, "profiles.json")
+        val s = java.io.File(dir, "subscriptions.json")
+        val c = java.io.File(dir, "settings.json")
+        val m = java.io.File(dir, ".library.commit")
+        val e = java.io.File(dir, ".library.effects.json")
+        return "$stamp|${p.length()}:${p.lastModified()}|${s.length()}:${s.lastModified()}|${c.length()}:${c.lastModified()}|${m.exists()}|${e.exists()}:${e.length()}"
+    }
+
     private fun applyCommittedLibraryEdit(saved: LibraryEdit) {
         subscriptions = saved.after.subscriptions
         profiles = saved.after.profiles
@@ -539,6 +552,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
             ?: settingsEdits.confirmed.copy(selectedProfileId = saved.after.selectedProfileId)
         settingsEdits.confirm(committed)
         onConfirmedSettingsUpdated(committed)
+        lastLoadedLibrarySig = null
     }
 
     private suspend fun completeLibraryUpdatedEffect(operationId: String?) {
@@ -715,6 +729,14 @@ class MainViewModel(application: Application, private val savedState: SavedState
     fun onLibraryBroadcastReceived() {
         viewModelScope.launch(errors) {
             writes.withLock {
+                // Skip full JSON deserialization on resume/broadcast when disk stamp, sizes,
+                // mtimes, and commit/effects markers are completely unchanged (PERF-05).
+                val diskSig = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
+                if (libraryLoaded && lastLoadedLibrarySig != null && diskSig == lastLoadedLibrarySig &&
+                    diskSig.endsWith("|false|false:0")
+                ) {
+                    return@withLock
+                }
                 val loaded = try {
                     withContext(Dispatchers.IO) {
                         NullSpaceStorage.readLibrary(appCtx)
@@ -722,6 +744,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: LibraryCommitPendingException) {
+                    lastLoadedLibrarySig = null
                     NullSpaceLogger.w(appCtx, "UI", "Не удалось завершить чтение незавершённой библиотеки", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
                     showMessage("Изменения ещё не применены. Повторите попытку.")
                     return@withLock
@@ -731,6 +754,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 profiles = profs
                 confirmSettings(freshSettings)
                 reconcilePendingLibraryEffectsLocked()
+                lastLoadedLibrarySig = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
             }
         }
     }

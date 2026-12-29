@@ -105,11 +105,15 @@ internal fun ProfileSearchField(search: ProfileSearch, profiles: List<VpnProfile
             IconButton({ focus.clearFocus(); menu = true }) {
                 Icon(painterResource(R.drawable.ic_tab_settings), "Фильтры", Modifier.offset(x = (-1).dp).size(20.dp), tint = accent)
             }
+            val availableProtocols = remember(profiles) {
+                val present = profiles.mapTo(HashSet()) { it.protocol }
+                ProfileProtocol.entries.filter { it in present }
+            }
             DropdownMenu(menu, { menu = false }, containerColor = ProfileStyle.surface) {
                 DropdownMenuItem(text = { ProfileText("Все протоколы", 14,
                     if (search.protocol == null) accent else ProfileStyle.text) },
                     onClick = { search.protocol = null; menu = false })
-                ProfileProtocol.entries.filter { type -> profiles.any { it.protocol == type } }.forEach { type ->
+                availableProtocols.forEach { type ->
                     DropdownMenuItem(text = { ProfileText(type.displayName, 14,
                         if (search.protocol == type) accent else ProfileStyle.text) },
                         onClick = { search.protocol = type; menu = false })

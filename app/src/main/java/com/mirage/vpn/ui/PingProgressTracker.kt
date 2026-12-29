@@ -96,6 +96,12 @@ internal class PingProgressTracker(
     private var lastSnapshot = PingProgressSnapshot()
     private val outcomes = LinkedHashMap<String, PingOutcomeKind>()
     private val latencies = HashMap<String, Long>()
+    private var reachableCount = 0
+    private var unreachableCount = 0
+    private var inconclusiveCount = 0
+    private var offlineCount = 0
+    private var bestLatencyMs: Long? = null
+    private var bestLatencyOwnerId: String? = null
     private var maxCompleted = 0
 
     var snapshot by mutableStateOf(PingProgressSnapshot())
@@ -123,6 +129,12 @@ internal class PingProgressTracker(
             smoothedRatePerMs = null
             outcomes.clear()
             latencies.clear()
+            reachableCount = 0
+            unreachableCount = 0
+            inconclusiveCount = 0
+            offlineCount = 0
+            bestLatencyMs = null
+            bestLatencyOwnerId = null
             maxCompleted = 0
             PingProgressSnapshot(
                 runId = runId,
@@ -155,6 +167,35 @@ internal class PingProgressTracker(
         }
     }
 
+    private fun adjustCountsLocked(kind: PingOutcomeKind, delta: Int) {
+        when (kind) {
+            PingOutcomeKind.REACHABLE -> reachableCount += delta
+            PingOutcomeKind.UNREACHABLE, PingOutcomeKind.CONFIG_ERROR -> unreachableCount += delta
+            PingOutcomeKind.NO_INTERNET -> {
+                inconclusiveCount += delta
+                offlineCount += delta
+            }
+            PingOutcomeKind.TIMEOUT,
+            PingOutcomeKind.INCONCLUSIVE,
+            PingOutcomeKind.ROUTE_CHANGED,
+            PingOutcomeKind.CANCELLED,
+            -> inconclusiveCount += delta
+        }
+    }
+
+    private fun recomputeBestLatencyLocked() {
+        var minDelay: Long? = null
+        var minOwner: String? = null
+        for ((entryId, entryDelay) in latencies) {
+            if (minDelay == null || entryDelay < minDelay) {
+                minDelay = entryDelay
+                minOwner = entryId
+            }
+        }
+        bestLatencyMs = minDelay
+        bestLatencyOwnerId = minOwner
+    }
+
     private fun mergeResultsLocked(batch: Map<String, PingProbeResult>) {
         batch.forEach { (id, result) ->
             val kind = result.resolvedOutcomeKind()
@@ -164,12 +205,25 @@ internal class PingProgressTracker(
             if (previousKind == PingOutcomeKind.REACHABLE && kind != PingOutcomeKind.REACHABLE) {
                 return@forEach
             }
-            outcomes[id] = kind
+            if (previousKind != kind) {
+                if (previousKind != null) adjustCountsLocked(previousKind, -1)
+                adjustCountsLocked(kind, 1)
+                outcomes[id] = kind
+            }
             val delay = result.delayMs
             if (kind == PingOutcomeKind.REACHABLE && delay != null && delay >= 0L) {
                 latencies[id] = delay
+                val curBest = bestLatencyMs
+                if (curBest == null || delay < curBest) {
+                    bestLatencyMs = delay
+                    bestLatencyOwnerId = id
+                } else if (id == bestLatencyOwnerId && delay > curBest) {
+                    recomputeBestLatencyLocked()
+                }
             } else if (kind != PingOutcomeKind.REACHABLE) {
-                latencies.remove(id)
+                if (latencies.remove(id) != null && id == bestLatencyOwnerId) {
+                    recomputeBestLatencyLocked()
+                }
             }
         }
     }
@@ -224,27 +278,14 @@ internal class PingProgressTracker(
             if (lastSnapshot.isActive) return
             outcomes.clear()
             latencies.clear()
+            reachableCount = 0
+            unreachableCount = 0
+            inconclusiveCount = 0
+            offlineCount = 0
+            bestLatencyMs = null
+            bestLatencyOwnerId = null
             PingProgressSnapshot()
         }
-    }
-
-    private fun countBreakdownLocked(): Triple<Int, Int, Int> {
-        var reachable = 0
-        var unreachable = 0
-        var inconclusive = 0
-        outcomes.values.forEach { kind ->
-            when (kind) {
-                PingOutcomeKind.REACHABLE -> reachable++
-                PingOutcomeKind.UNREACHABLE, PingOutcomeKind.CONFIG_ERROR -> unreachable++
-                PingOutcomeKind.TIMEOUT,
-                PingOutcomeKind.INCONCLUSIVE,
-                PingOutcomeKind.ROUTE_CHANGED,
-                PingOutcomeKind.NO_INTERNET,
-                PingOutcomeKind.CANCELLED,
-                -> inconclusive++
-            }
-        }
-        return Triple(reachable, unreachable, inconclusive)
     }
 
     private fun buildActiveLocked(phase: PingUiPhase): PingProgressSnapshot {
@@ -252,8 +293,10 @@ internal class PingProgressTracker(
         val rawCompleted = outcomes.size.coerceAtMost(total)
         maxCompleted = maxOf(maxCompleted, rawCompleted)
         val completed = maxCompleted
-        val (reachable, unreachable, inconclusive) = countBreakdownLocked()
-        val best = latencies.values.minOrNull()
+        val reachable = reachableCount
+        val unreachable = unreachableCount
+        val inconclusive = inconclusiveCount
+        val best = bestLatencyMs
         val now = nowMs()
         val elapsedMs = (now - startedAtMs).coerceAtLeast(0L)
         val rawFraction = if (total > 0) completed.toFloat() / total.toFloat() else 0f
@@ -278,12 +321,14 @@ internal class PingProgressTracker(
     private fun buildCompletedLocked(): PingProgressSnapshot {
         val total = lastSnapshot.totalCount
         val completed = maxOf(maxCompleted, outcomes.size).coerceAtMost(total)
-        val (reachable, unreachable, inconclusive) = countBreakdownLocked()
-        val best = latencies.values.minOrNull()
+        val reachable = reachableCount
+        val unreachable = unreachableCount
+        val inconclusive = inconclusiveCount
+        val best = bestLatencyMs
         val elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L)
         return lastSnapshot.copy(
             phase = PingUiPhase.COMPLETED,
-            offlineCount = outcomes.values.count { it == PingOutcomeKind.NO_INTERNET },
+            offlineCount = offlineCount,
             completedCount = completed,
             reachableCount = reachable,
             unreachableCount = unreachable,
@@ -299,8 +344,10 @@ internal class PingProgressTracker(
     private fun buildTerminalLocked(phase: PingUiPhase, errorMessage: String?): PingProgressSnapshot {
         val total = lastSnapshot.totalCount
         val completed = maxOf(maxCompleted, outcomes.size).coerceAtMost(total)
-        val (reachable, unreachable, inconclusive) = countBreakdownLocked()
-        val best = latencies.values.minOrNull()
+        val reachable = reachableCount
+        val unreachable = unreachableCount
+        val inconclusive = inconclusiveCount
+        val best = bestLatencyMs
         val elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L)
         val fraction = if (total > 0) (completed.toFloat() / total.toFloat()).coerceIn(0f, 0.99f) else 0f
         return lastSnapshot.copy(
