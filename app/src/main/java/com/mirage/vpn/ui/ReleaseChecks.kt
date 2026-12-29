@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -137,7 +138,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
 
     fun setDaily(value: Boolean) {
         automatic = value
-        prefs.edit().putBoolean("daily", value).apply()
+        prefs.edit { putBoolean("daily", value) }
         if (value) check(manual = false)
     }
 
@@ -156,7 +157,7 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
         busy = true
         message = null
         cache = cache.copy(attempted = now)
-        prefs.edit().putLong("attempted", now).apply()
+        prefs.edit { putLong("attempted", now) }
         request = scope.launch {
             try {
                 val next = withContext(Dispatchers.IO) {
@@ -171,9 +172,13 @@ internal class ReleaseChecks(private val context: Context, private val scope: Co
                 }
                 ensureActive()
                 cache = next
-                prefs.edit().putLong("checked", next.checked).putBoolean("limited", next.limited)
-                    .putString("version", next.release?.version).putString("notes", next.release?.notes)
-                    .putString("etag", next.etag).apply()
+                prefs.edit {
+                    putLong("checked", next.checked)
+                    putBoolean("limited", next.limited)
+                    putString("version", next.release?.version)
+                    putString("notes", next.release?.notes)
+                    putString("etag", next.etag)
+                }
                 message = when {
                     next.limited -> "Лимит GitHub. Повторите через час."
                     next.checked != now -> "Не удалось проверить версию. Сохранены предыдущие сведения."
