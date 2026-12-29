@@ -18,7 +18,10 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.drawToBitmap
 import com.mirage.vpn.data.AppSettings
+import com.mirage.vpn.data.BackupPayload
+import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.SplitTunnelMode
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -29,6 +32,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -306,8 +310,42 @@ class SplitSettingsUiTest {
         }
     }
 
+    private fun emptyBackupWarningCanBeReadBeforeReplacingProfiles() {
+        RuntimeEnvironment.setQualifiers("w320dp-h540dp-mdpi")
+        RuntimeEnvironment.setFontScale(2f)
+        val ctrl = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val preview = BackupRestorePreview(BackupPayload(AppSettings(), emptyList(), emptyList(), 1L))
+            ctrl.get().setContent {
+                NullSpaceTheme(reduceMotion = true) { BackupRestoreDialog(preview, 5000, 10, {}, {}) }
+            }
+            settle()
+            val warning = requireNotNull(preview.warningText())
+            val dialog = views.last { it.view.isAttachedToWindow }
+            val root = dialog.view.rootView
+            // Flush the dialog layer before reading clipped bounds in Robolectric.
+            root.drawToBitmap().recycle()
+            val scroll = allNodes()
+                .first { it.config.contains(SemanticsActions.ScrollBy) }
+            val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+            assertTrue(range.maxValue() > 0f)
+            assertTrue(scroll.config[SemanticsActions.ScrollBy].action?.invoke(0f, 5000f) == true)
+            repeat(3) { settle() }
+            root.drawToBitmap().recycle()
+            assertTrue("Scroll ${range.value()}/${range.maxValue()}", range.value() == range.maxValue())
+            val message = allNodes().first { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == warning }
+            }
+            assertFalse("Warning is clipped", message.boundsInRoot.isEmpty)
+            assertFalse(findClickable(preview.confirmButtonLabel()).boundsInRoot.isEmpty)
+        } finally {
+            ctrl.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(1f)
+        }
+    }
+
     private fun verifyPickerBounds(scale: Float) {
-        org.robolectric.RuntimeEnvironment.setFontScale(scale)
+        RuntimeEnvironment.setFontScale(scale)
         SplitSettingsHostActivity.reset(AppSettings(splitTunnelEnabled = true))
         val ctrl = Robolectric.buildActivity(SplitSettingsHostActivity::class.java).setup()
         try {
@@ -326,7 +364,7 @@ class SplitSettingsUiTest {
             assertEquals(setOf(FakeSplitCatalogLoader.beta.packageName), SplitSettingsHostActivity.saveCalls.single().allowedApps)
         } finally {
             ctrl.pause().stop().destroy()
-            org.robolectric.RuntimeEnvironment.setFontScale(1f)
+            RuntimeEnvironment.setFontScale(1f)
         }
     }
 
@@ -359,7 +397,7 @@ class SplitSettingsUiTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun pickerVisibleBoundsAcrossScreenSizes() {
         for ((size, scale) in listOf("320dp-h640" to 1.5f, "320dp-h640" to 1f, "360dp-h800" to 1.5f, "400dp-h900" to 1f)) {
-            org.robolectric.RuntimeEnvironment.setQualifiers("w${size}dp-xhdpi")
+            RuntimeEnvironment.setQualifiers("w${size}dp-xhdpi")
             verifyPickerBounds(scale)
         }
         verifyLargeCatalogScroll()
@@ -367,6 +405,7 @@ class SplitSettingsUiTest {
         // The API 35 native sandbox shares Compose's frame clock across activities.
         OrbitMotionChecks(::settle, ::allNodes, ::click).checkTransitions()
         ProviderCardChecks(::settle, ::allNodes, ::click).providerActionsAcrossScreenSizes()
+        emptyBackupWarningCanBeReadBeforeReplacingProfiles()
     }
 
     @Test

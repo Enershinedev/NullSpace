@@ -26,13 +26,10 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import androidx.core.view.drawToBitmap
 import com.mirage.vpn.MainActivity
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
-import com.mirage.vpn.data.BackupPayload
-import com.mirage.vpn.data.BackupRestorePreview
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.LIVE_STATE_FRESH_MS
 import com.mirage.vpn.data.NullSpaceStorage
@@ -419,38 +416,6 @@ class QaComposeStatusUiTest {
         requireLabel("Нет записей по этому фильтру")
         click("Показать все")
         requireLabel("Проверка")
-    }
-
-    @Test
-    @Config(sdk = [35], qualifiers = "w320dp-h540dp-mdpi")
-    fun emptyBackupWarningCanBeReadBeforeReplacingProfiles() {
-        RuntimeEnvironment.setFontScale(2f)
-        val ctrl = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        try {
-            val preview = BackupRestorePreview(BackupPayload(AppSettings(), emptyList(), emptyList(), 1L))
-            ctrl.get().setContent {
-                NullSpaceTheme(reduceMotion = true) { BackupRestoreDialog(preview, 5000, 10, {}, {}) }
-            }
-            settle()
-            val warning = requireNotNull(preview.warningText())
-            val dialog = views.last { it.view.isAttachedToWindow }
-            val root = dialog.view.rootView
-            // Flush the dialog layer before reading clipped bounds in Robolectric.
-            root.drawToBitmap().recycle()
-            val scroll = tree(dialog.semanticsOwner.rootSemanticsNode)
-                .first { it.config.contains(SemanticsActions.ScrollBy) }
-            val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-            assertTrue(range.maxValue() > 0f)
-            assertTrue(scroll.config[SemanticsActions.ScrollBy].action?.invoke(0f, 5000f) == true)
-            repeat(3) { settle() }
-            root.drawToBitmap().recycle()
-            assertTrue("Scroll ${range.value()}/${range.maxValue()}", range.value() == range.maxValue())
-            assertTrue("Warning is clipped", node(warning).boundsInRoot.height > 0f)
-            requireLabel(preview.confirmButtonLabel())
-        } finally {
-            ctrl.pause().stop().destroy()
-            RuntimeEnvironment.setFontScale(1f)
-        }
     }
 
     @Test
