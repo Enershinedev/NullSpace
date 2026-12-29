@@ -135,7 +135,7 @@ internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab) = when (this) {
 
 class MainViewModel(application: Application, private val savedState: SavedStateHandle) : AndroidViewModel(application) {
 
-    private val appCtx = application.applicationContext
+    private val appCtx = application
     internal val releaseChecks = ReleaseChecks(appCtx, viewModelScope)
     private val xrayEngine by lazy { XrayCoreEngine(appCtx) }
 
@@ -650,7 +650,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         VpnIpc.requestStateSync(appCtx, observeTraffic = false)
     }
 
-    var packageRevision by mutableStateOf(0L)
+    var packageRevision by mutableLongStateOf(0L)
         private set
 
     fun onPackageChanged(packageName: String?) {

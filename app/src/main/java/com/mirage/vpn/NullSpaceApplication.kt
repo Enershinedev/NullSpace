@@ -7,9 +7,13 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.Build
 import android.os.Process
+import androidx.core.content.edit
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.ui.AppIconRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 class NullSpaceApplication : Application() {
@@ -31,7 +35,7 @@ class NullSpaceApplication : Application() {
                 "pid" to Process.myPid(),
             ),
         )
-        logLastProcessExitReason()
+        CoroutineScope(Dispatchers.IO).launch { logLastProcessExitReason() }
     }
 
     @Suppress("DEPRECATION")
@@ -77,7 +81,7 @@ class NullSpaceApplication : Application() {
             val prefs = getSharedPreferences("nullspace_diag_prefs", Context.MODE_PRIVATE)
             val lastTs = prefs.getLong("last_exit_ts", 0L)
             if (info.timestamp <= lastTs) return
-            prefs.edit().putLong("last_exit_ts", info.timestamp).commit()
+            prefs.edit { putLong("last_exit_ts", info.timestamp) }
 
             val reasonName = exitReasonName(info.reason)
             val pssMb = info.pss / 1024L
