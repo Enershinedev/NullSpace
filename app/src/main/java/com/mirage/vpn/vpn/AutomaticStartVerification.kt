@@ -131,7 +131,11 @@ internal object AutomaticStartVerification {
         if (current.pingStatus == PingStatus.CONFIG_ERROR) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_ERROR)
         }
-        if (!current.hasSameConnectionConfig(candidate.profile)) {
+        val selected = settings.selectedProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+        if (current.subscriptionId != candidate.profile.subscriptionId ||
+            (selected != null && selected.subscriptionId != current.subscriptionId) ||
+            !current.hasSameConnectionConfig(candidate.profile)
+        ) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
         }
         if (settings.hy2ViaXray != candidate.boundary.pingContext.hy2ViaXray) {

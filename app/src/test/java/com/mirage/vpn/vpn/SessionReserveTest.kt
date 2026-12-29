@@ -18,6 +18,33 @@ class SessionReserveTest {
         node("alias", 21).copy(address = "A.example.org"))
     private val plan = SessionReserve.plan(pool, root, context, null)
 
+    @Test fun automaticCommitRejectsChangedGroupEvenWithIdenticalConfig() {
+        val boundary = NetworkMeasurementBoundary(context)
+        val candidate = AutomaticCandidate(root, false, boundary)
+        val updated = root.copy(subscriptionId = "other")
+        val result = AutomaticStartVerification.verifyForSelection(
+            listOf(updated), AppSettings(hy2ViaXray = true), candidate, boundary,
+        )
+        assertTrue(result is CandidateVerificationResult.Rejected)
+    }
+
+    @Test fun newMeasurementsCanRefillAnInitiallyEmptyReserve() {
+        val empty = SessionReserve.plan(listOf(root), root, context, null)
+        val later = context.copy(nowMs = context.nowMs + FailoverSelector.PING_FRESH_MS)
+        val refreshed = node("new", 40).copy(pingMeasurement = PingMeasurement(later.nowMs - 1, later.networkType))
+        assertEquals(refreshed, empty.next(listOf(root, refreshed), root.id, emptySet(), later))
+    }
+
+    @Test fun lateRefreshCannotReintroduceOldSlotsOrForeignNodes() {
+        val later = context.copy(nowMs = context.nowMs + FailoverSelector.PING_FRESH_MS)
+        fun fresh(id: String) = node(id, 1).copy(pingMeasurement = PingMeasurement(later.nowMs, later.networkType))
+        val renewed = pool.take(2) + listOf(fresh("ab").copy(address = root.address),
+            fresh("foreign").copy(subscriptionId = "other"), fresh("next"), fresh("last"), fresh("extra"))
+        assertEquals("next", plan.next(renewed, "a", emptySet(), later)?.id)
+        assertEquals("last", plan.next(renewed, "next", emptySet(), later)?.id)
+        assertNull(plan.next(renewed, "last", emptySet(), later))
+    }
+
     @Test fun staysInGroupDeduplicatesAndNeverCyclesAfterRecovery() {
         val group = FailoverSelector.inSelectedGroup(pool, root.id)
         assertTrue(group.isNotEmpty() && group.all { it.subscriptionId == "g" })

@@ -316,7 +316,9 @@ class CoreVpnService : VpnService() {
         context: FailoverPingContext, settings: AppSettings,
     ): VpnProfile? {
         val reserve = sessionReserve
-        if (reserve != null) return reserve.next(profiles, active, tried, context)
+        if (reserve != null) return reserve.next(profiles, active, tried, context) {
+            if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null
+        }
         return Outage.next(
             FailoverSelector.inSelectedGroup(profiles, active), active, tried, context,
             if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,

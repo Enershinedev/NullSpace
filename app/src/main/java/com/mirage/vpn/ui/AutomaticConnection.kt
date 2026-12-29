@@ -36,6 +36,9 @@ internal sealed interface AutomaticFindResult {
 
 // Confined to the main thread, including selection and dispatch of a claimed request.
 internal class AutomaticConnection {
+    private fun VpnProfile.matchesMeasuredProfile(current: VpnProfile) =
+        subscriptionId == current.subscriptionId && hasSameConnectionConfig(current)
+
     data class Request(
         val generation: Long,
         val profileId: String,
@@ -189,7 +192,7 @@ internal class AutomaticConnection {
                 return@filter false
             }
             result.measurement != null && profile.pingMeasurement == result.measurement &&
-                profile.latencyMs == result.delayMs && tested[profile.id]?.hasSameConnectionConfig(profile) == true
+                profile.latencyMs == result.delayMs && tested[profile.id]?.matchesMeasuredProfile(profile) == true
         }
         val selectionContext = afterBoundary.pingContext.copy(
             routeStability = when {
@@ -294,7 +297,7 @@ internal class AutomaticConnection {
                         return@filter false
                     }
                     result.measurement != null && profile.pingMeasurement == result.measurement &&
-                        profile.latencyMs == result.delayMs && tested[profile.id]?.hasSameConnectionConfig(profile) == true
+                        profile.latencyMs == result.delayMs && tested[profile.id]?.matchesMeasuredProfile(profile) == true
                 }
             }
             val selectionContext = afterBoundary.pingContext.copy(

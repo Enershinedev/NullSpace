@@ -664,6 +664,25 @@ class AlertReconnectAdmissionTest {
     }
 
     @Test
+    fun alertSwitchStaysInFailedSubscriptionBeforeAdoptingCommand() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val active = validProfile("A", "a.example.org")
+            val local = validProfile("B", "b.example.org")
+            val other = validProfile("C", "c.example.org", "other").copy(isFavorite = true)
+            val h = Harness(scope, listOf(active, other, local),
+                AppSettings(selectedProfileId = active.id, adaptiveRecovery = true, autoFailoverEnabled = true))
+            h.enterHeldOnProfile(active)
+            h.currentSnapshot = h.currentSnapshot.copy(health = ConnectionHealth.PATH_UNAVAILABLE)
+            val started = CompletableDeferred<VpnStatusSnapshot>()
+            assertTrue(h.createAdmission(started).onAlertSwitch("sid-a"))
+            assertEquals(local.id, withTimeout(5_000) { started.await() }.profileId)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun alertSwitch_admitsValidCandidateAndResetsOldSession_orConfirmsExhausted() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {

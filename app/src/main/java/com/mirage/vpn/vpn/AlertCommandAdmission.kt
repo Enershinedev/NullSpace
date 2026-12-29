@@ -275,7 +275,9 @@ internal class AlertCommandAdmission(
 
             ConnectionAlerts.SWITCH -> {
                 val context = FailoverPingContext(currentPingNetworkType(), library.settings.hy2ViaXray)
-                val next = FailoverSelector.pickNextFailoverCandidate(library.profiles, failoverTriedIds, context)
+                val source = failoverTriedIds.singleOrNull() ?: return TargetResolution.StopProcessing
+                val group = FailoverSelector.inSelectedGroup(library.profiles, source)
+                val next = FailoverSelector.pickNextFailoverCandidate(group, failoverTriedIds, context)
                     ?: return TargetResolution.SwitchExhausted(library.settings)
                 next.id
             }
