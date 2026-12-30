@@ -36,7 +36,8 @@ internal fun outageRetryBackoffMs(
     power: MonitorPowerState,
 ): Long {
     if (consecutiveOutageRounds <= 0) return 0L
-    val shift = (consecutiveOutageRounds - 1).coerceAtMost(3)
+    val maxShift = if (power == MonitorPowerState.INTERACTIVE) 3 else 5
+    val shift = (consecutiveOutageRounds - 1).coerceAtMost(maxShift)
     val cap = if (power == MonitorPowerState.INTERACTIVE) 120_000L else 300_000L
     val safeBase = baseMs.coerceAtLeast(1_000L)
     val scaled = safeBase shl shift
