@@ -236,6 +236,7 @@ internal object MonitorRoundAdmission {
         onPublishHealth: (ConnectionHealth) -> Unit = {},
         onRestored: (ConnectionHealth) -> Unit = {},
         onRoamingReport: () -> Unit = {},
+        observability: VpnObservabilitySink = NoOpVpnObservabilitySink,
     ): MonitorRoundApplyResult {
         val admissionCheck = checkLocked(
             context = context,
@@ -358,6 +359,62 @@ internal object MonitorRoundAdmission {
                 }
                 if (context.ticket.roaming && result != ConnectionHealth.CHECKING && fault == null) {
                     onRoamingReport()
+                }
+            }
+
+            if (observability !== NoOpVpnObservabilitySink) {
+                val roundTag = context.roundId ?: "na"
+                val atElapsedMs = roundFinishedMs ?: 0L
+                observability.recordEvent(
+                    VpnObservabilityEvent(
+                        kind = VpnEventKind.OBSERVATION,
+                        reason = "${mode.name}:${verdict.name}:${result.name}",
+                        operationId = context.opId,
+                        revision = revision,
+                        roundId = context.roundId,
+                        dedupKey = "obs:${context.opId}:$revision:$roundTag:${verdict.name}",
+                        atElapsedMs = atElapsedMs,
+                    ),
+                )
+                if (fault != null || result == ConnectionHealth.PATH_UNAVAILABLE || result == ConnectionHealth.LOCAL_ERROR) {
+                    val failureReason = fault?.name ?: result.name
+                    observability.recordEvent(
+                        VpnObservabilityEvent(
+                            kind = VpnEventKind.FAILURE_CONFIRMED,
+                            reason = failureReason,
+                            operationId = context.opId,
+                            revision = revision,
+                            roundId = context.roundId,
+                            dedupKey = "fail:${context.opId}:$revision:$roundTag:$failureReason",
+                            atElapsedMs = atElapsedMs,
+                        ),
+                    )
+                }
+                if (fault == null && result == ConnectionHealth.HEALTHY) {
+                    observability.recordEvent(
+                        VpnObservabilityEvent(
+                            kind = VpnEventKind.MAIN_PATH_VERIFIED,
+                            reason = "HEALTHY",
+                            operationId = context.opId,
+                            revision = revision,
+                            roundId = context.roundId,
+                            dedupKey = "verified:${context.opId}:$revision:$roundTag",
+                            atElapsedMs = atElapsedMs,
+                        ),
+                    )
+                }
+                if (failover != null) {
+                    observability.recordEvent(
+                        VpnObservabilityEvent(
+                            kind = VpnEventKind.PROFILE_SWITCH,
+                            reason = "LEGACY_FAILOVER",
+                            operationId = context.opId,
+                            revision = revision,
+                            roundId = context.roundId,
+                            dedupKey = "switch:${context.opId}:$revision:$roundTag",
+                            atElapsedMs = atElapsedMs,
+                        ),
+                    )
                 }
             }
 

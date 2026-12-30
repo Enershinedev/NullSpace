@@ -64,6 +64,38 @@ internal object VpnTiming {
         previousOp: Long? = null,
         roundId: Long? = null,
     ) {
+        val sink = VpnObservability.activeOrNull()
+        if (sink != null) {
+            val kind = when (stage) {
+                TimingStage.BRIDGE_REPAIR,
+                TimingStage.ENGINE_REPAIR,
+                TimingStage.PROFILE_REPAIR,
+                TimingStage.HOLD_TUN,
+                -> VpnEventKind.REPAIR_STARTED
+                TimingStage.REPAIR_LOCAL_READY,
+                TimingStage.REPAIR_FAILED,
+                TimingStage.REPAIR_SKIPPED,
+                -> VpnEventKind.REPAIR_RESULT
+                TimingStage.ADAPTIVE_ADOPT -> VpnEventKind.PROFILE_SWITCH
+                TimingStage.ADAPTIVE_ACTIVE_VERIFIED -> VpnEventKind.MAIN_PATH_VERIFIED
+                TimingStage.PATH_FAILURE_CONFIRMED -> VpnEventKind.FAILURE_CONFIRMED
+                else -> null
+            }
+            if (kind != null) {
+                val roundTag = roundId ?: "na"
+                sink.recordEvent(
+                    VpnObservabilityEvent(
+                        kind = kind,
+                        reason = stage.name,
+                        operationId = operationId,
+                        revision = revision,
+                        roundId = roundId,
+                        dedupKey = "timing:${stage.name}:$operationId:$revision:$roundTag",
+                        atElapsedMs = atNs / 1_000_000L,
+                    ),
+                )
+            }
+        }
         if (!BuildConfig.DEBUG) return
         val parent = previousOp?.let { " previousOp=$it" }.orEmpty()
         val round = roundId?.let { " roundId=$it" }.orEmpty()
