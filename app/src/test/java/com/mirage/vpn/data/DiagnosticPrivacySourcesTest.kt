@@ -83,7 +83,7 @@ class DiagnosticPrivacySourcesTest {
         val loggedEvents = mutableListOf<Pair<String, Map<String, Any?>>>()
 
         BootCompletedReceiver.handleBoot(
-            readLibrary = { listOf(profile) to settings },
+            readLibrary = { Triple(emptyList(), listOf(profile), settings) },
             hasVpnPermission = { true },
             dispatchStart = {
                 VpnStartDispatchResult.Failed(

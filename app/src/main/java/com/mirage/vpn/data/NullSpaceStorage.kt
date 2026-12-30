@@ -52,25 +52,12 @@ object NullSpaceStorage {
         val subs = readSubscriptions(context, strict = true)
         val settings = readSettingsUnlocked(context, strict = true)
         val profiles = readProfilesUnlocked(context, strict = true)
-        val qualityScorer = if (settings.selectionMode == ServerSelectionMode.AUTO && settings.qualityDiagnosticsEnabled) {
-            runCatching { com.mirage.vpn.vpn.ServerQualityStore(context.noBackupFilesDir).load() }.getOrNull()
-        } else {
-            null
-        }
-        val pingContext = if (settings.selectionMode == ServerSelectionMode.AUTO) {
-            com.mirage.vpn.vpn.FailoverPingContext(
-                networkType = com.mirage.vpn.core.currentPingNetworkType(context),
-                hy2ViaXray = settings.hy2ViaXray,
-            )
-        } else {
-            com.mirage.vpn.vpn.FailoverPingContext()
-        }
-        com.mirage.vpn.vpn.ServerSelectionPolicy.resolveTileStartProfileId(
+        com.mirage.vpn.vpn.ServerSelectionPolicy.backgroundProfileId(
             profiles = profiles,
             subscriptions = subs,
             settings = settings,
-            pingContext = pingContext,
-            qualityScorer = qualityScorer,
+            networkType = { com.mirage.vpn.core.currentPingNetworkType(context) },
+            qualityScorer = { com.mirage.vpn.vpn.ServerQualityStore(context.noBackupFilesDir).load() },
         )
     }
 

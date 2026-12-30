@@ -541,6 +541,28 @@ class StrategyHistoryTest {
         )
         assertEquals(pB.id, promoted.selectedProfileId)
 
+        // A mode change preserves the selected ID. It must still veto a late promotion.
+        val auto = settings.copy(
+            selectionMode = com.mirage.vpn.data.ServerSelectionMode.AUTO,
+            autoSelectGroupId = group.id,
+        )
+        fun promoteAfter(start: AppSettings, live: AppSettings): String? {
+            val policy = AdaptivePolicySnapshot.capture(start).narrowWith(live)
+            return AdaptiveProfilePromoter.applyPromotionToLibrary(
+                state = baseState,
+                settings = live,
+                expectedScope = policy.selectionScope,
+                expectedSelectedProfileId = pA.id,
+                expectedSourceFingerprint = fpA,
+                activeProfileId = pB.id,
+                expectedActiveFingerprint = fpB,
+            ).selectedProfileId
+        }
+        assertEquals(pA.id, promoteAfter(settings, auto))
+        assertEquals(pA.id, promoteAfter(auto, settings))
+        assertEquals(pA.id, promoteAfter(auto, auto.copy(autoSelectGroupId = null)))
+        assertEquals(pB.id, promoteAfter(auto, auto))
+
         // 2. Manual selection D in between blocks promotion (D has priority).
         val withManualD = baseState.copy(selectedProfileId = pD.id)
         assertEquals(

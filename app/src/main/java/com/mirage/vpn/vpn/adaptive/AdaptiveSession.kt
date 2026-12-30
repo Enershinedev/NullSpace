@@ -10,6 +10,7 @@ import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.hasAutoNativeHy2Consent
 import com.mirage.vpn.data.hasDualSlotConsent
 import com.mirage.vpn.data.hasExperimentsConsent
+import com.mirage.vpn.vpn.SelectionScope
 
 /**
  * Immutable snapshot of adaptive policy captured on manual START.
@@ -27,6 +28,7 @@ internal data class AdaptivePolicySnapshot(
     val adaptiveCarrierHint: Boolean = false,
     val dualSlotConsent: Boolean = false,
     val autoNativeHy2Consent: Boolean = false,
+    val selectionScope: SelectionScope = SelectionScope(),
 ) {
     fun narrowWith(current: AppSettings): AdaptivePolicySnapshot {
         val nextRecovery = adaptiveRecovery && current.adaptiveRecovery
@@ -62,6 +64,7 @@ internal data class AdaptivePolicySnapshot(
             adaptiveCarrierHint = nextCarrierHint,
             dualSlotConsent = nextDualSlot,
             autoNativeHy2Consent = nextAutoNativeHy2,
+            selectionScope = selectionScope,
         )
     }
 
@@ -159,6 +162,7 @@ internal data class AdaptivePolicySnapshot(
                 adaptiveCarrierHint = carrierHint,
                 dualSlotConsent = dualSlot,
                 autoNativeHy2Consent = autoNativeHy2,
+                selectionScope = SelectionScope(settings),
             )
         }
     }

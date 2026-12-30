@@ -7,6 +7,7 @@ import com.mirage.vpn.data.VpnProfile
  * planning. A network change also admits fresh measurements predating the plan.
  */
 internal class SessionReserve private constructor(
+    val selectionScope: SelectionScope,
     private val root: String,
     private val rootDigest: String,
     private val group: String,
@@ -82,6 +83,7 @@ internal class SessionReserve private constructor(
             active: VpnProfile,
             context: FailoverPingContext,
             quality: ServerQualityScorer?,
+            selectionScope: SelectionScope = SelectionScope(),
         ): SessionReserve {
             val group = active.subscriptionId
             val activeEndpoint = active.endpoint()
@@ -96,6 +98,7 @@ internal class SessionReserve private constructor(
                 candidates.forEach { if (it.id in plannedEntries) put(it.id, it.endpoint()) }
             }
             return SessionReserve(
+                selectionScope = selectionScope,
                 root = active.id,
                 rootDigest = active.connectionConfigDigest(context.hy2ViaXray ?: true),
                 group = group,

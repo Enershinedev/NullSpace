@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import com.mirage.vpn.core.Hysteria2Engine
@@ -24,8 +25,15 @@ class ManualHy2TestService : Service() {
         if (msg.sendingUid == Process.myUid()) {
             when (msg.what) {
                 1 -> Process.killProcess(Process.myPid())
-                2 -> scope.launch {
-                    engine.start("""{"server":"127.0.0.1:1","auth":"synthetic","tls":{"sni":"entry.example"}}""", socksPort)
+                2 -> {
+                    val reply = msg.replyTo
+                    scope.launch {
+                        val ready = runCatching {
+                            engine.start("""{"server":"127.0.0.1:1","auth":"synthetic","tls":{"sni":"entry.example"}}""", socksPort).getOrThrow()
+                            engine.awaitReady(checkNotNull(engine.socksAuth), 4_000)
+                        }.isSuccess
+                        reply.send(Message.obtain(null, if (ready) 1 else 0))
+                    }
                 }
             }
         }

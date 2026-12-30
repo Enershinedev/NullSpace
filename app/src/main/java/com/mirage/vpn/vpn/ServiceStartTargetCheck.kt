@@ -80,9 +80,12 @@ internal object ServiceStartTargetCheck {
         nowMs: Long = System.currentTimeMillis(),
         currentNetworkHandle: Long? = null,
     ): StartTargetCheckResult {
-        val targetId = requestedProfileId ?: settings.selectedProfileId
+        val targetId = requestedProfileId ?: settings.selectedProfileId.takeIf {
+            settings.selectionMode == com.mirage.vpn.data.ServerSelectionMode.MANUAL
+        }
         val digest = automaticExpectation?.expectedConfigDigest ?: expectedConfigDigest
         if (digest != null || automaticExpectation != null) {
+            if (targetId == null) return StartTargetCheckResult.RejectedAutomatic(CandidateRejectionReason.PROFILE_MISSING)
             return when (
                 val automatic = AutomaticStartVerification.verifyForServiceStart(
                     profiles = profiles,
@@ -102,7 +105,7 @@ internal object ServiceStartTargetCheck {
         }
         val profile = when {
             profiles.isEmpty() -> return StartTargetCheckResult.MissingTarget("Нет профиля для подключения")
-            targetId == null -> profiles.first()
+            targetId == null -> return StartTargetCheckResult.MissingTarget("Выберите профиль или режим «Авто»")
             else -> profiles.firstOrNull { it.id == targetId }
                 ?: return StartTargetCheckResult.MissingTarget("Выбранный профиль больше недоступен")
         }

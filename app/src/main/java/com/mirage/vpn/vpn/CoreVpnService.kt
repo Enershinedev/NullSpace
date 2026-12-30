@@ -1120,6 +1120,7 @@ class CoreVpnService : VpnService() {
         val currentStamp = runCatching { NullSpaceStorage.readLibraryStamp(applicationContext) }
             .getOrElse { err -> return ServiceStartVerificationOutcome.ReadFailure(err) }
         if (!isAutomatic &&
+            profileId != null &&
             initial != null &&
             AdaptiveLibraryStamp.matches(initial.libraryStamp, currentStamp)
         ) {
@@ -1156,10 +1157,18 @@ class CoreVpnService : VpnService() {
         } else {
             null
         }
+        val effectiveSettings = pinnedPolicy?.alignNetworkSettings(library.settings) ?: library.settings
+        val targetId = if (profileId == null && automaticExpectation == null && expectedConfigDigest == null) {
+            ServerSelectionPolicy.backgroundProfileId(
+                library.profiles, library.subscriptions, effectiveSettings,
+                networkType = { currentPingNetworkType(applicationContext) },
+                qualityScorer = { serverQuality.load() },
+            )
+        } else profileId
         return ServiceStartTargetCheck.verifyForAdmission(
             profiles = library.profiles,
-            settings = pinnedPolicy?.alignNetworkSettings(library.settings) ?: library.settings,
-            requestedProfileId = profileId,
+            settings = effectiveSettings,
+            requestedProfileId = targetId,
             expectedConfigDigest = expectedConfigDigest,
             libraryStamp = library.stamp,
             automaticExpectation = automaticExpectation,
@@ -1484,7 +1493,6 @@ class CoreVpnService : VpnService() {
                         val (_, loadedProfiles, loadedSettings) = NullSpaceStorage.readLibrary(applicationContext)
                         profiles = loadedProfiles
                         rawSettings = loadedSettings
-                        val target = profileId ?: rawSettings.selectedProfileId
                         val localPingContext = FailoverPingContext(
                             if (failover != null) failover.networkType
                             else observedNetwork ?: currentPingNetworkType(applicationContext),
@@ -1498,7 +1506,7 @@ class CoreVpnService : VpnService() {
                                 val checked = ServiceStartTargetCheck.verifyTarget(
                                     profiles = profiles,
                                     settings = rawSettings,
-                                    requestedProfileId = target,
+                                    requestedProfileId = profileId,
                                     expectedConfigDigest = expectedConfigDigest,
                                 )
                             ) {
@@ -1619,6 +1627,7 @@ class CoreVpnService : VpnService() {
                             val planned = SessionReserve.plan(
                                 profiles, profile, pingContext,
                                 if (settings.qualityDiagnosticsEnabled) serverQuality.load() else null,
+                                selectionScope = SelectionScope(settings),
                             )
                             if (!commands.commit(opId) { sessionReserve = planned }) return@withLock
                         }
@@ -3433,12 +3442,13 @@ class CoreVpnService : VpnService() {
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
                 }
-                if (promoteSelectedProfile && sessionReserve != null && commands.isCurrent(id) && !commands.hasPendingStart()) {
+                val reserve = sessionReserve
+                if (promoteSelectedProfile && reserve != null && commands.isCurrent(id) && !commands.hasPendingStart()) {
                     val promoted = runCatching {
                         NullSpaceStorage.updateSettings(applicationContext) {
                             if (commands.isCurrent(id) && !commands.hasPendingStart() &&
                                 it.selectedProfileId == initial.selectedProfileId &&
-                                it.selectionMode == initial.selectionMode
+                                reserve.selectionScope.allowsPromotion(it, profile.subscriptionId)
                             ) {
                                 it.copy(selectedProfileId = profileId)
                             } else {
@@ -3524,11 +3534,13 @@ class CoreVpnService : VpnService() {
                                 writer = strategyHistoryWriter,
                             )
                         },
-                        onPromoteProfile = { _, expectedGen, isAuthorized ->
+                        onPromoteProfile = promote@{ _, expectedGen, isAuthorized ->
+                            val scope = adaptiveSession.policy?.selectionScope ?: return@promote false
                             val expectedSelected = adaptiveSession.expectedSelectedProfileId ?: initial.selectedProfileId
                             val expectedSourceFp = adaptiveSession.expectedSourceFingerprint.ifEmpty { adaptiveSessionSourceFingerprint }
                             AdaptiveProfilePromoter.promoteIfUnchanged(
                                 context = applicationContext,
+                                expectedScope = scope,
                                 expectedSelectedProfileId = expectedSelected,
                                 expectedSourceFingerprint = expectedSourceFp,
                                 activeProfileId = profileId,
@@ -4548,12 +4560,12 @@ class CoreVpnService : VpnService() {
     }
 
     private suspend fun waitForSocksPort(auth: SocksCredentials, engine: ProxyCoreEngine, timeoutMs: Long) {
+        if (engine is Hysteria2Engine) return engine.awaitReady(auth, timeoutMs)
         awaitAuthenticatedSocks(
             timeoutMs = timeoutMs,
             nowMs = SystemClock::elapsedRealtime,
             checkEngine = {
                 if (!nativeCall { engine.isRunning() }) {
-                    if (engine === hysteriaEngine) error(hysteriaEngine.startupFailure())
                     error("Ядро ${engine.name} остановилось во время запуска")
                 }
             },

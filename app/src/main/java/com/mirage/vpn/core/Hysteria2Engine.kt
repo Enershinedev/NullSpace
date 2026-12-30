@@ -1,6 +1,7 @@
 package com.mirage.vpn.core
 
 import android.content.Context
+import android.os.SystemClock
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.SocksCredentials
@@ -203,6 +204,27 @@ class Hysteria2Engine(context: Context) : ProxyCoreEngine {
                 }
             }
         }
+
+    // Once authenticated, Hy2 has consumed its startup config. Do not rely on a guard
+    // surviving Android's process-group kill to remove credentials from disk.
+    internal suspend fun awaitReady(auth: SocksCredentials, timeoutMs: Long) {
+        val started = process ?: error(startupFailure())
+        awaitAuthenticatedSocks(
+            timeoutMs = timeoutMs,
+            nowMs = SystemClock::elapsedRealtime,
+            checkEngine = { if (!started.isAlive || process !== started) error(startupFailure()) },
+            authenticate = { Socks5Client.checkReady(auth, it) },
+        )
+        mutex.withLock {
+            check(process === started && started.isAlive && socksAuth == auth) {
+                "Сеанс Hysteria 2 изменился во время запуска"
+            }
+            configFile?.let { cfg ->
+                check(cfg.delete() || !cfg.exists()) { "Не удалось удалить временный файл Hysteria 2" }
+                configFile = null
+            }
+        }
+    }
 
     override suspend fun stop(): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {

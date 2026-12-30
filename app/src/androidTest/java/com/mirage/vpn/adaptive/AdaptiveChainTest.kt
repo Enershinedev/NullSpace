@@ -21,7 +21,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -161,10 +163,15 @@ class AdaptiveChainTest {
     @Test
     fun whenEntryNodeAFailsXrayDoesNotBypassDirectlyToExitNodeB() = runBlocking {
         AdaptiveRuntimeFeatures.setChainLabForTest(true)
-        val xray = XrayCoreEngine(context)
+        // Bind without listen: A refuses connections and its port cannot be reused by B or SOCKS.
+        Socket().use { entry ->
+            entry.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            verifyUnavailableEntry(entry.localPort)
+        }
+    }
 
-        // Allocate an unreachable closed port for A and a live local listener for B.
-        val closedPortA = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+    private suspend fun verifyUnavailableEntry(closedPortA: Int) {
+        val xray = XrayCoreEngine(context)
         val exitBConnections = AtomicInteger(0)
         val liveServerB = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val acceptExec = Executors.newSingleThreadExecutor()
@@ -181,6 +188,7 @@ class AdaptiveChainTest {
         }
 
         try {
+            assertTrue("A and B must have distinct ports", closedPortA != liveServerB.localPort)
             val localChainRaw = JSONObject().put(
                 "outbounds",
                 JSONArray()
@@ -250,6 +258,7 @@ class AdaptiveChainTest {
             ).toString()
 
             withSocksPort(rollback = { xray.stopChecked() }) { auth ->
+                assertTrue("SOCKS must not occupy A or B", auth.port != closedPortA && auth.port != liveServerB.localPort)
                 try {
                     val sanitized = XrayConfigSanitizer.sanitize(
                         rawXrayJson = localChainRaw,

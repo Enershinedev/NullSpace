@@ -11,6 +11,7 @@ import com.mirage.vpn.data.NullSpaceStorage
 import com.mirage.vpn.data.StrategyId
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
+import com.mirage.vpn.vpn.SelectionScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -93,6 +94,7 @@ internal object AdaptiveProfilePromoter {
     fun applyPromotionToLibrary(
         state: com.mirage.vpn.data.LibraryState,
         settings: AppSettings,
+        expectedScope: SelectionScope = SelectionScope(),
         expectedSelectedProfileId: String?,
         expectedSourceFingerprint: String,
         activeProfileId: String,
@@ -123,6 +125,7 @@ internal object AdaptiveProfilePromoter {
         }
         val activeProfile = state.profiles.firstOrNull { it.id == activeProfileId }
             ?: return state
+        if (!expectedScope.allowsPromotion(settings, activeProfile.subscriptionId)) return state
         if (AdaptiveHmac.profileFingerprint(activeProfile) != expectedActiveFingerprint) {
             return state
         }
@@ -142,6 +145,7 @@ internal object AdaptiveProfilePromoter {
         store: com.mirage.vpn.data.LibraryFileStore,
         filesDir: File,
         noBackupDir: File?,
+        expectedScope: SelectionScope = SelectionScope(),
         expectedSelectedProfileId: String?,
         expectedSourceFingerprint: String,
         activeProfileId: String,
@@ -165,6 +169,7 @@ internal object AdaptiveProfilePromoter {
                     applyPromotionToLibrary(
                         state = state,
                         settings = settings,
+                        expectedScope = expectedScope,
                         expectedSelectedProfileId = expectedSelectedProfileId,
                         expectedSourceFingerprint = expectedSourceFingerprint,
                         activeProfileId = activeProfileId,
@@ -181,6 +186,7 @@ internal object AdaptiveProfilePromoter {
 
     fun promoteIfUnchanged(
         context: Context,
+        expectedScope: SelectionScope = SelectionScope(),
         expectedSelectedProfileId: String?,
         expectedSourceFingerprint: String,
         activeProfileId: String,
@@ -203,6 +209,7 @@ internal object AdaptiveProfilePromoter {
                     applyPromotionToLibrary(
                         state = state,
                         settings = settings,
+                        expectedScope = expectedScope,
                         expectedSelectedProfileId = expectedSelectedProfileId,
                         expectedSourceFingerprint = expectedSourceFingerprint,
                         activeProfileId = activeProfileId,

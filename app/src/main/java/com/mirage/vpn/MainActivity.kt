@@ -726,7 +726,7 @@ class MainActivity : ComponentActivity() {
                                                 )
                                             ) {
                                                 is com.mirage.vpn.vpn.ConnectIntent.ManualProfile -> startVpnFlow(intent.profile.id)
-                                                is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> viewModel.autoSelectFastest(fromAutoMode = true)
+                                                is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> viewModel.autoSelectFastest()
                                                 is com.mirage.vpn.vpn.ConnectIntent.SelectionUnavailable -> {
                                                     val msg = if (intent.groupMissing) {
                                                         "Выбранная группа недоступна. Выберите сервер заново или включите «Авто»"

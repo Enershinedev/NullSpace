@@ -176,6 +176,55 @@ class SelectLiveAndAutoModeTest {
     }
 
     @Test
+    fun fastestAndReserveRespectTheOriginalAutoGroupEvenWithAStaleManualId() {
+        val a = makeProfile("A", "a.example.test", subId = "g1")
+        val b = makeProfile("B", "b.example.test", subId = "g2")
+        val all = listOf(a, b)
+        val groups = listOf(sub("g1"), sub("g2"))
+        val manual = AppSettings(selectedProfileId = a.id)
+        val auto = manual.copy(selectionMode = ServerSelectionMode.AUTO, autoSelectGroupId = "g2")
+        fun fastest(settings: AppSettings) = ServerSelectionPolicy.fastestCandidates(all, groups, settings)
+        assertEquals(listOf(a), fastest(manual))
+        assertEquals(listOf(b), fastest(auto))
+        assertEquals(all, fastest(auto.copy(autoSelectGroupId = null)))
+        assertTrue(fastest(auto.copy(autoSelectGroupId = "deleted")).isEmpty())
+        val reserve = SessionReserve.plan(all, b, wifiBoundary().pingContext, null, SelectionScope(auto))
+        assertTrue(reserve.selectionScope.allowsPromotion(auto, "g2"))
+        assertFalse(reserve.selectionScope.allowsPromotion(auto, "g1"))
+        assertFalse(reserve.selectionScope.allowsPromotion(manual, "g2"))
+        assertFalse(reserve.selectionScope.allowsPromotion(auto.copy(autoSelectGroupId = null), "g2"))
+    }
+
+    @Test
+    fun bootUsesFreshScopedMeasurementsAndNeverSubstitutesFirstOrLastProfile() {
+        val fresh = System.currentTimeMillis() - 10_000
+        val a = makeProfile("A", "a.example.test", subId = "g1", latencyMs = 5, measuredAtMs = fresh)
+        val b = makeProfile("B", "b.example.test", subId = "g2", measuredAtMs = fresh)
+        val profiles = listOf(a, b)
+        val manual = AppSettings(autoConnectOnBoot = true, selectedProfileId = a.id, hy2ViaXray = true)
+        val auto = manual.copy(selectionMode = ServerSelectionMode.AUTO, autoSelectGroupId = "g2")
+        fun dispatched(settings: AppSettings, network: PingNetworkType? = PingNetworkType.WIFI): List<String> {
+            val sent = mutableListOf<String>()
+            BootCompletedReceiver.handleBoot(
+                readLibrary = { Triple(listOf(sub("g1"), sub("g2")), profiles, settings) },
+                hasVpnPermission = { true },
+                dispatchStart = { sent.add(it); com.mirage.vpn.data.VpnStartDispatchResult.Dispatched(1L) },
+                logInfo = { _, _ -> }, logWarn = { _, _ -> }, logError = { _, _ -> error("boot failed") },
+                networkType = { network },
+            )
+            return sent
+        }
+        assertEquals(listOf("A"), dispatched(manual))
+        assertEquals(listOf("B"), dispatched(auto))
+        assertTrue(dispatched(auto, null).isEmpty())
+        assertTrue(dispatched(auto.copy(autoSelectGroupId = "missing")).isEmpty())
+        val missing = manual.copy(selectedProfileId = null)
+        assertTrue(dispatched(missing).isEmpty())
+        assertTrue(ServiceStartTargetCheck.verifyTarget(profiles, missing, null) is StartTargetCheckResult.MissingTarget)
+        assertTrue(ServiceStartTargetCheck.verifyTarget(profiles, auto, null) is StartTargetCheckResult.MissingTarget)
+    }
+
+    @Test
     fun autoModePersistenceBackupMigrationAndTilePolicyMatchContract() {
         val g1 = sub("g1")
         val g2 = sub("g2")

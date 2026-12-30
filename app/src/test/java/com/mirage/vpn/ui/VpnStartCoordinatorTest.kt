@@ -314,7 +314,7 @@ class VpnStartCoordinatorTest {
         val stages = mutableListOf<String>()
         val p = VpnProfile("A", "A", ProfileProtocol.VLESS, "a.example.org", 443, "", "{}")
         BootCompletedReceiver.handleBoot(
-            readLibrary = { listOf(p) to AppSettings(autoConnectOnBoot = true, selectedProfileId = p.id) },
+            readLibrary = { Triple(emptyList(), listOf(p), AppSettings(autoConnectOnBoot = true, selectedProfileId = p.id)) },
             hasVpnPermission = { throw SecurityException("private") },
             dispatchStart = { error("must not dispatch without confirmed permission") },
             logInfo = { _, _ -> },
@@ -1312,7 +1312,7 @@ class VpnStartCoordinatorTest {
                         readLibrary = {
                             readEntered.countDown()
                             check(releaseRead.await(5, TimeUnit.SECONDS))
-                            listOf(sampleA) to AppSettings(autoConnectOnBoot = true, selectedProfileId = "A")
+                            Triple(emptyList(), listOf(sampleA), AppSettings(autoConnectOnBoot = true, selectedProfileId = "A"))
                         },
                         hasVpnPermission = { true },
                         dispatchStart = { profileId ->

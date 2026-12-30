@@ -8,6 +8,7 @@ import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.LogSanitizer
 import com.mirage.vpn.data.NullSpaceLogger
 import com.mirage.vpn.data.NullSpaceStorage
+import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.VpnIpc
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.data.VpnStartDispatchResult
@@ -22,10 +23,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
         bootExecutor.execute {
             try {
                 handleBoot(
-                    readLibrary = {
-                        val (_, profiles, settings) = NullSpaceStorage.readLibrary(appCtx)
-                        profiles to settings
-                    },
+                    readLibrary = { NullSpaceStorage.readLibrary(appCtx) },
+                    networkType = { com.mirage.vpn.core.currentPingNetworkType(appCtx) },
+                    qualityScorer = { ServerQualityStore(appCtx.noBackupFilesDir).load() },
                     hasVpnPermission = { VpnService.prepare(appCtx) == null },
                     dispatchStart = { profileId -> VpnIpc.startVpnIfCurrent(appCtx, profileId, stamp = stamp) },
                     logInfo = { msg, params -> NullSpaceLogger.i(appCtx, "Boot", msg, params) },
@@ -43,14 +43,16 @@ class BootCompletedReceiver : BroadcastReceiver() {
             Thread(runnable, "ns-boot-start").apply { isDaemon = true }
         }
         internal fun handleBoot(
-            readLibrary: () -> Pair<List<VpnProfile>, AppSettings>,
+            readLibrary: () -> Triple<List<SubscriptionGroup>, List<VpnProfile>, AppSettings>,
             hasVpnPermission: () -> Boolean,
             dispatchStart: (profileId: String) -> VpnStartDispatchResult,
             logInfo: (String, Map<String, Any?>) -> Unit,
             logWarn: (String, Map<String, Any?>) -> Unit,
             logError: (String, Map<String, Any?>) -> Unit,
+            networkType: () -> com.mirage.vpn.data.PingNetworkType? = { null },
+            qualityScorer: () -> ServerQualityScorer? = { null },
         ) {
-            val (profiles, settings) = runCatching { readLibrary() }.getOrElse { err ->
+            val (subscriptions, profiles, settings) = runCatching { readLibrary() }.getOrElse { err ->
                 logError(
                     "Ошибка чтения библиотеки",
                     mapOf("stage" to "BOOT_READ", "code" to LogSanitizer.classifyFailureCode(err)),
@@ -76,11 +78,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 return
             }
 
-            val target = if (settings.selectedProfileId == null) profiles.firstOrNull()
-            else profiles.firstOrNull { it.id == settings.selectedProfileId }
-            if (target == null) {
+            val targetId = ServerSelectionPolicy.backgroundProfileId(
+                profiles, subscriptions, settings, networkType, qualityScorer,
+            )
+            if (targetId == null) {
                 logWarn(
-                    "Автозапуск после перезагрузки пропущен: нет профилей",
+                    "Автозапуск после перезагрузки пропущен: нет подходящего профиля",
                     mapOf("stage" to "BOOT_TARGET"),
                 )
                 return
@@ -90,7 +93,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 "Автозапуск VPN после загрузки системы",
                 mapOf("stage" to "BOOT_START", "hasTarget" to true),
             )
-            when (val dispatch = dispatchStart(target.id)) {
+            when (val dispatch = dispatchStart(targetId)) {
                 is VpnStartDispatchResult.Dispatched -> Unit
                 VpnStartDispatchResult.Superseded -> {
                     logInfo("Автозапуск VPN отменён более новой командой", mapOf("stage" to "BOOT_SUPERSEDED"))

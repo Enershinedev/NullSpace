@@ -1655,28 +1655,12 @@ class MainViewModel(application: Application, private val savedState: SavedState
             currentBoundary.pingContext.routeStability != com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED
     }
 
-    fun autoSelectFastest(fromAutoMode: Boolean = false) {
+    fun autoSelectFastest() {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
-        val currentProfiles = if (fromAutoMode || settings.selectionMode == com.mirage.vpn.data.ServerSelectionMode.AUTO) {
-            when (val intent = com.mirage.vpn.vpn.ServerSelectionPolicy.resolveConnectIntent(profiles, subscriptions, settings)) {
-                is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> intent.candidates
-                is com.mirage.vpn.vpn.ConnectIntent.SelectionUnavailable -> {
-                    showMessage("Выбранная группа недоступна. Выберите сервер вручную или сбросьте «Авто»")
-                    return
-                }
-                com.mirage.vpn.vpn.ConnectIntent.EmptyLibrary -> {
-                    showMessage("Нет серверов для автовыбора")
-                    return
-                }
-                is com.mirage.vpn.vpn.ConnectIntent.ManualProfile,
-                com.mirage.vpn.vpn.ConnectIntent.NeedsSelectionOrAuto,
-                -> com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
-            }
-        } else {
-            com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
-        }
+        val currentProfiles = com.mirage.vpn.vpn.ServerSelectionPolicy.fastestCandidates(profiles, subscriptions, settings)
         if (currentProfiles.isEmpty()) {
-            showMessage("Нет серверов для автовыбора")
+            showMessage(if (profiles.isEmpty()) "Нет серверов для автовыбора"
+                else "Выбранный сервер или группа недоступны. Выберите сервер вручную или сбросьте «Авто»")
             return
         }
         cancelAutoSelection()

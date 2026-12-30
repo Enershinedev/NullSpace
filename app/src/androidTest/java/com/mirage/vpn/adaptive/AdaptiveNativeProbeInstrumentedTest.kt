@@ -288,12 +288,21 @@ class AdaptiveNativeProbeInstrumentedTest {
         assertTrue(context.bindService(intent, connection, Context.BIND_AUTO_CREATE))
         try {
             val parent = connected.get(5, java.util.concurrent.TimeUnit.SECONDS)
-            Messenger(parent).send(Message.obtain(null, 2))
+            val ready = java.util.concurrent.CompletableFuture<Boolean>()
+            val callback = Messenger(android.os.Handler(android.os.Looper.getMainLooper()) {
+                ready.complete(it.what == 1)
+                true
+            })
+            Messenger(parent).send(Message.obtain(null, 2).apply { replyTo = callback })
+            assertTrue("Manual Hy2 startup failed", ready.get(5, java.util.concurrent.TimeUnit.SECONDS))
             assertTrue(waitUntil(5_000L) { runCatching { Socks5Client.checkReady(creds) }.isSuccess })
-            val config = dir.listFiles().orEmpty().single { it !in before && it.name.startsWith("active-") }
             val processes = listOwnHy2AndGuardPids().values
-            assertTrue(processes.any { it.substringBefore(' ').endsWith("libhy2guard.so") && config.path in it })
+            val guard = processes.single { it.substringBefore(' ').endsWith("libhy2guard.so") }
+            val config = File(guard.substringAfter(" --config ").substringBefore(' '))
+            assertEquals(dir, config.parentFile)
+            assertTrue(config.name.startsWith("active-") && config.extension == "json" && config !in before)
             assertTrue(processes.any { it.substringBefore(' ').endsWith("libhysteria2.so") && config.path in it })
+            assertFalse("Config still present after authenticated startup", config.exists())
             Messenger(parent).send(Message.obtain(null, 1))
             assertTrue("Parent did not die", waitUntil(2_000L) { !parent.isBinderAlive })
             assertTrue("Guard or Hy2 survived", waitUntil(2_000L) { listOwnHy2AndGuardPids().isEmpty() })
