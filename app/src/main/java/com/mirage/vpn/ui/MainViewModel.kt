@@ -1657,7 +1657,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun autoSelectFastest(fromAutoMode: Boolean = false) {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
-        val currentProfiles = if (fromAutoMode) {
+        val currentProfiles = if (fromAutoMode || settings.selectionMode == com.mirage.vpn.data.ServerSelectionMode.AUTO) {
             when (val intent = com.mirage.vpn.vpn.ServerSelectionPolicy.resolveConnectIntent(profiles, subscriptions, settings)) {
                 is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> intent.candidates
                 is com.mirage.vpn.vpn.ConnectIntent.SelectionUnavailable -> {

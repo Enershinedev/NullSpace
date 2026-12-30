@@ -3436,7 +3436,10 @@ class CoreVpnService : VpnService() {
                 if (promoteSelectedProfile && sessionReserve != null && commands.isCurrent(id) && !commands.hasPendingStart()) {
                     val promoted = runCatching {
                         NullSpaceStorage.updateSettings(applicationContext) {
-                            if (commands.isCurrent(id) && !commands.hasPendingStart() && it.selectedProfileId == initial.selectedProfileId) {
+                            if (commands.isCurrent(id) && !commands.hasPendingStart() &&
+                                it.selectedProfileId == initial.selectedProfileId &&
+                                it.selectionMode == initial.selectionMode
+                            ) {
                                 it.copy(selectedProfileId = profileId)
                             } else {
                                 it
