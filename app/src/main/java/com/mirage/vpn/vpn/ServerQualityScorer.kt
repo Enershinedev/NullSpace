@@ -169,6 +169,29 @@ internal class ServerQualityScorer(
     }
 
     @Synchronized
+    internal fun recordProbeIfNew(
+        profile: VpnProfile,
+        hy2ViaXray: Boolean,
+        network: PingNetworkType,
+        engine: PingEngine,
+        latencyMs: Long?,
+        measuredAtMs: Long,
+        connectDurationMs: Long? = null,
+    ): Boolean {
+        val digest = profile.connectionConfigDigest(hy2ViaXray)
+        val mapKey = keyOf(hashKey(profile.id, digest), network, engine)
+        val existing = records[mapKey]
+        if ((existing?.updatedAtMs ?: 0L) > measuredAtMs) return false
+        val prev = existing?.takeIf { it.configDigest == digest && isRecent(it.updatedAtMs, measuredAtMs) }
+        val isSuccess = latencyMs != null && latencyMs >= 0L
+        if (prev != null && (if (isSuccess) prev.lastSuccessAtMs else prev.lastFailureAtMs) == measuredAtMs) {
+            return false
+        }
+        recordProbe(profile, hy2ViaXray, network, engine, latencyMs, measuredAtMs, connectDurationMs)
+        return true
+    }
+
+    @Synchronized
     fun recordDrop(
         profile: VpnProfile,
         hy2ViaXray: Boolean,
@@ -337,8 +360,8 @@ internal class ServerQualityScorer(
 
     @Synchronized
     fun loadFromJson(raw: String, nowMs: Long = System.currentTimeMillis()) {
-        records.clear()
         val arr = JSONArray(raw)
+        records.clear()
         val start = maxOf(0, arr.length() - maxRecords)
         for (i in start until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -380,7 +403,10 @@ internal class ServerQualityScorer(
                 recoveryAttempts = attempts,
                 lastSuccessAtMs = lastSuccess,
                 lastFailureAtMs = lastFailure,
-                cooldownUntilMs = obj.optLong("cool", 0L).coerceIn(0L, upd + cooldownDurationMs),
+                cooldownUntilMs = obj.optLong("cool", 0L).coerceIn(
+                    0L,
+                    if (upd > Long.MAX_VALUE - cooldownDurationMs) Long.MAX_VALUE else upd + cooldownDurationMs,
+                ),
                 updatedAtMs = upd,
             )
             records[keyOf(k, n, e)] = rec
@@ -439,37 +465,59 @@ internal class ServerQualityStore(private val directory: File) {
         saved: List<VpnProfile>,
         scanSettings: AppSettings,
         currentSettings: AppSettings,
+        nowMs: Long = System.currentTimeMillis(),
+        isDiagnosticsEnabled: () -> Boolean = { currentSettings.qualityDiagnosticsEnabled },
     ) {
-        if (!scanSettings.qualityDiagnosticsEnabled || !currentSettings.qualityDiagnosticsEnabled) return
+        if (!scanSettings.qualityDiagnosticsEnabled || !currentSettings.qualityDiagnosticsEnabled || !isDiagnosticsEnabled()) return
         val current = saved.associateBy { it.id }
         val accepted = results.filter { (id, result) ->
             val sample = result.measurement
             val profile = current[id]
             sample?.networkType != null && sample.engine != null && profile != null &&
+                sample.measuredAtMs in 1..nowMs && nowMs - sample.measuredAtMs < ServerQualityScorer.TTL_MS &&
                 profile.pingMeasurement == sample && profile.latencyMs == result.delayMs &&
                 tested[id]?.hasSameConnectionConfig(profile) == true &&
                 when (result.resolvedOutcomeKind()) {
-                    PingOutcomeKind.REACHABLE, PingOutcomeKind.TIMEOUT, PingOutcomeKind.UNREACHABLE -> true
+                    PingOutcomeKind.REACHABLE -> result.delayMs != null && result.delayMs >= 0L
+                    PingOutcomeKind.TIMEOUT, PingOutcomeKind.UNREACHABLE -> result.delayMs == null || result.delayMs < 0L
                     else -> false
                 }
         }
-        if (accepted.isNotEmpty()) update { scorer ->
+        if (accepted.isNotEmpty()) updateIf(nowMs) { scorer ->
+            if (!isDiagnosticsEnabled()) return@updateIf false
+            var changed = false
             accepted.forEach { (id, result) ->
                 val sample = checkNotNull(result.measurement)
-                scorer.recordProbe(current.getValue(id), scanSettings.hy2ViaXray,
-                    checkNotNull(sample.networkType), checkNotNull(sample.engine), result.delayMs, sample.measuredAtMs)
+                if (scorer.recordProbeIfNew(
+                        current.getValue(id),
+                        scanSettings.hy2ViaXray,
+                        checkNotNull(sample.networkType),
+                        checkNotNull(sample.engine),
+                        result.delayMs,
+                        sample.measuredAtMs,
+                    )
+                ) {
+                    changed = true
+                }
             }
+            changed
         }
     }
 
     // UI and :vpn can both write. Re-read under the cross-process lock, then
     // atomically replace the complete snapshot so readers never need to wait.
-    fun update(change: (ServerQualityScorer) -> Unit): Boolean = synchronized(processLock) {
+    fun update(change: (ServerQualityScorer) -> Unit): Boolean =
+        updateIf(System.currentTimeMillis()) { scorer ->
+            change(scorer)
+            true
+        }
+
+    private fun updateIf(nowMs: Long, change: (ServerQualityScorer) -> Boolean): Boolean = synchronized(processLock) {
         runCatching {
             RandomAccessFile(File(directory, "$FILE_NAME.lock"), "rw").use { lock ->
                 lock.channel.lock().use {
-                    val scorer = load()
-                    change(scorer)
+                    val scorer = load(nowMs)
+                    if (!change(scorer)) return@use true
                     val temp = File(directory, "$FILE_NAME.tmp")
                     try {
                         temp.writeText(scorer.encode())
@@ -478,9 +526,10 @@ internal class ServerQualityStore(private val directory: File) {
                     } finally {
                         temp.delete()
                     }
+                    true
                 }
             }
-        }.isSuccess
+        }.getOrDefault(false)
     }
 
     companion object {
