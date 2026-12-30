@@ -2738,8 +2738,9 @@ class CoreVpnService : VpnService() {
                                             owner.revision != revision || !owner.link.ready || owner.link.id != key
                                         ) return@synchronized
                                         commands.commit(op) retry@{
-                                            if (activeHeldTunRecovery !== recovery || !recovery.claim(key, true)) return@retry
-                                            if (!budget.claimHeld()) return@retry
+                                            if (activeHeldTunRecovery !== recovery || !budget.canClaimHeld(key)) return@retry
+                                            if (!recovery.claim(key, true)) return@retry
+                                            budget.claimHeld(key)
                                             requestStart(profileId, expected = op, failoverTriedIds = outage.tried,
                                                 isInternalReconnect = true, retryFromHeldTun = true, automatic = true)
                                         }
@@ -4186,18 +4187,18 @@ class CoreVpnService : VpnService() {
                 links.remove(network) ?: return
             }
 
-            private fun transportRank(c: NetworkCapabilities?): Int = when {
-                c == null -> 0
-                c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 4
-                c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 3
-                c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
-                else -> 1
-            }
-
             private fun isUsable(c: NetworkCapabilities?): Boolean =
                 c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+
+            private fun transportOf(c: NetworkCapabilities?): String = when {
+                c == null -> "NONE"
+                c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+                c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+                else -> "OTHER"
+            }
 
             private fun refreshLocked(): Boolean {
                 // Android can block the app UID while keeping the physical network validated.
@@ -4210,28 +4211,40 @@ class CoreVpnService : VpnService() {
                 } else {
                     null
                 }
-                val picked = links.entries.asSequence().filter { it.value.blocked != true }.maxWithOrNull(
-                    compareBy<Map.Entry<Network, CandidateLink>>(
-                        { isUsable(it.value.caps) && it.value.caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true },
-                        { isUsable(it.value.caps) },
-                        { preferredActive != null && it.key == preferredActive },
-                        { transportRank(it.value.caps) },
-                    ),
+                val byId = HashMap<String, Map.Entry<Network, CandidateLink>>(links.size)
+                val candidates = ArrayList<PhysicalLinkCandidate>(links.size)
+                for (entry in links.entries) {
+                    val key = entry.key.toString()
+                    byId[key] = entry
+                    val c = entry.value.caps
+                    val usable = isUsable(c)
+                    val captivePortal = c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+                    val validated = usable && !captivePortal && c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    candidates.add(
+                        PhysicalLinkCandidate(
+                            id = key,
+                            usable = usable,
+                            validated = validated,
+                            captivePortal = captivePortal,
+                            blocked = entry.value.blocked == true,
+                            transport = if (usable) transportOf(c) else "NONE",
+                            signature = entry.value.signature,
+                        ),
+                    )
+                }
+                val (pickedCandidate, nextLink) = PhysicalLinkSelector.select(
+                    candidates = candidates,
+                    preferredActiveId = preferredActive?.toString(),
                 )
+                val picked = pickedCandidate?.let { byId[it.id] }
                 val selected = picked?.key
                 val c = picked?.value?.caps
                 val usable = isUsable(c)
-                val transport = when {
-                    !usable || c == null -> "NONE"
-                    c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
-                    c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
-                    c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
-                    else -> "OTHER"
-                }
                 val link = selected.takeIf { usable || c == null }
                 observedPhysicalNetwork = link
-                val validated = usable && c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                val changed = recovery.update(PhysicalLink(link?.toString(), transport, validated, picked?.value?.signature))
+                val normalizedLink = nextLink.copy(id = link?.toString())
+                val validated = normalizedLink.validated
+                val changed = recovery.update(normalizedLink)
                 if (changed) {
                     VpnTiming.mark(
                         currentSnapshot.operationId,

@@ -118,6 +118,7 @@ internal sealed class AdaptiveLinkEligibility {
  * Serializes updates and increments `registrationEpoch` / `linkEpoch` on normalized changes only.
  */
 internal class AdaptiveLinkState(
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
     private val nowElapsedMs: () -> Long,
 ) {
     private val lock = Any()
@@ -132,7 +133,7 @@ internal class AdaptiveLinkState(
 
     fun snapshot(): AdaptiveLinkSnapshot = synchronized(lock) { snapshotLocked() }
 
-    private fun isOwnVpnLocked(sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
+    private fun isOwnVpnLocked(sdkInt: Int = this.sdkInt): Boolean {
         val caps = capabilities ?: return false
         if (!caps.hasVpnTransport) return false
         if (caps.ownVpn) return true
@@ -140,7 +141,7 @@ internal class AdaptiveLinkState(
         return sdkInt < Build.VERSION_CODES.R && lp != null && "198.18.0.1" in lp.addresses
     }
 
-    fun onPhysicalRoute(next: PhysicalRouteObservation?, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = synchronized(lock) {
+    fun onPhysicalRoute(next: PhysicalRouteObservation?, sdkInt: Int = this.sdkInt): Boolean = synchronized(lock) {
         if (physical == next) return false
         physical = next
         if (!isOwnVpnLocked(sdkInt)) return false
@@ -306,7 +307,7 @@ internal class AdaptiveLinkTracker(
     private val onLinkChanged: (AdaptiveLinkSnapshot) -> Unit = {},
     nowElapsedMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
-    private val state = AdaptiveLinkState(nowElapsedMs)
+    private val state = AdaptiveLinkState(nowElapsedMs = nowElapsedMs)
     private val regLock = Any()
     @Volatile private var activeCallback: ConnectivityManager.NetworkCallback? = null
     private val activeRegistrationCount = AtomicInteger(0)

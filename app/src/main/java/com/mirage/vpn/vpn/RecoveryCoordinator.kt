@@ -10,9 +10,55 @@ internal data class PhysicalLink(
     val transport: String = "NONE",
     val validated: Boolean = false,
     val signature: String? = null,
+    val captivePortal: Boolean = false,
 ) {
-    val ready get() = id != null && validated
+    val ready get() = id != null && validated && !captivePortal
     val pingNetworkType get() = PingNetworkType.entries.firstOrNull { ready && it.name == transport }
+}
+
+internal data class PhysicalLinkCandidate(
+    val id: String,
+    val usable: Boolean,
+    val validated: Boolean,
+    val captivePortal: Boolean,
+    val blocked: Boolean,
+    val transport: String,
+    val signature: String? = null,
+)
+
+internal object PhysicalLinkSelector {
+    private fun transportRank(transport: String): Int = when (transport) {
+        "ETHERNET" -> 4
+        "WIFI" -> 3
+        "CELLULAR" -> 2
+        else -> 1
+    }
+
+    fun select(
+        candidates: Collection<PhysicalLinkCandidate>,
+        preferredActiveId: String? = null,
+    ): Pair<PhysicalLinkCandidate?, PhysicalLink> {
+        val picked = candidates.asSequence()
+            .filter { !it.blocked }
+            .maxWithOrNull(
+                compareBy<PhysicalLinkCandidate>(
+                    { it.usable && it.validated && !it.captivePortal },
+                    { it.usable && !it.captivePortal },
+                    { it.usable },
+                    { preferredActiveId != null && it.id == preferredActiveId },
+                    { transportRank(it.transport) },
+                ),
+            )
+        if (picked == null) return null to PhysicalLink()
+        val link = PhysicalLink(
+            id = picked.id.takeIf { picked.usable },
+            transport = if (picked.usable) picked.transport else "NONE",
+            validated = picked.usable && picked.validated && !picked.captivePortal,
+            signature = picked.signature,
+            captivePortal = picked.captivePortal,
+        )
+        return picked to link
+    }
 }
 
 internal enum class Fault { TUN, HEV, XRAY, HY2, SOCKS, ROAMING, STALL }
@@ -40,8 +86,8 @@ internal class RecoveryCoordinator(private val now: () -> Long) {
         link = next
         // The first LinkProperties fills in a baseline after onAvailable.
         val changed = old.id != next.id || old.transport != next.transport ||
-            old.validated != next.validated || (!old.signature.isNullOrBlank() &&
-            !next.signature.isNullOrBlank() && old.signature != next.signature)
+            old.validated != next.validated || old.captivePortal != next.captivePortal ||
+            (!old.signature.isNullOrBlank() && !next.signature.isNullOrBlank() && old.signature != next.signature)
         if (!changed) {
             if (firstChange != null) merged++
             return false
@@ -209,8 +255,28 @@ internal class RecoveryBudget(
     private var fullAttempts = 0
     private var repairedRoaming = false
     private var heldAttempts = 0
+    private var heldNetworkId: String? = null
 
     fun claimHeld(): Boolean {
+        if (heldAttempts >= maxHeldAttempts) return false
+        heldAttempts++
+        return true
+    }
+
+    fun canClaimHeld(networkId: String?): Boolean {
+        if (networkId != null && heldNetworkId != null && heldNetworkId != networkId) {
+            return maxHeldAttempts > 0
+        }
+        return heldAttempts < maxHeldAttempts
+    }
+
+    fun claimHeld(networkId: String?): Boolean {
+        if (networkId != null && heldNetworkId != null && heldNetworkId != networkId) {
+            heldAttempts = 0
+            heldNetworkId = networkId
+        } else if (networkId != null && heldNetworkId == null) {
+            heldNetworkId = networkId
+        }
         if (heldAttempts >= maxHeldAttempts) return false
         heldAttempts++
         return true
@@ -251,5 +317,6 @@ internal class RecoveryBudget(
         fullAttempts = 0
         repairedRoaming = false
         heldAttempts = 0
+        heldNetworkId = null
     }
 }

@@ -74,6 +74,7 @@ internal object ConnectionDiagnostics {
     fun evaluate(input: DiagnosticInputs): ConnectionDiagnosticReport {
         val physical = when {
             input.link.id == null -> DiagnosticCheckStatus.FAILED
+            input.link.captivePortal -> DiagnosticCheckStatus.FAILED
             !input.link.validated -> DiagnosticCheckStatus.DEGRADED
             !input.routeStable -> DiagnosticCheckStatus.DEGRADED
             else -> DiagnosticCheckStatus.OK
@@ -154,7 +155,15 @@ internal object ConnectionDiagnostics {
             else -> ConnectionDiagnosticState.UNKNOWN
         }
 
-        val summary = buildSummary(state, isDnsFailure, isTlsFailure, input.localFault, input.rttDegraded, input.routeStable)
+        val summary = buildSummary(
+            state = state,
+            isDnsFailure = isDnsFailure,
+            isTlsFailure = isTlsFailure,
+            localFault = input.localFault,
+            rttDegraded = input.rttDegraded,
+            routeStable = input.routeStable,
+            captivePortal = input.link.captivePortal,
+        )
         return ConnectionDiagnosticReport(
             state = state,
             physicalNetwork = physical,
@@ -180,10 +189,12 @@ internal object ConnectionDiagnostics {
         localFault: Fault?,
         rttDegraded: Boolean,
         routeStable: Boolean,
+        captivePortal: Boolean = false,
     ): String = when {
         localFault == Fault.XRAY || localFault == Fault.HY2 -> "Сбой локального VPN-ядра"
         localFault == Fault.HEV || localFault == Fault.TUN -> "Сбой локального моста TUN/HEV"
         localFault == Fault.SOCKS -> "Локальный SOCKS не отвечает"
+        captivePortal -> "Сеть требует авторизации (портал)"
         state == ConnectionDiagnosticState.NO_INTERNET -> state.titleRu
         state == ConnectionDiagnosticState.PARTIAL -> "Короткие запросы проходят, но загрузка данных зависает"
         isDnsFailure -> "Не удалось разрешить адрес (DNS)"
