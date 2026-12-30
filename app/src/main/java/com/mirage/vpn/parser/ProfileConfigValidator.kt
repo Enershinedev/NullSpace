@@ -2,6 +2,7 @@ package com.mirage.vpn.parser
 
 import com.mirage.vpn.core.Hysteria2XrayConverter
 import com.mirage.vpn.data.LibraryJsonCodec
+import com.mirage.vpn.data.ProfileConfigCache
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 import org.json.JSONArray
@@ -50,8 +51,12 @@ internal object ProfileConfigValidator {
 
     fun isUsable(profile: VpnProfile): Boolean = isUsable(profile.protocol, profile.configJson)
 
+    private val validatedConfigs = ProfileConfigCache<Unit>()
+
     fun isUsable(protocol: ProfileProtocol, configJson: String): Boolean =
-        runCatching { validate(protocol, configJson, "Профиль") }.isSuccess
+        runCatching {
+            validatedConfigs.getOrCompute(protocol, configJson) { validate(protocol, configJson, "Профиль") }
+        }.isSuccess
 
     fun validateProfile(profile: VpnProfile, label: String = "Профиль") {
         validate(profile.protocol, profile.configJson, label)

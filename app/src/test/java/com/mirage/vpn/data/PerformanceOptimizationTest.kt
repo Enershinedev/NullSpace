@@ -3,6 +3,7 @@ package com.mirage.vpn.data
 import com.mirage.vpn.core.PingFailure
 import com.mirage.vpn.core.PingOutcomeKind
 import com.mirage.vpn.core.PingProbeResult
+import com.mirage.vpn.parser.ProfileConfigValidator
 import com.mirage.vpn.parser.ShareLinkParsers
 import com.mirage.vpn.ui.PingBatchWriter
 import com.mirage.vpn.ui.PingProgressTracker
@@ -81,7 +82,7 @@ class PerformanceOptimizationTest {
     }
 
     @Test
-    fun perf03_protocolLabelLruCacheReturnsConsistentLabels() {
+    fun perf03_protocolLabelCacheReturnsConsistentLabels() {
         val vless = ShareLinkParsers.parseUri(
             "vless://11111111-2222-3333-4444-555555555555@node.example:443?security=reality&type=tcp&pbk=abc#N",
             0,
@@ -90,6 +91,39 @@ class PerformanceOptimizationTest {
         val second = protocolLabel(vless.protocol, vless.configJson)
         assertEquals("VLESS\u00a0· TCP\u00a0· REALITY", first.text)
         assertEquals(first, second)
+    }
+
+    @Test
+    fun sequentialScansReuseAllLiveConfigsBeyondTheOldLruLimit() {
+        val configs = List(10_000) { """{"server":"node$it.example.org:443"}""" }
+        val cache = ProfileConfigCache<Int>()
+        var misses = 0
+        repeat(2) {
+            configs.forEachIndexed { index, config ->
+                assertEquals(index, cache.getOrCompute(ProfileProtocol.HYSTERIA2, config) { misses++; index })
+            }
+        }
+        assertEquals(configs.size, misses)
+        // Keep the original keys live throughout both scans, even under aggressive GC.
+        java.lang.ref.Reference.reachabilityFence(configs)
+    }
+
+    @Test
+    fun cachedValidationAndLabelsRespectProtocolAndConfigChanges() {
+        val config = """{"server":"node.example.org:443"}"""
+        assertTrue(ProfileConfigValidator.isUsable(ProfileProtocol.HYSTERIA2, config))
+        assertFalse(ProfileConfigValidator.isUsable(ProfileProtocol.VLESS, config))
+        assertFalse(ProfileConfigValidator.isUsable(ProfileProtocol.HYSTERIA2, """{"server":""}"""))
+        assertTrue(protocolLabel(ProfileProtocol.XRAY_JSON, config).text.endsWith("JSON"))
+        assertFalse(protocolLabel(ProfileProtocol.HYSTERIA2, config).text.endsWith("JSON"))
+        assertEquals("Hysteria2", protocolLabel(ProfileProtocol.HYSTERIA2, "{}").text)
+        // Equal Java hashes must never substitute one configuration for another.
+        val valid = """{"server":"Aa"}"""
+        val invalid = """{"server":"BB"}"""
+        assertEquals(valid.hashCode(), invalid.hashCode())
+        val cache = ProfileConfigCache<Boolean>()
+        assertTrue(cache.getOrCompute(ProfileProtocol.HYSTERIA2, valid) { true })
+        assertFalse(cache.getOrCompute(ProfileProtocol.HYSTERIA2, invalid) { false })
     }
 
     @Test

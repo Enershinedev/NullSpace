@@ -70,9 +70,9 @@ Hy2 стадии подготовки и запуска могут повтор�
 
 ## Устройство и контрольный запрос
 
-1. Соберите и установите debug APK и APK от `:app:assembleDebugAndroidTest`
+1. Соберите и установите APK от `:app:assembleIsolatedDebug` и `:app:assembleIsolatedDebugAndroidTest`
    на тестовое устройство. Запускайте измерительную Activity напрямую,
-   вне AndroidJUnitRunner. Она работает под UID `com.mirage.vpn.test`.
+   вне AndroidJUnitRunner. Она работает под UID `com.mirage.vpn.isolated.test`.
 2. При раздельной маршрутизации включите «NullSpace TUN timing» в VPN.
    Запускайте этот компонент через ADB, у него есть ограничение на запуск.
    Подготовьте
@@ -88,7 +88,7 @@ Hy2 стадии подготовки и запуска могут повтор�
 
 ```powershell
 adb logcat -v brief -s NullSpaceTiming:D NullSpaceTunTiming:D
-adb shell am start -n com.mirage.vpn.test/com.mirage.vpn.timing.TunTimingActivity --es url https://timing.example.test/generate_204
+adb shell am start -n com.mirage.vpn.isolated.test/com.mirage.vpn.timing.TunTimingActivity --es url https://timing.example.test/generate_204
 ```
 
 Для восстановления запустите наблюдатель на уже работающем VPN с

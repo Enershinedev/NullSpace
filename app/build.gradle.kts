@@ -112,8 +112,9 @@ android {
 
 androidComponents {
     beforeVariants { variantBuilder ->
+        // Run the real Release policy tests without a machine-specific Gradle init script.
+        variantBuilder.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
         if (variantBuilder.buildType == "debug") {
-            variantBuilder.hostTests[com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
             variantBuilder.androidTest.enable = false
         }
     }

@@ -62,7 +62,7 @@ object SubscriptionManager {
 
         val previousOfSub = state.profiles.filter { it.subscriptionId == subId }
         val prevById = previousOfSub.associateBy { it.id }
-        val prevByDedup = previousOfSub.groupBy { it.dedupKey }
+        val prevByDedup by lazy(LazyThreadSafetyMode.NONE) { previousOfSub.groupBy { it.dedupKey } }
         val prevByEndpoint by lazy(LazyThreadSafetyMode.NONE) { previousOfSub.groupBy { endpointKey(it) } }
         val newByEndpointCount by lazy(LazyThreadSafetyMode.NONE) { parsedRawProfiles.groupingBy { endpointKey(it) }.eachCount() }
         val matchedPrevIds = HashSet<String>(previousOfSub.size * 2)

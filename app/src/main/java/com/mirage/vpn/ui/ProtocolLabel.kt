@@ -12,6 +12,7 @@ import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.sp
 import com.mirage.vpn.data.LibraryJsonCodec
+import com.mirage.vpn.data.ProfileConfigCache
 import com.mirage.vpn.data.ProfileProtocol
 import com.mirage.vpn.data.VpnProfile
 import com.mirage.vpn.parser.XrayConfigSanitizer
@@ -42,26 +43,10 @@ private val transports = setOf(
     "quic", "kcp", "mkcp", "hysteria",
 )
 
-private data class ProtocolLabelCacheKey(val type: ProfileProtocol, val config: String)
+private val protocolLabelCache = ProfileConfigCache<AnnotatedString>()
 
-private const val PROTOCOL_LABEL_CACHE_MAX = 2048
-
-private val protocolLabelCache = object : LinkedHashMap<ProtocolLabelCacheKey, AnnotatedString>(256, 0.75f, true) {
-    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProtocolLabelCacheKey, AnnotatedString>?): Boolean =
-        size > PROTOCOL_LABEL_CACHE_MAX
-}
-
-internal fun protocolLabel(type: ProfileProtocol, config: String): AnnotatedString {
-    val key = ProtocolLabelCacheKey(type, config)
-    synchronized(protocolLabelCache) {
-        protocolLabelCache[key]?.let { return it }
-    }
-    val computed = computeProtocolLabel(type, config)
-    synchronized(protocolLabelCache) {
-        protocolLabelCache[key] = computed
-    }
-    return computed
-}
+internal fun protocolLabel(type: ProfileProtocol, config: String): AnnotatedString =
+    protocolLabelCache.getOrCompute(type, config) { computeProtocolLabel(type, config) }
 
 private fun computeProtocolLabel(type: ProfileProtocol, config: String): AnnotatedString {
     if (type == ProfileProtocol.HYSTERIA2) {
@@ -104,14 +89,20 @@ private fun computeProtocolLabel(type: ProfileProtocol, config: String): Annotat
     )
 }
 
+// Only allowlisted display tokens enter this small, shared set of styled strings.
+private data class LabelParts(val name: String, val network: String?, val security: String?, val json: Boolean)
+private val styledLabels = java.util.concurrent.ConcurrentHashMap<LabelParts, AnnotatedString>()
+
 private fun label(name: String, network: String? = null, security: String? = null, json: Boolean = false) =
-    buildAnnotatedString {
-        fun part(text: String, color: Color) {
-            if (length > 0) withStyle(SpanStyle(color = NullSpacePalette.TextMuted)) { append("\u00a0· ") }
-            withStyle(SpanStyle(color = color)) { append(text) }
-        }
-        part(name, NullSpacePalette.FavoriteGold)
-        network?.let { part(it, NullSpacePalette.TextSecondary) }
-        security?.let { part(it, ProfileStyle.mint) }
-        if (json) part("JSON", NullSpacePalette.FavoriteGold)
+    styledLabels.computeIfAbsent(LabelParts(name, network, security, json)) { it.render() }
+
+private fun LabelParts.render() = buildAnnotatedString {
+    fun part(text: String, color: Color) {
+        if (length > 0) withStyle(SpanStyle(color = NullSpacePalette.TextMuted)) { append("\u00a0· ") }
+        withStyle(SpanStyle(color = color)) { append(text) }
     }
+    part(name, NullSpacePalette.FavoriteGold)
+    network?.let { part(it, NullSpacePalette.TextSecondary) }
+    security?.let { part(it, ProfileStyle.mint) }
+    if (json) part("JSON", NullSpacePalette.FavoriteGold)
+}

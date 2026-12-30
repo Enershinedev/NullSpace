@@ -13,9 +13,7 @@ import com.mirage.vpn.data.hasExperimentsConsent
 /**
  * Runtime feature switches for adaptive recovery integration in `:vpn`.
  *
- * Card 12 acceptance decision:
- * - BASE (1 slot): remains gated to `BuildConfig.DEBUG` (`AdaptiveFeatures.enabled`) until
- *   on-device (`D`) and stand/field (`P`) measurements pass.
+ * - BASE (1 slot) is opt-in in Debug and Release starting with 1.1.0.
  * - Second slot (`:adaptive1`): remains disabled (`AdaptiveFeatures.maxProbeSlots = 1`) until
  *   30 paired arm64 trials (>= 20% p95 reduction) and PSS limits pass.
  * - Automatic `NATIVE_HY2`: remains disabled (`automaticNativeHy2Enabled = false`) until orphan
