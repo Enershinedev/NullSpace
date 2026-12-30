@@ -381,10 +381,12 @@ class CoreVpnService : VpnService() {
         val settings: AppSettings,
     )
     private val settingsCacheLock = Any()
+    private val settingsCacheGen = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile private var cachedSettings: CachedSettingsEntry? = null
     @Volatile private var settingsCacheDirty = true
 
     private fun invalidateSettingsCache() {
+        settingsCacheGen.incrementAndGet()
         settingsCacheDirty = true
     }
 
@@ -400,10 +402,21 @@ class CoreVpnService : VpnService() {
                 return cached.settings
             }
         }
+        // Snapshot generation and file metadata BEFORE reading so a concurrent cross-process write
+        // during readSettings() can never stamp fresh metadata onto stale settings (REV-06).
+        val genBefore = settingsCacheGen.get()
+        val commitBefore = commitFile.exists()
+        val existsBefore = file.exists()
+        val mtimeBefore = if (existsBefore) file.lastModified() else -1L
+        val lenBefore = if (existsBefore) file.length() else -1L
         val fresh = NullSpaceStorage.readSettings(applicationContext)
         synchronized(settingsCacheLock) {
-            if (!commitFile.exists() && file.exists()) {
-                cachedSettings = CachedSettingsEntry(file.lastModified(), file.length(), fresh)
+            if (!commitBefore && !commitFile.exists() && existsBefore && file.exists() &&
+                settingsCacheGen.get() == genBefore &&
+                file.lastModified() == mtimeBefore &&
+                file.length() == lenBefore
+            ) {
+                cachedSettings = CachedSettingsEntry(mtimeBefore, lenBefore, fresh)
                 settingsCacheDirty = false
             } else {
                 cachedSettings = null
@@ -479,23 +492,29 @@ class CoreVpnService : VpnService() {
                 ConnectionAlerts.RECONNECT -> alertAdmission.onAlertReconnect(intent.identifier)
                 ConnectionAlerts.SWITCH -> alertAdmission.onAlertSwitch(intent.identifier)
                 VpnIpc.ACTION_REQUEST_STATE -> {
+                    val hasLogsExtra = intent.hasExtra(VpnIpc.EXTRA_LOGS_OBSERVER)
+                    if (hasLogsExtra) {
+                        NullSpaceLogger.setUiLogBroadcastEnabled(
+                            intent.getBooleanExtra(VpnIpc.EXTRA_LOGS_OBSERVER, false),
+                        )
+                    }
                     if (intent.hasExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER)) {
                         val active = intent.getBooleanExtra(VpnIpc.EXTRA_TRAFFIC_OBSERVER, false)
                         trafficObservation.update(
                             intent.getLongExtra(VpnIpc.EXTRA_OBSERVER_TIME_NS, 0L),
                             active, SystemClock.elapsedRealtimeNanos(),
                         )
-                        NullSpaceLogger.setUiLogBroadcastEnabled(active)
+                        if (!hasLogsExtra && !active) {
+                            NullSpaceLogger.setUiLogBroadcastEnabled(false)
+                        }
                         if (active) statsWake.trySend(Unit)
                         if (!active) return
-                        if (currentState == VpnConnectionState.RUNNING &&
-                            currentSnapshot.socksPort > 0 &&
-                            SystemClock.elapsedRealtime() - lastLiveVerifyElapsedMs < 25_000L
-                        ) {
-                            return
-                        }
+                        // Lease renewal still publishes a fresh updatedAtMs snapshot so UI never flashes
+                        // CHECKING after LIVE_STATE_FRESH_MS (15s), while skipping redundant localFault IPC (<25s) (REV-01).
+                        verifyLiveStateAndPublish(forceVerify = false)
+                        return
                     }
-                    verifyLiveStateAndPublish()
+                    verifyLiveStateAndPublish(forceVerify = true)
                 }
                 VpnIpc.ACTION_CMD_STOP -> {
                     val id = intent.getLongExtra(VpnIpc.EXTRA_COMMAND_ID, 0)
@@ -814,27 +833,33 @@ class CoreVpnService : VpnService() {
     }
 
     private val stateSyncRequests = Channel<Unit>(Channel.CONFLATED)
+    private val pendingForceLiveVerify = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private fun verifyLiveStateAndPublish() {
+    private fun verifyLiveStateAndPublish(forceVerify: Boolean = true) {
+        if (forceVerify) pendingForceLiveVerify.set(true)
         stateSyncRequests.trySend(Unit)
     }
 
     private suspend fun serveStateSyncRequests() {
         for (request in stateSyncRequests) {
+            val forceVerify = pendingForceLiveVerify.getAndSet(false)
             stateMutex.withLock {
                 val snapshot = currentSnapshot
                 val id = snapshot.operationId
                 if (currentState == VpnConnectionState.RUNNING && snapshot.socksPort > 0) {
-                    val alive = runCatching {
-                        withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
-                            nativeCall { localFault(checkSocks = false) == null }
-                        } == true
-                    }.getOrDefault(false)
-                    if (!alive) {
-                        signalLocalFailure(id)
-                        return@withLock
+                    val elapsedSinceVerify = SystemClock.elapsedRealtime() - lastLiveVerifyElapsedMs
+                    if (forceVerify || elapsedSinceVerify >= 25_000L) {
+                        val alive = runCatching {
+                            withTunnelDeadline(DISCONNECT_TIMEOUT_MS, ::resetStalledVpnProcess) {
+                                nativeCall { localFault(checkSocks = false) == null }
+                            } == true
+                        }.getOrDefault(false)
+                        if (!alive) {
+                            signalLocalFailure(id)
+                            return@withLock
+                        }
+                        lastLiveVerifyElapsedMs = SystemClock.elapsedRealtime()
                     }
-                    lastLiveVerifyElapsedMs = SystemClock.elapsedRealtime()
                 }
                 commands.commit(id) { publishState(currentSnapshot) }
             }

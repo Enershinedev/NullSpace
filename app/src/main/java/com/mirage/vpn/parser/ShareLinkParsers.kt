@@ -96,19 +96,31 @@ object ShareLinkParsers {
         val authorityAndPath = if (queryIdx >= 0) afterScheme.substring(0, queryIdx) else afterScheme
         val rawQuery = if (queryIdx >= 0) afterScheme.substring(queryIdx + 1) else null
 
-        val atIdx = authorityAndPath.lastIndexOf('@')
-        val userPrefix = if (atIdx >= 0) authorityAndPath.substring(0, atIdx + 1) else ""
-        val hostAndPath = if (atIdx >= 0) authorityAndPath.substring(atIdx + 1) else authorityAndPath
-        val slashIdx = hostAndPath.indexOf('/')
-        val hostPort = (if (slashIdx >= 0) hostAndPath.substring(0, slashIdx) else hostAndPath).lowercase()
-        val pathPart = if (slashIdx >= 0) hostAndPath.substring(slashIdx) else ""
-
         val sortedQuery = rawQuery?.let { q ->
             q.split('&')
                 .filter { it.isNotEmpty() }
                 .sorted()
                 .joinToString("&")
         }
+
+        // Legacy Shadowsocks without '@' carries case-sensitive Base64 in authority; never lowercase it (REV-05).
+        if (scheme == "ss" && '@' !in authorityAndPath) {
+            return buildString {
+                append(scheme).append("://").append(authorityAndPath)
+                if (!sortedQuery.isNullOrEmpty()) {
+                    append('?').append(sortedQuery)
+                }
+            }
+        }
+
+        // Split path BEFORE searching for '@' so '@' inside path never corrupts host parsing (REV-05).
+        val slashIdx = authorityAndPath.indexOf('/')
+        val authority = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+        val pathPart = if (slashIdx >= 0) authorityAndPath.substring(slashIdx) else ""
+        val atIdx = authority.lastIndexOf('@')
+        val userPrefix = if (atIdx >= 0) authority.substring(0, atIdx + 1) else ""
+        val hostPort = (if (atIdx >= 0) authority.substring(atIdx + 1) else authority).lowercase()
+
         return buildString {
             append(scheme).append("://").append(userPrefix).append(hostPort).append(pathPart)
             if (!sortedQuery.isNullOrEmpty()) {

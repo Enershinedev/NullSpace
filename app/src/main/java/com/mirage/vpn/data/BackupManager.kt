@@ -100,12 +100,23 @@ object BackupManager {
         for ((index, group) in subscriptions.withIndex()) {
             val label = "Группа №${index + 1}"
             require(group.id.isNotBlank()) { "$label: пустой идентификатор" }
+            require(group.name.isNotBlank()) { "$label: отсутствует или повреждено поле name" }
             require(subscriptionIds.add(group.id)) { "$label: повторяющийся идентификатор" }
-            if (group.id == SubscriptionGroup.MANUAL_GROUP_ID) {
-                require(group.isManual) { "$label: служебная группа должна быть ручной" }
+            val isManualId = group.id == SubscriptionGroup.MANUAL_GROUP_ID
+            require(group.isManual == isManualId) { "$label: некорректный идентификатор ручной группы" }
+            val hasNoUrl = group.url.isBlank()
+            if (group.isManual || (group.id == "sub_legacy" && hasNoUrl)) {
+                require(hasNoUrl) { "$label: некорректный адрес ручной группы" }
             } else {
-                require(!group.isManual) { "$label: некорректная ручная группа" }
-                require(group.url.isNotBlank()) { "$label: отсутствует URL подписки" }
+                val parsed = runCatching { java.net.URL(group.url.trim()) }.getOrNull()
+                require(
+                    parsed != null &&
+                        (parsed.protocol == "https" || parsed.protocol == "http") &&
+                        parsed.host.isNotBlank() &&
+                        parsed.host.none(Char::isWhitespace),
+                ) {
+                    "$label: некорректный адрес подписки"
+                }
             }
         }
         val profileIds = HashSet<String>(profiles.size * 2)

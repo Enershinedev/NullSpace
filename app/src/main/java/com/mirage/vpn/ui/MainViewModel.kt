@@ -260,6 +260,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private val vpnStateConsumer = com.mirage.vpn.vpn.VpnStateConsumer()
     private var foregroundActive = false
     private var observingTraffic = false
+    private var observingLogs = false
     private var lastStateRequestMs = 0L
     private var lastLoadedLibrarySig: String? = null
     private val errors = CoroutineExceptionHandler { _, error ->
@@ -601,10 +602,17 @@ class MainViewModel(application: Application, private val savedState: SavedState
     }
 
     private fun syncTrafficObservation() {
-        val shouldObserve = foregroundActive && currentTab == NullSpaceTab.HOME
-        if (shouldObserve != observingTraffic) {
-            observingTraffic = shouldObserve
-            VpnIpc.requestStateSync(appCtx, observeTraffic = shouldObserve)
+        val shouldObserveTraffic = foregroundActive && currentTab == NullSpaceTab.HOME
+        val shouldObserveLogs = foregroundActive && currentTab == NullSpaceTab.LOGS
+        if (shouldObserveTraffic != observingTraffic || shouldObserveLogs != observingLogs) {
+            observingTraffic = shouldObserveTraffic
+            observingLogs = shouldObserveLogs
+            NullSpaceLogger.setUiLogBroadcastEnabled(shouldObserveLogs)
+            VpnIpc.requestStateSync(
+                appCtx,
+                observeTraffic = shouldObserveTraffic,
+                observeLogs = shouldObserveLogs,
+            )
         }
     }
 
@@ -633,7 +641,11 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     private fun requestLiveState() {
         lastStateRequestMs = SystemClock.elapsedRealtime()
-        VpnIpc.requestStateSync(appCtx, observeTraffic = true.takeIf { observingTraffic })
+        VpnIpc.requestStateSync(
+            appCtx,
+            observeTraffic = true.takeIf { observingTraffic },
+            observeLogs = observingLogs,
+        )
     }
 
     fun pollVpnState() {
@@ -649,6 +661,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
         releaseChecks.setForeground(true)
         foregroundActive = true
         observingTraffic = currentTab == NullSpaceTab.HOME
+        observingLogs = currentTab == NullSpaceTab.LOGS
+        NullSpaceLogger.setUiLogBroadcastEnabled(observingLogs)
         logsDirty = true
         splitTunnelPolicyMonitor.onResume()
         refreshVpnState()
@@ -685,7 +699,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
         releaseChecks.setForeground(false)
         foregroundActive = false
         observingTraffic = false
-        VpnIpc.requestStateSync(appCtx, observeTraffic = false)
+        observingLogs = false
+        NullSpaceLogger.setUiLogBroadcastEnabled(false)
+        VpnIpc.requestStateSync(appCtx, observeTraffic = false, observeLogs = false)
     }
 
     var packageRevision by mutableLongStateOf(0L)
@@ -721,7 +737,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun onLogsBroadcastReceived() {
         logsDirty = true
-        if (observingTraffic && currentTab == NullSpaceTab.LOGS) {
+        if (foregroundActive && currentTab == NullSpaceTab.LOGS) {
             scheduleLogReload(immediate = false)
         }
     }
@@ -731,9 +747,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
             writes.withLock {
                 // Skip full JSON deserialization on resume/broadcast when disk stamp, sizes,
                 // mtimes, and commit/effects markers are completely unchanged (PERF-05).
-                val diskSig = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
-                if (libraryLoaded && lastLoadedLibrarySig != null && diskSig == lastLoadedLibrarySig &&
-                    diskSig.endsWith("|false|false:0")
+                val diskSigBefore = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
+                if (libraryLoaded && lastLoadedLibrarySig != null && diskSigBefore == lastLoadedLibrarySig &&
+                    diskSigBefore.endsWith("|false|false:0")
                 ) {
                     return@withLock
                 }
@@ -754,7 +770,13 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 profiles = profs
                 confirmSettings(freshSettings)
                 reconcilePendingLibraryEffectsLocked()
-                lastLoadedLibrarySig = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
+                // Only cache the signature if disk did not mutate concurrently during readLibrary() (REV-06).
+                val diskSigAfter = withContext(Dispatchers.IO) { computeLibraryDiskSignature() }
+                lastLoadedLibrarySig = if (diskSigAfter == diskSigBefore && diskSigAfter.endsWith("|false|false:0")) {
+                    diskSigAfter
+                } else {
+                    null
+                }
             }
         }
     }

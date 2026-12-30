@@ -1226,6 +1226,7 @@ object NullSpaceLogger {
         if (flushScheduled.compareAndSet(false, true)) {
             runCatching {
                 ioExecutor.execute {
+                    var ownsFlag = true
                     try {
                         while (true) {
                             val batch = ArrayList<String>(16)
@@ -1243,13 +1244,15 @@ object NullSpaceLogger {
                                     }
                                 }
                             }
+                            ownsFlag = false
                             flushScheduled.set(false)
                             if (pendingEntries.isEmpty() || !flushScheduled.compareAndSet(false, true)) {
                                 break
                             }
+                            ownsFlag = true
                         }
                     } finally {
-                        if (pendingEntries.isEmpty()) {
+                        if (ownsFlag) {
                             flushScheduled.set(false)
                         }
                     }

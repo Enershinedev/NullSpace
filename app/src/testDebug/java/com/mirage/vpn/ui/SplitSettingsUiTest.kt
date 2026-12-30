@@ -406,6 +406,7 @@ class SplitSettingsUiTest {
         OrbitMotionChecks(::settle, ::allNodes, ::click).checkTransitions()
         ProviderCardChecks(::settle, ::allNodes, ::click).providerActionsAcrossScreenSizes()
         emptyBackupWarningCanBeReadBeforeReplacingProfiles()
+        UiAccessibilityChecks(::settle, ::allNodes, ::click).runAll()
     }
 
     @Test

@@ -1,7 +1,5 @@
 package com.mirage.vpn.ui
 
-import android.app.Application
-import android.os.Looper
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -9,108 +7,86 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.unit.Density
 import com.mirage.vpn.data.AdaptivePhase
 import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.AppSettings
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.PingStatus
-import com.mirage.vpn.data.SubscriptionGroup
 import com.mirage.vpn.data.TrafficStatsSnapshot
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.parser.ShareLinkParsers
-import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
-import org.junit.runner.RunWith
 import org.robolectric.Robolectric
-import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowChoreographer
-import java.time.Duration
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w360dp-h800dp-xhdpi", application = Application::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-class UiAccessibilityAndLayoutRegressionTest {
-
-    private val views = mutableListOf<ViewRootForTest>()
-
-    @Before
-    fun setup() {
-        views.clear()
-        ShadowChoreographer.setPaused(true)
-        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-        ViewRootForTest.onViewCreatedCallback = { views.add(it) }
-    }
-
-    @After
-    fun teardown() {
-        ViewRootForTest.onViewCreatedCallback = null
-    }
-
-    private fun settle() {
-        repeat(20) {
-            Snapshot.sendApplyNotifications()
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(24))
-        }
-    }
-
-    private fun allNodes(): List<SemanticsNode> {
-        fun walk(n: SemanticsNode): List<SemanticsNode> = listOf(n) + n.children.flatMap(::walk)
-        return views.filter { it.view.isAttachedToWindow }.flatMap { walk(it.semanticsOwner.rootSemanticsNode) }
-    }
-
+/**
+ * Shared-clock UI accessibility and layout regressions (UI-01, UI-06, UI-07).
+ * Executed inside SplitSettingsUiTest's API 35 NATIVE sandbox to avoid Compose
+ * AndroidUiFrameClock collisions across separate API 36 test classes.
+ */
+internal class UiAccessibilityChecks(
+    private val settle: () -> Unit,
+    private val allNodes: () -> List<SemanticsNode>,
+    private val click: (String) -> Unit,
+) {
     private fun allTexts(): List<String> = allNodes().flatMap { n ->
         n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
     }
 
-    @Test
-    fun ui01_qrShareDialogInLandscape200KeepsCopyAndCloseActionsScrollableAndPresent() {
+    fun runAll() {
+        ui01_qrShareDialogInLandscape200KeepsCopyAndCloseActionsVisible()
+        ui06_ui07_connectionPanelBackoffDeduplicatesTitleAndExposesStateDescriptions()
+        ui06_settingsAccentPickerExposesRadioButtonSemantics()
+    }
+
+    private fun ui01_qrShareDialogInLandscape200KeepsCopyAndCloseActionsVisible() {
         RuntimeEnvironment.setQualifiers("w640dp-h320dp-xhdpi")
+        RuntimeEnvironment.setFontScale(2.0f)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             controller.get().setContent {
-                val base = LocalDensity.current
-                CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale = 2.0f)) {
-                    NullSpaceTheme(accent = 0, amoled = false, reduceMotion = true) {
-                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                            QrShareDialog(
-                                title = "Очень длинное название подписки для проверки landscape",
-                                payload = "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=tls#Test",
-                                onCopied = {},
-                                onDismiss = {},
-                            )
-                        }
+                NullSpaceTheme(accent = 0, amoled = false, reduceMotion = true) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        QrShareDialog(
+                            title = "Очень длинное название подписки для проверки landscape",
+                            payload = "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=tls#Test",
+                            onCopied = {},
+                            onDismiss = {},
+                        )
                     }
                 }
             }
             settle()
-            val texts = allTexts()
-            assertTrue("Copy button must stay present: $texts", "Копировать" in texts)
-            assertTrue("Close button must stay present: $texts", "Закрыть" in texts)
+            val nodes = allNodes()
+            val copyNode = nodes.first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "Копировать" } }
+            val closeNode = nodes.first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "Закрыть" } }
+            assertFalse("Copy button must have non-empty bounds", copyNode.boundsInRoot.isEmpty)
+            assertFalse("Close button must have non-empty bounds", closeNode.boundsInRoot.isEmpty)
+            val heightPx = controller.get().resources.displayMetrics.heightPixels.toFloat()
+            assertTrue(
+                "Copy button must remain inside landscape viewport (bottom=${copyNode.boundsInWindow.bottom}, h=$heightPx)",
+                copyNode.boundsInWindow.bottom <= heightPx + 2f,
+            )
+            assertTrue(
+                "Close button must remain inside landscape viewport (bottom=${closeNode.boundsInWindow.bottom}, h=$heightPx)",
+                closeNode.boundsInWindow.bottom <= heightPx + 2f,
+            )
         } finally {
             controller.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(1f)
         }
     }
 
-    @Test
-    fun ui06_ui07_connectionPanelBackoffDeduplicatesTitleAndExposesOrbitAndLatencyStateDescriptions() {
+    private fun ui06_ui07_connectionPanelBackoffDeduplicatesTitleAndExposesStateDescriptions() {
+        RuntimeEnvironment.setQualifiers("w360dp-h800dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
         val now = System.currentTimeMillis()
         val profile = ShareLinkParsers.parseUri(
             "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&pbk=abc#Node-A",
@@ -177,24 +153,28 @@ class UiAccessibilityAndLayoutRegressionTest {
         }
     }
 
-    @GraphicsMode(GraphicsMode.Mode.LEGACY)
-    @Test
-    fun ui06_settingsAccentPickerExposesRadioButtonSemantics() {
-        val controller = Robolectric.buildActivity(com.mirage.vpn.MainActivity::class.java).setup()
+    private fun ui06_settingsAccentPickerExposesRadioButtonSemantics() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
-            settle()
-            fun clickByLabel(label: String) {
-                val target = allNodes().first { n ->
-                    (n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label } ||
-                        n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == label }) &&
-                        n.config.getOrNull(androidx.compose.ui.semantics.SemanticsActions.OnClick) != null
+            controller.get().setContent {
+                NullSpaceTheme(accent = 1, amoled = false, reduceMotion = true) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        SettingsScreen(
+                            accent = 1,
+                            amoled = false,
+                            onAppearance = { _, _ -> },
+                            onLogs = {},
+                            settings = AppSettings(),
+                            onUpdateSettings = {},
+                        )
+                    }
                 }
-                assertTrue(target.config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action?.invoke() == true)
-                settle()
-                views.filter { it.view.isAttachedToWindow }.forEach { it.measureAndLayoutForTest() }
             }
-            clickByLabel("Настройки")
-            clickByLabel("Оформление приложения")
+            settle()
+            click("Оформление приложения")
+            settle()
             val radios = allNodes().filter { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
             assertTrue("Accent picker must expose 4 RadioButton roles (found ${radios.size}, texts=${allTexts()})", radios.size >= 4)
             assertTrue(

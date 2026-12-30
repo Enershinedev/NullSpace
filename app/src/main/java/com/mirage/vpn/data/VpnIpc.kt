@@ -400,6 +400,7 @@ object VpnIpc {
     private const val EXTRA_APPLIED_PROFILE_DIGEST = "extra_applied_profile_digest"
     private const val EXTRA_NOTICE = "extra_network_notice"
     internal const val EXTRA_TRAFFIC_OBSERVER = "extra_traffic_observer"
+    internal const val EXTRA_LOGS_OBSERVER = "extra_logs_observer"
     internal const val EXTRA_OBSERVER_TIME_NS = "extra_observer_time_ns"
 
     internal const val EXTRA_OBS_SERVICE_PID = "obs_service_pid"
@@ -879,11 +880,18 @@ object VpnIpc {
         }.getOrNull()
     }
 
-    fun requestStateSync(context: Context, observeTraffic: Boolean? = null) {
+    fun requestStateSync(
+        context: Context,
+        observeTraffic: Boolean? = null,
+        observeLogs: Boolean? = null,
+    ) {
         val intent = Intent(ACTION_REQUEST_STATE).setPackage(context.packageName).apply {
             if (observeTraffic != null) {
                 putExtra(EXTRA_TRAFFIC_OBSERVER, observeTraffic)
                 putExtra(EXTRA_OBSERVER_TIME_NS, SystemClock.elapsedRealtimeNanos())
+            }
+            if (observeLogs != null) {
+                putExtra(EXTRA_LOGS_OBSERVER, observeLogs)
             }
         }
         context.sendBroadcast(intent)

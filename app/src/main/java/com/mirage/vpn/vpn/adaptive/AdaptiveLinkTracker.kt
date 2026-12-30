@@ -132,10 +132,18 @@ internal class AdaptiveLinkState(
 
     fun snapshot(): AdaptiveLinkSnapshot = synchronized(lock) { snapshotLocked() }
 
-    fun onPhysicalRoute(next: PhysicalRouteObservation?): Boolean = synchronized(lock) {
+    private fun isOwnVpnLocked(sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
+        val caps = capabilities ?: return false
+        if (!caps.hasVpnTransport) return false
+        if (caps.ownVpn) return true
+        val lp = linkProperties
+        return sdkInt < Build.VERSION_CODES.R && lp != null && "198.18.0.1" in lp.addresses
+    }
+
+    fun onPhysicalRoute(next: PhysicalRouteObservation?, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = synchronized(lock) {
         if (physical == next) return false
         physical = next
-        if (capabilities?.ownVpn != true) return false
+        if (!isOwnVpnLocked(sdkInt)) return false
         linkEpoch++
         changedAtElapsedMs = nowElapsedMs()
         true
@@ -212,11 +220,9 @@ internal class AdaptiveLinkState(
         // and recovery ticket to independently match the observed physical link.
         val caps = capabilities
         val lp = linkProperties
-        val isOwnVpn = caps != null && caps.hasVpnTransport && (
-            caps.ownVpn || (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && lp != null && "198.18.0.1" in lp.addresses)
-            )
+        val isOwnVpn = isOwnVpnLocked()
         val direct = physical?.takeIf {
-            isOwnVpn && !caps!!.captivePortal && lp != null && uidBlocked == false
+            isOwnVpn && caps != null && !caps.captivePortal && lp != null && uidBlocked == false
         }
         return AdaptiveLinkSnapshot(
             registrationEpoch = registrationEpoch,
