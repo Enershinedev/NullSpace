@@ -45,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.retain.retain
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -127,7 +128,11 @@ class MainActivity : ComponentActivity() {
             },
             needsVpnPrepare = { VpnService.prepare(applicationContext) != null },
             launchNotificationPermission = {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    startCoordinator.onNotificationPermissionResult(granted = true)
+                }
             },
             launchVpnPermission = {
                 val prepareIntent = VpnService.prepare(applicationContext)
@@ -540,7 +545,12 @@ class MainActivity : ComponentActivity() {
                     AlertDialog(
                         onDismissRequest = viewModel::useSavedSettings,
                         title = { Text("Не удалось сохранить настройки") },
-                        text = { Text("Продолжите с сохранёнными значениями. Изменения можно внести повторно.") },
+                        text = {
+                            Text(
+                                "Продолжите с сохранёнными значениями. Изменения можно внести повторно.",
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                            )
+                        },
                         confirmButton = {
                             TextButton(onClick = viewModel::useSavedSettings) { Text("Использовать сохранённые") }
                         },
@@ -583,8 +593,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                var switch by remember { mutableStateOf<PendingProfileSwitch?>(null) }
-                var switchAllowsTunReplacement by remember { mutableStateOf(false) }
+                var switch by retain { mutableStateOf<PendingProfileSwitch?>(null) }
+                var switchAllowsTunReplacement by retain { mutableStateOf(false) }
                 val requestProfile: (VpnProfile, Boolean, Boolean) -> Unit = { target, select, allowTunReplacement ->
                     val source = viewModel.vpnState.activeSession()
                     if (source != null && source.profileId != target.id &&
@@ -603,7 +613,12 @@ class MainActivity : ComponentActivity() {
                     AlertDialog(
                         onDismissRequest = { switch = null },
                         title = { Text("Сменить профиль?") },
-                        text = { Text("VPN переподключится к профилю «${pending.name}».") },
+                        text = {
+                            Text(
+                                "VPN переподключится к профилю «${pending.name}».",
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                            )
+                        },
                         confirmButton = {
                             TextButton(onClick = {
                                 if (switch !== pending) return@TextButton

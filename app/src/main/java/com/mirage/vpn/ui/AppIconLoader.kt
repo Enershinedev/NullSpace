@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -331,7 +332,7 @@ internal object AndroidAppIconRenderer {
 
     fun renderDrawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap? {
         if (sizePx <= 0) return null
-        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(sizePx, sizePx)
         val canvas = Canvas(bitmap)
         val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable.mutate()
         val intrinsicW = copy.intrinsicWidth

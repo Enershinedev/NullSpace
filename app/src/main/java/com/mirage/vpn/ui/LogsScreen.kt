@@ -70,8 +70,8 @@ fun LogsScreen(
     onExport: (List<String>) -> Unit,
     onBack: () -> Unit,
 ) {
-    var confirmClear by remember { mutableStateOf(false) }
-    var export by remember { mutableStateOf(false) }
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    var export by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val displayLogs = remember(logs) { logDisplayLines(logs) }
@@ -143,7 +143,12 @@ fun LogsScreen(
                 item {
                     Box {
                         var expanded by remember { mutableStateOf(false) }
-                        OutlinedButton({ expanded = true }, Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { expanded = true },
+                            modifier = Modifier.fillMaxWidth().semantics {
+                                contentDescription = "Фильтр журнала: ${filter.label}"
+                            },
+                        ) {
                             Text(filter.label, Modifier.weight(1f))
                             Icon(painterResource(R.drawable.ic_chevron_right), null,
                                 Modifier.size(20.dp).rotate(if (expanded) -90f else 90f))

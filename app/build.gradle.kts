@@ -91,9 +91,21 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        localeFilters += listOf("ru", "en")
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
+        }
+        resources {
+            excludes += setOf(
+                "DebugProbesKt.bin",
+                "META-INF/*.version",
+                "META-INF/androidx/**/LICENSE.txt",
+                "kotlin/**/*.kotlin_builtins",
+            )
         }
     }
 }

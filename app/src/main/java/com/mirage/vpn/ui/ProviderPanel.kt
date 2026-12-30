@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -22,7 +23,7 @@ import com.mirage.vpn.parser.SubscriptionMetadata
 @Composable
 internal fun ProviderMessage(message: String) {
     if (message.isBlank()) return
-    var expanded by remember(message) { mutableStateOf(false) }
+    var expanded by rememberSaveable(message) { mutableStateOf(false) }
     val multiline = remember(message) { message.count { it == '\n' } >= 3 }
     var overflow by remember(message) { mutableStateOf(multiline) }
     val accent = ProfileStyle.accent
@@ -83,7 +84,7 @@ internal fun ProviderLinks(provider: ProviderDetails) {
 @Composable
 private fun ProviderAction(label: String, onClick: () -> Unit) {
     Box(Modifier.clip(ProfileStyle.rowShape).clickable(role = Role.Button, onClick = onClick)
-        .heightIn(min = 48.dp).padding(horizontal = 6.dp),
+        .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 6.dp),
         contentAlignment = androidx.compose.ui.Alignment.Center) {
         ProfileText(label, 13, ProfileStyle.accent, bold = true)
     }

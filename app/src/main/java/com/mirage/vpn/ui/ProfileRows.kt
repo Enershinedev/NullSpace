@@ -140,10 +140,18 @@ private fun Latency(profile: VpnProfile, role: ProfileRole, testing: Boolean, on
         role.chosen -> ProfileStyle.accent
         else -> ProfileStyle.dim
     }
+    val latencyState = when {
+        testing -> "Выполняется проверка"
+        ping != null -> "$ping миллисекунд"
+        else -> "Не проверен"
+    }
     val action = if (onPing == null) Modifier else Modifier
         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
         .clickable(enabled = !testing, role = Role.Button, onClickLabel = "URL-тест профиля", onClick = onPing)
-        .semantics { contentDescription = "Проверить пинг, ${profile.name}" }
+        .semantics {
+            contentDescription = "Проверить пинг, ${profile.name}"
+            stateDescription = latencyState
+        }
     Box(action, contentAlignment = Alignment.Center) {
         val panel = if (onPing == null) Modifier else Modifier
             .background(tint.copy(alpha = .10f), RoundedCornerShape(11.dp))

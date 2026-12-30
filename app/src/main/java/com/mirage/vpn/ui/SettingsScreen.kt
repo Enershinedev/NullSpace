@@ -2,10 +2,10 @@ package com.mirage.vpn.ui
 
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.annotation.DrawableRes
+import androidx.core.net.toUri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -379,7 +379,7 @@ fun SettingsScreen(
                         onClick = {
                             val directIntent = Intent(
                                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
+                                "package:${context.packageName}".toUri(),
                             )
                             val launched = runCatching { context.startActivity(directIntent) }.isSuccess
                             if (!launched) {
@@ -496,7 +496,7 @@ fun SettingsScreen(
                             Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             com.mirage.vpn.data.checkIntervals.forEach { seconds ->
                                 FilterChip(
@@ -937,27 +937,51 @@ fun SettingsScreen(
                             shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
+                            val timeFormatted = String.format(
+                                Locale.US,
+                                "%02d:%02d",
+                                settings.autoUpdateDailyHour,
+                                settings.autoUpdateDailyMinute,
+                            )
+                            BoxWithConstraints(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val timeFormatted = String.format(
-                                    Locale.US,
-                                    "%02d:%02d",
-                                    settings.autoUpdateDailyHour,
-                                    settings.autoUpdateDailyMinute,
-                                )
-                                Text(
-                                    text = "Каждый день в $timeFormatted",
-                                    modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                OutlinedButton(onClick = { showDailyTimeDialog = true }) {
-                                    Text("Изменить", maxLines = 1)
+                                val stackedDaily = maxWidth < 180.dp * LocalDensity.current.fontScale
+                                if (stackedDaily) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "Каждый день в $timeFormatted",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        OutlinedButton(
+                                            onClick = { showDailyTimeDialog = true },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text("Изменить", maxLines = 1)
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "Каждый день в $timeFormatted",
+                                            modifier = Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        OutlinedButton(onClick = { showDailyTimeDialog = true }) {
+                                            Text("Изменить", maxLines = 1)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1020,13 +1044,28 @@ fun SettingsScreen(
                 names.getOrNull(accent).orEmpty() + if (amoled) " · Чёрный фон" else " · Тёмный фон",
                 R.drawable.ic_palette,
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Row(
+                    Modifier.fillMaxWidth().selectableGroup(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
                     accents.forEachIndexed { index, color ->
-                        IconButton({ onAppearance(index, amoled) }, Modifier.semantics {
-                            contentDescription = names[index] + if (index == accent) ", выбран" else ""
-                        }) {
+                        val isSelected = index == accent
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .selectable(
+                                    selected = isSelected,
+                                    role = Role.RadioButton,
+                                    onClick = { onAppearance(index, amoled) },
+                                )
+                                .semantics {
+                                    contentDescription = names[index]
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Box(Modifier.size(36.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
-                                if (index == accent) Icon(painterResource(R.drawable.ic_secure), null, tint = Color.Black)
+                                if (isSelected) Icon(painterResource(R.drawable.ic_secure), null, tint = Color.Black)
                             }
                         }
                     }
@@ -1645,8 +1684,11 @@ private fun AppPickerDialog(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     item(key = "controls") {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(if (isIncludeMode) "Выбранные через VPN" else "Выбранные напрямую",
-                                style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                if (isIncludeMode) "Выбранные через VPN" else "Выбранные напрямую",
+                                modifier = Modifier.semantics { heading() },
+                                style = MaterialTheme.typography.titleLarge,
+                            )
                             if (loadedCatalog != null) {
                                 Text("Выбрано · $selectedCount. Недоступно · ${selectedUnavailable.size}.",
                                     style = MaterialTheme.typography.bodySmall, color = NullSpacePalette.TextSecondary)
@@ -1736,41 +1778,70 @@ private fun AppPickerDialog(
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                                 items(selectedUnavailable, key = { "unavailable:$it" }) { pkg ->
-                                    Row(
+                                    val removeAction: () -> Unit = {
+                                        change(
+                                            draft.copy(
+                                                selectedPackages = SplitSelection.removeUnavailable(
+                                                    draft.selectedPackages,
+                                                    pkg,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                    BoxWithConstraints(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 52.dp)
                                             .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = pkg,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                            )
-                                            Text(
-                                                text = "Приложение не найдено",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = NullSpacePalette.TextSecondary,
-                                            )
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                change(
-                                                    draft.copy(
-                                                        selectedPackages = SplitSelection.removeUnavailable(
-                                                            draft.selectedPackages,
-                                                            pkg,
-                                                        ),
-                                                    ),
+                                        val stackedRow = maxWidth < 180.dp * LocalDensity.current.fontScale
+                                        if (stackedRow) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(text = pkg, style = MaterialTheme.typography.bodyMedium)
+                                                Text(
+                                                    text = "Приложение не найдено",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = NullSpacePalette.TextSecondary,
                                                 )
-                                            },
-                                            modifier = Modifier.semantics {
-                                                contentDescription = "Снять отметку с $pkg"
-                                            },
-                                        ) {
-                                            Text("Снять отметку")
+                                                TextButton(
+                                                    onClick = removeAction,
+                                                    modifier = Modifier.semantics {
+                                                        contentDescription = "Снять отметку с $pkg"
+                                                    },
+                                                ) {
+                                                    Text("Снять отметку")
+                                                }
+                                            }
+                                        } else {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 52.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = pkg,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                    )
+                                                    Text(
+                                                        text = "Приложение не найдено",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = NullSpacePalette.TextSecondary,
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = removeAction,
+                                                    modifier = Modifier.semantics {
+                                                        contentDescription = "Снять отметку с $pkg"
+                                                    },
+                                                ) {
+                                                    Text("Снять отметку")
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1852,11 +1923,31 @@ private fun AppPickerDialog(
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = ::dismiss, modifier = Modifier.weight(1f)) { Text("Отмена") }
-                    Button(onClick = ::save, enabled = canSave && saving?.isActive != true,
-                        modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp)) {
-                        Text("Сохранить")
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val stackedActions = maxWidth < 180.dp * LocalDensity.current.fontScale
+                    if (stackedActions) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = ::save,
+                                enabled = canSave && saving?.isActive != true,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Сохранить")
+                            }
+                            TextButton(onClick = ::dismiss, modifier = Modifier.fillMaxWidth()) { Text("Отмена") }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = ::dismiss, modifier = Modifier.weight(1f)) { Text("Отмена") }
+                            Button(
+                                onClick = ::save,
+                                enabled = canSave && saving?.isActive != true,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                            ) {
+                                Text("Сохранить")
+                            }
+                        }
                     }
                 }
             }

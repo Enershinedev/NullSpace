@@ -2,6 +2,8 @@ package com.mirage.vpn.ui
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -31,7 +33,7 @@ object QrCodeHelper {
                     pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                 }
             }
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            createBitmap(w, h).apply {
                 setPixels(pixels, 0, w, 0, 0, w, h)
             }
         }.getOrNull()
@@ -43,7 +45,7 @@ object QrCodeHelper {
             val scale = 1600f / maxDim.toFloat()
             val nw = (bitmap.width * scale).toInt().coerceAtLeast(1)
             val nh = (bitmap.height * scale).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(bitmap, nw, nh, true)
+            bitmap.scale(nw, nh)
         } else {
             bitmap
         }

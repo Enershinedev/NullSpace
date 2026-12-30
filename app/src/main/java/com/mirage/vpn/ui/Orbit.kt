@@ -4,8 +4,10 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -212,9 +214,21 @@ internal fun OrbitPower(
             },
         )
         val touchDiameter = if (includeOuterRing) 246.dp else 178.dp
-        Box(Modifier.size(touchDiameter * ratio).clip(CircleShape)
-            .clickable(interactionSource = interactions, indication = null, enabled = enabled,
-                role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        val focused by interactions.collectIsFocusedAsState()
+        Box(
+            Modifier.size(touchDiameter * ratio)
+                .clip(CircleShape)
+                .then(if (focused) Modifier.border(2.dp, tint, CircleShape) else Modifier)
+                .clickable(
+                    interactionSource = interactions,
+                    indication = null,
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onClick,
+                )
+                .semantics { stateDescription = label.title },
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(painterResource(R.drawable.ic_power), action, Modifier.size(72.dp * ratio), tint)
         }
     }

@@ -56,9 +56,21 @@ internal fun SubscriptionCard(
     }
     Column(modifier.fillMaxWidth().clip(shape).background(ProfileStyle.surface)
         .padding(horizontal = 10.dp).padding(top = 4.dp, bottom = 10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse, Modifier.weight(1f))
-            menu()
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stackedTitle = maxWidth < 180.dp * LocalDensity.current.fontScale
+            if (stackedTitle) {
+                Column(Modifier.fillMaxWidth()) {
+                    ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse, Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                        menu()
+                    }
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ProfileGroupTitle(group.name, count, collapsed, onToggleCollapse, Modifier.weight(1f))
+                    menu()
+                }
+            }
         }
         if (!group.isManual) {
             ProviderMessage(group.provider.announcement)

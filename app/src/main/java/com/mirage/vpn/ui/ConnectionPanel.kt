@@ -190,27 +190,52 @@ internal fun ConnectionPanel(
         if (vpnState.state != VpnConnectionState.STOPPING && !vpnState.errorMessage.isNullOrBlank() &&
             vpnState.errorMessage != label.title
         ) {
-            Text(vpnState.errorMessage, color = NullSpacePalette.Error, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                vpnState.errorMessage,
+                color = NullSpacePalette.Error,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
         }
-        if (vpnState.lockdown) Text("Android блокирует соединения без VPN", color = NullSpacePalette.Connecting)
+        if (vpnState.lockdown) {
+            Text(
+                "Android блокирует соединения без VPN",
+                color = NullSpacePalette.Connecting,
+                textAlign = TextAlign.Center,
+            )
+        }
         if (label == ConnectionPresentation.UNVERIFIED) {
-            Text("Проверьте доступ через URL-тест в деталях подключения",
-                style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "Проверьте доступ через URL-тест в деталях подключения",
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
         }
-        if (isConnected && adaptiveSubtitle != null) {
-            Text(adaptiveSubtitle, style = MaterialTheme.typography.bodyMedium, color = NullSpacePalette.TextSecondary)
+        val displayAdaptiveSubtitle = adaptiveSubtitle
+            ?.removePrefix("${label.title}. ")
+            ?.takeUnless { it == label.title }
+        if (isConnected && displayAdaptiveSubtitle != null) {
+            Text(
+                displayAdaptiveSubtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = NullSpacePalette.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
         }
         if (isConnected && label.tone == Tone.FAILURE) {
-            Text(when (label) {
-                ConnectionPresentation.BLOCKED, ConnectionPresentation.ADAPTIVE_HELD -> "Переподключите или отключите VPN"
-                ConnectionPresentation.ADAPTIVE_PORTAL -> "Откройте страницу входа в сеть Wi-Fi"
-                ConnectionPresentation.ADAPTIVE_BACKOFF -> "Поиск резерва продолжится автоматически"
-                ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
-                ConnectionPresentation.LOCAL_ERROR -> "Повторите подключение к VPN"
-                ConnectionPresentation.PROBE_ERROR -> "Дождитесь проверки или запустите URL-тест в деталях подключения"
-                else -> "Выберите другой сервер или повторите подключение"
-            },
-                style = MaterialTheme.typography.bodyMedium)
+            Text(
+                when (label) {
+                    ConnectionPresentation.BLOCKED, ConnectionPresentation.ADAPTIVE_HELD -> "Переподключите или отключите VPN"
+                    ConnectionPresentation.ADAPTIVE_PORTAL -> "Откройте страницу входа в сеть Wi-Fi"
+                    ConnectionPresentation.ADAPTIVE_BACKOFF -> "Поиск резерва продолжится автоматически"
+                    ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
+                    ConnectionPresentation.LOCAL_ERROR -> "Повторите подключение к VPN"
+                    ConnectionPresentation.PROBE_ERROR -> "Дождитесь проверки или запустите URL-тест в деталях подключения"
+                    else -> "Выберите другой сервер или повторите подключение"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
         }
         if (isConnected && invalidSplitTunnelMessage != null) {
             Text(
@@ -224,11 +249,19 @@ internal fun ConnectionPanel(
             }
         } else {
             if (needsBaseReturn) {
-                Text("Обычные параметры вступят в силу после переподключения",
-                    Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+                Text(
+                    "Обычные параметры вступят в силу после переподключения",
+                    Modifier.padding(top = 8.dp),
+                    color = NullSpacePalette.Connecting,
+                    textAlign = TextAlign.Center,
+                )
             } else if (needsReconnect) {
-                Text("Для новых настроек переподключите VPN",
-                    Modifier.padding(top = 8.dp), color = NullSpacePalette.Connecting)
+                Text(
+                    "Для новых настроек переподключите VPN",
+                    Modifier.padding(top = 8.dp),
+                    color = NullSpacePalette.Connecting,
+                    textAlign = TextAlign.Center,
+                )
                 if (!vpnState.lockdown && tunReplacement != com.mirage.vpn.vpn.TunReplacementKind.NONE) {
                     Text(
                         when (tunReplacement) {

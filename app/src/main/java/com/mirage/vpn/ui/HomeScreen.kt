@@ -263,36 +263,56 @@ fun HomeScreen(
             }
         }
         if (home && (groups.isNotEmpty() || filtering)) item("subscriptions") {
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(start = 5.dp)) {
-                    ProfileText("Подписки", 18, bold = true, modifier = Modifier.semantics { heading() })
-                    ProfileText(subscriptionSummary(profiles.size, groups.count { !it.isManual }), 12, ProfileStyle.dim)
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                val stackedHeader = maxWidth < 190.dp * LocalDensity.current.fontScale
+                @Composable
+                fun HeaderTitle(modifier: Modifier = Modifier) {
+                    Column(modifier.padding(start = 5.dp)) {
+                        ProfileText("Подписки", 18, bold = true, modifier = Modifier.semantics { heading() })
+                        ProfileText(subscriptionSummary(profiles.size, groups.count { !it.isManual }), 12, ProfileStyle.dim)
+                    }
                 }
-                IconButton({
-                    if (showSearch) closeSearch() else showSearch = true
-                }) {
-                    Icon(painterResource(if (showSearch) R.drawable.ic_close else R.drawable.ic_search),
-                        if (showSearch) "Закрыть поиск" else "Найти профиль", tint = ProfileStyle.dim)
+                @Composable
+                fun HeaderButtons() {
+                    IconButton({
+                        if (showSearch) closeSearch() else showSearch = true
+                    }) {
+                        Icon(painterResource(if (showSearch) R.drawable.ic_close else R.drawable.ic_search),
+                            if (showSearch) "Закрыть поиск" else "Найти профиль", tint = ProfileStyle.dim)
+                    }
+                    FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
+                        Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
+                    }
+                    Actions("Действия с подписками") {
+                        Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
+                        Action("Быстрая проверка всех", !isPinging && profiles.isNotEmpty(), onPingAll)
+                        Action("Глубокая проверка всех", !isPinging && profiles.isNotEmpty(), onPingDeepAll)
+                        Action(
+                            "Проверить без подтверждения доступа",
+                            !isPinging && profiles.any { it.pingStatus == PingStatus.INCONCLUSIVE },
+                            onPingUnreachable,
+                        )
+                        Action(
+                            "Проверить избранные",
+                            !isPinging && profiles.any { it.isFavorite },
+                            onPingFavorites,
+                        )
+                        Action("Вставить из буфера", !isBusy, onImportClipboard)
+                        Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                    }
                 }
-                FilledTonalIconButton({ showImportDialog = true }, enabled = !isBusy) {
-                    Icon(painterResource(R.drawable.ic_add), "Добавить подписку или профиль")
-                }
-                Actions("Действия с подписками") {
-                    Action("Подключить самый быстрый", !isBusy && !isPinging && profiles.isNotEmpty(), onAutoSelectFastest)
-                    Action("Быстрая проверка всех", !isPinging && profiles.isNotEmpty(), onPingAll)
-                    Action("Глубокая проверка всех", !isPinging && profiles.isNotEmpty(), onPingDeepAll)
-                    Action(
-                        "Проверить без подтверждения доступа",
-                        !isPinging && profiles.any { it.pingStatus == PingStatus.INCONCLUSIVE },
-                        onPingUnreachable,
-                    )
-                    Action(
-                        "Проверить избранные",
-                        !isPinging && profiles.any { it.isFavorite },
-                        onPingFavorites,
-                    )
-                    Action("Вставить из буфера", !isBusy, onImportClipboard)
-                    Action("Сканировать QR-код", !isBusy, onScanQrCamera)
+                if (stackedHeader) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        HeaderTitle(Modifier.fillMaxWidth())
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            HeaderButtons()
+                        }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        HeaderTitle(Modifier.weight(1f))
+                        HeaderButtons()
+                    }
                 }
             }
         }
@@ -345,8 +365,13 @@ fun HomeScreen(
                 }
             }
             if (!collapsed) {
-                if (matches.isEmpty()) item {
-                    Text(if (group.isManual) "Добавьте ключ через «+»" else "Нажмите «Обновить», чтобы загрузить профили")
+                if (matches.isEmpty()) item("empty_${group.id}") {
+                    ProfileText(
+                        text = if (group.isManual) "Добавьте ключ через «+»" else "Нажмите «Обновить», чтобы загрузить профили",
+                        size = 14,
+                        color = ProfileStyle.dim,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    )
                 }
                 profileRows(matches)
             }
@@ -422,14 +447,16 @@ fun HomeScreen(
             onDismissRequest = { renameTarget = null },
             title = { Text(titleText) },
             text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    isError = renameInput.isBlank(),
-                    singleLine = true,
-                    label = { Text("Название") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = { renameInput = it },
+                        isError = renameInput.isBlank(),
+                        singleLine = true,
+                        label = { Text("Название") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -620,13 +647,15 @@ internal fun QrShareDialog(
         title = {
             Text(
                 text = title,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -641,13 +670,13 @@ internal fun QrShareDialog(
                             contentDescription = "QR-код",
                             modifier = Modifier
                                 .padding(12.dp)
-                                .size(220.dp),
+                                .sizeIn(maxWidth = 220.dp, maxHeight = 220.dp)
+                                .aspectRatio(1f),
                         )
                     }
                 } else {
                     Text(
                         text = if (preview == QrPreview.Loading) "Генерация QR-кода…" else "Не удалось создать QR-код",
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
