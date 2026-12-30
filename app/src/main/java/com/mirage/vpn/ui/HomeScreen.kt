@@ -98,7 +98,9 @@ internal fun HomeScreen(
     onPingSubscription: (SubscriptionGroup) -> Unit,
     onChangeSubscriptionSort: (SubscriptionGroup, ServerSortMode) -> Unit,
     onImportClipboard: () -> Unit,
-    onImportBatch: (String) -> Unit,
+    onImportBatch: (String) -> Unit = {},
+    isImporting: Boolean = false,
+    onImportBatchWithOutcome: ((String, (ManualImportOutcome) -> Unit) -> Unit)? = null,
     onPingAll: () -> Unit,
     onCancelPing: () -> Unit,
     onActiveTunnelTest: () -> Unit,
@@ -122,6 +124,8 @@ internal fun HomeScreen(
     // Keep drafts and QR data in memory across rotation, never in the saved state Bundle.
     var showImportDialog by retain { mutableStateOf(false) }
     var importInput by retain { mutableStateOf("") }
+    var importFeedback by retain { mutableStateOf<String?>(null) }
+    var importFeedbackError by retain { mutableStateOf(false) }
     var renameTarget by retain { mutableStateOf<RenameTarget?>(null) }
     var renameInput by retain { mutableStateOf("") }
     var deleteProfileTarget by retain { mutableStateOf<VpnProfile?>(null) }
@@ -507,41 +511,90 @@ internal fun HomeScreen(
 
     if (showImportDialog) {
         AlertDialog(
-            onDismissRequest = { showImportDialog = false },
+            onDismissRequest = { if (!isImporting) showImportDialog = false },
             title = { Text("Импорт подписок и ключей") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton({ showImportDialog = false; onImportClipboard() }) { Text("Вставить из буфера") }
-                    TextButton({ showImportDialog = false; onScanQrCamera() }) { Text("Сканировать QR-код") }
-                    TextButton({ showImportDialog = false; onScanQrGallery() }) { Text("Выбрать QR из фото") }
+                    Text(
+                        text = "Можно вставить ссылку подписки или ключ, по одному на строку",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ProfileStyle.dim,
+                    )
+                    TextButton(
+                        enabled = !isBusy && !isImporting,
+                        onClick = { showImportDialog = false; onImportClipboard() },
+                    ) { Text("Вставить из буфера") }
+                    TextButton(
+                        enabled = !isBusy && !isImporting,
+                        onClick = { showImportDialog = false; onScanQrCamera() },
+                    ) { Text("Сканировать QR-код") }
+                    TextButton(
+                        enabled = !isBusy && !isImporting,
+                        onClick = { showImportDialog = false; onScanQrGallery() },
+                    ) { Text("Выбрать QR из фото") }
                     OutlinedTextField(
                         value = importInput,
-                        onValueChange = { importInput = it },
+                        onValueChange = { if (!isImporting) importInput = it },
+                        enabled = !isImporting,
+                        isError = importFeedbackError && importFeedback != null,
                         label = { Text("URL, ключи или их смесь построчно") },
                         placeholder = { Text("https://...\nvless://...\nhy2://...") },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    importFeedback?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (importFeedbackError) NullSpacePalette.Error else NullSpacePalette.Connecting,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = importInput.isNotBlank(),
+                    enabled = importInput.isNotBlank() && !isImporting && !isBusy,
                     onClick = {
                         val raw = importInput.trim()
-                        showImportDialog = false
-                        importInput = ""
-                        if (raw.isNotEmpty()) {
-                            onImportBatch(raw)
+                        if (raw.isNotEmpty() && !isImporting && !isBusy) {
+                            val handler = onImportBatchWithOutcome
+                            if (handler != null) {
+                                handler(raw) { outcome ->
+                                    if (outcome.closeDialog) {
+                                        importInput = ""
+                                        importFeedback = null
+                                        importFeedbackError = false
+                                        showImportDialog = false
+                                    } else {
+                                        importInput = outcome.remainingInput
+                                        importFeedback = outcome.feedbackMessage
+                                        importFeedbackError = outcome.isError
+                                    }
+                                }
+                            } else {
+                                onImportBatch(raw)
+                                importInput = ""
+                                importFeedback = null
+                                importFeedbackError = false
+                                showImportDialog = false
+                            }
                         }
                     },
                 ) {
-                    Text("Добавить")
+                    Text(if (isImporting) "Импорт…" else "Добавить")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) {
+                TextButton(
+                    enabled = !isImporting,
+                    onClick = {
+                        importInput = ""
+                        importFeedback = null
+                        importFeedbackError = false
+                        showImportDialog = false
+                    },
+                ) {
                     Text("Отмена")
                 }
             },

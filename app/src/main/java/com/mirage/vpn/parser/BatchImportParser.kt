@@ -8,6 +8,7 @@ data class ParsedBatchInput(
     val invalidLines: Int,
     val firstError: String? = null,
     val unsupportedLines: Int = 0,
+    val failedLines: List<String> = emptyList(),
 )
 
 object BatchImportSummary {
@@ -67,12 +68,14 @@ object BatchImportParser {
                     invalidLines = report.invalidCount,
                     firstError = report.firstReason,
                     unsupportedLines = report.unsupportedCount,
+                    failedLines = listOf(trimmed),
                 )
             }
         }
 
         val urls = LinkedHashSet<String>()
         val profiles = ArrayList<VpnProfile>()
+        val failedLines = ArrayList<String>()
         var invalid = 0
         var unsupported = 0
         var firstError: String? = null
@@ -82,13 +85,15 @@ object BatchImportParser {
             depth = 0,
             urls = urls,
             profiles = profiles,
-            onInvalid = { reason ->
+            onInvalid = { line, reason ->
                 if (firstError == null && reason != null) firstError = reason
                 invalid++
+                failedLines.add(line)
             },
-            onUnsupported = { reason ->
+            onUnsupported = { line, reason ->
                 if (firstError == null && reason != null) firstError = reason
                 unsupported++
+                failedLines.add(line)
             },
         )
 
@@ -105,9 +110,11 @@ object BatchImportParser {
                             invalidLines = report.invalidCount,
                             firstError = report.firstReason,
                             unsupportedLines = report.unsupportedCount,
+                            failedLines = if (report.profiles.isEmpty()) listOf(trimmed) else emptyList(),
                         )
                     }
                 }
+                val decodedFailed = ArrayList<String>()
                 invalid = 0
                 unsupported = 0
                 firstError = null
@@ -116,15 +123,23 @@ object BatchImportParser {
                     depth = 1,
                     urls = urls,
                     profiles = profiles,
-                    onInvalid = { reason ->
+                    onInvalid = { line, reason ->
                         if (firstError == null && reason != null) firstError = reason
                         invalid++
+                        decodedFailed.add(line)
                     },
-                    onUnsupported = { reason ->
+                    onUnsupported = { line, reason ->
                         if (firstError == null && reason != null) firstError = reason
                         unsupported++
+                        decodedFailed.add(line)
                     },
                 )
+                failedLines.clear()
+                if (urls.isEmpty() && profiles.isEmpty()) {
+                    if (decodedFailed.isNotEmpty()) failedLines.add(trimmed)
+                } else {
+                    failedLines.addAll(decodedFailed)
+                }
             }
         }
 
@@ -134,6 +149,7 @@ object BatchImportParser {
             invalidLines = invalid,
             firstError = firstError,
             unsupportedLines = unsupported,
+            failedLines = failedLines,
         )
     }
 
@@ -142,8 +158,8 @@ object BatchImportParser {
         depth: Int,
         urls: MutableSet<String>,
         profiles: MutableList<VpnProfile>,
-        onInvalid: (String?) -> Unit,
-        onUnsupported: (String?) -> Unit,
+        onInvalid: (String, String?) -> Unit,
+        onUnsupported: (String, String?) -> Unit,
     ) {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         for ((idx, line) in lines.withIndex()) {
@@ -161,9 +177,9 @@ object BatchImportParser {
                         val key = ShareLinkParsers.canonicalDedupKey(parsed.rawUri, parsed.configJson)
                         profiles.add(parsed.copy(dedupKey = key, originalOrder = profiles.size))
                     } else if (reason == ShareLinkParsers.UNSUPPORTED_SS_PLUGIN_REASON) {
-                        onUnsupported(reason)
+                        onUnsupported(line, reason)
                     } else {
-                        onInvalid(reason)
+                        onInvalid(line, reason)
                     }
                 }
 
@@ -174,14 +190,14 @@ object BatchImportParser {
                             profiles.add(p.copy(originalOrder = profiles.size))
                         }
                     } else if (report.unsupportedCount > 0) {
-                        onUnsupported(report.firstReason)
+                        onUnsupported(line, report.firstReason)
                     } else {
-                        onInvalid(report.firstReason)
+                        onInvalid(line, report.firstReason)
                     }
                 }
 
                 uriSchemeRegex.containsMatchIn(line) -> {
-                    onUnsupported(SubscriptionParser.UNSUPPORTED_PROTOCOL_REASON)
+                    onUnsupported(line, SubscriptionParser.UNSUPPORTED_PROTOCOL_REASON)
                 }
 
                 depth == 0 -> {
@@ -189,13 +205,37 @@ object BatchImportParser {
                     if (!decoded.isNullOrBlank() && decoded != line &&
                         (decoded.contains("://") || decoded.trimStart().startsWith("{") || decoded.trimStart().startsWith("["))
                     ) {
-                        parseLinesRecursive(decoded, depth = 1, urls = urls, profiles = profiles, onInvalid = onInvalid, onUnsupported = onUnsupported)
+                        val beforeUrls = urls.size
+                        val beforeProfiles = profiles.size
+                        val innerInvalid = ArrayList<Pair<String, String?>>()
+                        val innerUnsupported = ArrayList<Pair<String, String?>>()
+                        parseLinesRecursive(
+                            decoded,
+                            depth = 1,
+                            urls = urls,
+                            profiles = profiles,
+                            onInvalid = { badLine, reason -> innerInvalid.add(badLine to reason) },
+                            onUnsupported = { badLine, reason -> innerUnsupported.add(badLine to reason) },
+                        )
+                        val recognizedAny = urls.size > beforeUrls || profiles.size > beforeProfiles
+                        if (!recognizedAny && (innerInvalid.isNotEmpty() || innerUnsupported.isNotEmpty())) {
+                            val firstUnsupported = innerUnsupported.firstOrNull()
+                            val firstInvalid = innerInvalid.firstOrNull()
+                            if (firstUnsupported != null) {
+                                onUnsupported(line, firstUnsupported.second)
+                            } else if (firstInvalid != null) {
+                                onInvalid(line, firstInvalid.second)
+                            }
+                        } else {
+                            innerInvalid.forEach { (badLine, reason) -> onInvalid(badLine, reason) }
+                            innerUnsupported.forEach { (badLine, reason) -> onUnsupported(badLine, reason) }
+                        }
                     } else {
-                        onInvalid(null)
+                        onInvalid(line, null)
                     }
                 }
 
-                else -> onInvalid(null)
+                else -> onInvalid(line, null)
             }
         }
     }

@@ -79,6 +79,59 @@ import javax.net.ssl.SSLException
 
 internal const val TOGGLE_DEBOUNCE_MS = 350L
 
+internal data class ManualImportOutcome(
+    val closeDialog: Boolean,
+    val remainingInput: String,
+    val feedbackMessage: String?,
+    val isError: Boolean,
+)
+
+internal fun buildManualImportOutcome(
+    rawInput: String,
+    result: com.mirage.vpn.data.BatchImportResult,
+): ManualImportOutcome {
+    val addedTotal = result.addedSubs + result.updatedSubs + result.addedManual
+    val remaining = result.failedLines.joinToString("\n")
+    return when {
+        remaining.isEmpty() && !result.abortedByReset && result.recognized -> ManualImportOutcome(
+            closeDialog = true,
+            remainingInput = "",
+            feedbackMessage = null,
+            isError = false,
+        )
+        addedTotal > 0 && remaining.isNotEmpty() -> ManualImportOutcome(
+            closeDialog = false,
+            remainingInput = remaining,
+            feedbackMessage = "Добавлено: $addedTotal. Исправьте оставшиеся строки и повторите. ${result.summary}",
+            isError = false,
+        )
+        result.abortedByReset -> ManualImportOutcome(
+            closeDialog = false,
+            remainingInput = remaining.ifEmpty { rawInput },
+            feedbackMessage = result.summary,
+            isError = true,
+        )
+        !result.recognized -> ManualImportOutcome(
+            closeDialog = false,
+            remainingInput = rawInput,
+            feedbackMessage = result.summary,
+            isError = true,
+        )
+        result.skippedManual > 0 && remaining.isNotEmpty() -> ManualImportOutcome(
+            closeDialog = false,
+            remainingInput = remaining,
+            feedbackMessage = result.summary,
+            isError = true,
+        )
+        else -> ManualImportOutcome(
+            closeDialog = false,
+            remainingInput = rawInput,
+            feedbackMessage = result.summary,
+            isError = true,
+        )
+    }
+}
+
 internal fun isToggleStopState(state: VpnConnectionState): Boolean =
     state == VpnConnectionState.RUNNING || state == VpnConnectionState.STARTING
 
@@ -201,6 +254,8 @@ class MainViewModel(application: Application, private val savedState: SavedState
     var logs by mutableStateOf<List<String>>(emptyList())
         private set
     var isBusy by mutableStateOf(false)
+        private set
+    var isImporting by mutableStateOf(false)
         private set
     private val automaticConnection = AutomaticConnection()
     private val manualPingTracker = ManualPingTracker()
@@ -1158,10 +1213,12 @@ class MainViewModel(application: Application, private val savedState: SavedState
         }
     }
 
-    fun importBatch(rawInput: String) {
+    internal fun importBatch(rawInput: String, onOutcome: ((ManualImportOutcome) -> Unit)? = null) {
+        if (isImporting || isBusy) return
         val wasLibraryEmpty = profiles.isEmpty()
+        isImporting = true
+        isBusy = true
         viewModelScope.launch(errors) {
-            isBusy = true
             try {
                 val result = com.mirage.vpn.data.SubscriptionBatchImporter.run(
                     rawInput = rawInput,
@@ -1208,16 +1265,37 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 ) {
                     suggestAutoAfterImport = true
                 }
+                val outcome = buildManualImportOutcome(rawInput, result)
                 showMessage(result.summary)
+                onOutcome?.invoke(outcome)
             } catch (error: CancellationException) {
                 throw error
             } catch (e: LibraryCommitPendingException) {
                 NullSpaceLogger.w(appCtx, "Sub", "Применение импортированной библиотеки не завершено", mapOf("code" to LogSanitizer.classifyFailureCode(e)))
-                showMessage("Импорт записан, но применение изменений не завершено. Повторите попытку или перезапустите приложение.")
+                val msg = "Импорт записан, но применение изменений не завершено. Повторите попытку или перезапустите приложение."
+                showMessage(msg)
+                onOutcome?.invoke(
+                    ManualImportOutcome(
+                        closeDialog = false,
+                        remainingInput = rawInput,
+                        feedbackMessage = msg,
+                        isError = true,
+                    ),
+                )
             } catch (t: Throwable) {
                 NullSpaceLogger.e(appCtx, "Sub", "Сбой пакетного импорта", mapOf("code" to LogSanitizer.classifyFailureCode(t)))
-                showMessage("Ошибка импорта. Проверьте формат и повторите попытку.")
+                val msg = "Ошибка импорта. Проверьте формат и повторите попытку."
+                showMessage(msg)
+                onOutcome?.invoke(
+                    ManualImportOutcome(
+                        closeDialog = false,
+                        remainingInput = rawInput,
+                        feedbackMessage = msg,
+                        isError = true,
+                    ),
+                )
             } finally {
+                isImporting = false
                 isBusy = false
             }
         }

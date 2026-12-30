@@ -8,6 +8,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -100,6 +103,8 @@ internal class Ux10ComposeChecks(
         onSelectAutoMode: (String?) -> Unit = {},
         onDismissAutoSuggestion: () -> Unit = {},
         onCancelAutoSelection: () -> Unit = {},
+        isImporting: Boolean = false,
+        onImportBatchWithOutcome: ((String, (ManualImportOutcome) -> Unit) -> Unit)? = null,
         testBlock: (ComponentActivity) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -144,6 +149,8 @@ internal class Ux10ComposeChecks(
                             onChangeSubscriptionSort = { _, _ -> },
                             onImportClipboard = {},
                             onImportBatch = {},
+                            isImporting = isImporting,
+                            onImportBatchWithOutcome = onImportBatchWithOutcome,
                             onPingAll = {},
                             onCancelPing = {},
                             onActiveTunnelTest = {},
@@ -239,6 +246,9 @@ internal class Ux10ComposeChecks(
         favoritesToggleOneTapFiltersAndRestoresViaAllToggleAndBack()
         emptyFavoritesAndEmptySearchShowDistinctStates()
         subscriptionsHeaderFitsFourButtonsAt320dpAnd200Percent()
+        importDialogHintSourcesAndSubmitLifecycle()
+        importDialogRetainsDraftAcrossRotationAndClearsOnCancel()
+        importDialogFitsAt320dpAnd200Percent()
     }
 
     private fun pickerShowsAutoAboveGroupsAndSelectsWithoutStartingVpn() {
@@ -681,6 +691,264 @@ internal class Ux10ComposeChecks(
             assertTrue(favBtn.config[SemanticsActions.OnClick].action?.invoke() == true)
             settle()
             assertEquals(ToggleableState.On, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+        }
+        RuntimeEnvironment.setFontScale(1f)
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+    }
+
+    private fun importFieldNode(): SemanticsNode = allNodes().first { n ->
+        n.config.getOrNull(SemanticsProperties.EditableText) != null
+    }
+
+    private fun importDialogHintSourcesAndSubmitLifecycle() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        var importing by mutableStateOf(false)
+        var submitCount = 0
+        var lastRaw = ""
+        var pendingOutcome: ((ManualImportOutcome) -> Unit)? = null
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                NullSpaceTheme(accent = 0, amoled = false, reduceMotion = true) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        HomeScreen(
+                            screen = NullSpaceTab.HOME,
+                            onLogs = {},
+                            onBack = {},
+                            onPick = {},
+                            vpnState = VpnStatusSnapshot(state = VpnConnectionState.STOPPED),
+                            dns = "1.1.1.1",
+                            trafficStats = TrafficStatsSnapshot(),
+                            needsReconnect = false,
+                            subscriptions = listOf(sub),
+                            profiles = listOf(p1, p2),
+                            selectedProfileId = null,
+                            isBusy = importing,
+                            isPinging = false,
+                            testingProfileIds = emptySet(),
+                            tunnelLatencyText = null,
+                            onToggleConnect = {},
+                            onReconnectNow = {},
+                            onAutoSelectFastest = {},
+                            onScanQrCamera = {},
+                            onScanQrGallery = {},
+                            onSelectProfile = {},
+                            onToggleProfileFavorite = {},
+                            onRenameProfile = { _, _ -> },
+                            onDeleteProfile = {},
+                            onPingSingleProfile = {},
+                            hy2ViaXray = false,
+                            onDeepProfileTest = {},
+                            onToggleSubscriptionCollapsed = {},
+                            onToggleSubscriptionFavorite = {},
+                            onRenameSubscription = { _, _ -> },
+                            onDeleteSubscription = {},
+                            onRefreshSubscription = {},
+                            onPingSubscription = {},
+                            onChangeSubscriptionSort = { _, _ -> },
+                            onImportClipboard = {},
+                            isImporting = importing,
+                            onImportBatchWithOutcome = { raw, cb ->
+                                submitCount++
+                                lastRaw = raw
+                                importing = true
+                                pendingOutcome = cb
+                            },
+                            onPingAll = {},
+                            onCancelPing = {},
+                            onActiveTunnelTest = {},
+                            onCopied = {},
+                        )
+                    }
+                }
+            }
+            settle()
+            scrollToIndex(2)
+            click("Добавить подписку или профиль")
+            settle()
+
+            val texts = allTexts()
+            assertTrue("Можно вставить ссылку подписки или ключ, по одному на строку" in texts)
+            assertTrue("Вставить из буфера" in texts)
+            assertTrue("Сканировать QR-код" in texts)
+            assertTrue("Выбрать QR из фото" in texts)
+
+            val initialRaw = "vless://ok\nbad-line-1"
+            assertTrue(importFieldNode().config[SemanticsActions.SetText].action?.invoke(AnnotatedString(initialRaw)) == true)
+            settle()
+
+            // Click submit: dialog must stay open, input preserved, button disabled with "Импорт…".
+            click("Добавить")
+            settle()
+            assertEquals(1, submitCount)
+            assertEquals(initialRaw, lastRaw)
+            assertTrue("Импорт подписок и ключей" in allTexts())
+            assertEquals(initialRaw, importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text)
+            val progressBtn = clickableContaining("Импорт…")
+            assertTrue(progressBtn.config.getOrNull(SemanticsProperties.Disabled) != null)
+            assertTrue(clickableContaining("Отмена").config.getOrNull(SemanticsProperties.Disabled) != null)
+            assertEquals(1, submitCount)
+
+            // Error outcome: dialog stays open, input preserved, error text shown.
+            importing = false
+            pendingOutcome?.invoke(
+                ManualImportOutcome(
+                    closeDialog = false,
+                    remainingInput = initialRaw,
+                    feedbackMessage = "ошибок: 1",
+                    isError = true,
+                ),
+            )
+            settle()
+            assertTrue("Импорт подписок и ключей" in allTexts())
+            assertEquals(initialRaw, importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text)
+            assertTrue("ошибок: 1" in allTexts())
+
+            // Partial success: dialog stays open, shows added count, keeps only failed lines.
+            pendingOutcome?.invoke(
+                ManualImportOutcome(
+                    closeDialog = false,
+                    remainingInput = "bad-line-1",
+                    feedbackMessage = "Добавлено: 1. Исправьте оставшиеся строки и повторите. ключей +1 • ошибок: 1",
+                    isError = false,
+                ),
+            )
+            settle()
+            assertTrue("Импорт подписок и ключей" in allTexts())
+            assertEquals("bad-line-1", importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text)
+            assertTrue(allTexts().any { it.contains("Добавлено: 1") })
+
+            // Full success: draft cleared and dialog closed.
+            pendingOutcome?.invoke(
+                ManualImportOutcome(
+                    closeDialog = true,
+                    remainingInput = "",
+                    feedbackMessage = null,
+                    isError = false,
+                ),
+            )
+            settle()
+            assertFalse("Импорт подписок и ключей" in allTexts())
+
+            // Re-open dialog: input must be cleared.
+            click("Добавить подписку или профиль")
+            settle()
+            assertEquals("", importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text.orEmpty())
+        } finally {
+            controller.pause().stop().destroy()
+            clearViews()
+        }
+    }
+
+    private fun importDialogRetainsDraftAcrossRotationAndClearsOnCancel() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        fun mount(activity: ComponentActivity) {
+            activity.setContent {
+                NullSpaceTheme(accent = 0, amoled = false, reduceMotion = true) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        HomeScreen(
+                            screen = NullSpaceTab.HOME,
+                            onLogs = {},
+                            onBack = {},
+                            onPick = {},
+                            vpnState = VpnStatusSnapshot(state = VpnConnectionState.STOPPED),
+                            dns = "1.1.1.1",
+                            trafficStats = TrafficStatsSnapshot(),
+                            needsReconnect = false,
+                            subscriptions = listOf(sub),
+                            profiles = listOf(p1, p2),
+                            selectedProfileId = null,
+                            isBusy = false,
+                            isPinging = false,
+                            testingProfileIds = emptySet(),
+                            tunnelLatencyText = null,
+                            onToggleConnect = {},
+                            onReconnectNow = {},
+                            onAutoSelectFastest = {},
+                            onScanQrCamera = {},
+                            onScanQrGallery = {},
+                            onSelectProfile = {},
+                            onToggleProfileFavorite = {},
+                            onRenameProfile = { _, _ -> },
+                            onDeleteProfile = {},
+                            onPingSingleProfile = {},
+                            hy2ViaXray = false,
+                            onDeepProfileTest = {},
+                            onToggleSubscriptionCollapsed = {},
+                            onToggleSubscriptionFavorite = {},
+                            onRenameSubscription = { _, _ -> },
+                            onDeleteSubscription = {},
+                            onRefreshSubscription = {},
+                            onPingSubscription = {},
+                            onChangeSubscriptionSort = { _, _ -> },
+                            onImportClipboard = {},
+                            isImporting = false,
+                            onImportBatchWithOutcome = { _, _ -> },
+                            onPingAll = {},
+                            onCancelPing = {},
+                            onActiveTunnelTest = {},
+                            onCopied = {},
+                        )
+                    }
+                }
+            }
+        }
+        try {
+            mount(controller.get())
+            settle()
+            scrollToIndex(2)
+            click("Добавить подписку или профиль")
+            settle()
+            val draft = "https://draft.example/sub"
+            assertTrue(importFieldNode().config[SemanticsActions.SetText].action?.invoke(AnnotatedString(draft)) == true)
+            settle()
+
+            // Verify Bundle does not contain import draft, and retain keeps it across configuration change.
+            val savedBundle = android.os.Bundle()
+            controller.saveInstanceState(savedBundle)
+            assertFalse("Bundle must not contain import draft", savedBundle.toString().contains(draft))
+
+            controller.configurationChange()
+            mount(controller.get())
+            settle()
+            assertTrue("Dialog must remain open across configuration change", "Импорт подписок и ключей" in allTexts())
+            assertEquals(draft, importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text)
+
+            // Explicit Cancel clears draft and closes dialog.
+            click("Отмена")
+            settle()
+            assertFalse("Импорт подписок и ключей" in allTexts())
+            click("Добавить подписку или профиль")
+            settle()
+            assertEquals("", importFieldNode().config.getOrNull(SemanticsProperties.EditableText)?.text.orEmpty())
+        } finally {
+            controller.pause().stop().destroy()
+            clearViews()
+        }
+    }
+
+    private fun importDialogFitsAt320dpAnd200Percent() {
+        RuntimeEnvironment.setQualifiers("w320dp-h640dp-xhdpi")
+        RuntimeEnvironment.setFontScale(2.0f)
+        renderHome(screen = NullSpaceTab.HOME, profiles = listOf(p1, p2), onImportBatchWithOutcome = { _, _ -> }) { activity ->
+            scrollToIndex(2)
+            click("Добавить подписку или профиль")
+            settle()
+            val widthPx = activity.resources.displayMetrics.widthPixels.toFloat()
+            val cancelBtn = clickableContaining("Отмена")
+            val addBtn = clickableContaining("Добавить")
+            listOf("Отмена" to cancelBtn, "Добавить" to addBtn).forEach { (name, node) ->
+                assertFalse("Import dialog button '$name' must have non-empty bounds at 320dp/200%", node.boundsInRoot.isEmpty)
+                assertTrue("Import dialog button '$name' left edge clipped: ${node.boundsInRoot}", node.boundsInRoot.left >= -2f)
+                assertTrue(
+                    "Import dialog button '$name' right edge exceeds 320dp ($widthPx): ${node.boundsInRoot}",
+                    node.boundsInRoot.right <= widthPx + 2f,
+                )
+            }
         }
         RuntimeEnvironment.setFontScale(1f)
         RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")

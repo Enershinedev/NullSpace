@@ -35,6 +35,7 @@ internal data class BatchImportResult(
     val failedUrls: Int = 0,
     val abortedByReset: Boolean = false,
     val summary: String,
+    val failedLines: List<String> = emptyList(),
 )
 
 /**
@@ -77,11 +78,15 @@ internal object SubscriptionBatchImporter {
             } else {
                 "Импорт не удался. Проверьте ссылку или ключ и вставьте по одной записи на строку."
             }
+            val fallbackFailedLines = rawInput.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
             return BatchImportResult(
                 recognized = false,
                 unsupportedCount = parsedBatch.unsupportedLines,
                 invalidCount = parsedBatch.invalidLines,
                 summary = msg,
+                failedLines = parsedBatch.failedLines.ifEmpty { fallbackFailedLines },
             )
         }
 
@@ -90,19 +95,21 @@ internal object SubscriptionBatchImporter {
             readSettings().adaptiveResetGeneration to readSubscriptions()
         }
         ctx.ensureActive()
-        val intents = parsedBatch.subscriptionUrls.map { url ->
+        val intentsWithRaw = parsedBatch.subscriptionUrls.map { url ->
             val normalized = SubscriptionGroup.normalizeUrl(url)
             val existing = initialSubs.firstOrNull {
                 !it.isManual && SubscriptionGroup.normalizeUrl(it.url) == normalized
             }
-            if (existing != null) ImportUrlIntent.RefreshExisting(existing) else ImportUrlIntent.CreateNew(normalized)
+            val intent = if (existing != null) ImportUrlIntent.RefreshExisting(existing) else ImportUrlIntent.CreateNew(normalized)
+            url to intent
         }
 
-        val downloads = ArrayList<Pair<ImportUrlIntent, FetchedSubscriptionProfiles>>(intents.size)
+        val downloads = ArrayList<Pair<ImportUrlIntent, FetchedSubscriptionProfiles>>(intentsWithRaw.size)
+        val failedUrlLines = ArrayList<String>()
         var failedUrls = 0
         var firstFailureReason: String? = parsedBatch.firstError
 
-        for (intent in intents) {
+        for ((rawUrl, intent) in intentsWithRaw) {
             ctx.ensureActive()
             val result = try {
                 Result.success(fetchUrl(intent.normalizedUrl))
@@ -117,12 +124,14 @@ internal object SubscriptionBatchImporter {
                     downloads += intent to fetched.copy(fetched = fetched.fetched.copy(body = ""))
                 } else {
                     failedUrls++
+                    failedUrlLines += rawUrl
                     if (firstFailureReason == null) {
                         firstFailureReason = "В подписке не найдено поддерживаемых профилей"
                     }
                 }
             }.onFailure { err ->
                 failedUrls++
+                failedUrlLines += rawUrl
                 if (firstFailureReason == null) {
                     firstFailureReason = SubscriptionFetcher.safeUserMessage(err)
                 }
@@ -253,6 +262,12 @@ internal object SubscriptionBatchImporter {
             reason = summaryReason,
         )
 
+        val resultFailedLines = if (abortedByReset) {
+            rawInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        } else {
+            parsedBatch.failedLines + failedUrlLines
+        }
+
         return BatchImportResult(
             recognized = true,
             addedSubs = addedSubs,
@@ -265,6 +280,7 @@ internal object SubscriptionBatchImporter {
             failedUrls = failedUrls,
             abortedByReset = abortedByReset,
             summary = summary,
+            failedLines = resultFailedLines,
         )
     }
 }
