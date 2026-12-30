@@ -81,6 +81,13 @@ internal fun ConnectionPanel(
     testing: Set<String>,
     invalidSplitTunnelMessage: String? = null,
     onFixSplitTunnel: () -> Unit = {},
+    hasProfiles: Boolean = selected != null,
+    selectionMode: ServerSelectionMode = ServerSelectionMode.MANUAL,
+    autoSelectGroupId: String? = null,
+    isAutoSelecting: Boolean = false,
+    lastAutoSelectionDetails: AutoSelectionDetails? = null,
+    historyEnabled: Boolean = false,
+    onCancelAutoSelection: () -> Unit = {},
 ) {
     val diagnostic = ConnectionDiagnosticState.entries.firstOrNull { it.name == vpnState.diagnosticStateName }
     val diagnosticSummary = diagnostic?.titleRu
@@ -113,40 +120,57 @@ internal fun ConnectionPanel(
         VpnConnectionState.STOPPED -> "Подключить"
     }
     val label = vpnState.labelAt(sessionNowMs)
-    val accent = when (label.tone) {
+    val autoMode = selectionMode == ServerSelectionMode.AUTO
+    val emptyLibrary = stopped && !hasProfiles
+    val autoSearching = stopped && isAutoSelecting
+    val needsSelection = stopped && hasProfiles && !autoMode && selected == null && !autoSearching
+    val orbitLabel = if (autoSearching) ConnectionPresentation.STARTING else label
+    val statusTitle = if (autoSearching) "Подбор сервера…" else label.title
+    val statusTone = if (autoSearching) Tone.WAIT else label.tone
+    val accent = when (statusTone) {
         Tone.IDLE -> ProfileStyle.accent
         Tone.WAIT -> NullSpacePalette.Connecting
         Tone.FAILURE -> NullSpacePalette.Error
         Tone.CONNECTED -> ProfileStyle.mint
     }
-    val empty = stopped && selected == null
+    val orbitActionLabel = when {
+        autoSearching -> "Отменить"
+        emptyLibrary -> "Добавить сервер"
+        needsSelection -> "Выбрать сервер"
+        else -> actionLabel
+    }
+    val orbitOnClick = when {
+        autoSearching -> onCancelAutoSelection
+        emptyLibrary -> add
+        else -> toggle
+    }
     Column(Modifier.fillMaxWidth().animateContentSize(tween(motionDuration(160))),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(9.dp))
         // Keep the button above the wrapping status text so large fonts cannot move it.
         val height = orbitHeight(LocalWindowInfo.current.containerDpSize.height.value.toInt())
         OrbitPower(
-            label, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
-            height, if (empty) "Добавить сервер" else actionLabel,
-            vpnState.state != VpnConnectionState.STOPPING, includeOuterRing = empty,
-            onClick = if (empty) add else toggle,
+            orbitLabel, if (vpnState.state == VpnConnectionState.STOPPING) ProfileStyle.accent else accent,
+            height, orbitActionLabel,
+            vpnState.state != VpnConnectionState.STOPPING, includeOuterRing = emptyLibrary,
+            onClick = orbitOnClick,
         )
         Spacer(Modifier.height(10.dp))
         val reduced = LocalReduceMotion.current
-        val titleIn = remember(label) { Animatable(if (reduced || label.tone == Tone.FAILURE) 1f else .35f) }
-        LaunchedEffect(label, reduced) {
+        val titleIn = remember(statusTitle, statusTone) { Animatable(if (reduced || statusTone == Tone.FAILURE) 1f else .35f) }
+        LaunchedEffect(statusTitle, statusTone, reduced) {
             if (reduced) titleIn.snapTo(1f) else titleIn.animateTo(1f, tween(190))
         }
         Row(Modifier.heightIn(min = 31.dp).graphicsLayer {
             alpha = titleIn.value
             translationY = 5.dp.toPx() * (1 - titleIn.value)
         }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (label.tone == Tone.CONNECTED || label.tone == Tone.FAILURE) {
-                val icon = if (label.tone == Tone.CONNECTED) R.drawable.ic_secure else R.drawable.ic_warning
+            if (statusTone == Tone.CONNECTED || statusTone == Tone.FAILURE) {
+                val icon = if (statusTone == Tone.CONNECTED) R.drawable.ic_secure else R.drawable.ic_warning
                 Icon(painterResource(icon), null, Modifier.size(24.dp), tint = accent)
             }
             ProvideTextStyle(LocalTextStyle.current.copy(textAlign = TextAlign.Center)) {
-                ProfileText(label.title, 24, if (label.tone == Tone.IDLE) ProfileStyle.text else accent,
+                ProfileText(statusTitle, 24, if (statusTone == Tone.IDLE) ProfileStyle.text else accent,
                     bold = true, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
@@ -154,9 +178,14 @@ internal fun ConnectionPanel(
         Column(Modifier.heightIn(min = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
             when {
-                empty -> TextButton(onClick = add) {
+                autoSearching -> TextButton(onClick = onCancelAutoSelection) {
+                    ProfileText("Отменить поиск", 14, ProfileStyle.accent)
+                }
+                emptyLibrary -> TextButton(onClick = add) {
                     ProfileText("Добавить подписку или ключ", 14, ProfileStyle.accent)
                 }
+                needsSelection -> Text("Выберите сервер или «Авто»", color = ProfileStyle.dim,
+                    textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                 stopped -> Text("Нажмите на круг, чтобы подключиться", color = ProfileStyle.dim,
                     textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                 vpnState.state == VpnConnectionState.STARTING -> ProfileText("Нажмите, чтобы отменить", 14, ProfileStyle.dim)
@@ -171,20 +200,41 @@ internal fun ConnectionPanel(
         }
         Spacer(Modifier.height(9.dp))
         val current = if (stopped) selected else active
-        if (stopped && selected != null) {
-            HomeAction(R.drawable.ic_swap, selected.name, pickProfile, subtitle = { ProtocolLabel(selected) })
-        } else if (!empty) {
-            val alsoSelected = !stopped && selected != null && selected.id == vpnState.profileId
-            ProfileChoice(
-                current = current,
-                fallbackName = vpnState.profileName.ifBlank { "Сервер не указан" },
-                role = ProfileRole(stopped || alsoSelected, label.takeUnless { stopped }),
-                otherSelection = selected.takeUnless { stopped || alsoSelected },
-                groupNames = groupNames,
-                testing = testing,
-                onPick = pickProfile,
-                onPing = ping,
-            )
+        when {
+            stopped && autoMode && hasProfiles -> {
+                val autoSubtitle = autoSelectGroupId?.let { groupNames[it] } ?: "Умный выбор при подключении"
+                HomeAction(R.drawable.ic_swap, "Авто", pickProfile, subtitle = {
+                    ProfileText(autoSubtitle, 13, ProfileStyle.dim)
+                })
+            }
+            stopped && needsSelection -> {
+                HomeAction(R.drawable.ic_swap, "Выбрать сервер", pickProfile, subtitle = {
+                    ProfileText("Ручной выбор или режим «Авто»", 13, ProfileStyle.dim)
+                })
+            }
+            stopped && selected != null -> {
+                HomeAction(R.drawable.ic_swap, selected.name, pickProfile, subtitle = { ProtocolLabel(selected) })
+            }
+            !emptyLibrary && !stopped -> {
+                val alsoSelected = !autoMode && selected != null && selected.id == vpnState.profileId
+                val serverName = (current?.name ?: vpnState.profileName).ifBlank { "Сервер не указан" }
+                val autoConfirmedName = if (autoMode && isConnected && label.tone == Tone.CONNECTED) {
+                    "Авто · $serverName"
+                } else {
+                    null
+                }
+                ProfileChoice(
+                    current = current,
+                    fallbackName = autoConfirmedName ?: vpnState.profileName.ifBlank { "Сервер не указан" },
+                    role = ProfileRole(alsoSelected, label),
+                    otherSelection = selected.takeUnless { alsoSelected || autoMode },
+                    groupNames = groupNames,
+                    testing = testing,
+                    onPick = pickProfile,
+                    onPing = ping,
+                    displayNameOverride = autoConfirmedName,
+                )
+            }
         }
         Spacer(Modifier.height(10.dp))
         if (vpnState.state != VpnConnectionState.STOPPING && !vpnState.errorMessage.isNullOrBlank() &&
@@ -287,12 +337,17 @@ internal fun ConnectionPanel(
         Spacer(Modifier.height(8.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(ProfileStyle.radius)).background(ProfileStyle.surface)) {
             HomeAction(R.drawable.ic_pulse, "Детали подключения", { details = !details }, expanded = details)
+            val reasonText = lastAutoSelectionDetails
+                ?.takeIf { !isConnected || it.profileId == vpnState.profileId }
+                ?.visibleReason(historyEnabled)
+                ?.shortTitleRu()
             if (details) Column(Modifier.padding(horizontal = 18.dp).padding(bottom = 8.dp)) {
                 if (isConnected) {
                     val summary = buildList {
                         add("${vpnState.engineName} · MTU ${vpnState.mtu}")
                         if (vpnState.socksPort > 0) add("SOCKS5 127.0.0.1:${vpnState.socksPort}")
                         add("DNS в настройках · $dns")
+                        if (reasonText != null) add("Причина выбора · $reasonText")
                         if (!diagnosticSummary.isNullOrBlank()) add("Диагностика · $diagnosticSummary")
                         if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
                         add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
@@ -308,6 +363,7 @@ internal fun ConnectionPanel(
                 } else {
                     ProfileText(label.title, 14, ProfileStyle.dim)
                     if (dns.isNotBlank()) ProfileText("DNS в настройках · $dns", 14, ProfileStyle.dim)
+                    if (reasonText != null) ProfileText("Причина выбора · $reasonText", 14, ProfileStyle.dim)
                 }
             }
         }

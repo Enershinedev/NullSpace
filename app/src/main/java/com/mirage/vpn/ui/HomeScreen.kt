@@ -9,7 +9,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -53,7 +57,7 @@ private data class QrShareTarget(
 )
 
 @Composable
-fun HomeScreen(
+internal fun HomeScreen(
     screen: NullSpaceTab,
     onLogs: () -> Unit,
     onBack: () -> Unit,
@@ -102,6 +106,15 @@ fun HomeScreen(
     onPingDeepAll: () -> Unit = {},
     onPingUnreachable: () -> Unit = {},
     onPingFavorites: () -> Unit = {},
+    selectionMode: ServerSelectionMode = ServerSelectionMode.MANUAL,
+    autoSelectGroupId: String? = null,
+    isAutoSelecting: Boolean = false,
+    lastAutoSelectionDetails: AutoSelectionDetails? = null,
+    historyEnabled: Boolean = false,
+    suggestAutoAfterImport: Boolean = false,
+    onSelectAutoMode: (String?) -> Unit = {},
+    onDismissAutoSuggestion: () -> Unit = {},
+    onCancelAutoSelection: () -> Unit = {},
 ) {
     val picking = screen == NullSpaceTab.PICKER
     val home = !picking
@@ -120,7 +133,7 @@ fun HomeScreen(
     val search = if (picking) pickerSearch else homeSearch
     val filtering = search.filtering
     val selected = remember(profiles, selectedProfileId) {
-        profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+        profiles.firstOrNull { it.id == selectedProfileId }
     }
     val activeProfile = remember(profiles, vpnState.profileId) {
         profiles.firstOrNull { it.id == vpnState.profileId }
@@ -176,7 +189,8 @@ fun HomeScreen(
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
-    fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, selected?.id, freshnessNowMs)
+    val effectiveSelectedId = if (selectionMode == ServerSelectionMode.AUTO) null else selected?.id
+    fun role(profile: VpnProfile) = vpnState.profileRole(profile.id, effectiveSelectedId, freshnessNowMs)
 
     fun LazyListScope.profileRows(rows: List<VpnProfile>) {
         itemsIndexed(rows, key = { _, profile -> "server_${profile.id}" }, contentType = { _, _ -> "profile" }) { i, profile ->
@@ -255,7 +269,51 @@ fun HomeScreen(
                 onPick, names, onPingSingleProfile, testingProfileIds,
                 invalidSplitTunnelMessage = invalidSplitTunnelMessage,
                 onFixSplitTunnel = onFixSplitTunnel,
+                hasProfiles = profiles.isNotEmpty(),
+                selectionMode = selectionMode,
+                autoSelectGroupId = autoSelectGroupId,
+                isAutoSelecting = isAutoSelecting,
+                lastAutoSelectionDetails = lastAutoSelectionDetails,
+                historyEnabled = historyEnabled,
+                onCancelAutoSelection = onCancelAutoSelection,
             )
+        }
+        if (home && suggestAutoAfterImport && vpnState.state == VpnConnectionState.STOPPED &&
+            profiles.isNotEmpty() && selected == null && selectionMode == ServerSelectionMode.MANUAL
+        ) {
+            item("auto_suggestion") {
+                Surface(
+                    shape = RoundedCornerShape(ProfileStyle.radius),
+                    color = ProfileStyle.surface,
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ProfileText("Включить режим «Авто»?", 16, bold = true)
+                        ProfileText(
+                            "Приложение само выберет подходящий сервер при подключении.",
+                            14,
+                            ProfileStyle.dim,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Button(onClick = { onSelectAutoMode(null) }) {
+                                Text("Включить «Авто»")
+                            }
+                            TextButton(onClick = {
+                                onDismissAutoSuggestion()
+                                onPick()
+                            }) {
+                                Text("Выбрать вручную")
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (isBusy) {
             item("progress") {
@@ -320,6 +378,46 @@ fun HomeScreen(
             item("search") { ProfileSearchField(search, profiles, visible.isEmpty()) }
         }
         if (picking && profiles.isNotEmpty()) item("hint") { SelectionHint(running) }
+        if (picking && profiles.isNotEmpty()) item("auto_mode_choice") {
+            val isAutoSelected = selectionMode == ServerSelectionMode.AUTO
+            val accent = ProfileStyle.accent
+            val rowShape = ProfileStyle.rowShape
+            Surface(
+                shape = RoundedCornerShape(ProfileStyle.radius),
+                color = ProfileStyle.surface,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 10.dp),
+            ) {
+                Box(
+                    Modifier.fillMaxWidth()
+                        .padding(ProfileStyle.inset)
+                        .heightIn(min = 70.dp)
+                        .clip(rowShape)
+                        .then(
+                            if (isAutoSelected) {
+                                Modifier.background(accent.copy(alpha = 0.055f))
+                                    .border(1.dp, accent.copy(alpha = 0.72f), rowShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clickable(role = Role.Button, onClickLabel = "Выбрать режим Авто") {
+                            focus.clearFocus()
+                            onSelectAutoMode(null)
+                        }
+                        .semantics { this.selected = isAutoSelected }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        ProfileText("Авто", 17, bold = true)
+                        ProfileText("Умный выбор при подключении", 13, ProfileStyle.dim)
+                        if (isAutoSelected) {
+                            ProfileText("Выбран", 13, accent, bold = true)
+                        }
+                    }
+                }
+            }
+        }
         var firstGroup = picking
         groups.forEach { group ->
             val matches = sorted[group.id].orEmpty()

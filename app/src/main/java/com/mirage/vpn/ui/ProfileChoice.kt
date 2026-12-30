@@ -49,7 +49,13 @@ internal fun ProfileChoice(
     testing: Set<String>,
     onPick: () -> Unit,
     onPing: (VpnProfile) -> Unit,
+    displayNameOverride: String? = null,
 ) {
+    val displayedProfile = if (current != null && displayNameOverride != null) {
+        current.copy(name = displayNameOverride)
+    } else {
+        current
+    }
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button,
         onClickLabel = "Выбрать профиль", onClick = onPick).heightIn(min = 48.dp).padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -63,7 +69,7 @@ internal fun ProfileChoice(
         color = ProfileStyle.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(ProfileStyle.inset)) {
             ProfileEntry(
-                profile = current,
+                profile = displayedProfile,
                 role = role,
                 testing = current?.id in testing,
                 group = groupNames[current?.subscriptionId],

@@ -704,11 +704,15 @@ class MainActivity : ComponentActivity() {
                                 onToggleConnect = {
                                     val now = System.currentTimeMillis()
                                     val isStopAction = isToggleStopState(vpnState.state)
-                                    if (!viewModel.markToggleClick(now, isStop = isStopAction)) {
+                                    val isCancelAuto = !isStopAction && viewModel.isAutoSelecting
+                                    if (!viewModel.markToggleClick(now, isStop = isStopAction || isCancelAuto)) {
                                         NullSpaceLogger.d(this@MainActivity, "UI", "Нажатие кнопки подключения проигнорировано (debounce)", mapOf("state" to vpnState.state.name))
                                     } else {
                                         NullSpaceLogger.i(this@MainActivity, "UI", "Нажатие кнопки подключения", mapOf("state" to vpnState.state.name, "profileId" to settings.selectedProfileId))
-                                        if (isStopAction) {
+                                        if (isCancelAuto) {
+                                            viewModel.cancelAutoSelection()
+                                            clearStartPreparation()
+                                        } else if (isStopAction) {
                                             viewModel.cancelAutoSelection()
                                             clearStartPreparation()
                                             VpnIpc.stopVpn(applicationContext)
@@ -782,6 +786,21 @@ class MainActivity : ComponentActivity() {
                                 onPingDeepAll = { viewModel.startPartialUrlTest(PingScope.All, PingScanMode.DEEP) },
                                 onPingUnreachable = { viewModel.startPartialUrlTest(PingScope.UnreachableOnly, PingScanMode.DEEP) },
                                 onPingFavorites = { viewModel.startPartialUrlTest(PingScope.Favorites, PingScanMode.FAST) },
+                                selectionMode = settings.selectionMode,
+                                autoSelectGroupId = settings.autoSelectGroupId,
+                                isAutoSelecting = viewModel.isAutoSelecting,
+                                lastAutoSelectionDetails = viewModel.lastAutoSelectionDetails,
+                                historyEnabled = settings.qualityDiagnosticsEnabled,
+                                suggestAutoAfterImport = viewModel.suggestAutoAfterImport,
+                                onSelectAutoMode = { groupId ->
+                                    viewModel.selectAutoMode(groupId)
+                                    viewModel.selectTab(NullSpaceTab.HOME)
+                                },
+                                onDismissAutoSuggestion = viewModel::dismissAutoSuggestion,
+                                onCancelAutoSelection = {
+                                    viewModel.cancelAutoSelection()
+                                    clearStartPreparation()
+                                },
                             )
 
                             NullSpaceTab.SETTINGS -> SettingsScreen(

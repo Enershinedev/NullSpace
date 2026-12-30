@@ -407,6 +407,7 @@ class SplitSettingsUiTest {
         ProviderCardChecks(::settle, ::allNodes, ::click).providerActionsAcrossScreenSizes()
         emptyBackupWarningCanBeReadBeforeReplacingProfiles()
         UiAccessibilityChecks(::settle, ::allNodes, ::click).runAll()
+        Ux10ComposeChecks(::settle, ::allNodes, ::click, { views.clear() }).runAll()
     }
 
     @Test

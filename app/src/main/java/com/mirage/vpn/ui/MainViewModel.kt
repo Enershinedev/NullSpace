@@ -134,6 +134,33 @@ internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab) = when (this) {
     else -> NullSpaceTab.HOME
 }
 
+internal fun com.mirage.vpn.vpn.SelectionReason.shortTitleRu(): String = when (this) {
+    com.mirage.vpn.vpn.SelectionReason.LOWEST_PING_NO_HISTORY -> "Самый быстрый по свежей проверке"
+    com.mirage.vpn.vpn.SelectionReason.STABILITY_OVER_PING -> "Выбран за стабильность по истории"
+    com.mirage.vpn.vpn.SelectionReason.FASTEST_STABLE -> "Быстрый и стабильный по истории"
+    com.mirage.vpn.vpn.SelectionReason.ONLY_ELIGIBLE -> "Единственный доступный сервер"
+    com.mirage.vpn.vpn.SelectionReason.FAVORITE_TIEBREAK -> "Избранный среди равных"
+}
+
+internal fun updateAutoSelectionDetailsForSnapshot(
+    details: AutoSelectionDetails?,
+    snapshot: VpnStatusSnapshot,
+): AutoSelectionDetails? {
+    if (details == null) return null
+    if (snapshot.state == VpnConnectionState.RUNNING && snapshot.operationId > 0L) {
+        if (!snapshot.profileId.isNullOrBlank() && snapshot.profileId != details.profileId) return null
+        if (details.operationId != null && snapshot.operationId != details.operationId) return null
+        if (details.operationId == null && snapshot.profileId == details.profileId) {
+            return details.copy(operationId = snapshot.operationId)
+        }
+        return details
+    }
+    if (snapshot.state == VpnConnectionState.STOPPED && details.operationId != null) {
+        return null
+    }
+    return details
+}
+
 internal data class AutoSelectionDetails(
     val profileId: String,
     val reason: com.mirage.vpn.vpn.SelectionReason,
@@ -180,6 +207,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private val pingProgressTracker = PingProgressTracker()
     val pingProgress: PingProgressSnapshot get() = pingProgressTracker.snapshot
     val isPinging: Boolean get() = manualPingTracker.isPinging || automaticConnection.isPinging
+    val isAutoSelecting: Boolean get() = autoSelectJob?.isActive == true || automaticConnection.isPinging
     val testingProfileIds: Set<String> get() = manualPingTracker.testingProfileIds + automaticConnection.testingProfileIds
     private var activeManualPingSession: PingBatchWriter.Session? = null
     private var activeAutoPingSession: PingBatchWriter.Session? = null
@@ -876,18 +904,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
         val hasTunnel = snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0
         vpnState = snapshot
         cancelAutoSelectionIfStopped()
-        lastAutoSelectionDetails?.let { details ->
-            val ended = snapshot.state == VpnConnectionState.STOPPED || snapshot.state == VpnConnectionState.STOPPING
-            val switchedAway = snapshot.profileId != null && snapshot.profileId != details.profileId
-            val opChanged = details.operationId != null && snapshot.operationId != details.operationId
-            if (ended || switchedAway || opChanged) {
-                lastAutoSelectionDetails = null
-            } else if (details.operationId == null && snapshot.state == VpnConnectionState.RUNNING &&
-                snapshot.profileId == details.profileId && snapshot.operationId > 0L
-            ) {
-                lastAutoSelectionDetails = details.copy(operationId = snapshot.operationId)
-            }
-        }
+        lastAutoSelectionDetails = updateAutoSelectionDetailsForSnapshot(lastAutoSelectionDetails, snapshot)
         if (!hasTunnel || newSession) {
             tunnelLatency = null
             trafficStats = TrafficStatsSnapshot()
