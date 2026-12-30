@@ -309,6 +309,22 @@ internal class ServerQualityScorer(
         return (raw + favoriteBonus - dropPenalty - cooldownPenalty).coerceIn(0.0, 100.0)
     }
 
+    @Synchronized
+    fun hasSufficientHistory(profile: VpnProfile, context: FailoverPingContext): Boolean {
+        val network = context.networkType ?: return false
+        if (records.isEmpty()) return false
+        val hy2 = context.hy2ViaXray ?: true
+        val engine = defaultEngineFor(profile, hy2)
+        val digest = profile.connectionConfigDigest(hy2)
+        val profileHash = hashKey(profile.id, digest)
+        val record = records[keyOf(profileHash, network, engine)] ?: return false
+        if (record.configDigest != digest || !isRecent(record.updatedAtMs, context.nowMs)) return false
+        val effectiveEvidence = record.successesAt(context.nowMs) +
+            record.failuresAt(context.nowMs) +
+            record.dropsAt(context.nowMs)
+        return effectiveEvidence >= SUFFICIENT_HISTORY_EVIDENCE
+    }
+
     // An unobserved candidate starts with neutral reliability, not a penalty
     // larger than every possible cooldown. Only use latency on the same link.
     fun selectionScore(profile: VpnProfile, context: FailoverPingContext): Double {
@@ -433,6 +449,7 @@ internal class ServerQualityScorer(
         internal const val HALF_LIFE_MS = 24L * 60L * 60L * 1_000L
         internal const val COOLDOWN_DURATION_MS = 10L * 60L * 1_000L
         internal const val DEFAULT_SWITCH_HYSTERESIS = 15.0
+        internal const val SUFFICIENT_HISTORY_EVIDENCE = 3.0
         private val HEX64 = Regex("[0-9a-f]{64}")
 
         fun defaultEngineFor(profile: VpnProfile, hy2ViaXray: Boolean): PingEngine =

@@ -13,6 +13,20 @@ internal data class FailoverPingContext(
     val routeStability: PingRouteStability? = null,
 )
 
+internal enum class SelectionReason {
+    LOWEST_PING_NO_HISTORY,
+    STABILITY_OVER_PING,
+    FASTEST_STABLE,
+    ONLY_ELIGIBLE,
+    FAVORITE_TIEBREAK,
+}
+
+internal data class SelectionDecision(
+    val profile: VpnProfile,
+    val reason: SelectionReason,
+    val hasSufficientHistory: Boolean,
+)
+
 internal fun VpnProfile.endpoint() = address.trim().removeSuffix(".").lowercase() to port
 
 object FailoverSelector {
@@ -37,7 +51,21 @@ object FailoverSelector {
         fromCurrentRun: Boolean = false,
         excludeIds: Set<String> = emptySet(),
         qualityScorer: ServerQualityScorer? = null,
-    ): VpnProfile? {
+    ): VpnProfile? = pickFastestReachableWithReason(
+        profiles = profiles,
+        context = context,
+        fromCurrentRun = fromCurrentRun,
+        excludeIds = excludeIds,
+        qualityScorer = qualityScorer,
+    )?.profile
+
+    internal fun pickFastestReachableWithReason(
+        profiles: List<VpnProfile>,
+        context: FailoverPingContext,
+        fromCurrentRun: Boolean = false,
+        excludeIds: Set<String> = emptySet(),
+        qualityScorer: ServerQualityScorer? = null,
+    ): SelectionDecision? {
         if (context.routeStability == PingRouteStability.ROUTE_CHANGED) return null
         val eligible = profiles
             .asSequence()
@@ -51,11 +79,65 @@ object FailoverSelector {
             }
             .toList()
         if (eligible.isEmpty()) return null
-        val fastest = eligible.minBy { it.latencyMs!! }
-        if (qualityScorer == null || context.networkType == null || eligible.size == 1) return fastest
+        if (eligible.size == 1) {
+            val only = eligible[0]
+            val sufficient = qualityScorer?.hasSufficientHistory(only, context) ?: false
+            return SelectionDecision(only, SelectionReason.ONLY_ELIGIBLE, sufficient)
+        }
+
+        val minLatency = eligible.minOf { it.latencyMs!! }
+        val tiedFastest = eligible.filter { it.latencyMs == minLatency }
+        val fastestHasFavoriteTie = tiedFastest.size > 1 &&
+            tiedFastest.any { it.isFavorite } &&
+            tiedFastest.any { !it.isFavorite }
+
+        if (qualityScorer == null || context.networkType == null) {
+            val chosen = if (fastestHasFavoriteTie) tiedFastest.first { it.isFavorite } else tiedFastest.first()
+            val reason = if (fastestHasFavoriteTie) SelectionReason.FAVORITE_TIEBREAK else SelectionReason.LOWEST_PING_NO_HISTORY
+            return SelectionDecision(chosen, reason, hasSufficientHistory = false)
+        }
+
+        val hy2 = context.hy2ViaXray ?: true
+        val hasAnyHistory = eligible.any {
+            qualityScorer.scoreFor(
+                it,
+                hy2,
+                context.networkType,
+                ServerQualityScorer.defaultEngineFor(it, hy2),
+                context.nowMs,
+            ) != null
+        }
+        if (!hasAnyHistory) {
+            val chosen = if (fastestHasFavoriteTie) tiedFastest.first { it.isFavorite } else tiedFastest.first()
+            val reason = if (fastestHasFavoriteTie) SelectionReason.FAVORITE_TIEBREAK else SelectionReason.LOWEST_PING_NO_HISTORY
+            return SelectionDecision(chosen, reason, hasSufficientHistory = false)
+        }
+
+        val fastest = tiedFastest.first()
         val scores = eligible.associate { it.id to qualityScorer.selectionScore(it, context) }
-        val best = eligible.maxBy { scores.getValue(it.id) }
-        return if (qualityScorer.shouldSwitchCandidate(scores[fastest.id], scores[best.id])) best else fastest
+        val best = eligible.maxWith(
+            compareBy<VpnProfile> { scores.getValue(it.id) }
+                .thenByDescending { it.latencyMs!! }
+                .thenBy { if (it.isFavorite) 1 else 0 },
+        )
+        val shouldSwitch = qualityScorer.shouldSwitchCandidate(scores[fastest.id], scores[best.id])
+        val chosen = if (shouldSwitch) {
+            best
+        } else if (fastestHasFavoriteTie) {
+            val favFastest = tiedFastest.first { it.isFavorite }
+            val favScore = scores.getValue(favFastest.id)
+            if (favScore >= scores.getValue(fastest.id)) favFastest else fastest
+        } else {
+            fastest
+        }
+        val chosenSufficient = qualityScorer.hasSufficientHistory(chosen, context)
+        val reason = when {
+            shouldSwitch && chosen.latencyMs!! > fastest.latencyMs!! -> SelectionReason.STABILITY_OVER_PING
+            fastestHasFavoriteTie && chosen.latencyMs == minLatency && chosen.isFavorite -> SelectionReason.FAVORITE_TIEBREAK
+            chosenSufficient -> SelectionReason.FASTEST_STABLE
+            else -> SelectionReason.LOWEST_PING_NO_HISTORY
+        }
+        return SelectionDecision(chosen, reason, chosenSufficient)
     }
 
     internal fun orderedForFailover(
