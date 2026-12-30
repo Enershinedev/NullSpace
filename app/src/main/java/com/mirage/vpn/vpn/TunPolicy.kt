@@ -326,7 +326,15 @@ internal class TunRetirementCoordinator<T : java.io.Closeable>(
         val expectedIface: String?,
         var cancelFallback: (() -> Unit)? = null,
         var unregisterObserver: (() -> Unit)? = null,
-    )
+        private val descriptorClosed: java.util.concurrent.atomic.AtomicBoolean =
+            java.util.concurrent.atomic.AtomicBoolean(false),
+    ) {
+        fun closeDescriptorOnce() {
+            if (descriptorClosed.compareAndSet(false, true)) {
+                runCatching { descriptor.close() }
+            }
+        }
+    }
 
     private val lock = Any()
     private var nextToken = 0L
@@ -371,25 +379,27 @@ internal class TunRetirementCoordinator<T : java.io.Closeable>(
             null
         }
 
-        var shouldCleanupImmediately = false
+        var shouldCleanupCallbacks = false
+        var shouldCloseDescriptor = false
         synchronized(lock) {
             if (pending?.token == entry.token) {
                 entry.cancelFallback = cancelTimer
                 entry.unregisterObserver = unregister
                 if (unregister == null && cancelTimer == null) {
                     pending = null
-                    shouldCleanupImmediately = true
+                    shouldCleanupCallbacks = true
+                    shouldCloseDescriptor = true
                 }
             } else {
-                shouldCleanupImmediately = true
+                shouldCleanupCallbacks = true
             }
         }
-        if (shouldCleanupImmediately) {
+        if (shouldCleanupCallbacks) {
             runCatching { unregister?.invoke() }
             runCatching { cancelTimer?.invoke() }
-            if (unregister == null && cancelTimer == null) {
-                runCatching { oldDescriptor.close() }
-            }
+        }
+        if (shouldCloseDescriptor) {
+            entry.closeDescriptorOnce()
         }
     }
 
@@ -427,7 +437,7 @@ internal class TunRetirementCoordinator<T : java.io.Closeable>(
         if (entry == null) return
         runCatching { entry.unregisterObserver?.invoke() }
         runCatching { entry.cancelFallback?.invoke() }
-        runCatching { entry.descriptor.close() }
+        entry.closeDescriptorOnce()
     }
 
     companion object {

@@ -787,6 +787,9 @@ class CoreVpnService : VpnService() {
         if (shouldCloseProbePool) {
             sharedProbePoolHolder?.closeAndClear()
         }
+        cancelReloads()
+        activeHeldTunRecovery?.cancelByManualStop()
+        activeHeldTunRecovery = null
         commands.close()
         alerts.close()
         tunRetirement.closeAllNow()
@@ -2189,15 +2192,20 @@ class CoreVpnService : VpnService() {
                 mapOf("opId" to opId, "code" to LogSanitizer.classifyFailureCode(err)),
             )
         }
-        commands.commit(opId) { latestStartId ->
-            transitionState(VpnConnectionState.STOPPED, initiator, opId)
-            activeSessionId = null
-            budget = RecoveryBudget(SystemClock::elapsedRealtime, maxHeldAttempts = 3)
-            publishState(VpnStatusSnapshot(
-                state = VpnConnectionState.STOPPED, errorMessage = failure, operationId = opId,
-            ))
-            if (stopSelfResult(latestStartId)) stopForegroundCompat()
-        }
+        commands.commitStop(
+            id = opId,
+            onStopped = {
+                transitionState(VpnConnectionState.STOPPED, initiator, opId)
+                activeSessionId = null
+                budget = RecoveryBudget(SystemClock::elapsedRealtime, maxHeldAttempts = 3)
+                publishState(VpnStatusSnapshot(
+                    state = VpnConnectionState.STOPPED, errorMessage = failure, operationId = opId,
+                ))
+            },
+            onIdleStopSelf = { latestStartId ->
+                if (stopSelfResult(latestStartId)) stopForegroundCompat()
+            },
+        )
     }
 
     private suspend fun prepareAdaptiveEngineAndConfig(
@@ -3326,6 +3334,7 @@ class CoreVpnService : VpnService() {
                         onRoamingReport = {
                             reportRecovery(ticket, Fault.ROAMING, Repair.KEEP, verdict.name, started)
                         },
+                        observability = VpnObservability.active(),
                     )
                 }
                 val applied = when (applyResult) {
@@ -3406,10 +3415,10 @@ class CoreVpnService : VpnService() {
                         "network" to entry.network.name, "engine" to entry.engine.name,
                     ))
                 }
-                if (promoteSelectedProfile && sessionReserve != null && commands.isCurrent(id)) {
+                if (promoteSelectedProfile && sessionReserve != null && commands.isCurrent(id) && !commands.hasPendingStart()) {
                     val promoted = runCatching {
                         NullSpaceStorage.updateSettings(applicationContext) {
-                            if (commands.isCurrent(id) && it.selectedProfileId == initial.selectedProfileId) {
+                            if (commands.isCurrent(id) && !commands.hasPendingStart() && it.selectedProfileId == initial.selectedProfileId) {
                                 it.copy(selectedProfileId = profileId)
                             } else {
                                 it

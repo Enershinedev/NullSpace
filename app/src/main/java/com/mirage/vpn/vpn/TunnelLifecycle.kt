@@ -229,6 +229,20 @@ internal class TunnelCommands(private val scope: CoroutineScope) {
     }
 
     @Synchronized
+    fun commitStop(
+        id: Long,
+        onStopped: () -> Unit,
+        onIdleStopSelf: (latestStartId: Int) -> Unit,
+    ): Boolean {
+        if (!isCurrent(id)) return false
+        onStopped()
+        if (activePendingId == 0L) {
+            onIdleStopSelf(lastStartId)
+        }
+        return true
+    }
+
+    @Synchronized
     fun close() {
         closed = true
         activePendingId = 0L
