@@ -185,7 +185,7 @@ internal fun HomeScreen(
         homeSearch.clear()
         showSearch = false
     }
-    BackHandler(enabled = home && showSearch) { closeSearch() }
+    BackHandler(enabled = home && (showSearch || homeSearch.filtering)) { closeSearch() }
     val pickerCollapsed = rememberCollapsedGroups(pickerSearch)
     val filteredCollapsed = rememberCollapsedGroups(homeSearch)
     val collapsedMatches = if (picking) pickerCollapsed else filteredCollapsed
@@ -322,7 +322,7 @@ internal fun HomeScreen(
         }
         if (home && (groups.isNotEmpty() || filtering)) item("subscriptions") {
             BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                val stackedHeader = maxWidth < 190.dp * LocalDensity.current.fontScale
+                val stackedHeader = maxWidth < 230.dp * LocalDensity.current.fontScale
                 @Composable
                 fun HeaderTitle(modifier: Modifier = Modifier) {
                     Column(modifier.padding(start = 5.dp)) {
@@ -332,6 +332,20 @@ internal fun HomeScreen(
                 }
                 @Composable
                 fun HeaderButtons() {
+                    val favoritesActive = homeSearch.favorites
+                    IconToggleButton(
+                        checked = favoritesActive,
+                        onCheckedChange = { homeSearch.favorites = it },
+                        modifier = Modifier.semantics {
+                            stateDescription = if (favoritesActive) "Включено" else "Выключено"
+                        },
+                    ) {
+                        Icon(
+                            painterResource(if (favoritesActive) R.drawable.ic_star_filled else R.drawable.ic_star_outline),
+                            "Избранные",
+                            tint = if (favoritesActive) MaterialTheme.colorScheme.tertiary else ProfileStyle.dim,
+                        )
+                    }
                     IconButton({
                         if (showSearch) closeSearch() else showSearch = true
                     }) {
@@ -375,7 +389,14 @@ internal fun HomeScreen(
             }
         }
         if (filtering || (picking && profiles.size > 1) || (home && showSearch && groups.isNotEmpty())) {
-            item("search") { ProfileSearchField(search, profiles, visible.isEmpty()) }
+            item("search") {
+                ProfileSearchField(
+                    search = search,
+                    profiles = profiles,
+                    empty = visible.isEmpty(),
+                    showSearchInput = picking || showSearch || !homeSearch.isFavoritesOnly,
+                )
+            }
         }
         if (picking && profiles.isNotEmpty()) item("hint") { SelectionHint(running) }
         if (picking && profiles.isNotEmpty()) item("auto_mode_choice") {

@@ -14,6 +14,8 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
@@ -234,6 +236,9 @@ internal class Ux10ComposeChecks(
         autoPrefixAppearsOnlyWhenConfirmedConnected()
         connectionDetailsShowOrHideSelectionReasonByHistoryFlag()
         narrowViewportLargeFontAndTalkBackSemantics()
+        favoritesToggleOneTapFiltersAndRestoresViaAllToggleAndBack()
+        emptyFavoritesAndEmptySearchShowDistinctStates()
+        subscriptionsHeaderFitsFourButtonsAt320dpAnd200Percent()
     }
 
     private fun pickerShowsAutoAboveGroupsAndSelectsWithoutStartingVpn() {
@@ -532,6 +537,150 @@ internal class Ux10ComposeChecks(
             assertFalse("Auto card must have non-empty bounds at 320dp/200%", autoNode.boundsInRoot.isEmpty)
             assertEquals(Role.Button, autoNode.config.getOrNull(SemanticsProperties.Role))
             assertEquals(true, autoNode.config.getOrNull(SemanticsProperties.Selected))
+        }
+        RuntimeEnvironment.setFontScale(1f)
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+    }
+
+    private fun headerFavoritesButton(): SemanticsNode = allNodes().first { n ->
+        n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == "Избранные" } &&
+            n.config.getOrNull(SemanticsProperties.ToggleableState) != null
+    }
+
+    private fun scrollToIndex(index: Int) {
+        val scroll = allNodes().firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.ScrollToIndex)?.action }
+        scroll?.invoke(index)
+        settle()
+    }
+
+    private fun favoritesToggleOneTapFiltersAndRestoresViaAllToggleAndBack() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val fav = p1.copy(isFavorite = true)
+        val regular = p2.copy(isFavorite = false)
+        renderHome(screen = NullSpaceTab.HOME, profiles = listOf(fav, regular)) { activity ->
+            scrollToIndex(2)
+            val initialFavBtn = headerFavoritesButton()
+            assertEquals(ToggleableState.Off, initialFavBtn.config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals("Выключено", initialFavBtn.config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals(1, allTexts().count { it == "Хельсинки" })
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+
+            // One-tap enable without opening search.
+            assertTrue(initialFavBtn.config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            val activeFavBtn = headerFavoritesButton()
+            assertEquals(ToggleableState.On, activeFavBtn.config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals("Включено", activeFavBtn.config.getOrNull(SemanticsProperties.StateDescription))
+            assertFalse(
+                "Search input must stay hidden in pure favorites mode",
+                allDescriptions().any { it == "Профиль, адрес или подписка" },
+            )
+            assertTrue("Все" in allTexts())
+            assertTrue("Доступные" in allTexts())
+            assertEquals("No list duplication in favorites mode", 1, allTexts().count { it == "Хельсинки" })
+            assertFalse("Non-favorite must be filtered out", "Стокгольм" in allTexts())
+
+            // Return via "Все" category.
+            click("Все")
+            assertEquals(ToggleableState.Off, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals(1, allTexts().count { it == "Хельсинки" })
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+
+            // Return via second tap on header "Избранные".
+            assertTrue(headerFavoritesButton().config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            assertEquals(ToggleableState.On, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertFalse("Стокгольм" in allTexts())
+            assertTrue(headerFavoritesButton().config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            assertEquals(ToggleableState.Off, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+
+            // Return via system Back when favorites filter is active without search input.
+            assertTrue(headerFavoritesButton().config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            assertEquals(ToggleableState.On, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertFalse("Стокгольм" in allTexts())
+            activity.onBackPressedDispatcher.onBackPressed()
+            settle()
+            assertEquals(ToggleableState.Off, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals(1, allTexts().count { it == "Хельсинки" })
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+        }
+    }
+
+    private fun emptyFavoritesAndEmptySearchShowDistinctStates() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        renderHome(screen = NullSpaceTab.HOME, profiles = listOf(p1, p2)) {
+            scrollToIndex(2)
+            assertTrue(headerFavoritesButton().config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            assertFalse(
+                "Search input must stay hidden when showing empty favorites state",
+                allDescriptions().any { it == "Профиль, адрес или подписка" },
+            )
+            val emptyFavTexts = allTexts()
+            assertTrue("В избранном пока нет серверов" in emptyFavTexts)
+            assertTrue("Отметьте сервер звёздочкой" in emptyFavTexts)
+            assertTrue("Показать все" in emptyFavTexts)
+            assertFalse("Профили не найдены" in emptyFavTexts)
+            assertFalse("Сбросить поиск и фильтры" in emptyFavTexts)
+
+            click("Показать все")
+            assertEquals(ToggleableState.Off, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
+            assertEquals(1, allTexts().count { it == "Хельсинки" })
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+
+            // Open search and enter query with no matches.
+            click("Найти профиль")
+            val inputNode = allNodes().first { n ->
+                n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    .any { it == "Профиль, адрес или подписка" }
+            }
+            assertTrue(inputNode.config[SemanticsActions.SetText].action?.invoke(AnnotatedString("несуществующий")) == true)
+            settle()
+            val emptySearchTexts = allTexts()
+            assertTrue("Профили не найдены" in emptySearchTexts)
+            assertTrue("Сбросить поиск и фильтры" in emptySearchTexts)
+            assertFalse("В избранном пока нет серверов" in emptySearchTexts)
+            assertFalse("Отметьте сервер звёздочкой" in emptySearchTexts)
+
+            click("Сбросить поиск и фильтры")
+            assertFalse("Профили не найдены" in allTexts())
+            scrollToIndex(4)
+            assertEquals(1, allTexts().count { it == "Хельсинки" })
+            assertEquals(1, allTexts().count { it == "Стокгольм" })
+        }
+    }
+
+    private fun subscriptionsHeaderFitsFourButtonsAt320dpAnd200Percent() {
+        RuntimeEnvironment.setQualifiers("w320dp-h640dp-xhdpi")
+        RuntimeEnvironment.setFontScale(2.0f)
+        renderHome(screen = NullSpaceTab.HOME, profiles = listOf(p1.copy(isFavorite = true), p2)) { activity ->
+            scrollToIndex(2)
+            val widthPx = activity.resources.displayMetrics.widthPixels.toFloat()
+            val favBtn = headerFavoritesButton()
+            val searchBtn = findByLabel("Найти профиль")
+            val addBtn = findByLabel("Добавить подписку или профиль")
+            val menuBtn = findByLabel("Действия с подписками")
+            listOf(
+                "Избранные" to favBtn,
+                "Найти профиль" to searchBtn,
+                "Добавить подписку или профиль" to addBtn,
+                "Действия с подписками" to menuBtn,
+            ).forEach { (name, node) ->
+                assertFalse("Header button '$name' must have non-empty bounds at 320dp/200%", node.boundsInRoot.isEmpty)
+                assertTrue("Header button '$name' left edge clipped at 320dp/200%: ${node.boundsInRoot}", node.boundsInRoot.left >= -2f)
+                assertTrue(
+                    "Header button '$name' right edge exceeds 320dp width ($widthPx): ${node.boundsInRoot}",
+                    node.boundsInRoot.right <= widthPx + 2f,
+                )
+            }
+            assertTrue(favBtn.config[SemanticsActions.OnClick].action?.invoke() == true)
+            settle()
+            assertEquals(ToggleableState.On, headerFavoritesButton().config.getOrNull(SemanticsProperties.ToggleableState))
         }
         RuntimeEnvironment.setFontScale(1f)
         RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
