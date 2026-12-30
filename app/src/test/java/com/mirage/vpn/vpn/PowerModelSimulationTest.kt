@@ -92,10 +92,8 @@ class PowerModelSimulationTest {
                 observing = spec.observing,
                 adaptiveMonitoring = spec.adaptiveMonitoring,
                 bidirectionalTraffic = spec.bidirectionalTraffic,
-                probeDelayFn = ::adaptiveProbeDelayMs,
-                statsIntervalFn = { obs, inter, doz, adapt, _ ->
-                    statsPollIntervalMs(obs, inter, doz, adapt)
-                },
+                probeDelayFn = ::legacyAdaptiveProbeDelayMs,
+                statsIntervalFn = ::legacyStatsPollIntervalMs,
             )
             baselineByName[spec.name] = res
             println(
@@ -206,9 +204,7 @@ class PowerModelSimulationTest {
                 adaptiveMonitoring = true,
                 bidirectionalTraffic = bidi,
                 probeDelayFn = ::candidateBAdaptiveProbeDelayMs,
-                statsIntervalFn = { obs, inter, doz, adapt, _ ->
-                    statsPollIntervalMs(obs, inter, doz, adapt)
-                },
+                statsIntervalFn = ::legacyStatsPollIntervalMs,
             )
             println(
                 "[POWER_MODEL] B | $label | ${baseRes.plannedHttpsProbes} -> ${candBRes.plannedHttpsProbes} " +
@@ -246,7 +242,7 @@ class PowerModelSimulationTest {
                 observing = spec.observing,
                 adaptiveMonitoring = spec.adaptiveMonitoring,
                 bidirectionalTraffic = spec.bidirectionalTraffic,
-                probeDelayFn = ::adaptiveProbeDelayMs,
+                probeDelayFn = ::legacyAdaptiveProbeDelayMs,
                 statsIntervalFn = ::candidateCStatsPollIntervalMs,
             )
             // При коалесцировании необязательных задач с шагом HEV/монитора отдельные будильники не создаются:
@@ -259,7 +255,7 @@ class PowerModelSimulationTest {
                 observing = spec.observing,
                 adaptiveMonitoring = spec.adaptiveMonitoring,
                 bidirectionalTraffic = spec.bidirectionalTraffic,
-                probeDelayFn = ::adaptiveProbeDelayMs,
+                probeDelayFn = ::legacyAdaptiveProbeDelayMs,
                 statsIntervalFn = ::candidateCStatsPollIntervalMs,
             )
             println(
@@ -312,6 +308,39 @@ class PowerModelSimulationTest {
             "[POWER_MODEL] COMBO_BC | DOZE (adaptive, idle) | $baseDozeUncoalesced -> $comboDoze " +
                 "(${fmtPct(savedPct(baseDozeUncoalesced, comboDoze))})",
         )
+
+        // Подтверждение, что production adaptiveProbeDelayMs и statsPollIntervalMs реализуют кандидаты B и C.
+        for (power in MonitorPowerState.entries) {
+            for (bidi in listOf(false, true)) {
+                for (elapsed in listOf(null, 0L, 15_000L, 30_000L, 60_000L, 120_000L, 180_000L)) {
+                    assertEquals(
+                        "adaptiveProbeDelayMs mismatch ($power, bidi=$bidi, elapsed=$elapsed)",
+                        candidateBAdaptiveProbeDelayMs(baseMs, elapsed, false, power, bidi),
+                        adaptiveProbeDelayMs(baseMs, elapsed, false, power, bidi),
+                    )
+                }
+            }
+        }
+        for (obs in listOf(false, true)) {
+            for (inter in listOf(false, true)) {
+                for (doz in listOf(false, true)) {
+                    for (adapt in listOf(false, true)) {
+                        for (hasTraffic in listOf(false, true)) {
+                            val expected = if (!adapt && !obs && !doz && !inter) {
+                                15_000L
+                            } else {
+                                candidateCStatsPollIntervalMs(obs, inter, doz, adapt, hasTraffic)
+                            }
+                            assertEquals(
+                                "statsPollIntervalMs mismatch (obs=$obs, inter=$inter, doz=$doz, adapt=$adapt, hasTraffic=$hasTraffic)",
+                                expected,
+                                statsPollIntervalMs(obs, inter, doz, adapt, idle = !hasTraffic),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // --- 3. Сценарий 100 быстрых смен экрана (SCREEN_OFF <-> SCREEN_ON) ---
@@ -518,6 +547,38 @@ class PowerModelSimulationTest {
         return (safeBase shl shift).coerceIn(safeBase, cap)
     }
 
+    private fun legacyAdaptiveProbeDelayMs(
+        baseMs: Long,
+        elapsedSinceVerifiedProbeMs: Long?,
+        urgent: Boolean,
+        power: MonitorPowerState,
+        bidirectionalTraffic: Boolean,
+    ): Long {
+        if (urgent || elapsedSinceVerifiedProbeMs == null) return 0L
+        val interval = when {
+            power == DOZE -> (baseMs * 8).coerceAtMost(180_000L)
+            bidirectionalTraffic -> (baseMs * 4).coerceAtMost(120_000L)
+            power == SCREEN_OFF -> (baseMs * 2).coerceAtMost(120_000L)
+            else -> baseMs
+        }.coerceAtLeast(baseMs)
+        val remaining = (interval - elapsedSinceVerifiedProbeMs).coerceAtLeast(0L)
+        return if (bidirectionalTraffic) remaining.coerceAtMost(baseMs) else remaining
+    }
+
+    private fun legacyStatsPollIntervalMs(
+        observing: Boolean,
+        interactive: Boolean,
+        dozing: Boolean,
+        adaptiveMonitorActive: Boolean,
+        @Suppress("UNUSED_PARAMETER") hasTraffic: Boolean,
+    ): Long = when {
+        observing -> 1_000L
+        dozing -> 30_000L
+        !interactive -> 15_000L
+        adaptiveMonitorActive -> 2_500L
+        else -> 5_000L
+    }
+
     private fun candidateBAdaptiveProbeDelayMs(
         baseMs: Long,
         elapsedSinceVerifiedProbeMs: Long?,
@@ -533,7 +594,7 @@ class PowerModelSimulationTest {
             else -> baseMs
         }.coerceAtLeast(baseMs)
         val remaining = (interval - elapsedSinceVerifiedProbeMs).coerceAtLeast(0L)
-        return if (bidirectionalTraffic && power == INTERACTIVE) remaining.coerceAtMost(baseMs) else remaining
+        return if (bidirectionalTraffic && power != DOZE) remaining.coerceAtMost(baseMs) else remaining
     }
 
     private fun candidateCStatsPollIntervalMs(

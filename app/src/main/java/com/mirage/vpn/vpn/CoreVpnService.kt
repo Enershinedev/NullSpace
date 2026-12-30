@@ -2478,17 +2478,26 @@ class CoreVpnService : VpnService() {
             var publishedGeneration = -1L
             val notificationUpdates = TrafficNotificationUpdates()
             val nm = getSystemService(NotificationManager::class.java)
+            var lastSampleIdle = false
+            var lastInteractiveState = screenInteractive
+            var lastStatsBridgeGen = bridgeGeneration
 
             while (isActive && currentState == VpnConnectionState.RUNNING) {
                 val preObserver = trafficObservation.tokenAt(SystemClock.elapsedRealtimeNanos())
                 if (preObserver == null) {
                     NullSpaceLogger.setUiLogBroadcastEnabled(false)
                 }
+                if (lastInteractiveState != screenInteractive || lastStatsBridgeGen != bridgeGeneration) {
+                    lastSampleIdle = false
+                    lastInteractiveState = screenInteractive
+                    lastStatsBridgeGen = bridgeGeneration
+                }
                 val stepMs = statsPollIntervalMs(
                     observing = preObserver != null,
                     interactive = screenInteractive,
                     dozing = deviceIdle,
                     adaptiveMonitorActive = adaptiveMonitorOperation == id,
+                    idle = lastSampleIdle,
                 )
                 withTimeoutOrNull(stepMs) { statsWake.receive() }
                 if (!isActive || currentState != VpnConnectionState.RUNNING) break
@@ -2500,6 +2509,7 @@ class CoreVpnService : VpnService() {
                         signalLocalFailure(id)
                         continue
                     }
+                    VpnObservability.activeOrNull()?.recordCounter(VpnMetricCounter.HEV_POLLS)
                     val revision = synchronized(networkLock) { recovery.revision.takeIf { recovery.link.ready } }
                     val raw = runCatching { HevTunnelBridge.stats() }.getOrNull()
                     val stableRevision = synchronized(networkLock) {
@@ -2542,6 +2552,7 @@ class CoreVpnService : VpnService() {
 
                 val stats = telemetry.record(sample) ?: continue
                 val idle = stats.txBytesPerSec == 0L && stats.rxBytesPerSec == 0L
+                lastSampleIdle = idle
                 if (!commands.isCurrent(id)) break
                 if (sample.bridgeGeneration != bridgeGeneration || currentSnapshot.state != VpnConnectionState.RUNNING) continue
                 val observer = trafficObservation.tokenAt(SystemClock.elapsedRealtimeNanos())
@@ -3083,7 +3094,12 @@ class CoreVpnService : VpnService() {
                 val currentScreenOns = screenOnCount
                 val wokeScreenOn = seenScreenOns != currentScreenOns
                 seenScreenOns = currentScreenOns
-                val urgent = ticket.roaming || stall || verify || leftDoze || wokeScreenOn
+                val urgentScreenOn = wokeScreenOn && shouldTreatScreenOnAsUrgent(
+                    hasOutage = outage.failure != null,
+                    elapsedSinceVerifiedProbeMs = lastVerifiedProbeStart?.let { started - it },
+                    baseIntervalMs = interval,
+                )
+                val urgent = ticket.roaming || stall || verify || leftDoze || urgentScreenOn
                 if (urgent) {
                     consecutiveOutageRounds = 0
                     lastOutageProbeStart = null
@@ -3151,6 +3167,7 @@ class CoreVpnService : VpnService() {
                 var roundEvidence: RoundEvidence? = null
                 val probeBridgeLost = java.util.concurrent.atomic.AtomicBoolean(false)
                 val task = async(start = CoroutineStart.LAZY) {
+                    VpnObservability.activeOrNull()?.recordCounter(VpnMetricCounter.HTTPS_PROBES)
                     VpnTiming.mark(id, TimingStage.PROBE_STARTED, ticket.revision, roundId = roundId)
                     try {
                         val roundResult = probeTunnel(

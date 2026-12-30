@@ -370,14 +370,14 @@ class QaComprehensiveVpnAndAdaptiveTest {
         // 2. Adaptive interval works independently from adaptiveRecovery:
         //    First probe (elapsedSinceVerifiedProbeMs == null) is ALWAYS immediate (0 ms), even with traffic or Doze.
         assertEquals(0L, adaptiveProbeDelayMs(15_000L, null, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = true))
-        //    After verified probe: interactive idle = 1x (15s), screen off = 2x (30s, stepped by baseMs), bidirectional = 4x (60s), Doze = 8x (120s).
+        //    After verified probe: interactive idle = 1x (15s), screen off = 4x (60s), bidirectional = 4x (60s), Doze = 12x (180s).
         assertEquals(15_000L, adaptiveProbeDelayMs(15_000L, 0L, urgent = false, MonitorPowerState.INTERACTIVE, bidirectionalTraffic = false))
-        assertEquals(15_000L, adaptiveProbeDelayMs(15_000L, 15_000L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
-        assertEquals(0L, adaptiveProbeDelayMs(15_000L, 30_000L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
+        assertEquals(45_000L, adaptiveProbeDelayMs(15_000L, 15_000L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
+        assertEquals(0L, adaptiveProbeDelayMs(15_000L, 60_000L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
         assertEquals(15_000L, adaptiveProbeDelayMs(15_000L, 45_000L, urgent = false, MonitorPowerState.INTERACTIVE, bidirectionalTraffic = true))
         assertEquals(0L, adaptiveProbeDelayMs(15_000L, 60_000L, urgent = false, MonitorPowerState.INTERACTIVE, bidirectionalTraffic = true))
-        assertEquals(15_000L, adaptiveProbeDelayMs(15_000L, 105_000L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
-        assertEquals(0L, adaptiveProbeDelayMs(15_000L, 120_000L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
+        assertEquals(75_000L, adaptiveProbeDelayMs(15_000L, 105_000L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
+        assertEquals(0L, adaptiveProbeDelayMs(15_000L, 180_000L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
         //    Urgent bypasses deferral immediately.
         assertEquals(0L, adaptiveProbeDelayMs(15_000L, 1_000L, urgent = true, MonitorPowerState.DOZE, bidirectionalTraffic = true))
 

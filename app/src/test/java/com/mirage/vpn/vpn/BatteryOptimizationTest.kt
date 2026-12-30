@@ -104,8 +104,8 @@ class BatteryOptimizationTest {
     fun bat04_dozeAndScreenOffWithoutTrafficSleepFullIntervalAndOutageAppliesBackoff() {
         val base = 15_000L
         // Without passive bidirectional traffic, sleep full deferral in DOZE/SCREEN_OFF instead of waking every 15s.
-        assertEquals(120_000L, adaptiveProbeDelayMs(base, 0L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
-        assertEquals(30_000L, adaptiveProbeDelayMs(base, 0L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
+        assertEquals(180_000L, adaptiveProbeDelayMs(base, 0L, urgent = false, MonitorPowerState.DOZE, bidirectionalTraffic = false))
+        assertEquals(60_000L, adaptiveProbeDelayMs(base, 0L, urgent = false, MonitorPowerState.SCREEN_OFF, bidirectionalTraffic = false))
         // Urgent events still execute immediately.
         assertEquals(0L, adaptiveProbeDelayMs(base, 0L, urgent = true, MonitorPowerState.DOZE, bidirectionalTraffic = false))
 

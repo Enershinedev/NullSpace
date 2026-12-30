@@ -16,14 +16,24 @@ internal fun adaptiveProbeDelayMs(
 ): Long {
     if (urgent || elapsedSinceVerifiedProbeMs == null) return 0L
     val interval = when {
-        power == MonitorPowerState.DOZE -> (baseMs * 8).coerceAtMost(180_000L)
+        power == MonitorPowerState.DOZE -> (baseMs * 12).coerceAtMost(180_000L)
         bidirectionalTraffic -> (baseMs * 4).coerceAtMost(120_000L)
-        power == MonitorPowerState.SCREEN_OFF -> (baseMs * 2).coerceAtMost(120_000L)
+        power == MonitorPowerState.SCREEN_OFF -> (baseMs * 4).coerceAtMost(120_000L)
         else -> baseMs
     }.coerceAtLeast(baseMs)
     val remaining = (interval - elapsedSinceVerifiedProbeMs).coerceAtLeast(0L)
-    return if (bidirectionalTraffic) remaining.coerceAtMost(baseMs) else remaining
+    return if (bidirectionalTraffic && power != MonitorPowerState.DOZE) remaining.coerceAtMost(baseMs) else remaining
 }
+
+/**
+ * Protects against probe storms during rapid screen toggling (`SCREEN_OFF <-> SCREEN_ON`)
+ * while preserving immediate wake on outage, unverified tunnel, or after sleeping >= base interval.
+ */
+internal fun shouldTreatScreenOnAsUrgent(
+    hasOutage: Boolean,
+    elapsedSinceVerifiedProbeMs: Long?,
+    baseIntervalMs: Long,
+): Boolean = hasOutage || elapsedSinceVerifiedProbeMs == null || elapsedSinceVerifiedProbeMs >= baseIntervalMs
 
 /**
  * Exponential retry backoff applied only AFTER an outage has already been confirmed and
@@ -57,11 +67,12 @@ internal fun statsPollIntervalMs(
     interactive: Boolean,
     dozing: Boolean,
     adaptiveMonitorActive: Boolean,
+    idle: Boolean = false,
 ): Long = when {
     observing -> 1_000L
     dozing -> 30_000L
-    !interactive -> 15_000L
-    adaptiveMonitorActive -> 2_500L
+    !interactive -> if (idle && adaptiveMonitorActive) 30_000L else 15_000L
+    adaptiveMonitorActive -> if (idle) 5_000L else 2_500L
     else -> 5_000L
 }
 

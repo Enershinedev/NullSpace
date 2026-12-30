@@ -15,18 +15,18 @@ class MonitorScheduleTest {
     }
 
     @Test fun screenOffAndDozeDeferralsAreBounded() {
-        assertEquals(base, adaptiveProbeDelayMs(base, base, false, SCREEN_OFF, false))
-        assertEquals(0L, adaptiveProbeDelayMs(base, 30_000L, false, SCREEN_OFF, false))
-        assertEquals(7_000L, adaptiveProbeDelayMs(base, 113_000L, false, DOZE, false))
+        assertEquals(45_000L, adaptiveProbeDelayMs(base, base, false, SCREEN_OFF, false))
+        assertEquals(0L, adaptiveProbeDelayMs(base, 60_000L, false, SCREEN_OFF, false))
+        assertEquals(67_000L, adaptiveProbeDelayMs(base, 113_000L, false, DOZE, false))
         assertEquals(0L, adaptiveProbeDelayMs(60_000L, 180_000L, false, DOZE, true))
     }
 
     @Test fun longIdleRespectsBaseRechecksAndExitIsUrgent() {
         for (elapsed in 15_000L..105_000L step 15_000L) {
-            assertEquals(15_000L, adaptiveProbeDelayMs(base, elapsed, false, DOZE, true))
+            assertEquals(180_000L - elapsed, adaptiveProbeDelayMs(base, elapsed, false, DOZE, true))
         }
-        assertEquals(1L, adaptiveProbeDelayMs(base, 119_999L, false, DOZE, false))
-        assertEquals(0L, adaptiveProbeDelayMs(base, 120_000L, false, DOZE, false))
+        assertEquals(1L, adaptiveProbeDelayMs(base, 179_999L, false, DOZE, false))
+        assertEquals(0L, adaptiveProbeDelayMs(base, 180_000L, false, DOZE, false))
         assertEquals(0L, adaptiveProbeDelayMs(base, 10L, true, SCREEN_OFF, true))
         assertEquals(0L, adaptiveProbeDelayMs(base, null, false, DOZE, true))
     }
