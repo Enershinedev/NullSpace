@@ -34,3 +34,9 @@ keystore.properties
 
 # Local Graphify index and reports
 /graphify-out/
+
+# Private workspace files
+/.local-codex/
+/.local-agent/
+/.codex-attachments/
+/PROJECT_CONTEXT.md

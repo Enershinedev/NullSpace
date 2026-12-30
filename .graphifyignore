@@ -23,3 +23,10 @@ keystore.properties
 /AGENTS.md
 /docs/ADAPTIVE_CIRCUMVENTION_PROMPTS.md
 /docs/ADAPTIVE_CIRCUMVENTION_SPEC.md
+/.local-agent/
+/PROJECT_CONTEXT.md
+/AUDIT_*.md
+/vpn_client_plan.md
+/docs/CONNECTION_MONITOR.md
+/docs/REDESIGN_PROMPT.md
+*.ogg
