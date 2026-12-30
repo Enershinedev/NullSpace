@@ -141,13 +141,24 @@ internal class UiAccessibilityChecks(
                 "BACKOFF subtitle must not repeat title prefix 'Нет доступного резерва.': $texts",
                 texts.any { it.startsWith("Нет доступного резерва. Повтор") },
             )
-            assertTrue(
-                "BACKOFF countdown must still be shown: $texts",
+            assertFalse(
+                "BACKOFF must not show per-second countdown outside details: $texts",
                 texts.any { it.startsWith("Повтор через ") },
+            )
+            assertTrue(
+                "BACKOFF helper text must remain visible: $texts",
+                "Поиск резерва продолжится автоматически" in texts,
             )
             val stateDescs = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.StateDescription) }
             assertTrue("OrbitPower must expose stateDescription: $stateDescs", "Нет доступного резерва" in stateDescs)
             assertTrue("Latency button must expose stateDescription: $stateDescs", "42 миллисекунд" in stateDescs)
+            click("Детали подключения")
+            settle()
+            val detailTexts = allTexts()
+            assertTrue(
+                "Connection details must show approximate deferral window without seconds: $detailTexts",
+                detailTexts.any { it.contains("Отсрочка · Нет доступного резерва (повтор: около 1 мин)") },
+            )
         } finally {
             controller.pause().stop().destroy()
         }

@@ -701,6 +701,7 @@ class MainActivity : ComponentActivity() {
                                 isPinging = viewModel.isPinging,
                                 testingProfileIds = viewModel.testingProfileIds,
                                 tunnelLatencyText = viewModel.tunnelLatency,
+                                isTestingActiveTunnel = viewModel.isTestingActiveTunnel,
                                 onToggleConnect = {
                                     val now = System.currentTimeMillis()
                                     val isStopAction = isToggleStopState(vpnState.state)

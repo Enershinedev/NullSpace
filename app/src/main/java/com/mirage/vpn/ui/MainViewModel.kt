@@ -268,6 +268,9 @@ class MainViewModel(application: Application, private val savedState: SavedState
     private var activeAutoPingSession: PingBatchWriter.Session? = null
     var tunnelLatency by mutableStateOf<String?>(null)
         private set
+    private var activeTunnelTestJob: Job? = null
+    val isTestingActiveTunnel: Boolean
+        get() = tunnelLatency == "…" || activeTunnelTestJob?.isActive == true
     @Volatile
     private var libraryLoaded = false
     private val appliedSections = AppliedTunnelSections()
@@ -1541,10 +1544,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun testActiveTunnel() {
         val port = vpnState.socksPort
-        if (vpnState.state != VpnConnectionState.RUNNING || port <= 0 || tunnelLatency == "…") return
+        if (vpnState.state != VpnConnectionState.RUNNING || port <= 0 || isTestingActiveTunnel) return
         val session = vpnState.activeSession() ?: return
         tunnelLatency = "…"
-        viewModelScope.launch(errors) {
+        activeTunnelTestJob = viewModelScope.launch(errors) {
             try {
                 val probe = LatencyTester.testActiveSocks5(appCtx, port)
                 if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
@@ -1565,6 +1568,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
                 if (vpnState.activeSession() != session || vpnState.socksPort != port) return@launch
                 NullSpaceLogger.w(appCtx, "Ping", "Исключение при URL-тесте", mapOf("type" to error.javaClass.simpleName))
                 tunnelLatency = "Не удалось выполнить проверку"
+            } finally {
+                if (activeTunnelTestJob === coroutineContext[Job]) {
+                    activeTunnelTestJob = null
+                }
             }
         }
     }

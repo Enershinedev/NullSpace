@@ -26,10 +26,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mirage.vpn.data.*
 import com.mirage.vpn.R
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
 
 @Composable
 internal fun Disclosure(
@@ -88,25 +84,20 @@ internal fun ConnectionPanel(
     lastAutoSelectionDetails: AutoSelectionDetails? = null,
     historyEnabled: Boolean = false,
     onCancelAutoSelection: () -> Unit = {},
+    isTestingActiveTunnel: Boolean = false,
 ) {
     val diagnostic = ConnectionDiagnosticState.entries.firstOrNull { it.name == vpnState.diagnosticStateName }
     val diagnosticSummary = diagnostic?.titleRu
     val isConnected = vpnState.state == VpnConnectionState.RUNNING
     val stopped = vpnState.state == VpnConnectionState.STOPPED
     var details by rememberSaveable { mutableStateOf(false) }
-    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, vpnState.nextRetryAtElapsedMs, isConnected) {
-        if (!isConnected || vpnState.nextRetryAtElapsedMs <= 0L) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            nowElapsedMs = SystemClock.elapsedRealtime()
-            while (vpnState.nextRetryAtElapsedMs > nowElapsedMs) {
-                delay(1_000L)
-                nowElapsedMs = SystemClock.elapsedRealtime()
-            }
-        }
+    val statusReferenceElapsedMs = remember(vpnState.updatedAtMs, vpnState.nextRetryAtElapsedMs) {
+        SystemClock.elapsedRealtime()
     }
-    val adaptiveSubtitle = vpnState.adaptiveStatusSubtitle(nowElapsedMs)
+    val adaptiveSubtitle = vpnState.adaptiveStatusSubtitle(statusReferenceElapsedMs)
+    val stageNotice = vpnState.connectionStageNotice(sessionNowMs)
+    val deferralNotice = vpnState.diagnosticDeferralNotice(statusReferenceElapsedMs)
+    val offerDirectInternetCheck = vpnState.canOfferDirectInternetCheck(sessionNowMs)
     val sessionDurationText = if (isConnected && vpnState.connectedSinceMs > 0L) {
         orbitDuration(sessionNowMs - vpnState.connectedSinceMs)
     } else {
@@ -173,6 +164,20 @@ internal fun ConnectionPanel(
                 ProfileText(statusTitle, 24, if (statusTone == Tone.IDLE) ProfileStyle.text else accent,
                     bold = true, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
+        }
+        if (stageNotice != null && stageNotice != statusTitle) {
+            Text(
+                stageNotice,
+                Modifier.padding(top = 2.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = when (statusTone) {
+                    Tone.CONNECTED -> ProfileStyle.mint
+                    Tone.FAILURE -> NullSpacePalette.Error
+                    Tone.WAIT -> NullSpacePalette.Connecting
+                    Tone.IDLE -> NullSpacePalette.TextSecondary
+                },
+                textAlign = TextAlign.Center,
+            )
         }
         Spacer(Modifier.height(10.dp))
         Column(Modifier.heightIn(min = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -256,7 +261,7 @@ internal fun ConnectionPanel(
         }
         if (label == ConnectionPresentation.UNVERIFIED) {
             Text(
-                "Проверьте доступ через URL-тест в деталях подключения",
+                "Доступ через туннель ещё не подтверждён",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
             )
@@ -272,21 +277,34 @@ internal fun ConnectionPanel(
                 textAlign = TextAlign.Center,
             )
         }
+        val waitingForLink = isConnected &&
+            label.tone != Tone.FAILURE &&
+            vpnState.adaptiveActive &&
+            vpnState.adaptivePhase == AdaptivePhase.WAIT_LINK &&
+            vpnState.adaptiveReason == AdaptiveReason.NO_LINK
+        if (waitingForLink) {
+            Text(
+                "Проверьте Wi-Fi или мобильную связь",
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
+        }
         if (isConnected && label.tone == Tone.FAILURE) {
             Text(
                 when (label) {
                     ConnectionPresentation.BLOCKED, ConnectionPresentation.ADAPTIVE_HELD -> "Переподключите или отключите VPN"
                     ConnectionPresentation.ADAPTIVE_PORTAL -> "Откройте страницу входа в сеть Wi-Fi"
                     ConnectionPresentation.ADAPTIVE_BACKOFF -> "Поиск резерва продолжится автоматически"
-                    ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную сеть"
+                    ConnectionPresentation.OFFLINE -> "Проверьте Wi-Fi или мобильную связь"
                     ConnectionPresentation.LOCAL_ERROR -> "Повторите подключение к VPN"
-                    ConnectionPresentation.PROBE_ERROR -> "Дождитесь проверки или запустите URL-тест в деталях подключения"
+                    ConnectionPresentation.PROBE_ERROR -> "Не удалось подтвердить доступ через туннель"
                     else -> "Выберите другой сервер или повторите подключение"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
             )
         }
+        val showReconnectButton = isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)
         if (isConnected && invalidSplitTunnelMessage != null) {
             Text(
                 invalidSplitTunnelMessage,
@@ -294,8 +312,18 @@ internal fun ConnectionPanel(
                 color = NullSpacePalette.Connecting,
                 textAlign = TextAlign.Center,
             )
-            TextButton(onFixSplitTunnel) {
-                Text("Исправить список")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (offerDirectInternetCheck) {
+                    TextButton(onClick = test, enabled = !isTestingActiveTunnel) {
+                        Text(if (isTestingActiveTunnel) "Проверяем интернет…" else "Проверить интернет")
+                    }
+                }
+                TextButton(onFixSplitTunnel) {
+                    Text("Исправить список")
+                }
             }
         } else {
             if (needsBaseReturn) {
@@ -328,9 +356,21 @@ internal fun ConnectionPanel(
                     )
                 }
             }
-            if (isConnected && (needsBaseReturn || needsReconnect || label.tone == Tone.FAILURE)) {
-                TextButton(reconnect) {
-                    Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
+            if (offerDirectInternetCheck || showReconnectButton) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (offerDirectInternetCheck) {
+                        TextButton(onClick = test, enabled = !isTestingActiveTunnel) {
+                            Text(if (isTestingActiveTunnel) "Проверяем интернет…" else "Проверить интернет")
+                        }
+                    }
+                    if (showReconnectButton) {
+                        TextButton(reconnect) {
+                            Text(if (needsBaseReturn) "Подключиться без изменений" else "Переподключить")
+                        }
+                    }
                 }
             }
         }
@@ -349,6 +389,7 @@ internal fun ConnectionPanel(
                         add("DNS в настройках · $dns")
                         if (reasonText != null) add("Причина выбора · $reasonText")
                         if (!diagnosticSummary.isNullOrBlank()) add("Диагностика · $diagnosticSummary")
+                        if (deferralNotice != null) add(deferralNotice)
                         if (vpnState.networkNotice.isNotBlank()) add(vpnState.networkNotice)
                         add("Постоянное VPN-подключение · " + if (vpnState.alwaysOn) "вкл." else "выкл.")
                         add("Блокировка без VPN · " + if (vpnState.lockdown) "вкл." else "выкл.")
@@ -357,8 +398,14 @@ internal fun ConnectionPanel(
                     }
                     Text(summary.joinToString("\n"), Modifier.padding(bottom = 8.dp),
                         style = MaterialTheme.typography.bodyMedium, color = NullSpacePalette.TextSecondary)
-                    if (vpnState.socksPort > 0) TextButton(test) {
-                        Text("URL-тест туннеля" + (latency?.let { " · $it" } ?: ""))
+                    if (vpnState.socksPort > 0) TextButton(onClick = test, enabled = !isTestingActiveTunnel) {
+                        Text(
+                            if (isTestingActiveTunnel) {
+                                "Проверяем интернет…"
+                            } else {
+                                "URL-тест туннеля" + (latency?.let { " · $it" } ?: "")
+                            },
+                        )
                     }
                 } else {
                     ProfileText(label.title, 14, ProfileStyle.dim)

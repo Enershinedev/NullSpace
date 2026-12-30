@@ -11,12 +11,15 @@ import com.mirage.vpn.data.Tone
 import com.mirage.vpn.data.VpnConnectionState
 import com.mirage.vpn.data.VpnStatusSnapshot
 import com.mirage.vpn.data.adaptiveStatusSubtitle
+import com.mirage.vpn.data.diagnosticDeferralNotice
 import com.mirage.vpn.data.formatAdaptiveRetryCountdown
+import com.mirage.vpn.data.formatApproximateRetryWindow
 import com.mirage.vpn.data.labelAt
 import com.mirage.vpn.vpn.canStopFromTile
 import com.mirage.vpn.vpn.quickSettingsAt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -115,7 +118,12 @@ class ConnectionLabelTest {
             nextRetryAtElapsedMs = 45_000L,
         )
         assertEquals(ConnectionPresentation.ADAPTIVE_BACKOFF, backoff.labelAt(101))
-        assertEquals("Нет доступного резерва. Повтор через 35 с", backoff.adaptiveStatusSubtitle(10_000L))
+        assertNull(backoff.adaptiveStatusSubtitle(10_000L))
+        assertEquals(
+            "Отсрочка · Нет доступного резерва (повтор: меньше минуты)",
+            backoff.diagnosticDeferralNotice(10_000L),
+        )
+        assertEquals("около 2 мин", formatApproximateRetryWindow(135_000L, 10_000L))
         assertEquals("2 мин 5 с", formatAdaptiveRetryCountdown(135_000L, 10_000L))
 
         val portal = up.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.WAIT_LINK, adaptiveReason = AdaptiveReason.PORTAL)

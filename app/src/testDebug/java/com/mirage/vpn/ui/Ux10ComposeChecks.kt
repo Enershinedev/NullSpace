@@ -19,6 +19,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
+import com.mirage.vpn.data.AdaptivePhase
+import com.mirage.vpn.data.AdaptiveReason
 import com.mirage.vpn.data.ConnectionHealth
 import com.mirage.vpn.data.PingStatus
 import com.mirage.vpn.data.ProfileProtocol
@@ -187,7 +189,9 @@ internal class Ux10ComposeChecks(
         lastAutoSelectionDetails: AutoSelectionDetails? = null,
         historyEnabled: Boolean = false,
         onToggle: () -> Unit = {},
+        onTest: () -> Unit = {},
         onCancelAutoSelection: () -> Unit = {},
+        isTestingActiveTunnel: Boolean = false,
         testBlock: (ComponentActivity) -> Unit,
     ) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -207,7 +211,7 @@ internal class Ux10ComposeChecks(
                                 latency = null,
                                 toggle = onToggle,
                                 reconnect = {},
-                                test = {},
+                                test = onTest,
                                 add = {},
                                 pickProfile = {},
                                 groupNames = mapOf(sub.id to sub.name),
@@ -220,6 +224,7 @@ internal class Ux10ComposeChecks(
                                 lastAutoSelectionDetails = lastAutoSelectionDetails,
                                 historyEnabled = historyEnabled,
                                 onCancelAutoSelection = onCancelAutoSelection,
+                                isTestingActiveTunnel = isTestingActiveTunnel,
                             )
                         }
                     }
@@ -249,6 +254,11 @@ internal class Ux10ComposeChecks(
         importDialogHintSourcesAndSubmitLifecycle()
         importDialogRetainsDraftAcrossRotationAndClearsOnCancel()
         importDialogFitsAt320dpAnd200Percent()
+        ux10d_fourConnectionStageNoticesVisibleOnPanel()
+        ux10d_directInternetCheckButtonVisibilityAndTestingState()
+        ux10d_detailsShowApproximateDeferralWithoutSeconds()
+        ux10d_profileMenuUsesPlainRussianCheckLabels()
+        ux10d_directInternetCheckAndOutageFitAt320dpAnd200Percent()
     }
 
     private fun pickerShowsAutoAboveGroupsAndSelectsWithoutStartingVpn() {
@@ -949,6 +959,188 @@ internal class Ux10ComposeChecks(
                     node.boundsInRoot.right <= widthPx + 2f,
                 )
             }
+        }
+        RuntimeEnvironment.setFontScale(1f)
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+    }
+
+    private fun ux10d_fourConnectionStageNoticesVisibleOnPanel() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val now = System.currentTimeMillis()
+        val base = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = p1.id,
+            profileName = p1.name,
+            socksPort = 10808,
+            updatedAtMs = now,
+        )
+
+        renderPanel(
+            vpnState = base.copy(health = ConnectionHealth.OFFLINE),
+            active = p1,
+        ) {
+            val texts = allTexts()
+            assertTrue("Expected Ожидание сети: $texts", "Ожидание сети" in texts)
+            assertTrue("Expected Wi-Fi/mobile hint: $texts", "Проверьте Wi-Fi или мобильную связь" in texts)
+        }
+
+        renderPanel(
+            vpnState = base.copy(adaptiveActive = true, adaptivePhase = AdaptivePhase.VERIFY),
+            active = p1,
+        ) {
+            val texts = allTexts()
+            assertTrue("Expected Проверяем резерв: $texts", "Проверяем резерв" in texts)
+        }
+
+        renderPanel(
+            vpnState = base.copy(
+                adaptiveActive = true,
+                adaptivePhase = AdaptivePhase.HELD,
+                trafficHeld = true,
+                socksPort = 0,
+            ),
+            active = p1,
+        ) {
+            val texts = allTexts()
+            assertTrue("Expected Трафик удерживается: $texts", "Трафик удерживается" in texts)
+        }
+
+        renderPanel(
+            vpnState = base.copy(health = ConnectionHealth.HEALTHY, diagnosticStateName = "HEALTHY"),
+            active = p1,
+        ) {
+            val texts = allTexts()
+            assertTrue("Expected Связь подтверждена: $texts", "Связь подтверждена" in texts)
+        }
+    }
+
+    private fun ux10d_directInternetCheckButtonVisibilityAndTestingState() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val now = System.currentTimeMillis()
+        val base = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = p1.id,
+            profileName = p1.name,
+            socksPort = 10808,
+            updatedAtMs = now,
+        )
+
+        var testCalls = 0
+        renderPanel(
+            vpnState = base.copy(health = ConnectionHealth.UNVERIFIED),
+            active = p1,
+            onTest = { testCalls++ },
+        ) {
+            val texts = allTexts()
+            assertTrue("Button must be visible without expanding details: $texts", "Проверить интернет" in texts)
+            assertFalse("Old hint must be removed: $texts", texts.any { it.contains("в деталях подключения") })
+            click("Проверить интернет")
+            assertEquals(1, testCalls)
+        }
+
+        renderPanel(
+            vpnState = base.copy(health = ConnectionHealth.PROBE_ERROR),
+            active = p1,
+        ) {
+            val texts = allTexts()
+            assertTrue("Button must be visible for PROBE_ERROR without details: $texts", "Проверить интернет" in texts)
+            assertFalse("Old hint must be removed: $texts", texts.any { it.contains("в деталях подключения") })
+        }
+
+        renderPanel(
+            vpnState = base.copy(health = ConnectionHealth.PROBE_ERROR),
+            active = p1,
+            isTestingActiveTunnel = true,
+            onTest = { testCalls++ },
+        ) {
+            val progressBtn = clickableContaining("Проверяем интернет…")
+            assertTrue("Button must be disabled while testing", progressBtn.config.getOrNull(SemanticsProperties.Disabled) != null)
+        }
+
+        val hiddenStates = listOf(
+            base.copy(health = ConnectionHealth.PROBE_ERROR, trafficHeld = true),
+            base.copy(health = ConnectionHealth.PROBE_ERROR, socksPort = 0),
+            base.copy(health = ConnectionHealth.OFFLINE),
+        )
+        hiddenStates.forEach { snap ->
+            renderPanel(vpnState = snap, active = p1) {
+                assertFalse("Button must be hidden for $snap", "Проверить интернет" in allTexts())
+            }
+        }
+    }
+
+    private fun ux10d_detailsShowApproximateDeferralWithoutSeconds() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val now = System.currentTimeMillis()
+        val snap = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = p1.id,
+            profileName = p1.name,
+            engineName = "Xray-core",
+            socksPort = 10808,
+            health = ConnectionHealth.SERVER_DOWN,
+            adaptiveActive = true,
+            adaptivePhase = AdaptivePhase.BACKOFF,
+            nextRetryAtElapsedMs = android.os.SystemClock.elapsedRealtime() + 170_000L,
+            updatedAtMs = now,
+        )
+        renderPanel(vpnState = snap, active = p1) {
+            assertFalse("No per-second countdown outside details", allTexts().any { it.contains("Повтор через ") })
+            click("Детали подключения")
+            val detailTexts = allTexts()
+            assertTrue(
+                "Expected approximate deferral notice in details: $detailTexts",
+                detailTexts.any { it.contains("Отсрочка · Нет доступного резерва (повтор: около 3 мин)") },
+            )
+            assertFalse("Details must not show seconds countdown: $detailTexts", detailTexts.any { it.contains("2 мин ") })
+        }
+    }
+
+    private fun ux10d_profileMenuUsesPlainRussianCheckLabels() {
+        RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")
+        RuntimeEnvironment.setFontScale(1f)
+        val inconclusive = p1.copy(pingStatus = PingStatus.INCONCLUSIVE, latencyMs = null)
+        renderHome(screen = NullSpaceTab.HOME, profiles = listOf(inconclusive)) {
+            scrollToIndex(3)
+            click("Меню профиля Хельсинки")
+            val texts = allTexts()
+            assertTrue("Expected Проверить задержку: $texts", "Проверить задержку" in texts)
+            assertTrue("Expected Проверить подключение: $texts", "Проверить подключение" in texts)
+            assertFalse("Old label must be removed: $texts", "Проверить (URL-тест)" in texts)
+            assertFalse("Old label must be removed: $texts", "Глубоко проверить" in texts)
+        }
+    }
+
+    private fun ux10d_directInternetCheckAndOutageFitAt320dpAnd200Percent() {
+        RuntimeEnvironment.setQualifiers("w320dp-h640dp-xhdpi")
+        RuntimeEnvironment.setFontScale(2.0f)
+        val now = System.currentTimeMillis()
+        val outage = VpnStatusSnapshot(
+            state = VpnConnectionState.RUNNING,
+            profileId = p1.id,
+            profileName = p1.name,
+            socksPort = 10808,
+            health = ConnectionHealth.PROBE_ERROR,
+            updatedAtMs = now,
+        )
+        renderPanel(vpnState = outage, active = p1) { activity ->
+            val widthPx = activity.resources.displayMetrics.widthPixels.toFloat()
+            val scrollBy = allNodes().firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.ScrollBy)?.action }
+            scrollBy?.invoke(0f, 1200f)
+            settle()
+            val checkBtn = clickableContaining("Проверить интернет")
+            val reconnectBtn = clickableContaining("Переподключить")
+            listOf("Проверить интернет" to checkBtn, "Переподключить" to reconnectBtn).forEach { (name, node) ->
+                assertFalse("$name must have non-empty bounds at 320dp/200%", node.boundsInRoot.isEmpty)
+                assertTrue("$name left edge clipped: ${node.boundsInRoot}", node.boundsInRoot.left >= -2f)
+                assertTrue("$name right edge exceeds 320dp ($widthPx): ${node.boundsInRoot}", node.boundsInRoot.right <= widthPx + 2f)
+            }
+            assertEquals(Role.Button, checkBtn.config.getOrNull(SemanticsProperties.Role))
+            val stateDescs = allNodes().mapNotNull { it.config.getOrNull(SemanticsProperties.StateDescription) }
+            assertTrue("OrbitPower stateDescription missing: $stateDescs", ConnectionHealth.PROBE_ERROR.title in stateDescs)
         }
         RuntimeEnvironment.setFontScale(1f)
         RuntimeEnvironment.setQualifiers("w400dp-h900dp-xhdpi")

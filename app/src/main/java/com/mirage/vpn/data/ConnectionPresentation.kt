@@ -34,6 +34,20 @@ internal enum class ConnectionPresentation(val title: String, val tone: Tone) {
         get() = if (tone == Tone.CONNECTED) "В туннеле" else title
 }
 
+private val DIRECT_INTERNET_CHECK_LABELS = setOf(
+    ConnectionPresentation.UNVERIFIED,
+    ConnectionPresentation.PROBE_ERROR,
+    ConnectionPresentation.PATH_UNAVAILABLE,
+    ConnectionPresentation.SERVER_DOWN,
+    ConnectionPresentation.EXHAUSTED,
+)
+
+private val WAIT_LINK_NETWORK_REASONS = setOf(
+    AdaptiveReason.NO_LINK,
+    AdaptiveReason.ROUTE_UNKNOWN,
+    AdaptiveReason.IDLE,
+)
+
 internal fun formatAdaptiveRetryCountdown(nextRetryAtElapsedMs: Long, nowElapsedMs: Long): String? {
     if (nextRetryAtElapsedMs <= 0L || nowElapsedMs < 0L) return null
     val remainingSec = ((nextRetryAtElapsedMs - nowElapsedMs + 999L) / 1_000L).coerceAtLeast(0L)
@@ -47,7 +61,18 @@ internal fun formatAdaptiveRetryCountdown(nextRetryAtElapsedMs: Long, nowElapsed
     }
 }
 
-internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(nowElapsedMs: Long): String? {
+internal fun formatApproximateRetryWindow(nextRetryAtElapsedMs: Long, nowElapsedMs: Long): String? {
+    if (nextRetryAtElapsedMs <= 0L || nowElapsedMs < 0L) return null
+    val remainingSec = ((nextRetryAtElapsedMs - nowElapsedMs + 999L) / 1_000L).coerceAtLeast(0L)
+    if (remainingSec <= 0L) return null
+    return when {
+        remainingSec < 45L -> "меньше минуты"
+        remainingSec <= 89L -> "около 1 мин"
+        else -> "около ${(remainingSec + 30L) / 60L} мин"
+    }
+}
+
+internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(@Suppress("UNUSED_PARAMETER") nowElapsedMs: Long): String? {
     if (state != VpnConnectionState.RUNNING || !adaptiveActive) return null
     return when {
         adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.ROUTE_UNKNOWN ->
@@ -56,18 +81,61 @@ internal fun VpnStatusSnapshot.adaptiveStatusSubtitle(nowElapsedMs: Long): Strin
             "Поиск резерва ждёт доступной сети"
         adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.IDLE ->
             "Поиск резерва приостановлен в режиме сна"
-        adaptivePhase == AdaptivePhase.BACKOFF -> {
-            val countdown = formatAdaptiveRetryCountdown(nextRetryAtElapsedMs, nowElapsedMs)
-            if (countdown != null) "Нет доступного резерва. Повтор через $countdown"
-            else "Нет доступного резерва"
-        }
-        adaptivePhase == AdaptivePhase.HELD && trafficHeld -> {
-            val countdown = formatAdaptiveRetryCountdown(nextRetryAtElapsedMs, nowElapsedMs)
-            if (countdown != null) "Повторная проверка через $countdown" else null
-        }
         else -> null
     }
 }
+
+internal fun VpnStatusSnapshot.diagnosticDeferralNotice(nowElapsedMs: Long): String? {
+    if (state != VpnConnectionState.RUNNING || !adaptiveActive) return null
+    val window = formatApproximateRetryWindow(nextRetryAtElapsedMs, nowElapsedMs)
+    val reasonText = when {
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.ROUTE_UNKNOWN ->
+            "Ожидание подтверждения маршрута"
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.NO_LINK ->
+            "Нет доступной сети"
+        adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason == AdaptiveReason.IDLE ->
+            "Режим сна"
+        adaptivePhase == AdaptivePhase.BACKOFF ->
+            "Нет доступного резерва"
+        adaptivePhase == AdaptivePhase.HELD && trafficHeld ->
+            "Трафик удерживается до проверки резерва"
+        adaptiveReason == AdaptiveReason.PORTAL ->
+            "Требуется вход в сеть Wi-Fi"
+        else -> null
+    }
+    if (reasonText == null && window == null) return null
+    return when {
+        reasonText != null && window != null -> "Отсрочка · $reasonText (повтор: $window)"
+        reasonText != null -> "Отсрочка · $reasonText"
+        else -> "Повторная проверка · $window"
+    }
+}
+
+internal fun VpnStatusSnapshot.connectionStageNotice(now: Long): String? {
+    if (state != VpnConnectionState.RUNNING) return null
+    val label = labelAt(now)
+    return when {
+        isTrafficBlocked() -> "Трафик удерживается"
+        label == ConnectionPresentation.OFFLINE ||
+            (adaptiveActive && adaptivePhase == AdaptivePhase.WAIT_LINK && adaptiveReason in WAIT_LINK_NETWORK_REASONS) ->
+            "Ожидание сети"
+        label == ConnectionPresentation.ADAPTIVE_SEARCHING ||
+            label == ConnectionPresentation.ADAPTIVE_VERIFYING ||
+            label == ConnectionPresentation.SWITCHING ->
+            "Проверяем резерв"
+        label.tone == Tone.CONNECTED &&
+            diagnosticStateName != "PARTIAL" &&
+            diagnosticStateName != "DEGRADED" ->
+            "Связь подтверждена"
+        else -> null
+    }
+}
+
+internal fun VpnStatusSnapshot.canOfferDirectInternetCheck(now: Long): Boolean =
+    state == VpnConnectionState.RUNNING &&
+        socksPort > 0 &&
+        !isTrafficBlocked() &&
+        labelAt(now) in DIRECT_INTERNET_CHECK_LABELS
 
 internal fun VpnStatusSnapshot.isTrafficBlocked(): Boolean =
     state == VpnConnectionState.RUNNING && (trafficHeld || socksPort <= 0)

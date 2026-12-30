@@ -78,6 +78,7 @@ internal fun HomeScreen(
     isPinging: Boolean,
     testingProfileIds: Set<String>,
     tunnelLatencyText: String?,
+    isTestingActiveTunnel: Boolean = false,
     onToggleConnect: () -> Unit,
     onReconnectNow: () -> Unit,
     onAutoSelectFastest: () -> Unit,
@@ -280,6 +281,7 @@ internal fun HomeScreen(
                 lastAutoSelectionDetails = lastAutoSelectionDetails,
                 historyEnabled = historyEnabled,
                 onCancelAutoSelection = onCancelAutoSelection,
+                isTestingActiveTunnel = isTestingActiveTunnel,
             )
         }
         if (home && suggestAutoAfterImport && vpnState.state == VpnConnectionState.STOPPED &&
@@ -782,8 +784,8 @@ private fun ProfileItem(
                 Text(profile.pingMeasurement.details(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Action("Проверить (URL-тест)", enabled = !isTesting, run = onPingSingle)
-            if (onDeepProbe != null) Action("Глубоко проверить", enabled = enableDeepProbe, run = onDeepProbe)
+            Action("Проверить задержку", enabled = !isTesting, run = onPingSingle)
+            if (onDeepProbe != null) Action("Проверить подключение", enabled = enableDeepProbe, run = onDeepProbe)
             Action("Показать QR / Копировать", run = onShareQr)
             Action("Переименовать", run = onRename)
             Action("Удалить профиль", run = onDelete)
