@@ -343,7 +343,7 @@ class LibraryCancelBeforeMarkerTest {
             assertEquals("Subscription title must be B ($kind)", "SubB", readSubs.single().name)
             assertEquals("Subscription timestamp must be B ($kind)", 500L, readSubs.single().lastUpdatedMs)
             assertEquals("Profiles must be whole B ($kind)", listOf("StateB"), readProfiles.map { it.name })
-            assertEquals("Selected profile must point to B ($kind)", readProfiles.single().id, readSettings.selectedProfileId)
+            org.junit.Assert.assertNull("Unmatched replacement in B must not silently auto-pick first profile ($kind)", readSettings.selectedProfileId)
             assertNotEquals("Stamp must rotate after marker ($kind)", stampBefore, AdaptiveLibraryStamp.read(noBackupDir))
             assertTrue("Pending effects must already be cleared ($kind)", restartedStore.readPendingEffects(filesDir, noBackupDir).isEmpty())
 
@@ -429,7 +429,7 @@ class LibraryCancelBeforeMarkerTest {
             assertFalse("Marker must be removed after restart ($kind)", File(filesDir, LibraryFileStore.COMMIT_MARKER_NAME).exists())
             assertEquals("SubB", readSubs.single().name)
             assertEquals(listOf("StateB"), readProfiles.map { it.name })
-            assertEquals(readProfiles.single().id, readSettings.selectedProfileId)
+            org.junit.Assert.assertNull(readSettings.selectedProfileId)
 
             val reconciledNotifies = AtomicInteger(0)
             val reconciler = LibraryEffectsReconciler(

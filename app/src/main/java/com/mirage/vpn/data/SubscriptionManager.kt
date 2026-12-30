@@ -202,7 +202,6 @@ object SubscriptionManager {
 
         val updatedProfiles = state.profiles + toAppend
         val nextSelected = state.selectedProfileId?.takeIf { id -> updatedProfiles.any { it.id == id } }
-            ?: toAppend.first().id
 
         return Triple(LibraryState(updatedSubs, updatedProfiles, nextSelected), toAppend.size, skipped)
     }
@@ -232,7 +231,6 @@ object SubscriptionManager {
         val remainingProfiles = state.profiles.filterNot { it.subscriptionId == subscriptionId }
         if (remainingSubs == state.subscriptions && remainingProfiles == state.profiles) return state
         val nextSelected = state.selectedProfileId?.takeIf { id -> remainingProfiles.any { it.id == id } }
-            ?: remainingProfiles.firstOrNull()?.id
         return LibraryState(remainingSubs, remainingProfiles, nextSelected)
     }
 
@@ -247,7 +245,6 @@ object SubscriptionManager {
             state.subscriptions
         }
         val nextSelected = state.selectedProfileId?.takeIf { id -> remainingProfiles.any { it.id == id } }
-            ?: remainingProfiles.firstOrNull()?.id
         return LibraryState(remainingSubs, remainingProfiles, nextSelected)
     }
 
@@ -343,7 +340,8 @@ object SubscriptionManager {
         newSubProfiles: List<VpnProfile>,
         allProfiles: List<VpnProfile>,
     ): String? {
-        if (previousSelectedId != null && allProfiles.any { it.id == previousSelectedId }) {
+        if (previousSelectedId == null) return null
+        if (allProfiles.any { it.id == previousSelectedId }) {
             return previousSelectedId
         }
         val prevSelected = previousSubProfiles.firstOrNull { it.id == previousSelectedId }
@@ -355,8 +353,7 @@ object SubscriptionManager {
                 val epMatches = newSubProfiles.filter { endpointKey(it) == ep }
                 if (epMatches.size == 1) return epMatches[0].id
             }
-            return newSubProfiles.firstOrNull()?.id ?: allProfiles.firstOrNull()?.id
         }
-        return allProfiles.firstOrNull()?.id
+        return null
     }
 }

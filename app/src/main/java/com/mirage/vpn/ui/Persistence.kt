@@ -387,6 +387,8 @@ internal object SettingsMergePolicy {
             accent = if (updated.accent != base.accent) updated.accent else latest.accent,
             reduceMotion = if (updated.reduceMotion != base.reduceMotion) updated.reduceMotion else latest.reduceMotion,
             amoled = if (updated.amoled != base.amoled) updated.amoled else latest.amoled,
+            selectionMode = if (updated.selectionMode != base.selectionMode) updated.selectionMode else latest.selectionMode,
+            autoSelectGroupId = if (updated.autoSelectGroupId != base.autoSelectGroupId) updated.autoSelectGroupId else latest.autoSelectGroupId,
         )
     }
 }

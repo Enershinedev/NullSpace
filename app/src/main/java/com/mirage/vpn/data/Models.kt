@@ -166,6 +166,11 @@ enum class SplitTunnelMode {
     INCLUDE,
 }
 
+enum class ServerSelectionMode {
+    MANUAL,
+    AUTO,
+}
+
 internal data class EffectiveSplitTunnelConfig(
     val mode: SplitTunnelMode,
     val apps: List<String>,
@@ -307,6 +312,8 @@ data class AppSettings(
     val accent: Int = 0,
     val amoled: Boolean = false,
     val reduceMotion: Boolean = false,
+    val selectionMode: ServerSelectionMode = ServerSelectionMode.MANUAL,
+    val autoSelectGroupId: String? = null,
 ) {
     internal fun effectiveMtu(): Int = mtu.coerceIn(if (ipv6Enabled) 1280 else 1200, 1500)
 

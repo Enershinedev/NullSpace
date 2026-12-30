@@ -58,7 +58,11 @@ class ProviderRefreshTest {
         val group = start.subscriptions.single()
         val profile = start.profiles.single().copy(isFavorite = true, latencyMs = 50, pingStatus = PingStatus.REACHABLE,
             pingMeasurement = PingMeasurement(1234, PingNetworkType.WIFI))
-        var state = SubscriptionManager.renameSubscription(start.copy(profiles = listOf(profile)), group.id, "Моя")
+        var state = SubscriptionManager.renameSubscription(
+            start.copy(profiles = listOf(profile), selectedProfileId = profile.id),
+            group.id,
+            "Моя",
+        )
         val auth = SocksCredentials(12345, "demo", "test")
         val vpn = VpnStatusSnapshot(state = VpnConnectionState.RUNNING, servicePid = 7, socksPort = auth.port)
         suspend fun refresh(get: () -> FetchedSubscription) {

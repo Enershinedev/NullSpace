@@ -131,8 +131,8 @@ class SecurityAndStorageRegressionTest {
         assertTrue(updatedNode.customName)
         assertEquals("Selected profile must stay on rotated node", updatedNode.id, refreshed.selectedProfileId)
 
-        // When the selected node is completely removed and replaced by a new host in the SAME subscription,
-        // selection must stay in the same subscription rather than jumping to another subscription.
+        // When the selected node is completely removed and replaced by a new host in the subscription,
+        // 1.2.0 contract clears selection instead of silently switching to an unrelated host.
         val p2Replaced = ShareLinkParsers.parseUri("vless://aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa@node3.example:443?security=tls#S2-BrandNew", 0)!!
         val replaced = SubscriptionManager.upsertUrlSubscription(
             refreshed,
@@ -140,7 +140,7 @@ class SecurityAndStorageRegressionTest {
             listOf(p2Replaced),
         ).first
         val newSub2Node = replaced.profiles.first { it.subscriptionId == sub2Id }
-        assertEquals(newSub2Node.id, replaced.selectedProfileId)
+        assertNull("Removed selected host must not silently pick another node", replaced.selectedProfileId)
         assertFalse(newSub2Node.isFavorite)
         assertNull(newSub2Node.pingMeasurement)
     }

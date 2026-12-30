@@ -56,6 +56,8 @@ internal object LibraryJsonCodec {
             .put("accent", clamped.accent)
             .put("amoled", clamped.amoled)
             .put("reduceMotion", clamped.reduceMotion)
+            .put("selectionMode", clamped.selectionMode.name)
+            .put("autoSelectGroupId", clamped.autoSelectGroupId ?: "")
         if (includeRuntimeTimestamps) {
             json.put("lastAutoUpdateMs", clamped.lastAutoUpdateMs)
             json.put("nextAutoUpdateMs", clamped.nextAutoUpdateMs)
@@ -160,6 +162,10 @@ internal object LibraryJsonCodec {
             accent = obj.optInt("accent", 0).coerceIn(0, 3),
             amoled = obj.optBoolean("amoled", false),
             reduceMotion = obj.optBoolean("reduceMotion", false),
+            selectionMode = runCatching {
+                ServerSelectionMode.valueOf(obj.optString("selectionMode", ServerSelectionMode.MANUAL.name))
+            }.getOrDefault(ServerSelectionMode.MANUAL),
+            autoSelectGroupId = (obj.opt("autoSelectGroupId") as? String)?.trim()?.ifBlank { null },
         )
         return settings to shouldMigrateDns
     }
@@ -665,6 +671,14 @@ internal object LibraryJsonCodec {
                 ?: throw IllegalArgumentException("Настройки: неверный тип поля selectedProfileId")
             raw.ifBlank { null }
         }
+        val selectionMode = backupEnum(obj, "selectionMode", ServerSelectionMode.MANUAL, ServerSelectionMode.entries)
+        val autoSelectGroupId = if (!obj.has("autoSelectGroupId") || obj.isNull("autoSelectGroupId")) {
+            null
+        } else {
+            val raw = obj.opt("autoSelectGroupId") as? String
+                ?: throw IllegalArgumentException("Настройки: неверный тип поля autoSelectGroupId")
+            raw.trim().ifBlank { null }
+        }
         return AppSettings(
             mtu = backupIntInRange(obj, "mtu", 1240, 1200..1500),
             dnsServer = dnsServer,
@@ -706,6 +720,8 @@ internal object LibraryJsonCodec {
             accent = backupIntInRange(obj, "accent", 0, 0..3),
             amoled = backupBoolean(obj, "amoled", false),
             reduceMotion = backupBoolean(obj, "reduceMotion", false),
+            selectionMode = selectionMode,
+            autoSelectGroupId = autoSelectGroupId,
         )
     }
 

@@ -134,6 +134,24 @@ internal fun NullSpaceTab.backTarget(logsFrom: NullSpaceTab) = when (this) {
     else -> NullSpaceTab.HOME
 }
 
+internal data class AutoSelectionDetails(
+    val profileId: String,
+    val reason: com.mirage.vpn.vpn.SelectionReason,
+    val hasSufficientHistory: Boolean,
+    val checkedCount: Int,
+    val totalCount: Int,
+    val partialSearch: Boolean,
+    val operationId: Long? = null,
+) {
+    fun visibleReason(historyEnabled: Boolean): com.mirage.vpn.vpn.SelectionReason? = when {
+        !historyEnabled && (
+            reason == com.mirage.vpn.vpn.SelectionReason.STABILITY_OVER_PING ||
+                reason == com.mirage.vpn.vpn.SelectionReason.FASTEST_STABLE
+            ) -> null
+        else -> reason
+    }
+}
+
 class MainViewModel(application: Application, private val savedState: SavedStateHandle) : AndroidViewModel(application) {
 
     private val appCtx = application
@@ -239,6 +257,10 @@ class MainViewModel(application: Application, private val savedState: SavedState
     var trafficStats by mutableStateOf(TrafficStatsSnapshot())
         private set
     var uiNotice by mutableStateOf<String?>(null)
+        private set
+    internal var lastAutoSelectionDetails by mutableStateOf<AutoSelectionDetails?>(null)
+        private set
+    var suggestAutoAfterImport by mutableStateOf(false)
         private set
     internal var backupRestorePreview by mutableStateOf<BackupRestorePreview?>(null)
         private set
@@ -854,6 +876,18 @@ class MainViewModel(application: Application, private val savedState: SavedState
         val hasTunnel = snapshot.state == VpnConnectionState.RUNNING && snapshot.socksPort > 0
         vpnState = snapshot
         cancelAutoSelectionIfStopped()
+        lastAutoSelectionDetails?.let { details ->
+            val ended = snapshot.state == VpnConnectionState.STOPPED || snapshot.state == VpnConnectionState.STOPPING
+            val switchedAway = snapshot.profileId != null && snapshot.profileId != details.profileId
+            val opChanged = details.operationId != null && snapshot.operationId != details.operationId
+            if (ended || switchedAway || opChanged) {
+                lastAutoSelectionDetails = null
+            } else if (details.operationId == null && snapshot.state == VpnConnectionState.RUNNING &&
+                snapshot.profileId == details.profileId && snapshot.operationId > 0L
+            ) {
+                lastAutoSelectionDetails = details.copy(operationId = snapshot.operationId)
+            }
+        }
         if (!hasTunnel || newSession) {
             tunnelLatency = null
             trafficStats = TrafficStatsSnapshot()
@@ -1007,11 +1041,39 @@ class MainViewModel(application: Application, private val savedState: SavedState
 
     fun selectProfile(profile: VpnProfile) {
         cancelAutoSelection()
+        lastAutoSelectionDetails = null
+        suggestAutoAfterImport = false
         saveSelectedProfile(profile)
     }
 
+    fun selectAutoMode(groupId: String? = null) {
+        cancelAutoSelection()
+        lastAutoSelectionDetails = null
+        suggestAutoAfterImport = false
+        val cleanGroupId = groupId?.trim()?.ifBlank { null }
+        saveChange(
+            updated = settings.copy(
+                selectionMode = com.mirage.vpn.data.ServerSelectionMode.AUTO,
+                autoSelectGroupId = cleanGroupId,
+            ),
+        ) {
+            NullSpaceStorage.selectAutoMode(appCtx, cleanGroupId)
+        }
+    }
+
+    fun dismissAutoSuggestion() {
+        suggestAutoAfterImport = false
+    }
+
     private fun saveSelectedProfile(profile: VpnProfile, onSaved: () -> Unit = {}) {
-        saveChange(settings.copy(selectedProfileId = profile.id), onSaved = { _, _ -> onSaved() }) {
+        saveChange(
+            updated = settings.copy(
+                selectedProfileId = profile.id,
+                selectionMode = com.mirage.vpn.data.ServerSelectionMode.MANUAL,
+                autoSelectGroupId = null,
+            ),
+            onSaved = { _, _ -> onSaved() },
+        ) {
             NullSpaceStorage.selectProfile(appCtx, profile.id)
         }
     }
@@ -1080,6 +1142,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     }
 
     fun importBatch(rawInput: String) {
+        val wasLibraryEmpty = profiles.isEmpty()
         viewModelScope.launch(errors) {
             isBusy = true
             try {
@@ -1121,6 +1184,13 @@ class MainViewModel(application: Application, private val savedState: SavedState
                         )
                     },
                 )
+                if (wasLibraryEmpty &&
+                    (result.addedSubs > 0 || result.addedManual > 0) &&
+                    settings.selectedProfileId == null &&
+                    settings.selectionMode == com.mirage.vpn.data.ServerSelectionMode.MANUAL
+                ) {
+                    suggestAutoAfterImport = true
+                }
                 showMessage(result.summary)
             } catch (error: CancellationException) {
                 throw error
@@ -1407,6 +1477,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
     internal val pendingConnection: AutomaticConnection.Request? get() = automaticConnection.pending
 
     fun cancelAutoSelection(): Boolean {
+        lastAutoSelectionDetails = null
         val cancelled = automaticConnection.cancel()
         cancelAutoSelectionJob()
         return cancelled
@@ -1482,9 +1553,26 @@ class MainViewModel(application: Application, private val savedState: SavedState
             currentBoundary.pingContext.routeStability != com.mirage.vpn.core.PingRouteStability.ROUTE_CHANGED
     }
 
-    fun autoSelectFastest() {
+    fun autoSelectFastest(fromAutoMode: Boolean = false) {
         if (pingJob?.isActive == true || vpnState.state == VpnConnectionState.STOPPING) return
-        val currentProfiles = com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
+        val currentProfiles = if (fromAutoMode) {
+            when (val intent = com.mirage.vpn.vpn.ServerSelectionPolicy.resolveConnectIntent(profiles, subscriptions, settings)) {
+                is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> intent.candidates
+                is com.mirage.vpn.vpn.ConnectIntent.SelectionUnavailable -> {
+                    showMessage("Выбранная группа недоступна. Выберите сервер вручную или сбросьте «Авто»")
+                    return
+                }
+                com.mirage.vpn.vpn.ConnectIntent.EmptyLibrary -> {
+                    showMessage("Нет серверов для автовыбора")
+                    return
+                }
+                is com.mirage.vpn.vpn.ConnectIntent.ManualProfile,
+                com.mirage.vpn.vpn.ConnectIntent.NeedsSelectionOrAuto,
+                -> com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
+            }
+        } else {
+            com.mirage.vpn.vpn.FailoverSelector.inSelectedGroup(profiles, settings.selectedProfileId)
+        }
         if (currentProfiles.isEmpty()) {
             showMessage("Нет серверов для автовыбора")
             return
@@ -1559,7 +1647,19 @@ class MainViewModel(application: Application, private val savedState: SavedState
                             } else null,
                             readCurrentBoundary = currentBoundary,
                         )
-                        if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
+                        if (outcome is AutomaticSelectOutcome.Committed && automaticConnection.isCurrent(generation)) {
+                            val reason = findResult.decisionReason ?: findResult.candidate.decisionReason
+                            if (reason != null) {
+                                lastAutoSelectionDetails = AutoSelectionDetails(
+                                    profileId = outcome.profile.id,
+                                    reason = reason,
+                                    hasSufficientHistory = findResult.hasSufficientHistory,
+                                    checkedCount = findResult.checkedCount,
+                                    totalCount = findResult.totalCount,
+                                    partialSearch = findResult.partialSearch,
+                                )
+                            }
+                        } else if (outcome is AutomaticSelectOutcome.Rejected && automaticConnection.isCurrent(generation)) {
                             val msg = if (outcome.reason == com.mirage.vpn.vpn.CandidateRejectionReason.NETWORK_CHANGED) {
                                 "Сеть изменилась во время проверки, повторите автовыбор"
                             } else {
@@ -1573,7 +1673,7 @@ class MainViewModel(application: Application, private val savedState: SavedState
                     }
                     AutomaticFindResult.Offline -> showMessage("Нет доступа к сети")
                     AutomaticFindResult.NoReachable -> {
-                        showMessage("Доступность серверов не подтверждена")
+                        showMessage("Подходящий сервер не найден. Повторите поиск или выберите вручную")
                     }
                     AutomaticFindResult.Cancelled -> Unit
                 }

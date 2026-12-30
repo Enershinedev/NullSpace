@@ -200,7 +200,7 @@ class PersistenceTest {
         gate.complete(Unit)
         deletion.join()
 
-        assertEquals(fallback.id, settings.confirmed.selectedProfileId)
+        org.junit.Assert.assertNull(settings.confirmed.selectedProfileId)
         assertEquals(next.id, settings.value.selectedProfileId)
         settings.save(revision) {
             store.saved = store.saved.copy(selectedProfileId = next.id)

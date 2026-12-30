@@ -16,6 +16,7 @@ import com.mirage.vpn.vpn.AutomaticStartExpectation
 import com.mirage.vpn.vpn.FailoverPingContext
 import com.mirage.vpn.vpn.FailoverSelector
 import com.mirage.vpn.vpn.NetworkMeasurementBoundary
+import com.mirage.vpn.vpn.SelectionReason
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -27,6 +28,8 @@ internal sealed interface AutomaticFindResult {
         val partialSearch: Boolean = false,
         val checkedCount: Int = 0,
         val totalCount: Int = 0,
+        val decisionReason: SelectionReason? = candidate.decisionReason,
+        val hasSufficientHistory: Boolean = candidate.hasSufficientHistory,
     ) : AutomaticFindResult
     data object NetworkChanged : AutomaticFindResult
     data object Offline : AutomaticFindResult
@@ -157,9 +160,15 @@ internal class AutomaticConnection {
         if (initialBoundary.pingContext.routeStability == PingRouteStability.ROUTE_CHANGED) {
             return AutomaticFindResult.NetworkChanged
         }
-        FailoverSelector.pickFastestReachable(profiles, initialBoundary.pingContext)?.let { cached ->
+        FailoverSelector.pickFastestReachableWithReason(profiles, initialBoundary.pingContext)?.let { cached ->
             return AutomaticFindResult.Selected(
-                AutomaticCandidate(cached, fromCurrentRun = false, boundary = initialBoundary),
+                AutomaticCandidate(
+                    profile = cached.profile,
+                    fromCurrentRun = false,
+                    boundary = initialBoundary,
+                    decisionReason = cached.reason,
+                    hasSufficientHistory = cached.hasSufficientHistory,
+                ),
             )
         }
         val candidates = profiles.filter { it.pingStatus != PingStatus.CONFIG_ERROR }
@@ -202,10 +211,16 @@ internal class AutomaticConnection {
                 else -> PingRouteStability.STABLE_UNKNOWN
             },
         )
-        val chosen = FailoverSelector.pickFastestReachable(accepted, selectionContext, fromCurrentRun = true)
+        val chosen = FailoverSelector.pickFastestReachableWithReason(accepted, selectionContext, fromCurrentRun = true)
             ?: return if (hadRouteChangeInResults) AutomaticFindResult.NetworkChanged else AutomaticFindResult.NoReachable
         return AutomaticFindResult.Selected(
-            AutomaticCandidate(chosen, fromCurrentRun = true, boundary = afterBoundary),
+            AutomaticCandidate(
+                profile = chosen.profile,
+                fromCurrentRun = true,
+                boundary = afterBoundary,
+                decisionReason = chosen.reason,
+                hasSufficientHistory = chosen.hasSufficientHistory,
+            ),
         )
     }
 
@@ -230,12 +245,18 @@ internal class AutomaticConnection {
         require(waveSizes.all { it > 0 })
         val context = initialBoundary.pingContext
         val cached = withContext(Dispatchers.Default) {
-            FailoverSelector.pickFastestReachable(profiles, context, qualityScorer = qualityScorer)
+            FailoverSelector.pickFastestReachableWithReason(profiles, context, qualityScorer = qualityScorer)
         }
         if (!isCurrent(id)) return AutomaticFindResult.Cancelled
         if (cached != null) {
             return AutomaticFindResult.Selected(
-                candidate = AutomaticCandidate(cached, fromCurrentRun = false, boundary = initialBoundary),
+                candidate = AutomaticCandidate(
+                    profile = cached.profile,
+                    fromCurrentRun = false,
+                    boundary = initialBoundary,
+                    decisionReason = cached.reason,
+                    hasSufficientHistory = cached.hasSufficientHistory,
+                ),
                 totalCount = profiles.size,
             )
         }
@@ -309,13 +330,23 @@ internal class AutomaticConnection {
                 },
             )
             val chosen = withContext(Dispatchers.Default) {
-                FailoverSelector.pickFastestReachable(accepted, selectionContext,
-                    fromCurrentRun = true, qualityScorer = qualityScorer)
+                FailoverSelector.pickFastestReachableWithReason(
+                    accepted,
+                    selectionContext,
+                    fromCurrentRun = true,
+                    qualityScorer = qualityScorer,
+                )
             }
             if (!isCurrent(id)) return AutomaticFindResult.Cancelled
             if (chosen != null) {
                 return AutomaticFindResult.Selected(
-                    candidate = AutomaticCandidate(chosen, fromCurrentRun = true, boundary = afterBoundary),
+                    candidate = AutomaticCandidate(
+                        profile = chosen.profile,
+                        fromCurrentRun = true,
+                        boundary = afterBoundary,
+                        decisionReason = chosen.reason,
+                        hasSufficientHistory = chosen.hasSufficientHistory,
+                    ),
                     partialSearch = totalChecked < candidates.size,
                     checkedCount = totalChecked,
                     totalCount = candidates.size,

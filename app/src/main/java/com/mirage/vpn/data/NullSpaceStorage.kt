@@ -49,11 +49,29 @@ object NullSpaceStorage {
     }
 
     internal fun readStartProfileId(context: Context): String? = withFileLock(context, "library") {
+        val subs = readSubscriptions(context, strict = true)
         val settings = readSettingsUnlocked(context, strict = true)
         val profiles = readProfilesUnlocked(context, strict = true)
-        val selected = settings.selectedProfileId
-        if (selected == null) profiles.firstOrNull()?.id
-        else profiles.firstOrNull { it.id == selected }?.id
+        val qualityScorer = if (settings.selectionMode == ServerSelectionMode.AUTO && settings.qualityDiagnosticsEnabled) {
+            runCatching { com.mirage.vpn.vpn.ServerQualityStore(context.noBackupFilesDir).load() }.getOrNull()
+        } else {
+            null
+        }
+        val pingContext = if (settings.selectionMode == ServerSelectionMode.AUTO) {
+            com.mirage.vpn.vpn.FailoverPingContext(
+                networkType = com.mirage.vpn.core.currentPingNetworkType(context),
+                hy2ViaXray = settings.hy2ViaXray,
+            )
+        } else {
+            com.mirage.vpn.vpn.FailoverPingContext()
+        }
+        com.mirage.vpn.vpn.ServerSelectionPolicy.resolveTileStartProfileId(
+            profiles = profiles,
+            subscriptions = subs,
+            settings = settings,
+            pingContext = pingContext,
+            qualityScorer = qualityScorer,
+        )
     }
 
     internal fun readLibraryWithStamp(context: Context): AdaptiveLibrarySnapshot = withFileLock(context, "library") {
@@ -244,7 +262,24 @@ object NullSpaceStorage {
             check(readProfilesUnlocked(context, strict = true).any { it.id == profileId }) {
                 "Сервер уже удалён"
             }
-            current.copy(selectedProfileId = profileId)
+            current.copy(
+                selectedProfileId = profileId,
+                selectionMode = ServerSelectionMode.MANUAL,
+                autoSelectGroupId = null,
+            )
+        }
+
+    internal fun selectAutoMode(context: Context, groupId: String? = null): AppSettings =
+        updateSettings(context) { current ->
+            val cleanGroupId = groupId?.trim()?.ifBlank { null }
+            if (cleanGroupId != null) {
+                val subs = readSubscriptions(context, strict = true)
+                check(subs.any { it.id == cleanGroupId }) { "Выбранная группа недоступна" }
+            }
+            current.copy(
+                selectionMode = ServerSelectionMode.AUTO,
+                autoSelectGroupId = cleanGroupId,
+            )
         }
 
     internal fun selectManualProfileForStart(
@@ -260,7 +295,11 @@ object NullSpaceStorage {
             return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.ProfileMissing
         }
         if (!canCommit()) return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.Cancelled
-        val updated = currentSettings.copy(selectedProfileId = profileId)
+        val updated = currentSettings.copy(
+            selectedProfileId = profileId,
+            selectionMode = ServerSelectionMode.MANUAL,
+            autoSelectGroupId = null,
+        )
         val committed = saveSettingsUnlocked(context, updated, canCommitBeforeReplace = canCommit)
         if (!committed) return@withFileLock com.mirage.vpn.ui.ManualSelectOutcome.Cancelled
         onCommittedOnDisk(updated)

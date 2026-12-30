@@ -713,12 +713,30 @@ class MainActivity : ComponentActivity() {
                                             clearStartPreparation()
                                             VpnIpc.stopVpn(applicationContext)
                                         } else if (vpnState.state == VpnConnectionState.STOPPED) {
-                                            val target = profiles.firstOrNull { it.id == settings.selectedProfileId }
-                                                ?: profiles.firstOrNull()
-                                            if (target != null) {
-                                                startVpnFlow(target.id)
-                                            } else {
-                                                NullSpaceLogger.w(this@MainActivity, "UI", "Нажатие подключения без доступных профилей")
+                                            when (
+                                                val intent = com.mirage.vpn.vpn.ServerSelectionPolicy.resolveConnectIntent(
+                                                    profiles = profiles,
+                                                    subscriptions = subscriptions,
+                                                    settings = settings,
+                                                )
+                                            ) {
+                                                is com.mirage.vpn.vpn.ConnectIntent.ManualProfile -> startVpnFlow(intent.profile.id)
+                                                is com.mirage.vpn.vpn.ConnectIntent.AutoSelect -> viewModel.autoSelectFastest(fromAutoMode = true)
+                                                is com.mirage.vpn.vpn.ConnectIntent.SelectionUnavailable -> {
+                                                    val msg = if (intent.groupMissing) {
+                                                        "Выбранная группа недоступна. Выберите сервер заново или включите «Авто»"
+                                                    } else {
+                                                        "Выбранный сервер недоступен. Выберите сервер заново или включите «Авто»"
+                                                    }
+                                                    viewModel.showMessage(msg)
+                                                    viewModel.selectTab(NullSpaceTab.PICKER)
+                                                }
+                                                com.mirage.vpn.vpn.ConnectIntent.NeedsSelectionOrAuto -> {
+                                                    viewModel.selectTab(NullSpaceTab.PICKER)
+                                                }
+                                                com.mirage.vpn.vpn.ConnectIntent.EmptyLibrary -> {
+                                                    NullSpaceLogger.w(this@MainActivity, "UI", "Нажатие подключения без доступных профилей")
+                                                }
                                             }
                                         } else {
                                             NullSpaceLogger.w(this@MainActivity, "UI", "Нажатие проигнорировано в состоянии STOPPING")

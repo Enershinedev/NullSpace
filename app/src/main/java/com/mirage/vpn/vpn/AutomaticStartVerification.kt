@@ -55,6 +55,8 @@ internal data class AutomaticCandidate(
     val profile: VpnProfile,
     val fromCurrentRun: Boolean,
     val boundary: NetworkMeasurementBoundary,
+    val decisionReason: SelectionReason? = null,
+    val hasSufficientHistory: Boolean = false,
 )
 
 /**
@@ -134,8 +136,14 @@ internal object AutomaticStartVerification {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_ERROR)
         }
         val selected = settings.selectedProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+        val groupMismatch = when (settings.selectionMode) {
+            com.mirage.vpn.data.ServerSelectionMode.AUTO ->
+                settings.autoSelectGroupId != null && current.subscriptionId != settings.autoSelectGroupId
+            com.mirage.vpn.data.ServerSelectionMode.MANUAL ->
+                selected != null && selected.subscriptionId != current.subscriptionId
+        }
         if (current.subscriptionId != candidate.profile.subscriptionId ||
-            (selected != null && selected.subscriptionId != current.subscriptionId) ||
+            groupMismatch ||
             !current.hasSameConnectionConfig(candidate.profile)
         ) {
             return CandidateVerificationResult.Rejected(CandidateRejectionReason.CONFIG_CHANGED)
